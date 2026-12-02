@@ -221,11 +221,11 @@ UNDECIDED; an instruction without a row of the PTX op table is an error, ERROR).
   or inside a repeated region, or pairings that may depend on timing (an `arrive` ran,
   a repeated region, an arrival the warp-ahead reading held, an instance that a role
   outside it could have joined), P1-1 with only pairs that the lockstep
-  contents, named barriers used with two counts or another round of a ledger that does
-  not converge might order, or unordered pairs after a wait the P1 ledger finds blocked
-  (U2), and P1-2 with only pairs it cannot decide (U1-U4, and F
-  pairs in a cluster with a named barrier used with two counts or a ledger that does
-  not converge) or stores whose source meets shared bytes written outside its events
+  contents, named barriers used with two counts in no fixed per-phase pattern or another
+  round of a ledger that does not converge might order, or unordered pairs after a wait
+  the P1 ledger finds blocked (U2), and P1-2 with only pairs it cannot decide (U1-U4,
+  and F pairs in a cluster with such a named barrier or a ledger that does not
+  converge) or stores whose source meets shared bytes written outside its events
   (U5; `specs.md` "P1-2"). `lkv.py` reports it as UNDECIDED (a known limit),
   or as an ERROR when the evaluation error is unexpected (`Eval.lean` `ErrKind`: the
   case or LKV needs a fix).
@@ -400,10 +400,14 @@ it names in `elision_flags` the flags that select a mask-elided fast path.
    bytes in its KIR `misses`, U5 where they meet; and every global write of a buffer
    that holds a store's tensormap a `tmap_write` or refused; `frontend_ptx.md`, "P1-2
    pass"); the participants of a named barrier being its roles' threads, every thread
-   of the CTA for a barrier whose count is the CTA's (`cta_threads`). A load's landing
-   issued before the store is ordered only through its mbarrier's bytes (a phase
-   completes only with its expected bytes landed, an `expect_tx` applies to the phase
-   current at its issue: `StoreReuse.landed`), else undecided (U3).
+   of the CTA for a barrier whose count is the CTA's (`cta_threads`); a role's
+   `threads_per_issue` of 32 x its warps meaning that every thread of it issues each of
+   its arrives (the P1 pass: for CuTe the gcd of the threads that issue them, for
+   TLX/Triton 1), on which the order given by an arrival every thread of its role issues
+   rests. A load's landing issued before the store is ordered only through its
+   mbarrier's bytes (a phase completes only with its expected bytes landed, an
+   `expect_tx` applies to the phase current at its issue: `StoreReuse.landed`), else
+   undecided (U3).
 9. Handoffs through shared memory (kir.md change 17, `frontend_ptx.md` "Handoffs"):
    the pairing of a getter's k-th wait with the k-th arrive of each role of the
    arriving group (mbarrier phases; the parts of a role the P1 pass split taken in

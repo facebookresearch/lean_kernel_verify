@@ -25,10 +25,10 @@ Entry points.
   a later phase than their issue order shows (Ledger.lean, "Landers"), for P0-6 on an
   `nb_open` not marked certain or a pairing it cannot decide (NamedBarriers.lean), or for
   P1-1 and P1-2 pairs that only the lockstep reading, named barriers used with two counts
-  or another round of a ledger that does not converge might order, P1-1 and P1-2 pairs
-  after a wait the P1 ledger finds blocked, P1-2's other undecided pairs and its stores
-  whose bytes meet shared bytes written outside its events (KIR change 19; TmemReuse.lean,
-  StoreReuse.lean). The evaluation-error line names the
+  in no fixed per-phase pattern or another round of a ledger that does not converge might
+  order, P1-1 and P1-2 pairs after a wait the P1 ledger finds blocked, P1-2's other
+  undecided pairs and its stores whose bytes meet shared bytes written outside its events
+  (KIR change 19; TmemReuse.lean, StoreReuse.lean). The evaluation-error line names the
   kind (Eval.lean `ErrKind`).
 * A role that loads metadata outside the tensor stops there (Eval.lean): P0-1 fails with
   that load, and P0-2..P0-6, P1-1 and P1-2 hold only on runs where every role trace is

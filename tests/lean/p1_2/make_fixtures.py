@@ -26,7 +26,10 @@ write in another CTA); an st.async into the other CTA's store source (`cluster_r
 an `assume` that does not hold (`assume_stop`); a store source without static bounds whose
 `misses` (KIR change 19) it meets on some inputs (`misses`, U5: at and one byte into a run, at a
 negative offset, beside a certain F1 or a U2 pair); the CuTe DSL staging buffer of
-tests/e2e/cases/store_reuse_staging_cute.json, stored by thread 0 (`staging_lane0`).
+tests/e2e/cases/store_reuse_staging_cute.json, stored by thread 0 (`staging_lane0`). Also
+a CuTe DSL store epilogue whose named barrier's count changes per phase in a fixed pattern
+(`epilogue`, `epilogue_idle`) and a handoff where every thread of the storing role arrives
+(`every_lane`, `every_lane_mixed`).
 """
 
 import sys
@@ -265,6 +268,167 @@ def tmap_rebuild():
         inp("own_slots_2ctas", grid=2, MODE=1, I=2),
     ]
     return kernel("tmap_rebuild", roles, inputs, ("MODE", "I"))
+
+
+# ------------------------------------------------- a per-phase pattern of counts
+
+
+def epilogue(name="epilogue", cta_threads=None, modes=None):
+    """A CuTe DSL kernel's store epilogue: per tile i of T, role `lead` (the storing
+    warp, warp 0) and role `rest` (warps 1..3) write the staging buffer [0, 2048) (every
+    thread 16 bytes), meet on named barrier 2 with count 128 (all four warps), then lead's
+    elected lane stores the buffer, commits, waits `.read` and arrives on barrier 2 with
+    count 160, and all four warps sync on it with count 160 before the next tile's writes.
+    Barrier 2's count changes per phase in a pattern both roles follow (lead's chunks
+    [sync 128], [arrive 160, sync 160], rest's [sync 128], [sync 160]: chunk-exact, as P0-6
+    pairs it). MODE: 0 as described (PASS); 1 lead waits after its 160 sync (the next
+    tile's writes may meet the store: FAIL F1); 2 every 160 is 192 (no count the chunks'
+    threads make: undecided); 3 rest's two syncs in the other order (no pattern both follow:
+    undecided); 4 lead arrives once more after its loop (an arrive no sync follows:
+    undecided); 5 rest syncs once more after its loop, with count 96 (a chunk lead has
+    none of: undecided)."""
+    f = f"{name}.py"
+
+    def bar(loc, sync=True, count=None):
+        if count is not None:
+            return nbar(2, count, loc, sync)
+        return if_(
+            mode_is(2), [nbar(2, 192, loc, sync)], [nbar(2, 160, loc, sync)], loc
+        )
+
+    lead = [
+        write_threads(c(0), f"{f}:3", threads=32),
+        bar(f"{f}:4", count=128),
+        store(c(0), 2048, f"{f}:5"),
+        commit(f"{f}:5"),
+        when(cmp("ne", var("MODE"), c(1)), [bwait(0, True, f"{f}:6")], f"{f}:6"),
+        bar(f"{f}:7", sync=False),
+        bar(f"{f}:8"),
+        when(mode_is(1), [bwait(0, True, f"{f}:9")], f"{f}:9"),
+    ]
+    rest = [
+        write_threads(c(512), f"{f}:13", threads=96, w0=1),
+        if_(mode_is(3), [bar(f"{f}:18"), bar(f"{f}:14", count=128)],
+            [bar(f"{f}:14", count=128), bar(f"{f}:18")], f"{f}:14"),
+    ]  # fmt: skip
+    roles = [
+        role("lead", 1, [for_("i", c(0), var("T"), lead, f"{f}:2"),
+                         when(mode_is(4), [bar(f"{f}:10", sync=False)], f"{f}:10")]),
+        role("rest", 3, [for_("i", c(0), var("T"), rest, f"{f}:12"),
+                         when(mode_is(5), [bar(f"{f}:19", count=96)], f"{f}:19")]),
+    ]  # fmt: skip
+    inputs = [
+        inp("pattern_2", MODE=0, T=2),
+        inp("pattern_3", MODE=0, T=3),
+        inp("wait_after_sync_2", MODE=1, T=2),
+        inp("count_not_made_2", MODE=2, T=2),
+        inp("order_differs_2", MODE=3, T=2),
+        inp("trailing_arrive_2", MODE=4, T=2),
+        inp("extra_chunk_2", MODE=5, T=2),
+    ]
+    if modes is not None:
+        inputs = [i for i in inputs if i["params"]["MODE"] in modes]
+    return kernel(name, roles, inputs, ("MODE", "T"), cta_threads=cta_threads)
+
+
+def epilogue_idle():
+    """epilogue's MODE 0 in a CTA of 160 threads (`cta_threads`): one idle warp without a
+    role, which may take part in a barrier of the CTA's count, so the 160 phases may hold
+    its arrivals: not chunk-exact, undecided."""
+    return epilogue("epilogue_idle", cta_threads=160, modes=(0,))
+
+
+# ------------------------------------------------- an arrive of every thread
+
+
+def _lanes(body, loc):
+    return for_("l", c(0), c(32), body, loc)
+
+
+def _lane_stores(f, line, warp, base, wait_, arrive_):
+    """Per tile: `wait_`, each lane l stores its 64 bytes [base + 64 l, +64) (a CuTe TMA
+    store, one per lane), commits, waits `.read`, then `arrive_`."""
+    lane = var("l")
+    get = [ev("bulk_store", f"{f}:{line + 1}", kind="tensor", warp=c(warp), lane=lane, sym=SYM,
+              src=b("add", c(base), b("mul", lane, c(64))), bytes=64)]  # fmt: skip
+    body = wait_ + [_lanes(get, f"{f}:{line + 1}"), commit(f"{f}:{line + 2}"),
+                    bwait(0, True, f"{f}:{line + 3}"), arrive_]  # fmt: skip
+    return [for_("i", c(0), var("T"), body, f"{f}:{line - 1}")]
+
+
+def _lane_writes(f, bases):
+    """Role wr per tile: waits `empty` (producer parity), each lane l writes its 64 bytes
+    [base + 64 l, +64) of every base, and every lane arrives on `full`."""
+    i, lane = var("i"), var("l")
+    put = [
+        write1(b("add", c(x), b("mul", lane, c(64))), 64, f"{f}:4", c(1), lane)
+        for x in bases
+    ]
+    body = [wait("empty", b("xor", b("and", i, c(1)), c(1)), f"{f}:3"), _lanes(put, f"{f}:4"),
+            arrive("full", f"{f}:5")]  # fmt: skip
+    return dict(
+        role("wr", 1, [for_("i", c(0), var("T"), body, f"{f}:2")]), threads_per_issue=32
+    )
+
+
+def every_lane(name="every_lane", tpi=32, per_warp=False):
+    """A handoff where every thread arrives: role `st` (warp 0) per tile waits
+    `full`, then each lane l stores its 64 bytes [64 l, +64) of the buffer (a CuTe TMA
+    store, one per lane), commits, waits `.read` and arrives on `empty` (count 64: every
+    lane twice, `threads_per_issue` 32, n 2); role `wr` (warp 1) per tile waits `empty`
+    (producer parity), every lane writes its 64 bytes and arrives once on `full` (count
+    32). Each role's next arrive follows its wait on the other's barrier, which cannot
+    return before the wait that needs it, so a returned wait's phase needs every arrival
+    of the other role that may precede its return: every thread of it arrived, so passed
+    what precedes its arrive, its own wait_group included (`StoreReuse.everyThread`,
+    `all`): PASS. MODE 1: a role `credit` arrives on `empty` once (32) without waiting, so
+    phase 1 needs only half of st's 64 arrivals that may precede the return (slack): st's
+    lanes are not known to have passed their waits, which only the lockstep reading
+    orders (undecided). `every_lane_tpi1` (st's `threads_per_issue` 1, its arrive n = 64:
+    the KIR does not say which threads arrive) and `every_lane_per_warp` (st's arrive
+    `per_warp`, n = 64: one thread of the warp): undecided."""
+    f = f"{name}.py"
+    done = arrive("empty", f"{f}:15", per_warp=per_warp)
+    done["n"] = 2 if tpi == 32 and not per_warp else 64
+    st = _lane_stores(
+        f, 11, 0, 0, [wait("full", b("and", var("i"), c(1)), f"{f}:11")], done
+    )
+    roles = [
+        dict(role("st", 1, st), threads_per_issue=tpi),
+        _lane_writes(f, (0,)),
+        dict(role("credit", 1, [when(mode_is(1), [arrive("empty", f"{f}:20")], f"{f}:20")]),
+             threads_per_issue=32),
+    ]  # fmt: skip
+    inputs = [inp("every_thread_2", MODE=0, T=2), inp("every_thread_3", MODE=0, T=3)]
+    if name == "every_lane":
+        inputs.append(inp("slack_2", MODE=1, T=2))
+    return kernel(
+        name, roles, inputs, ("MODE", "T"), barriers=(("full", 32), ("empty", 64))
+    )
+
+
+def every_lane_mixed():
+    """`every_lane` with two storing roles arriving on one `empty` (count 64): st (warp 0,
+    `threads_per_issue` 32, every lane arrives once) per tile waits `full`, arrives on
+    `go` (count 32, every lane) and stores [0, 2048); st_b (warp 2, `threads_per_issue` 1,
+    its arrive n = 32) per tile waits `go` and stores [2048, 4096) the same way; wr writes
+    both halves. Each phase of `empty` needs every arrival of both that may precede the
+    return of wr's wait (their next arrives follow waits that cannot return first), but
+    only st's are every thread's: st's stores are ordered, st_b's undecided."""
+    f = "every_lane_mixed.py"
+    i = var("i")
+    st = _lane_stores(f, 11, 0, 0, [wait("full", b("and", i, c(1)), f"{f}:11"), arrive("go", f"{f}:16")],
+                      arrive("empty", f"{f}:15"))  # fmt: skip
+    done_b = arrive("empty", f"{f}:35")
+    done_b["n"] = 32
+    st_b = _lane_stores(
+        f, 31, 2, 2048, [wait("go", b("and", i, c(1)), f"{f}:31")], done_b
+    )
+    roles = [dict(role("st", 1, st), threads_per_issue=32), _lane_writes(f, (0, 2048)),
+             role("st_b", 1, st_b)]  # fmt: skip
+    inputs = [inp("every_thread_2", MODE=0, T=2), inp("every_thread_3", MODE=0, T=3)]
+    return kernel("every_lane_mixed", roles, inputs, ("MODE", "T"),
+                  barriers=(("full", 32), ("empty", 64), ("go", 32)))  # fmt: skip
 
 
 # ---------------------------------------------------------------- cross-role handoff
@@ -644,8 +808,11 @@ def cluster_remote():
 
 
 def fixtures():
-    ks = (staging(), staging_wide(), tmap_rebuild(), handoff(), same_thread(), landing(),
-          pair_chain(), blocked(), blocked_cross(), cluster_remote(), assume_stop(), misses(),
+    ks = (staging(), staging_wide(), epilogue(), epilogue_idle(), every_lane(),
+          every_lane("every_lane_tpi1", tpi=1), every_lane("every_lane_per_warp", per_warp=True),
+          every_lane_mixed(),
+          tmap_rebuild(), handoff(), same_thread(), landing(), pair_chain(), blocked(),
+          blocked_cross(), cluster_remote(), assume_stop(), misses(),
           staging_lane0())  # fmt: skip
     return {k["kernel"]: k for k in ks}
 

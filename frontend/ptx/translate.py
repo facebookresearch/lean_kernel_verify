@@ -51,7 +51,8 @@ Policy (a dict; `policy()` fills the family defaults):
     barrier_split   split barrier runs by their dynamic uses (CuTe) or not (TLX)
     max_iters       `while` budget: 65536 (TTGIR WHILE_FUEL) or the case's max_iters
     tpi             "one": threads_per_issue 1, arrive n = issuing threads (TTGIR);
-                    "gcd": threads_per_issue = gcd of a role's arrive counts (CuTe)
+                    "gcd": threads_per_issue = gcd of a role's arrive counts (CuTe; in
+                    a P1 pass of their issuing threads, mem.Memory.barriers)
     vectorize       True (TTGIR): a global access of all issuing threads is one event
                     with TExpr offsets over the threads, like the TTGIR frontend's one
                     event per tensor operation; False (CuTe): per-thread events in a

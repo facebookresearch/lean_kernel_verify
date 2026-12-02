@@ -164,7 +164,8 @@ thread of the role (CuTe: one uniform per warp splits the role); its array and i
 nowhere else: try_wait may return false spuriously, so only the whole loop is a blocking
 wait (ISA mbarrier.test_wait / mbarrier.try_wait). Arrivals: TLX `threads_per_issue` is
 1 and an arrive's `n` is the issuing threads times the count; CuTe `threads_per_issue`
-is the gcd of the role's arrive counts and `n` the count over it.
+is the gcd of the role's arrive counts (in a P1 pass of their issuing threads:
+`frontend_ptx.md`, "Family conventions") and `n` the count over it.
 
 `mbarrier.inval` (KIR has no re-initialization) is accepted only where it ends a private
 synchronous cycle of its role on a constant slot, which is then elided (TLX's

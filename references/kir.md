@@ -42,7 +42,12 @@ follow items 1 to 3, 6 and 8.
    the MMAs complete; `threads_per_issue` is the number of threads that run each
    event (warps x 32 when every thread of the role runs it); a global tensor's
    allocation is its elements (coordinates inside the extents) when its strides
-   do not overlap, so row padding is outside it.
+   do not overlap, so row padding is outside it. Amended: P1-2 reads
+   `threads_per_issue` as those threads, not only as a factor of the arrivals: warps x
+   32, with no `per_warp` arrive, says that every thread of the role issues each of its
+   arrives ("Roles and statements"). The PTX translation's P1 KIRs give warps x 32 only
+   then (CuTe: the gcd of the threads that issue a role's arrives, no longer of its
+   arrivals; TLX/Triton: 1).
 6. **Written tensors are not inputs (incompatible).** `frontend/kir.py` rejects
    a `gstore`, `gatomic`, `tma_store` or `tma_reduce` on a tensor with
    `role: "input"`: declare it `output` (P0-3 then needs an `intended_writes`
@@ -313,7 +318,16 @@ a role by warps.
 `threads_per_issue`: how many threads of the role execute each event (1 for
 `elect_one`/lane-0 code, warps x 32 when every thread of the role runs it).
 Arrival counts are multiplied by it unless the event says `"per_warp": true`
-(then by `warps`).
+(then by `warps`). P1-2 also reads it as those threads (change 5): a role whose
+`threads_per_issue` is warps x 32 and none of whose arrives is `per_warp` issues each
+arrive from every thread, so a wait whose phase needs every arrival of the role that
+may precede its return shows that every thread of the role issued them (specs.md
+"P1-2", `StoreReuse.everyThread`). The PTX translation's P1 KIRs never overstate it:
+for CuTe it is the gcd of the threads that issue the role's arrives (`n` the arrivals
+over it: an elected lane's arrive with count 32 is `threads_per_issue` 1, `n` 32), where
+a CuTe P0 KIR, whose arrivals alone count, takes the gcd of the arrivals; for TLX/Triton
+it is 1 (an arrive's `n` is its arrivals), so P1-2 takes no arrive as every thread's
+(frontend_ptx.md, "Family conventions").
 
 `Stmt` (tagged by `"op"`):
 

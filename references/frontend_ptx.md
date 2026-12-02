@@ -347,7 +347,7 @@ contract:
 |---|---|---|
 | roles | `default`, `partition<k>` | `warps<a>_<b>` |
 | a global access by several threads | one event whose offsets range over the issuing threads (closed forms over the thread index) | one event per issuing thread, in a KIR `for` over the role's threads |
-| `threads_per_issue` | 1; an arrive's `n` is the issuing threads times its count | the gcd of the role's arrive counts |
+| `threads_per_issue` | 1; an arrive's `n` is the issuing threads times its count | the gcd of the role's arrive counts (issuing threads times count), in the P1 pass of their issuing threads (warps x 32 only where every thread of the role issues every arrive: kir.md, "Roles and statements"); an arrive's `n` is its arrivals over it |
 | scalar params | the jit argument names | `param<i>`, struct fields `param<i>_<off>` |
 | tensor shape params (i64) | `T.shape.i`, `T.stride.i` | `T_shape<i>`, `T_stride<i>` |
 | barrier arrays | one per init run (a TLX `alloc_barriers`) | init runs split by the slots their dynamic uses take |
@@ -600,7 +600,10 @@ P1-1 alone keeps them): a part of one warp binds per-lane values of its
 lane-only loads (the thread model's tables) that only data reads, and those loads would
 make their tensors metadata, whose contents the dump records only where P0 needs them;
 the P1 specs read only events, so a dead `let` matters only where it fails on its own
-(P0-1).
+(P0-1). A CuTe role's `threads_per_issue` is here the gcd of the threads that issue its
+arrives ("Family conventions"), so that P1-2 can tell an arrive every thread of the role
+issues (`specs.md` "P1-2"; a TLX/Triton role's is 1: P1-2 takes none of its arrives as
+every thread's).
 
 ### P1-1 pass
 

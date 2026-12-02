@@ -27,7 +27,8 @@ reads and sets (each alone short of it refused, bits through a wider value data)
 passes only; the bounds of LLVM's x srem 2 shifted left (also with a mask a demanded-bits
 narrowing cleared the high bits of), of x srem 2^j only with its own bias, and of x ^ y
 (none where its mask holds the sign bit: ~x, and the srem of it), a write kept or pruned
-by them. Refusals: a group the issuer does not
+by them; threads_per_issue as the gcd of the issuing threads (CuTe policy; the P0 KIR's
+gcd of the arrivals). Refusals: a group the issuer does not
 execute (also a lane of such a store), a write under a data
 predicate that may overlap a source, an mbarrier object or tcgen05.alloc's slot inside a
 source, an mbarrier wait by part of a warp, a wait or write under a negated elect.sync or
@@ -962,6 +963,41 @@ LOOP:
         (r,) = f.roles
         self.assertEqual([s["op"] for s in r["body"]], ["event"] * 3)
         self.assertEqual(kir_errors(f), [])
+
+
+class ThreadsPerIssue(unittest.TestCase):
+    """CuTe policy: a P1 KIR's threads_per_issue is the gcd of its arrives' issuing threads
+    (mem.Memory.barriers), so it is 32 x warps only when every thread issues every arrive
+    (StoreReuse.everyThread raises `all` on that); the P0 KIR keeps the gcd of the arrivals."""
+
+    BODY = """
+    setp.eq.s32 %p12, %r1, 0;
+    @%p12 mbarrier.init.shared::cta.b64 [%r10+4096], 32;
+    @%p3 cp.async.bulk.global.shared::cta.bulk_group [%rd1], [%r10], 2048;
+    cp.async.bulk.commit_group;
+    cp.async.bulk.wait_group.read 0;
+    {arrive}
+"""
+
+    def tpi(self, arrive: str, **kw) -> tuple:
+        f = p12(self.BODY.format(arrive=arrive), threads=32, family="cute", **kw)
+        self.assertEqual((f.refusals, kir_errors(f)), ([], []))
+        (a,) = events(f, "arrive")
+        return f.roles[0]["threads_per_issue"], a.get("n", 1)
+
+    def test_every_lane(self) -> None:
+        self.assertEqual(
+            self.tpi("mbarrier.arrive.shared::cta.b64 _, [%r10+4096];"), (32, 1)
+        )
+
+    def test_elected_lane_with_a_count(self) -> None:
+        # 32 arrivals from one thread: not every thread's arrive
+        elected = "@%p3 mbarrier.arrive.shared::cta.b64 _, [%r10+4096], 32;"
+        self.assertEqual(self.tpi(elected), (1, 32))
+        p0 = run(PRE + self.BODY.format(arrive=elected) + "\n    ret;\n", threads=32,
+                 family="cute")  # fmt: skip
+        (a,) = events(p0, "arrive")
+        self.assertEqual((p0.roles[0]["threads_per_issue"], a.get("n", 1)), (32, 1))
 
 
 if __name__ == "__main__":

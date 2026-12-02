@@ -536,6 +536,47 @@ def named_bars():
     )
 
 
+def named_chunks():
+    """A named barrier whose count changes per phase in a fixed pattern (CuTe's epilogue):
+    role lead (warp 0) bar.sync 2, 128, then bar.arrive 2, 160 and bar.sync 2, 160; role
+    rest (warps 1..3) bar.sync 2, 128, then bar.sync 2, 160. Rest loads cols [0, 32) of its
+    lane quarters, lead copies into cols [0, 4) of all lanes. MODE 0: rest loads before its
+    128 sync, lead copies after its 160 sync (chunk-exact: PASS; two counts would order
+    nothing); 1: rest loads between its syncs, lead copies between its 160 arrive and sync
+    (unordered: FAIL); 2: as 1, lead copies after its 160 sync (PASS); 3: as 0, rest's second
+    sync with count 192 (no count every participant's chunk names: undecided)."""
+    f = "named_chunks.py"
+    ld = [per_warp("ld", 0, 32, f"{f}:10", False, lo=1, hi=4), twait(True, f"{f}:11")]
+    late = cmp("sge", var("MODE"), c(1))
+    rest = [
+        if_(late, [], ld, f"{f}:10"),
+        nbar(2, 128, f"{f}:12"),
+        if_(late, ld, [], f"{f}:13"),
+        if_(
+            mode_is(3), [nbar(2, 192, f"{f}:14")], [nbar(2, 160, f"{f}:14")], f"{f}:14"
+        ),
+    ]
+    copy = [cp(0, f"{f}:23")]
+    lead = [
+        nbar(2, 128, f"{f}:20"),
+        nbar(2, 160, f"{f}:21", False),
+        if_(mode_is(1), copy, [], f"{f}:23"),
+        nbar(2, 160, f"{f}:22"),
+        if_(mode_is(1), [], copy, f"{f}:23"),
+    ]
+    return kernel(
+        "named_chunks",
+        [role("lead", 1, lead), role("rest", 3, rest)],
+        [],
+        [
+            inp("load_then_pattern", M=0, MODE=0),
+            inp("copy_before_sync", M=0, MODE=1),
+            inp("copy_after_sync", M=0, MODE=2),
+            inp("count_not_made", M=0, MODE=3),
+        ],
+    )
+
+
 def named_idle():
     """named_bars' roles in a CTA of 128 threads (KIR `cta_threads`, P1-1 with P1-2): the
     other 64 threads are idle warps the KIR has no role for, which take part in a CTA-wide
@@ -1356,6 +1397,7 @@ FIXTURES = {
     "split_drain": split_drain,
     "lockstep_only": lockstep_only,
     "named_bars": named_bars,
+    "named_chunks": named_chunks,
     "named_idle": named_idle,
     "same_role": same_role,
     "cross_warp": cross_warp,

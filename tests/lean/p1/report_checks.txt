@@ -50,3 +50,5 @@ hang_vacuous 3 TMEM accesses, 2 conflicting pair(s) classified (0 ordered only u
 hang_vacuous NOTES blocked P1-1 1
 hang_vacuous !NOTES no_wait P1-1
 partial_sync 3 conflicting pair(s) classified (0 ordered only under the lockstep contents, 2 unordered after a blocked wait), 1 named-barrier slot(s), 1 blocked wait(s)
+named_chunks 4 TMEM accesses, 0 conflicting pair(s) classified (0 ordered only under the lockstep contents), 1 named-barrier slot(s), 0 blocked wait(s)
+named_chunks 1 named-barrier slot(s) (inconsistent: ids [2])

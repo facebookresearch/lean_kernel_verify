@@ -839,20 +839,7 @@ class Memory:
             if u.event["bar"] is None:  # (cluster.py's cluster barrier has its own)
                 _resolve(u, arrays, names)
         for tr in translators:
-            arrive = [u for u in tr.barriers if u.event["ev"] == "arrive"]
-            # Lean multiplies every arrive of the role by threads_per_issue, so the gcd
-            # takes an arrive counted inside a thread loop at its per-thread count too
-            # (frontend/cute/to_kir.py: `u.issuers or 1`).
-            counts = [_arrivals(u) for u in arrive]
-            tr.tpi = (
-                math.gcd(*counts) if counts and self.policy.get("tpi") == "gcd" else 1
-            )
-            for u, c in zip(arrive, counts):
-                n = c // tr.tpi
-                if n != 1:
-                    u.event["n"] = n
-                else:
-                    u.event.pop("n", None)
+            self._issue_counts(tr)
         for (
             u
         ) in uses:  # a select between two arrays: `if c { event A } else { event B }`
@@ -868,6 +855,26 @@ class Memory:
             {"name": names[(s, a)], "count": c, "num": {"e": "const", "w": 32, "v": n}}
             for s, a, n, c, _k in arrays
         ] + cluster.barriers(translators)
+
+    def _issue_counts(self, tr) -> None:
+        """Role `tr`'s threads_per_issue (tr.tpi) and the `n` of each of its arrives: its
+        arrivals per issue, in units of threads_per_issue (absent when 1)."""
+        arrive = [u for u in tr.barriers if u.event["ev"] == "arrive"]
+        # Lean multiplies every arrive of the role by threads_per_issue, so the gcd
+        # takes an arrive counted inside a thread loop at its per-thread count too
+        # (frontend/cute/to_kir.py: `u.issuers or 1`).
+        counts = [_arrivals(u) for u in arrive]
+        # A P1 KIR's gcd is of the issuing threads alone, so that its threads_per_issue
+        # is 32 x warps only when every thread of the role issues every arrive (kir.md:
+        # the threads that execute each event; StoreReuse.everyThread credits that)
+        per = [u.issuers or 1 for u in arrive] if self.policy.get("p1") else counts
+        tr.tpi = math.gcd(*per) if counts and self.policy.get("tpi") == "gcd" else 1
+        for u, c in zip(arrive, counts):
+            n = c // tr.tpi
+            if n != 1:
+                u.event["n"] = n
+            else:
+                u.event.pop("n", None)
 
     def _names(self, arrays, inits) -> dict:
         out, seen = {}, {}

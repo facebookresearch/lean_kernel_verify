@@ -55,10 +55,13 @@ bar.sync arrives at most once per phase) and `total_o` otherwise. That count ass
 arriving thread is a role's; a KIR with `cta_threads` above its roles' threads has idle
 warps (a Triton kernel's padding warps), which may arrive on a CTA-wide barrier. So, as
 P1-2's: a named barrier whose participants all use bar.sync with one count, their threads
-summing to it or its count `cta_threads` (`NamedSlot.exact`), completes its k-th phase with
-exactly the k-th bar.sync of every participant (the same credit as the count above when no
-idle warp takes part); another one, with idle warps, orders only in `lock`. A named barrier
-used with two counts orders nothing.
+summing to it or its count `cta_threads`, completes its k-th phase with exactly the k-th
+bar.sync of every participant (the same credit as the count above when no idle warp takes
+part), and so does one whose count changes per phase in a pattern every participant follows
+(`NamedSlot.chunkExact`: CuTe's epilogue, `bar.sync id, 128` of four warps, then
+`bar.arrive id, 160` of the storing warp and `bar.sync id, 160` of the four)
+(`NamedSlot.exact`); another one, with idle warps, orders only in `lock`. A named barrier
+used with two counts otherwise orders nothing.
 
 Decision. A conflicting cross-role pair (a, b) is ordered under a closure when a completes
 before b is issued or b before a. P1-1 holds iff every such pair is ordered under `sound`
@@ -70,8 +73,9 @@ no certain counterexample exists: U1 a pair ordered under `lock` but not under `
 a pair not ordered even under `lock` one of whose accesses follows a wait the P1 ledger
 finds blocked in its role (`P1Cta.firstBlocked`: in the lockstep model that access never
 runs, so the pair may never run; P0-2 reports the hang), as P1-2's U4. Undecided too: an
-F1 pair in a cluster with a named barrier used with two counts, or whose ledger does not
-converge (its lockstep contents, and so `lock`, are one round's: Ledger.lean).
+F1 pair in a cluster with a named barrier used with two counts that is not chunk-exact
+(`twoCounts`), or whose ledger does not converge (its lockstep contents, and so `lock`, are
+one round's: Ledger.lean).
 Notes (no effect on the verdict): N1 a same-role pair involving a cp/mma that conflicts, is
 not a PTX pipelined pair and is not separated by a completion; N2 an intra-role cross-warp
 ld/st pair with no bar.sync of the role between the first one's completion and the second;
@@ -139,6 +143,10 @@ structure NamedRole where
   arrivals : Array (Nat × Int)
   threads : Int
   syncOnly : Bool
+  /-- Per event, in program order: (count, bar.sync?). -/
+  ops : Array (Int × Bool)
+  /-- The trace positions of its bar.syncs. -/
+  syncs : Array Nat
   deriving Inhabited
 
 def NamedRole.total (nr : NamedRole) : Int := (nr.arrivals.back?.map (·.2)).getD 0
@@ -160,13 +168,50 @@ structure NamedSlot where
 def NamedSlot.needs (s : NamedSlot) (j : Nat) (k : Int) : Int :=
   k * s.count - s.roles.zipIdx.foldl (fun acc (o, i) => if i == j then acc else acc + o.cap k) 0
 
+/-- `nr`'s events on the id split into chunks, each some bar.arrives and then one bar.sync,
+all of one count: per chunk (count, events); `none` if they do not (a bar.arrive after the
+last bar.sync, or two counts in one chunk). -/
+def NamedRole.chunks (nr : NamedRole) : Option (Array (Int × Nat)) := Id.run do
+  let mut out : Array (Int × Nat) := #[]
+  let mut cur : Option (Int × Nat) := none
+  for (count, sync) in nr.ops do
+    let (c, n) := cur.getD (count, 0)
+    if c != count then return none
+    cur := if sync then none else some (c, n + 1)
+    if sync then out := out.push (c, n + 1)
+  return if cur.isSome then none else some out
+
+/-- The count changes per phase in a pattern every participant follows: each participant's
+events split into chunks (`NamedRole.chunks`), as many per participant; chunk j names one count
+c_j in every participant; the participants' threads make exactly c_j in their chunks j (each
+event is every thread of its role arriving once); and no c_j is the CTA's thread count
+(`ctaThreads`: idle warps the KIR has no role for may take part in a CTA-wide barrier). Then
+phase j of the barrier is exactly the chunks j: once phases 1..j-1 completed with the chunks
+1..j-1, a thread arrives in phase j only with its chunk j, since it reaches its chunk j+1 only
+after the bar.sync ending its chunk j returned, when phase j completed; and phase j needs c_j
+arrivals, exactly the chunks j's. So a participant's k-th bar.sync returned only after every
+participant issued its chunk k, through its k-th bar.sync: `exact`'s credit (`exactCredit`).
+This rests on `exact`'s trust item: the participants are the roles' threads. -/
+def NamedSlot.chunkExact (ns : NamedSlot) (ctaThreads : Option Nat) : Bool :=
+  match ns.roles.mapM (·.chunks) with
+  | none => false
+  | some cs =>
+    let m := (cs[0]?.map (·.size)).getD 0
+    0 < m && cs.all (·.size == m) && (List.range m).all fun j =>
+      let c := cs[0]![j]!.1
+      cs.all (·[j]!.1 == c) && ctaThreads.map Int.ofNat != some c &&
+        (ns.roles.zip cs).foldl (fun a (nr, ch) => a + nr.threads * ch[j]!.2) 0 == c
+
 /-- Every participating thread syncs once per phase: bar.sync only, one count, the
 participating roles' threads making the count, or the count the CTA's (`ctaThreads`, KIR
 `cta_threads`: every thread of it takes part, idle warps the KIR has no role for included),
-so phase k completes with exactly the k-th bar.sync of every participant. -/
+so phase k completes with exactly the k-th bar.sync of every participant; or the count
+changes per phase in a pattern every participant follows (`chunkExact`), with the same
+credit. -/
 def NamedSlot.exact (ns : NamedSlot) (ctaThreads : Option Nat) : Bool :=
-  ns.consistent && ns.roles.all (·.syncOnly) &&
-    (ns.roles.foldl (· + ·.threads) 0 == ns.count || ctaThreads.map Int.ofNat == some ns.count)
+  (ns.consistent && ns.roles.all (·.syncOnly) &&
+    (ns.roles.foldl (· + ·.threads) 0 == ns.count || ctaThreads.map Int.ofNat == some ns.count)) ||
+  ns.chunkExact ctaThreads
 
 /-- A wait in its role's program order: (trace position, named barrier?, slot index in the
 ledger or in the named slots, phase lower bound, per entry of the ledger slot's `roles` the
@@ -195,10 +240,13 @@ def namedOf (croles : Array RoleTrace) (nr : Nat) : Array NamedSlot × Array (Ar
           key := key.push k
         named := named.modify si fun ns =>
           let ns := if ns.count != count then { ns with consistent := false } else ns
+          let syncs := if sync then #[pos] else #[]
           match ns.roles.findIdx? (·.role == r) with
           | some j => { ns with roles := ns.roles.modify j fun x =>
-              { x with arrivals := x.arrivals.push (pos, x.total + threads), syncOnly := x.syncOnly && sync } }
-          | none => { ns with roles := ns.roles.push { role := r, arrivals := #[(pos, threads)], threads, syncOnly := sync } }
+              { x with arrivals := x.arrivals.push (pos, x.total + threads), syncOnly := x.syncOnly && sync,
+                       ops := x.ops.push (count, sync), syncs := x.syncs ++ syncs } }
+          | none => { ns with roles := ns.roles.push { role := r, arrivals := #[(pos, threads)], threads, syncOnly := sync,
+                                                       ops := #[(count, sync)], syncs } }
         if sync then
           let j := ((syncCount.find? (·.1 == id)).map (·.2)).getD 0 + 1
           syncCount := (syncCount.filter (·.1 != id)).push (id, j)
@@ -207,10 +255,11 @@ def namedOf (croles : Array RoleTrace) (nr : Nat) : Array NamedSlot × Array (Ar
   return (named, nwaits)
 
 /-- Per role, its mbarrier waits at the phase bounds `mbar` with the arrivals that may precede
-their returns (`mayBeforeReturn`), merged with its bar.sync waits `nwaits`, in program order. -/
+their returns (`mayBeforeReturn`, also on the slots `keep` names), merged with its bar.sync
+waits `nwaits`, in program order. -/
 def mergedWaits (L : Array SlotLedger) (sizes : Array Nat) (nwaits : Array (Array PWait))
-    (mbar : Array (Array WaitPos)) : Array (Array PWait) :=
-  let may := mayBeforeReturn L mbar sizes
+    (mbar : Array (Array WaitPos)) (keep : SlotLedger → Bool := fun _ => false) : Array (Array PWait) :=
+  let may := mayBeforeReturn L mbar sizes (keep := keep)
   (Array.range sizes.size).map fun r =>
     let mine : Array (Array Int) := may[r]!
     ((mbar[r]!.zipIdx.map fun (xi : WaitPos × Nat) =>
@@ -253,8 +302,8 @@ def NamedSlot.exactCredit (ns : NamedSlot) (k : Int) (done every : Array Nat) : 
   let mut done := done
   let mut every := every
   for nr in ns.roles do
-    match nr.arrivals[(k - 1).toNat]? with
-    | some (q, _) =>
+    match nr.syncs[(k - 1).toNat]? with
+    | some q =>
       done := done.modify nr.role (max · (q + 1))
       every := every.modify nr.role (max · (q + 1))
     | none => pure ()
@@ -302,15 +351,20 @@ def groupPairs {κ : Type} [BEq κ] (ps : Array (Nat × Nat × κ)) (k : κ) (ke
       | none => keys := keys.push (x, y, i, j, 0)
   return keys.map fun (_, _, i, j, e) => line i j e
 
-/-- Why the F lines `fails` of cluster `pid` are not certain (a named barrier used with two counts,
-or a ledger that does not converge: `unconverged`, in the spec's words), and the `not decided`
-line that heads them. -/
-def failsUndecided (h : Host) (pid : Nat × Nat × Nat) (named : Array NamedSlot) (ledger : Array SlotLedger)
-    (fails : Array Issue) (unconverged : String) : Option String × Array Issue :=
-  let bad := named.filter (!·.consistent)
+/-- The ids of the named slots used with two counts that are not exact (`exact`: per slot,
+`NamedSlot.exact`): they order nothing. -/
+def twoCounts (named : Array NamedSlot) (exact : Array Bool) : Array Int :=
+  (named.zip exact).filterMap fun (ns, e) => if ns.consistent || e then none else some ns.id
+
+/-- Why the F lines `fails` of cluster `pid` are not certain (a named barrier used with two counts
+in no fixed per-phase pattern, `twoCounts`, or a ledger that does not converge: `unconverged`, in
+the spec's words), and the `not decided` line that heads them. -/
+def failsUndecided (h : Host) (pid : Nat × Nat × Nat) (named : Array NamedSlot) (exact : Array Bool)
+    (ledger : Array SlotLedger) (fails : Array Issue) (unconverged : String) : Option String × Array Issue :=
+  let bad := twoCounts named exact
   let why : Option String :=
     if !bad.isEmpty then
-      some s!"named barrier(s) {(bad.map (·.id)).toList} are used with two counts, so they order nothing; the unordered pairs below may be ordered by them"
+      some s!"named barrier(s) {bad.toList} are used with two counts, in no per-phase pattern every participant follows, so they order nothing; the unordered pairs below may be ordered by them"
     else if !ledger.all (·.converged) then
       some s!"the barrier ledger of this {if h.csize ≤ 1 then "CTA" else "cluster"} does not converge, so {unconverged}"
     else none
@@ -730,8 +784,8 @@ structure P1Out where
   issues : Array Issue
   notes : Array Issue
   /-- Some issue is a certain counterexample: F2, F3, or F1 in a cluster whose named barriers
-  each have one count and whose ledger converged. A refuted P1-1 without one is undecided on
-  the input. -/
+  each have one count or are chunk-exact and whose ledger converged. A refuted P1-1 without
+  one is undecided on the input. -/
   certain : Bool
   accesses : Nat
   pairs : Nat
@@ -740,13 +794,15 @@ structure P1Out where
   /-- U2 pairs (unordered, one access after a wait the ledger finds blocked). -/
   afterBlocked : Nat
   named : Nat
+  /-- The named barriers used with two counts that are not chunk-exact (`twoCounts`). -/
   inconsistent : Array Int
   blocked : Nat
 
 /-- P1-1's verdict lines and notes on run `r` with its P1 ledgers `Ls = r.ledgersP1`. Issue
 order: a stopped-trace line, then per CTA the certain counterexamples (F2, F3, and F1 where
-every named barrier has one count and the ledger converged) or, with an inconsistent named
-barrier or a ledger that does not converge, a `not decided` line and its F1 lines; then the
+every named barrier has one count or is chunk-exact and the ledger converged) or, with another
+named barrier (`twoCounts`) or a ledger that does not converge, a `not decided` line and its
+F1 lines; then the
 U1 and U2 lines of each CTA, after a `not decided` line if nothing above is certain. -/
 def analyze (r : Run) (Ls : Ledgers) : P1Out :=
   analyzeWith r ((p1Ctas r Ls).map fun C => (C, pairs C (cols r)))
@@ -771,7 +827,7 @@ where
     let ranges := rangeIssues h (cols r) C
     -- F1 is certain only if the named barriers each have one count and the cluster's ledger
     -- converged (else the lockstep contents behind `lock` are one round's, not a fixpoint's)
-    let (why, und) := failsUndecided h C.pid C.named C.ledger fails
+    let (why, und) := failsUndecided h C.pid C.named C.exact C.ledger fails
       "the lockstep contents the pairs below are judged under are one round's, not a fixpoint's; they may be ordered under another round's"
     certain := certain || !ranges.isEmpty || (why.isNone && !fails.isEmpty)
     issues := issues ++ ranges ++ und ++ fails
@@ -782,7 +838,7 @@ where
     nacc := nacc + C.accesses.size
     npairs := npairs + ps.size
     nnamed := nnamed + C.named.size
-    incons := incons ++ (C.named.filter (!·.consistent)).map (·.id)
+    incons := incons ++ twoCounts C.named C.exact
     nblocked := nblocked + C.blocked.size
   -- U1, U2: not certain; the input is undecided unless a certain counterexample exists
   let lockMsg := s!"{nlock} conflicting pair(s) of TMEM accesses are ordered only under the ledger's lockstep contents (an assumption), not by sound happens-before"

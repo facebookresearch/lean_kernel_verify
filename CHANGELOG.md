@@ -295,3 +295,23 @@ First public release.
   line that counts both, and the summary's P1-1 part adds `M unordered after a blocked
   wait` where M > 0 (`tests/lean/p1/hang_vacuous`, `lockstep_only` `credit_and_blocked`;
   `partial_sync` `credit_one` and `hang_vacuous` `blocked`, FAIL before, are UNDECIDED).
+- P1-1 and P1-2: a named barrier whose count changes per phase in a pattern every
+  participant follows orders like one of one count (chunk-exact, `NamedSlot.chunkExact`):
+  each participant's events on the id are chunks of bar.arrives and one bar.sync of one
+  count, as many in every participant, chunk j of one count in all of them, which their
+  threads make, and no chunk of the CTA's thread count (`cta_threads`), so phase j is
+  exactly the chunks j. E.g. CuTe's epilogue, `bar.sync id, 128` of four warps, then
+  `bar.arrive id, 160` of the storing warp and `bar.sync id, 160` of the four, made
+  every F pair of its cluster undecided; only an id used with two counts in no such
+  pattern does now (its `not decided` line says so, and the summary lists only such ids
+  as inconsistent) (`tests/lean/p1/named_chunks`, `tests/lean/p1_2/epilogue`,
+  `epilogue_idle`).
+- P1-2: an mbarrier arrival shows that every thread of its role passed what precedes it
+  (`all`) where every thread of the role issues each of its arrives (`threads_per_issue`
+  warps x 32, no `per_warp` arrive) and the phase needs every arrival of the role that
+  may precede the wait's return; before, it showed only that some thread did. In its P1
+  KIRs the CuTe PTX translation sets `threads_per_issue` to the gcd of the threads that
+  issue a role's arrives, not of its arrivals (an elected lane's arrive with count 32 gave
+  32 for a one-warp role; kir.md change 5); arrival totals and the P0 and P0-6 KIRs are
+  unchanged (`tests/lean/p1_2/every_lane`, `every_lane_mixed`; `tests/ptx/test_bulk.py`
+  `ThreadsPerIssue`).

@@ -34,16 +34,22 @@ phase k (the P1 ledger's sound phase bounds, `Run.ledgersP1`) needs, of each arr
 `k x count` minus the other roles' arrivals that may precede its return
 (`SlotLedger.needsWith`); some thread of that role issued the arrive event holding the last
 needed arrival (no thread issued more than the events before it otherwise), which raises its
-`done`. A named barrier whose participants all use bar.sync with one count, their threads
-summing to it or its count the CTA's thread count (KIR `cta_threads`: every thread of the CTA
-takes part, idle warps the KIR has no role for included) (`exact`), completes its k-th phase
-with exactly the k-th bar.sync of every
-participating thread (a thread blocks until the phase of its arrival completes), so a bar.sync
-that returned raises every participant's `all` to its k-th bar.sync. Another named barrier
-orders nothing in the sound reading: threads outside the roles may take part (the idle warps
-of a Triton warp-specialized kernel join its start and end barrier), so what a phase needs of
-a role is unknown. An mbarrier arrival never raises `all` (the KIR does not say which threads
-issue an arrive). Within a role,
+`done`. Its `all` rises only if every thread of the role issues each of its arrives
+(`Ctx.every`: `threads_per_issue` is 32 x the role's warps and no arrive of it is `per_warp`)
+and the phase needs every arrival of the role that may precede the wait's return (`may`, the
+arrivals of its events before `returnCuts`' cut, from which every event surely follows the
+return: no slack): then all of those arrivals happened, each event's from every thread, so
+every thread issued the last of those events and passed what precedes it in its program order.
+Otherwise the KIR does not say which threads issued the arrivals. A named barrier whose
+participants all use bar.sync with one count, their threads summing to it or its count the
+CTA's thread count (KIR `cta_threads`: every thread of the CTA takes part, idle warps the KIR
+has no role for included), or whose count changes per phase in a pattern every participant
+follows (`NamedSlot.chunkExact`) (`exact`), completes its k-th phase with exactly the k-th
+bar.sync of every participating thread (a thread blocks until the phase of its arrival
+completes), so a bar.sync that returned raises every participant's `all` to its k-th
+bar.sync. Another named barrier orders nothing in the sound reading: threads outside the
+roles may take part (the idle warps of a Triton warp-specialized kernel join its start and
+end barrier), so what a phase needs of a role is unknown. Within a role,
 t's program order orders W before X if X is t's own (`Who` equal: the same lane, or both the
 elected lane of the warp), and X before S if X is t's own or a warp-synchronizing instruction
 (`.sync.aligned`) of t's warp, which t leaves only after every lane executed it.
@@ -77,8 +83,8 @@ pair may never run; P1-1's U2); U5 a store whose bytes meet, on the input, a run
 under a data predicate, that the frontend could not keep off a source without static
 bounds): their order with the store's read is not modeled (`Store.meets`; the role's trace
 goes on, so this decides nothing else); an F pair in a
-cluster with a named barrier used with two counts or whose ledger does not converge; a
-stopped role trace.
+cluster with a named barrier used with two counts that is not chunk-exact (`twoCounts`) or
+whose ledger does not converge; a stopped role trace.
 
 Landings (`landed`). A load's landing X issued before S is ordered before S if the bytes of
 its mbarrier slot (in X's CTA, or for a cta_group::2 load in its pair leader's) show it
@@ -101,7 +107,7 @@ import KV.Spec.TmemReuse
 namespace KV.StoreReuse
 
 open TmemReuse (NamedRole NamedSlot PWait namedOf mergedWaits blockedWaits firstBlockedOf saturateWith closuresWith
-  locAt ctxName groupPairs failsUndecided blockedNote withUndecided)
+  locAt ctxName groupPairs twoCounts failsUndecided blockedNote withUndecided)
 
 structure Store where
   role : Nat
@@ -164,13 +170,16 @@ structure Ctx where
   /-- Per named slot, `NamedSlot.exact`: bar.sync only, one count, the participating
   threads summing to it or the count the CTA's (`cta_threads`). -/
   exact : Array Bool
-  /-- Per role, its waits at their sound phase lower bounds, merged with its bar.syncs. -/
+  /-- Per role, its waits at their sound phase lower bounds, merged with its bar.syncs (the
+  arrivals that may precede their returns also on the slots an `every` role arrives on alone). -/
   waits : Array (Array PWait)
   /-- Per role, its mbarrier waits by ledger slot at their sound phase lower bounds. -/
   ws : WaitsBySlot
   /-- Per ledger slot, its `TxIndex` (`landingWait`). -/
   ix : Array TxIndex
   sizes : Array Nat
+  /-- Per role, every thread of it issues each of its arrives (`everyThread`). -/
+  every : Array Bool
   stores : Array Store
   writes : Array Write
   /-- Waits the ledger finds blocked: (role, loc). -/
@@ -222,8 +231,9 @@ def loadsCoverLock (L : SlotLedger) (rs : RoleSlot) (k : Int) : Nat := Id.run do
       if acc * K ≥ kk * total then return last
   return last
 
-/-- Grow `h` to a fixpoint over the waits inside its `done` prefixes (module doc). -/
-def saturate (named : Array NamedSlot) (exact : Array Bool) (ledger : Array SlotLedger)
+/-- Grow `h` to a fixpoint over the waits inside its `done` prefixes (module doc; `every`:
+`Ctx.every`). -/
+def saturate (named : Array NamedSlot) (exact : Array Bool) (ledger : Array SlotLedger) (every : Array Bool)
     (waits : Array (Array PWait)) (lockstep : Bool) (h : Hb) (applied : Array Nat) : Hb × Array Nat :=
   saturateWith (·.done) (fun h (_, isNamed, s, k, may) => Id.run do
     let mut done := h.done
@@ -248,7 +258,9 @@ def saturate (named : Array NamedSlot) (exact : Array Bool) (ledger : Array Slot
         let m := if lockstep then max m (l.lockNeeds j k) else m
         let (one, _) := creditArrivals rs.arrivals 1 (fun _ => 1) m
         done := done.modify rs.role (max · one)
-        if lockstep then all := all.modify rs.role (max · one)
+        -- with no slack (module doc): every thread of the role issued the arrivals up to `one`
+        if lockstep || (every[rs.role]! && may.size == l.roles.size && may[j]! ≤ m) then
+          all := all.modify rs.role (max · one)
       if lockstep then
         -- bytes carry order (module doc, "Lock reading"): the loads that brought the
         -- bytes of phases 1..k were issued before the wait returned
@@ -261,10 +273,10 @@ def saturate (named : Array NamedSlot) (exact : Array Bool) (ledger : Array Slot
 
 /-- Per role in `wanted`, the closures before a point of the role after k of its waits,
 k = 0 .. its waits (incrementally: each starts from the one before; `closuresWith`). -/
-def closures (named : Array NamedSlot) (exact : Array Bool) (ledger : Array SlotLedger)
+def closures (named : Array NamedSlot) (exact : Array Bool) (ledger : Array SlotLedger) (every : Array Bool)
     (waits : Array (Array PWait)) (lockstep : Bool) (wanted : Array Bool) : Array (Array Hb) :=
   closuresWith { done := Array.replicate waits.size 0, all := Array.replicate waits.size 0 }
-    (fun h r p applied => saturate named exact ledger waits lockstep { h with done := h.done.modify r (max · p) } applied)
+    (fun h r p applied => saturate named exact ledger every waits lockstep { h with done := h.done.modify r (max · p) } applied)
     waits wanted
 
 /-- The closure before position `q` of role `r`: after the role's waits before `q`. -/
@@ -308,23 +320,45 @@ def accessesOf (croles : Array RoleTrace) (nr : Nat) : Array Store × Array Writ
       | _ => pure ()
   return (stores, writes)
 
-/-- The P1-2 view of cluster `cl` with its P1 ledger `L`. -/
-def build (cl : ClusterTrace) (L : Array SlotLedger) (nkr : Nat) (ctaThreads : Option Nat) : Ctx :=
+mutual
+/-- Some `arrive` of the statement (in any branch or loop body) is `per_warp`. -/
+def Stmt.perWarpArrive : Stmt → Bool
+  | .event (.arrive _ _ _ perWarp _ _) => perWarp
+  | .«for» _ _ _ _ body _ => perWarpArrives body
+  | .«while» _ body _ _ => perWarpArrives body
+  | .«if» _ t e _ => perWarpArrives t || perWarpArrives e
+  | _ => false
+
+def perWarpArrives : List Stmt → Bool
+  | [] => false
+  | s :: ss => Stmt.perWarpArrive s || perWarpArrives ss
+end
+
+/-- Every thread of kernel role `r` issues each of its arrives (KIR `threads_per_issue`: how
+many threads of the role execute each event, 32 x its warps when every thread does; a
+`per_warp` arrive is one thread's per warp). -/
+def everyThread (r : Role) : Bool := r.threads_per_issue == 32 * r.warps && !perWarpArrives r.body
+
+/-- The P1-2 view of cluster `cl` with its P1 ledger `L` (`every`: per kernel role,
+`everyThread`). -/
+def build (cl : ClusterTrace) (L : Array SlotLedger) (nkr : Nat) (ctaThreads : Option Nat) (every : Array Bool) : Ctx :=
   let nr := max 1 nkr
   let croles := cl.roles nr
   let n := croles.size
   let (named, nwaits) := namedOf croles nr
   let exact := named.map (·.exact ctaThreads)
   let sizes := croles.map (·.events.size)
+  let every := (Array.range n).map fun g => every.getD (g % nr) false
   let (stores, writes) := accessesOf croles nr
   let wanted := (Array.range n).map fun r => stores.any (·.role == r) || writes.any (·.role == r)
   let mbar := waitBounds L n (·.minPhase)
-  let waits := mergedWaits L sizes nwaits mbar
+  -- the arrivals that may precede a return also where an `every` role arrives alone (`saturate`)
+  let waits := mergedWaits L sizes nwaits mbar fun l => l.roles.any fun rs => !rs.arrivals.isEmpty && every[rs.role]!
   { pid := cl.cid, roles := croles, ledger := L, named, exact, waits, ws := WaitsBySlot.of mbar, ix := L.map (·.txIndex),
-    sizes, stores, writes,
+    sizes, every, stores, writes,
     blocked := blockedWaits L, firstBlocked := firstBlockedOf L sizes,
-    sound := closures named exact L waits false wanted,
-    lock := Thunk.mk fun _ => closures named exact L (mergedWaits L sizes nwaits (waitBounds L n (·.lockPhase))) true wanted }
+    sound := closures named exact L every waits false wanted,
+    lock := Thunk.mk fun _ => closures named exact L every (mergedWaits L sizes nwaits (waitBounds L n (·.lockPhase))) true wanted }
 
 /-! ## Pairs -/
 
@@ -581,7 +615,8 @@ def crossPairs (Cs : Array Ctx) : Array (Nat × Nat × Nat × Nat) := Id.run do
 
 def ctxs (r : Run) (Ls : Ledgers) : Array Ctx :=
   let nkr := r.host.kernel.roles.length
-  (r.clusters.zip Ls).map fun (c, (_, L)) => build c L nkr r.host.kernel.cta_threads
+  let every := r.host.kernel.roles.toArray.map everyThread
+  (r.clusters.zip Ls).map fun (c, (_, L)) => build c L nkr r.host.kernel.cta_threads every
 
 /-- In every cluster of `Cs` every conflicting pair is ordered in the sound reading and no
 store's bytes meet a run of its `misses` (U5), and no tensormap a store of one cluster reads is
@@ -694,7 +729,8 @@ structure P2Out where
 
 /-- P1-2's verdict lines and notes on run `r` with its P1 ledgers `Ls` (module doc): a
 stopped-trace line, then per cluster its certain F1/F2 lines (or, with a named barrier used
-with two counts or a ledger that does not converge, a `not decided` line and them), the
+with two counts that is not chunk-exact or a ledger that does not converge, a `not decided`
+line and them), the
 cross-cluster F2 lines, then the U1-U5 lines (each a `not decided` line), after a
 `not decided` head line if nothing is certain. -/
 def analyze (r : Run) (Ls : Ledgers) : P2Out :=
@@ -721,7 +757,7 @@ where
   let mut nblocked := 0
   for (C, ps) in cps do
     let fails := pairIssues h C ps .fail
-    let (why, und) := failsUndecided h C.pid C.named C.ledger fails
+    let (why, und) := failsUndecided h C.pid C.named C.exact C.ledger fails
       "the lockstep reading the pairs below are judged under is one round's, not a fixpoint's"
     certain := certain || (why.isNone && !fails.isEmpty)
     issues := issues ++ und ++ fails
@@ -740,7 +776,7 @@ where
     nwr := nwr + C.writes.size
     npairs := npairs + ps.size
     nnamed := nnamed + C.named.size
-    incons := incons ++ (C.named.filter (!·.consistent)).map (·.id)
+    incons := incons ++ twoCounts C.named C.exact
     nblocked := nblocked + C.blocked.size
   -- tensormaps shared by two clusters: no happens-before at all (certain, but U4 after a
   -- blocked wait)

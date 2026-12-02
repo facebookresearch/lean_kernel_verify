@@ -41,10 +41,10 @@ reference for what each verdict means. The Lean definitions are the authority; e
   only `nb_open`s not marked certain or a pairing it cannot decide (one that
   depends on timing, or on repeated regions; P0-6), P1-1 with only U1 pairs, U2
   pairs (unordered, one access after a wait the P1 ledger finds blocked) or F1 pairs
-  that a named barrier used with two counts, or another round of a ledger that does
-  not converge, might order, and P1-2 with only U1-U4 pairs, U5 stores
-  (a source that meets shared bytes written outside its events) or F pairs such a named
-  barrier or ledger might order. `lkv.py` reports such a spec as
+  that a named barrier used with two counts in no fixed per-phase pattern, or another
+  round of a ledger that does not converge, might order, and P1-2 with only U1-U4 pairs,
+  U5 stores (a source that meets shared bytes written outside its events) or F pairs
+  such a named barrier or ledger might order. `lkv.py` reports such a spec as
   ERROR after an `unexpected` evaluation error (the case or LKV must be fixed),
   else as UNDECIDED (a known limit, not an error); it also reports an
   `INCONSISTENT` verdict as an ERROR, and every spec of each input of a variant
@@ -671,8 +671,19 @@ whose participants all use bar.sync with one count, their threads summing to it
 or the count `cta_threads`, completes phase k with exactly the k-th bar.sync of
 every participant (`NamedSlot.exact`; a P1 KIR of either family has `cta_threads`
 only where it also decides P1-2: without it, the same credit as the count above);
-another one orders only under `lock`. A named barrier id used with two counts orders
-nothing.
+another one orders only under `lock`. A named barrier whose count changes per phase in
+a fixed pattern is exact too (`NamedSlot.chunkExact`): each participant's events on the
+id split into chunks, some bar.arrives and then one bar.sync of one count (no bar.arrive
+after its last bar.sync), as many chunks in every participant; chunk j names one count
+c_j in every participant, the participants' arrivals in their chunks j (one per thread
+of the role and event) make exactly c_j, and no c_j is `cta_threads` (idle warps may
+take part in a barrier of the CTA's count). Phase j is then exactly the chunks j (a
+thread reaches its chunk j+1 only after the bar.sync ending its chunk j returned, and
+phase j needs exactly the chunks j's arrivals), so a returned k-th bar.sync shows that
+every participant issued its chunk k, up to its k-th bar.sync. E.g. CuTe's epilogue:
+`bar.sync id, 128` of four warps, then `bar.arrive id, 160` of the storing warp and
+`bar.sync id, 160` of the four. A named barrier id used with two counts in no such
+pattern orders nothing.
 
 **Decision.** Two accesses of different roles conflict when some pair of their
 rectangles overlaps in lanes and columns and one of them writes. A conflicting
@@ -687,7 +698,7 @@ cross-role pair is ordered under `sound`.
 | FAIL F1   | a conflicting cross-role pair not ordered even under `lock`, neither of whose accesses follows a wait the P1 ledger finds blocked in its role (else U2): a timing-dependent TMEM race in the model under every fitting reading of the lockstep contents                                                                                                                                                                                              |
 | FAIL F2   | a rectangle outside lanes [0, 128) or columns [0, cols)                                                                                                                                                                                                                                                                                                                                                                                              |
 | FAIL F3   | an ld/st outside lanes [32 (w mod 4), +32) of its warp w                                                                                                                                                                                                                                                                                                                                                                                             |
-| undecided | a role trace stopped (an out-of-bounds metadata load, an assumption that does not hold); F1 pairs while a named barrier id is used with two counts, or in a cluster whose ledger does not converge; or (U1) cross-role pairs ordered under `lock` but not under `sound`, or U2 pairs (below), when no certain counterexample (F1 with consistent named barriers, F2, F3) exists. First line `not decided on this input`; U1 and U2 pairs are listed as counterexamples (U1: `ordered only under the lockstep contents of the ledger`) also when the input FAILs anyway |
+| undecided | a role trace stopped (an out-of-bounds metadata load, an assumption that does not hold); F1 pairs while a named barrier id is used with two counts in no fixed per-phase pattern (not chunk-exact, above), or in a cluster whose ledger does not converge; or (U1) cross-role pairs ordered under `lock` but not under `sound`, or U2 pairs (below), when no certain counterexample (F1 with consistent named barriers, F2, F3) exists. First line `not decided on this input`; U1 and U2 pairs are listed as counterexamples (U1: `ordered only under the lockstep contents of the ledger`) also when the input FAILs anyway |
 | undecided | U2 a conflicting cross-role pair not ordered even under `lock`, one of whose accesses follows a wait the P1 ledger finds blocked in its role (`P1Cta.firstBlocked`): in the lockstep model that access never runs, so the pair may never run (P0-2 reports the hang); P1-2's U4. Its line names that access (`... but the <inst> at <loc> follows a wait the P1 ledger finds blocked`)                                                               |
 | NOTE N1   | a same-role pair involving a cp/mma that conflicts, is not a PTX pipelined pair (mma A/SF read -> mma D or cp; mma D -> mma D at the same address and shape; cp -> mma A/SF read at the same address; ld/st -> ld/st) and is not separated by a completion of the first                                                                                                                                                                              |
 | NOTE N2   | an intra-role cross-warp ld/st pair with no bar.sync of the role between the first one's completion and the second (only the lockstep reading of a role orders it)                                                                                                                                                                                                                                                                                   |
@@ -737,7 +748,9 @@ block-scaled attention backward in which the MMA warp's scale-factor copy into a
 region races the compute warps' load of that region: `s2t_race` (no barrier orders
 them: FAIL from the second m-block on), `s2t_drain` (a drain barrier orders them:
 PASS), the persistent-handoff and split-role variants around them, `ranges_relative`
-(addresses relative to a 256-column allocation) and `hang_vacuous` (an unordered copy
+(addresses relative to a 256-column allocation), `named_chunks` (a named barrier with
+counts 128 and 160 in turn, as in CuTe's epilogue: chunk-exact, it orders the pairs,
+FAIL for a copy between the 160 arrive and sync) and `hang_vacuous` (an unordered copy
 and load: undecided, U2, where one of them follows a wait nothing arrives on; FAIL where
 neither does) (`tests/lean/p1/expected.txt`). The
 end-to-end TLX case `tests/e2e/cases/tmem_reuse_tlx.json` (an MMA warp overwriting a
@@ -819,21 +832,30 @@ passed a position passed the waits before it and they returned. A wait that retu
 for phase k (sound lower bound) needs of each arriving role `k x count` minus the
 other roles' arrivals that may precede its return (`needsWith`); the arrive event
 holding the last needed arrival was issued by some thread: it raises that role's
-`done`, never its `all` (the KIR does not say which threads issue an arrive). A
-named barrier is exact if every participant uses bar.sync with one count and their
-threads sum to it, or its count is the CTA's thread count (`cta_threads`: every
-thread takes part, idle warps without a role included); its k-th phase is then
-exactly the k-th bar.sync of every participating thread, which raises every
-participant's `all`. Another named barrier orders nothing in the sound reading
-(threads outside the roles may take part, so what a phase needs of a role is
-unknown). The issuing thread's own program order orders W before X if X is t's own
-write (the same lane, or both the elected lane of the warp: `elect.sync` elects the
-same leader for the same membermask), and X before S if X is t's own or a
-warp-synchronizing write of t's warp (stmatrix, the warp-collective cp_fenceproxy: t
-leaves it only after every lane executed it). A `bar.warp.sync` of t's warp orders
-the memory accesses of the lanes taking part (PTX ISA) as t's program order does,
-but the KIR drops it, so a write of another fixed lane of t's warp that t's program
-order would order is undecided (U2), not a FAIL.
+`done`. It raises the role's `all` only if every thread of the role issues each of its
+arrives (`StoreReuse.everyThread`: `threads_per_issue` is 32 x the role's warps and no
+arrive of it is `per_warp`) and the phase needs every arrival of the role that may
+precede the wait's return (`may`, its arrivals before `returnCuts`' cut, from which
+every event surely follows the return: no slack; also on a slot the role arrives on
+alone): then all of those arrivals happened, each event's from every thread, so every
+thread issued the last of them and passed what precedes it, its own `wait_group`
+included. Otherwise the KIR does not say which threads issued the arrivals. A named
+barrier is exact if every participant uses bar.sync with one count and their threads
+sum to it, or its count is the CTA's thread count (`cta_threads`: every thread takes
+part, idle warps without a role included), or if its count changes per phase in a
+pattern every participant follows (chunk-exact, `NamedSlot.chunkExact`: section
+"P1-1", named barriers); its k-th phase is then exactly the k-th bar.sync of every
+participating thread (for a chunk-exact one, with its chunk k: the bar.arrives before
+it), which raises every participant's `all` to its k-th bar.sync. Another named barrier
+orders nothing in the sound reading (threads outside the roles may take part, so what
+a phase needs of a role is unknown). The issuing thread's own program order orders W
+before X if X is t's own write (the same lane, or both the elected lane of the warp:
+`elect.sync` elects the same leader for the same membermask), and X before S if X is
+t's own or a warp-synchronizing write of t's warp (stmatrix, the warp-collective
+cp_fenceproxy: t leaves it only after every lane executed it). A `bar.warp.sync` of t's
+warp orders the memory accesses of the lanes taking part (PTX ISA) as t's program order
+does, but the KIR drops it, so a write of another fixed lane of t's warp that t's
+program order would order is undecided (U2), not a FAIL.
 
 The lock reading separates FAIL from undecided as P1-1's: waits at `lockPhase`,
 needs of at least the largest fitting lockstep share, named barriers that are
@@ -854,7 +876,7 @@ tensormap a store of one cluster reads is written by another cluster.
 | --------- | --------- |
 | FAIL F1   | a shared-memory write overlapping a store's source, unordered even in the lock reading and not undecided by U2-U4 below (no same-thread order the KIR cannot pin down might order it, it is no landing issued before the store in the lock reading, and neither event follows a blocked wait) |
 | FAIL F2   | the same for a write of the tensormap a store reads; also a tensormap that a store of one cluster reads and another cluster writes (no happens-before across clusters), unless the store or the write follows a blocked wait (U4) |
-| undecided | U1 a pair ordered only in the lock reading; U2 a pair the issuing thread's own program order might order, which the KIR cannot pin down (a fixed lane of the issuer's warp and the elected issuer, a warp-synchronizing write of its warp after the completing wait, or another fixed lane of a fixed-lane issuer's warp, which a `bar.warp.sync` the KIR drops may order); U3 a load's landing issued before the store (in the sound or the lock reading) that its mbarrier's bytes do not show complete before the store is issued; U4 a pair unordered even in the lock reading (a tensormap pair of two clusters too) whose store or write follows a wait the P1 ledger finds blocked in its role (in the lockstep model it never runs: the pair may never run; P0-2 reports the hang; P1-1's U2); U5 a store whose bytes, `[src, src + bytes)` with `src` read signed, meet on the input a run of its KIR `misses` (kir.md change 19: shared bytes written outside the P1-2 events, e.g. an mbarrier object or a write under a data predicate, that the frontend could not keep off a source without static bounds): their order with the store's read is not modeled (the role's trace goes on, so this decides nothing else); F pairs while a named barrier id is used with two counts or in a cluster whose ledger does not converge; a stopped role trace. First line `not decided on this input` |
+| undecided | U1 a pair ordered only in the lock reading; U2 a pair the issuing thread's own program order might order, which the KIR cannot pin down (a fixed lane of the issuer's warp and the elected issuer, a warp-synchronizing write of its warp after the completing wait, or another fixed lane of a fixed-lane issuer's warp, which a `bar.warp.sync` the KIR drops may order); U3 a load's landing issued before the store (in the sound or the lock reading) that its mbarrier's bytes do not show complete before the store is issued; U4 a pair unordered even in the lock reading (a tensormap pair of two clusters too) whose store or write follows a wait the P1 ledger finds blocked in its role (in the lockstep model it never runs: the pair may never run; P0-2 reports the hang; P1-1's U2); U5 a store whose bytes, `[src, src + bytes)` with `src` read signed, meet on the input a run of its KIR `misses` (kir.md change 19: shared bytes written outside the P1-2 events, e.g. an mbarrier object or a write under a data predicate, that the frontend could not keep off a source without static bounds): their order with the store's read is not modeled (the role's trace goes on, so this decides nothing else); F pairs while a named barrier id is used with two counts in no fixed per-phase pattern (not chunk-exact) or in a cluster whose ledger does not converge; a stopped role trace. First line `not decided on this input` |
 | NOTE N1   | a bulk store no wait of its issuing thread completes before its role ends |
 | NOTE N2   | the P1 ledger finds a blocked wait: happens-before after it is vacuous |
 
@@ -892,7 +914,11 @@ bytes its store's `misses` lists, U5 where they meet); and every global write of
 that holds a store's tensormap is a `tensormap.cp_fenceproxy` or refused); the shared image
 of a TMA through a packed sub-byte descriptor (measured on hardware,
 `tests/ptx/test_gpu_tma_subbyte.py`); the named-barrier participants being the KIR
-roles' threads, idle warps only in a CTA-wide barrier. Not checked: the source of a
+roles' threads, idle warps only in a CTA-wide barrier; a role's `threads_per_issue` of
+32 x its warps meaning that every thread of it issues each of its arrives (kir.md,
+"Roles and statements"; the PTX translation's P1 KIRs: for CuTe the gcd of the threads
+that issue the role's arrives, for TLX/Triton 1), which the `all` credit of an arrival
+every thread issues reads. Not checked: the source of a
 `cp{.reduce}.async.bulk.shared::cluster.shared` copy or reduce into another CTA
 (completed through the destination's mbarrier, not a bulk group), the tensormap a
 TMA load through an in-kernel descriptor reads (a load completes through its
@@ -904,12 +930,20 @@ I, at REV".
 **Evidence.** The fixtures in `tests/lean/p1_2` model the patterns P1-2 was written
 for: `staging` (an epilogue writing a staging buffer and storing it with TMA, single
 and double buffered, with and without the `.read` wait and the named barrier;
-`staging_wide`: its CTA-wide barrier without `cta_threads`, undecided),
+`staging_wide`: its CTA-wide barrier without `cta_threads`, undecided), `epilogue` (the
+CuTe DSL's store epilogue, one named barrier with counts 128 and 160 in turn: PASS
+chunk-exact, FAIL F1 with the `.read` wait after the 160 sync; counts the chunks'
+threads do not make, the syncs in another order, a trailing arrive or an extra chunk:
+undecided; `epilogue_idle`, an idle warp in the CTA: undecided),
 `tmap_rebuild` (a descriptor rebuilt in its scratch slot per work item: unfixed FAIL
 F2, fixed with `wait_group 0` + bar.sync PASS, a shared slot across CTAs FAIL),
 `handoff` (cross-role through mbarriers: undecided; through a named barrier: PASS),
-`same_thread` (the issuing thread's program order; writes of the other lanes of a
-fixed-lane issuer's warp: undecided, U2), `landing` (a TMA load landing in a store
+`every_lane` (a handoff whose storing role's every lane stores, waits and arrives:
+PASS; with slack, another role's arrival, undecided; `every_lane_tpi1`,
+`every_lane_per_warp`: arrivals the KIR does not show every thread issues, undecided;
+`every_lane_mixed`: only the pairs of such a role undecided), `same_thread` (the
+issuing thread's program order; writes of the other lanes of a fixed-lane issuer's
+warp: undecided, U2), `landing` (a TMA load landing in a store
 source: complete before the store by its mbarrier's bytes PASS; a store before the
 wait, a second load without its own `expect_tx`, or a landing without its slot:
 undecided, U3), `pair_chain` (the same in a 2-CTA pair whose loads complete on the

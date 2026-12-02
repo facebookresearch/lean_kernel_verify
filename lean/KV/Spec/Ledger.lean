@@ -604,9 +604,10 @@ def returnCuts (L : Array SlotLedger) (ws : WaitsBySlot) (sizes : Array Nat) (ro
 
 /-- Per wait of `waits` (indexed alike), the arrivals of each entry of its slot's `roles`
 that may precede its return (`returnCuts`), for `SlotLedger.needsWith`; empty on a slot
-with at most one arriving role, where they add nothing to `needs`. -/
+with at most one arriving role, where they add nothing to `needs`, unless `keep` holds for
+the slot (P1-2's `all` credit reads them there too). -/
 def mayBeforeReturn (L : Array SlotLedger) (waits : Array (Array WaitPos)) (sizes : Array Nat)
-    (bytes : Bool := false) : Array (Array (Array Int)) :=
+    (bytes : Bool := false) (keep : SlotLedger → Bool := fun _ => false) : Array (Array (Array Int)) :=
   let ws := WaitsBySlot.of waits
   -- with `bytes`: the cuts of each wait's own return on a lander's slot (arrivals only)
   let own : Std.HashMap (Nat × Nat) (Array Nat) := if !bytes then {} else
@@ -615,7 +616,7 @@ def mayBeforeReturn (L : Array SlotLedger) (waits : Array (Array WaitPos)) (size
   let ix := if bytes then L.map (·.txIndex) else #[]
   waits.mapIdx fun r xs => xs.map fun (p, s, _) =>
     let l := L[s]!
-    if (l.roles.filter (!·.arrivals.isEmpty)).size ≤ 1 then #[] else
+    if (l.roles.filter (!·.arrivals.isEmpty)).size ≤ 1 && !keep l then #[] else
     let cuts := returnCuts L ws sizes r p bytes (fun r p => own.getD (r, p) #[]) ix
     l.roles.map fun rs => rs.arrivedBefore cuts[rs.role]!
 
