@@ -114,7 +114,8 @@ one to one as the constructors of `lean/KV/IR.lean`. In short:
   rectangles), `tmem_wait` and `named_bar`, and the top-level `tmem` allocation
   (`kir.md` change 10); for P1-2 `bulk_store`, `bulk_commit`, `bulk_wait`,
   `smem_write`, `tmap_write` and `named_bar`, and the top-level `p1` and
-  `cta_threads` (change 15). The legacy CuTe translation's decides P1-1 only.
+  `cta_threads` (change 15), and `warp_sync` (change 20). The legacy CuTe translation's
+  decides P1-1 only.
 - A P0-6 KIR (`.nb.json`, from every variant's PTX whatever the translation) has the
   events `named_bar`, `nb_open` and `nb_rep` and the top-level `nbar` (change 14).
 - Host-selected flags (constexprs such as FULL_TILES) are resolved at compile
@@ -281,11 +282,11 @@ iff every write of shared memory that overlaps the source of a TMA or bulk store
 every write of the tensormap the store reads, is ordered with it: issued after a
 `cp.async.bulk.wait_group{.read}` of the store's issuing thread completed the store's
 group and that wait happens before the write (the P1 ledger's sound happens-before,
-exact named barriers, the issuer's program order), or it happens before the store is
-issued, and no store's source meets on the input the shared bytes written outside the
-P1-2 events that its KIR `misses` lists (a source without static bounds); the Prop is
-stated over the cursor search (`StoreReuse.pairs`), argued and tested as P1-1's window
-search, not proved (trust item 8). FAIL (F1 shared memory, F2 tensormap) on a write
+exact named barriers, the issuer's program order, warp syncs), or it happens before the
+store is issued, and no store's source meets on the input the shared bytes written
+outside the P1-2 events that its KIR `misses` lists (a source without static bounds); the
+Prop is stated over the cursor search (`StoreReuse.pairs`), argued and tested as P1-1's
+window search, not proved (trust item 8). FAIL (F1 shared memory, F2 tensormap) on a write
 unordered even in the lockstep reading; undecided (U1-U4) where only that reading or an
 issuer order the KIR does not pin down orders it, for a load's landing its mbarrier's
 bytes do not order and after a blocked wait, and (U5) for a store whose source meets
@@ -393,7 +394,10 @@ it names in `elision_flags` the flags that select a mask-elided fast path.
 8. For P1-2 only (`specs.md`, "P1-2"): item 6's P1 ledger, role splitting and pair
    search (the cursor search); the PTX ISA reading that `cp.async.bulk.wait_group.read`
    also waits for the reads of the store's tensormap (its `.read` text lists them);
-   `elect.sync` electing the same lane for the same membermask; the write set of the
+   `elect.sync` electing the same lane for the same membermask; the `.sync` qualifier
+   read as an order of the lanes of a warp (no lane leaves a `warp_sync` before every
+   lane of its warp executed it; only `bar.warp.sync` is documented to order their
+   memory accesses too, `elect.sync` is not); the write set of the
    P1-2 pass (every PTX instruction that writes shared memory is a `smem_write`,
    refused, or disjoint from every store source: statically from one with static
    bounds, checked on each input against one without, whose `bulk_store` lists those

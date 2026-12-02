@@ -315,3 +315,17 @@ First public release.
   32 for a one-warp role; kir.md change 5); arrival totals and the P0 and P0-6 KIRs are
   unchanged (`tests/lean/p1_2/every_lane`, `every_lane_mixed`; `tests/ptx/test_bulk.py`
   `ThreadsPerIssue`).
+- P1-2, KIR change 20: the P1-2 pass keeps a `bar.warp.sync` or `elect.sync` with the
+  constant full member mask that every lane of every warp of its role executes, not under
+  a data predicate, as a `warp_sync` event (no fields; only in a P1 KIR whose `p1` names
+  P1-2; the P0 KIR still drops `bar.warp.sync`), and drops those of a role left with no
+  store and no write. P1-2 orders by it the lanes of a warp: a store's completing wait
+  before a later write of the store's warp, a write (a landing: its issue) before a later
+  store of its warp; and it takes the warp syncs of a one-warp role as an exact named
+  barrier of that role, so an elected lane's arrive after `elect.sync` shows that every
+  lane passed what precedes it. That reads the PTX ISA's `.sync` qualifier as an order
+  (only `bar.warp.sync` is documented to order memory too). Such pairs were undecided
+  (U2, U1); a pair that only a warp-synchronizing instruction the KIR does not keep
+  (`shfl.sync`, `vote.sync`, ...) might order stays U2 (`tests/lean/p1_2/warp_syncs`,
+  `same_thread` `lane0_sync_lane5`; `tests/ptx/test_bulk.py` `WarpSync`;
+  `tests/lean/kir_negative.py`).

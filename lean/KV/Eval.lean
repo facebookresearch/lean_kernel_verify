@@ -375,6 +375,8 @@ inductive Ev where
   /-- A tensormap write (P1-2) by every lane of warp `warp` (tensormap.cp_fenceproxy): the
   128 bytes from byte offset `lo` of global buffer `base`. -/
   | tmapWrite (warp : Int) (base : String) (lo : Int)
+  /-- A full-warp `.sync` instruction of every warp of the role (P1-2, KIR `warp_sync`). -/
+  | warpSync
   /-- The role's value of handoff channel `chan` changed (KIR change 17, `handoff_put`). -/
   | handoffPut (chan : String)
   /-- A `handoff_get` of channel `chan`: the value the putter recorded at its `k`-th arrive on
@@ -1029,6 +1031,7 @@ def execEvent : Event → M Unit
       (os.map fun o => (o, o + bytes)) sl)
   | .tmap_write base addr warp loc => do
     emit loc (.tmapWrite (← evalInt loc warp) base (← evalInt loc addr))
+  | .warp_sync loc => emit loc .warpSync
   | .handoff_put chan value loc => do
     let v ← evalInt loc value
     modify fun st => { st with chans := st.chans.insert chan v }
@@ -1136,7 +1139,7 @@ def Event.locOf : Event → Loc
   | .work _ l | .tmem _ _ _ _ _ l | .tmem_wait _ l
   | .named_bar _ _ _ _ l | .nb_open _ _ l | .nb_rep _ _ l
   | .bulk_store _ _ _ _ _ _ _ _ l | .bulk_commit l | .bulk_wait _ l
-  | .smem_write _ _ _ _ _ _ _ _ _ l | .tmap_write _ _ _ l
+  | .smem_write _ _ _ _ _ _ _ _ _ l | .tmap_write _ _ _ l | .warp_sync l
   | .handoff_put _ _ l | .handoff_get _ _ l | .gsig _ _ _ _ l | .gwait _ _ _ _ l
   | .gclaim _ _ _ _ _ l | .rput _ _ _ _ l | .rget _ _ _ _ _ l => l
 

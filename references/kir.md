@@ -210,6 +210,19 @@ follow items 1 to 3, 6 and 8.
     `what` that is no string. IR.lean's `bulk_store` gained the field (a list of
     `ByteRun`), which `emit_lean.py` emits empty for a store without it: old KIR stays
     valid and is decided as before.
+20. **Warp syncs (P1-2).** A new event `warp_sync` (no fields): a full-warp `.sync`
+    instruction, `bar.warp.sync` or `elect.sync` with the full member mask, that every
+    lane of every warp of its role executes (PTX ISA, the `.sync` qualifier: no lane of
+    a warp leaves it before every lane of that warp executed it). `frontend/kir.py`
+    allows it only in a P1 KIR whose `p1` names P1-2, as change 15's events, and rejects
+    any field on it; IR.lean's `Event` gained `warp_sync`. Only P1-2 reads it (specs.md
+    "P1-2", happens-before): a warp sync between a store's completing wait and a later
+    write of the store's warp orders the store first, one between a write of its warp
+    and a later store the write first (a landing only by its issue), and in a role of
+    one warp its warp syncs are an exact named barrier of that role alone, so a thread
+    past one shows that every lane passed what precedes it. The PTX translation's P1-2
+    pass writes it (frontend_ptx.md "P1-2 pass"); a KIR without it is decided as before
+    (a missing `warp_sync` leaves an order out, never adds one).
 
 ## Top level
 
@@ -418,6 +431,7 @@ Tagged by `"ev"`; all carry `loc`.
 | `bulk_wait` (P1-2)             | `n` (non-negative int), `read` bool: `cp.async.bulk.wait_group{.read} n` of the role: completes the groups of all but the `n` most recent commits                                                                                                                                                                                                                                                                                                                                 |
 | `smem_write` (P1-2)            | `sym`, `offsets` TExpr (byte offsets), `mask` null (change 15), `bytes` (positive int: bytes at each offset), `warp`, optional `lane` (as `bulk_store`'s), optional `sync` bool (a warp-synchronizing write of every lane of `warp`, no `lane`), optional `async` bool (the landing of an asynchronous copy issued here), optional `cta` (w=32 Expr: the rank of the CTA whose shared memory it writes, absent: the issuing CTA; a write into another CTA, or each landing of a multicast TMA load, the issuing CTA's included), optional `bar` and `idx` (both or neither, only with `async` and without `cta`: the mbarrier slot the copy completes its bytes on, in the issuing CTA or, with the optional bool `leader`, in its pair leader's (a cta_group::2 load, as `tma_load`'s `leader`); its load is the role's next transaction event on that slot, only `gload`s between)                                                                                              |
 | `tmap_write` (P1-2)            | `base` (global buffer), `addr` (Expr: byte offset), `warp` (w=32 Expr): the 128-byte tensormap written by every lane of `warp` in one warp-synchronizing instruction (`tensormap.cp_fenceproxy`)                                                                                                                                                                                                                                                                                 |
+| `warp_sync` (P1-2)             | (no field) a full-warp `.sync` instruction of every lane of every warp of the role: `bar.warp.sync` or `elect.sync` with the full member mask, which no lane of a warp leaves before every lane of that warp executed it (change 20)                                                                                                                                                                                                                                             |
 | `handoff_put`                  | `chan` (string), `value` (w=32 Expr): the role's new value of handoff channel `chan` (change 17) |
 | `handoff_get`                  | `chan` (string), `var` (string, bound at w=32): the value of `chan` at the putter's arrive that this role's last wait pairs with (change 17) |
 | `gsig`                         | `tensor` (a sync tensor), `index` (w=32/64 Expr: element offset), `value` (the word's width), `data_lo` (optional bool, 64-bit words): a store of `value` to the word (change 18) |

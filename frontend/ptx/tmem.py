@@ -149,6 +149,8 @@ class P1:
             bulk.execute(self.bulk, tr, i, mn, maybe)
         if maybe:
             return
+        if self.bulk is not None and mn in bulk.WARP_SYNC:  # P1-2 (bulk.py)
+            return bulk.warp_sync(tr, i, mn)
         if mn in _NAMED_BARS or mn.startswith(("bar.red.", "barrier.red.")):
             return _named_bar(tr, i, mn)
         if "P1-1" not in self.specs:

@@ -18,17 +18,20 @@ and the named barrier; `staging_wide`, its CTA-wide barrier without `cta_threads
 partition that rebuilds an in-kernel tensor descriptor in global scratch at the top of
 every work item while the previous item's stores through it may still read it
 (`tmap_rebuild`); a cross-role handoff through mbarriers or a named barrier (`handoff`);
-the issuing thread's own program order (`same_thread`); a TMA load landing in a store
-source, completed through its mbarrier before the store or not (`landing`), also in a 2-CTA
-pair whose loads complete on the pair leader's mbarrier (`pair_chain`); a write after a
-wait that never returns in the lockstep model (`blocked`, U4; `blocked_cross`, a tensormap
-write in another CTA); an st.async into the other CTA's store source (`cluster_remote`);
-an `assume` that does not hold (`assume_stop`); a store source without static bounds whose
+the issuing thread's own program order (`same_thread`); warp syncs (`warp_syncs`: an
+elected arrive after elect.sync, the lanes of a warp of a 2-warp role); a TMA load landing
+in a store source, completed through its mbarrier before the store or not (`landing`), also
+in a 2-CTA pair whose loads complete on the pair leader's mbarrier (`pair_chain`); a write
+after a wait that never returns in the lockstep model (`blocked`, U4; `blocked_cross`, a
+tensormap write in another CTA); an st.async into the other CTA's store source
+(`cluster_remote`); an `assume` that does not hold (`assume_stop`); a store source without static bounds whose
 `misses` (KIR change 19) it meets on some inputs (`misses`, U5: at and one byte into a run, at a
 negative offset, beside a certain F1 or a U2 pair); the CuTe DSL staging buffer of
 tests/e2e/cases/store_reuse_staging_cute.json, stored by thread 0 (`staging_lane0`). Also
-a CuTe DSL store epilogue whose named barrier's count changes per phase in a fixed pattern
-(`epilogue`, `epilogue_idle`) and a handoff where every thread of the storing role arrives
+a CuTe DSL store
+epilogue whose named barrier's count changes per phase in a fixed pattern
+(`epilogue`,
+`epilogue_idle`) and a handoff where every thread of the storing role arrives
 (`every_lane`, `every_lane_mixed`).
 """
 
@@ -481,7 +484,7 @@ def handoff():
 def same_thread():
     """A 1-warp role: one bulk store of shared bytes [0, 1024), one 16-byte write at 0.
     MODE: 0 store by lane 0, wait, write by lane 0 (program order); 1 write by lane 5 (another
-    lane: a bar.warp.sync, which the KIR drops, may order it: undecided);
+    lane: a warp-synchronizing instruction the KIR does not keep may order it: undecided);
     2 store by the elected lane, write by lane 3 (maybe the issuer: undecided); 3 store and
     write both by the elected lane (a TMA load by the same elected lane); 4 a warp-collective
     write (stmatrix) and then the store, no barrier; 5 a write by lane 7 then the store by the
@@ -489,15 +492,17 @@ def same_thread():
     7 a bulk reduce never waited for and no conflicting write (a note); 8 a TMA load by the
     elected lane landing in the source, then the store (the landing may follow the store's
     read: undecided); 9 the store, its wait, then such a load (PASS); 10 store by lane 0, wait,
-    then every lane writes 16 bytes (lane 0's ordered, the others as in 1: undecided)."""
+    then every lane writes 16 bytes (lane 0's ordered, the others as in 1: undecided); 11 as
+    1 with a warp sync (bar.warp.sync -1) between the wait and the write (PASS)."""
     f = "same_thread.py"
     w0 = c(0)
     body = [
-        if_(mode_is(0, 1), [store(c(0), 1024, f"{f}:2", lane=0, kind="bulk")],
+        if_(mode_is(0, 1, 11), [store(c(0), 1024, f"{f}:2", lane=0, kind="bulk")],
             [when(mode_is(2, 3, 6), [store(c(0), 1024, f"{f}:3", kind="bulk")], f"{f}:3")], f"{f}:2"),
         when(mode_is(7), [store(c(0), 1024, f"{f}:4", kind="bulk_reduce")], f"{f}:4"),
         commit(f"{f}:5"),
-        when(mode_is(0, 1, 2, 3), [bwait(0, True, f"{f}:6")], f"{f}:6"),
+        when(mode_is(0, 1, 2, 3, 11), [bwait(0, True, f"{f}:6")], f"{f}:6"),
+        when(mode_is(11), [ev("warp_sync", f"{f}:24"), write1(c(0), 16, f"{f}:25", w0, c(5))], f"{f}:24"),
         when(mode_is(0), [write1(c(0), 16, f"{f}:7", w0, c(0))], f"{f}:7"),
         when(mode_is(1), [write1(c(0), 16, f"{f}:8", w0, c(5))], f"{f}:8"),
         when(mode_is(2), [write1(c(0), 16, f"{f}:9", w0, c(3))], f"{f}:9"),
@@ -529,8 +534,88 @@ def same_thread():
         inp("landing_before", MODE=8),
         inp("landing_after_wait", MODE=9),
         inp("lane0_warp_after_wait", MODE=10),
+        inp("lane0_sync_lane5", MODE=11),
     ]
     return kernel("same_thread", roles, inputs, ("MODE",))
+
+
+def warp_syncs():
+    """Warp syncs (`warp_sync`: a full-warp bar.warp.sync or elect.sync). MODE 0: role st
+    (warp 0) per tile waits `full`, each lane l stores its 64 bytes [64 l, +64) (one store
+    per lane), commits, waits `.read`, syncs the warp (elect.sync) and its elected lane
+    arrives on `empty` (`threads_per_issue` 1); role wr (warp 1) per tile waits `empty`,
+    every lane writes its 64 bytes, syncs the warp and its elected lane arrives on `full`.
+    The elected lane's arrive after the warp sync shows every lane passed what precedes it
+    (each one-warp role's warp syncs an exact named barrier of the role alone): PASS. MODE 1:
+    no warp syncs (only the lockstep reading orders: undecided). MODE 2: st syncs before its
+    wait_group (its lanes' stores are not shown complete: undecided). MODE 3: role red (warps
+    2 and 3) per tile waits `.read`, syncs, lets every lane of warp 2 write [4096 + 64 l, +64),
+    syncs again, and the elected lane of warp 2 reduces [4096, 6144) with a TMA reduce and
+    commits: the warp syncs order the lanes' writes after the previous reduce's wait and before
+    the next reduce, within warp 2 (PASS). MODE 4: as 3 without the second sync (the writes
+    are ordered before the reduce only if the elected lane is the writing lane: undecided).
+    MODE 5: as 3 with the writes by warp 3, which a warp sync does not order against warp 2
+    (FAIL F1)."""
+    f = "warp_syncs.py"
+    i, lane = var("i"), var("l")
+    sync = ev("warp_sync", f"{f}:7")
+    synced = cmp("ne", var("MODE"), c(1))
+
+    def lanes(body, loc):
+        return for_("l", c(0), c(32), body, loc)
+
+    get = [ev("bulk_store", f"{f}:12", kind="tensor", warp=c(0), lane=lane, sym=SYM,
+              src=b("mul", lane, c(64)), bytes=64)]  # fmt: skip
+    st = [
+        wait("full", b("and", i, c(1)), f"{f}:11"),
+        lanes(get, f"{f}:12"),
+        commit(f"{f}:13"),
+        when(mode_is(2), [ev("warp_sync", f"{f}:14")], f"{f}:14"),
+        bwait(0, True, f"{f}:15"),
+        when(mode_is(0, 3, 4, 5), [ev("warp_sync", f"{f}:16")], f"{f}:16"),
+        arrive("empty", f"{f}:17"),
+    ]
+    wr = [
+        wait("empty", b("xor", b("and", i, c(1)), c(1)), f"{f}:3"),
+        lanes([write1(b("mul", lane, c(64)), 64, f"{f}:4", c(1), lane)], f"{f}:4"),
+        when(synced, [sync], f"{f}:7"),
+        arrive("full", f"{f}:8"),
+    ]
+    red = [
+        bwait(0, True, f"{f}:21"),
+        ev("warp_sync", f"{f}:22"),
+        lanes(
+            [
+                write1(
+                    b("add", c(4096), b("mul", lane, c(64))),
+                    64,
+                    f"{f}:23",
+                    {"e": "select", "c": mode_is(5), "a": c(3), "b": c(2), "w": 32},
+                    lane,
+                )
+            ],
+            f"{f}:23",
+        ),  # fmt: skip
+        when(mode_is(3, 5), [ev("warp_sync", f"{f}:24")], f"{f}:24"),
+        store(c(4096), 2048, f"{f}:25", warp=2, kind="tensor_reduce"),
+        commit(f"{f}:25"),
+    ]
+    roles = [
+        role("st", 1, [for_("i", c(0), var("T"), st, f"{f}:10")]),
+        role("wr", 1, [for_("i", c(0), var("T"), wr, f"{f}:2")]),
+        role("red", 2, [when(mode_is(3, 4, 5), [for_("i", c(0), var("T"), red, f"{f}:20")], f"{f}:20")]),
+    ]  # fmt: skip
+    inputs = [
+        inp("elect_arrive_2", MODE=0, T=2),
+        inp("elect_arrive_3", MODE=0, T=3),
+        inp("no_sync_2", MODE=1, T=2),
+        inp("sync_before_wait_2", MODE=2, T=2),
+        inp("two_warps_2", MODE=3, T=2),
+        inp("two_warps_one_sync_2", MODE=4, T=2),
+        inp("other_warp_2", MODE=5, T=2),
+    ]
+    return kernel("warp_syncs", roles, inputs, ("MODE", "T"),
+                  barriers=(("full", 1), ("empty", 1)))  # fmt: skip
 
 
 def assume_stop():
@@ -811,8 +896,8 @@ def fixtures():
     ks = (staging(), staging_wide(), epilogue(), epilogue_idle(), every_lane(),
           every_lane("every_lane_tpi1", tpi=1), every_lane("every_lane_per_warp", per_warp=True),
           every_lane_mixed(),
-          tmap_rebuild(), handoff(), same_thread(), landing(), pair_chain(), blocked(),
-          blocked_cross(), cluster_remote(), assume_stop(), misses(),
+          tmap_rebuild(), handoff(), same_thread(), warp_syncs(), landing(), pair_chain(),
+          blocked(), blocked_cross(), cluster_remote(), assume_stop(), misses(),
           staging_lane0())  # fmt: skip
     return {k["kernel"]: k for k in ks}
 

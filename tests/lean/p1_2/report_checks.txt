@@ -29,3 +29,8 @@ every_lane P1: P1-2: 64 bulk store(s), 64 write(s), 0 unordered conflicting pair
 every_lane P1: P1-2: 96 bulk store(s), 96 write(s), 0 unordered conflicting pair(s) (0 undecided)
 every_lane_mixed P1: P1-2: 128 bulk store(s), 128 write(s), 32 unordered conflicting pair(s) (32 undecided)
 every_lane_mixed !roles st / wr
+same_thread !the write at same_thread.py:25
+warp_syncs P1: P1-2: 64 bulk store(s), 64 write(s), 0 unordered conflicting pair(s) (0 undecided)
+warp_syncs P1: P1-2: 64 bulk store(s), 64 write(s), 32 unordered conflicting pair(s) (32 undecided)
+warp_syncs P1: P1-2: 66 bulk store(s), 128 write(s), 0 unordered conflicting pair(s) (0 undecided)
+warp_syncs P1: P1-2: 66 bulk store(s), 128 write(s), 128 unordered conflicting pair(s) (0 undecided)

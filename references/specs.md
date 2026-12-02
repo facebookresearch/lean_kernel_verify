@@ -852,10 +852,23 @@ a phase needs of a role is unknown). The issuing thread's own program order orde
 before X if X is t's own write (the same lane, or both the elected lane of the warp:
 `elect.sync` elects the same leader for the same membermask), and X before S if X is
 t's own or a warp-synchronizing write of t's warp (stmatrix, the warp-collective
-cp_fenceproxy: t leaves it only after every lane executed it). A `bar.warp.sync` of t's
-warp orders the memory accesses of the lanes taking part (PTX ISA) as t's program order
-does, but the KIR drops it, so a write of another fixed lane of t's warp that t's
-program order would order is undecided (U2), not a FAIL.
+cp_fenceproxy: t leaves it only after every lane executed it). Warp syncs (KIR
+`warp_sync`, kir.md change 20: a `bar.warp.sync` or `elect.sync` with the full member
+mask that every lane of every warp of the role executes) order the lanes of a warp: no
+lane leaves one before every lane of its warp executed it. So a warp sync of t's role
+strictly between W and X orders W before X, and one strictly between X and S orders X
+before S (a landing X only by its issue, which still needs its mbarrier's bytes), if X
+is a write of t's warp, whichever of its lanes (`Ctx.warpSyncBetween`). In a role of one
+warp a thread past a warp sync shows that every thread of the role executed it: the
+role's warp syncs are an exact named barrier of that role alone (`warpSlots`: count 32,
+phase k its k-th warp sync; not reported or counted with the named barriers), which
+raises the role's `all` in every role's closure, also through its arrives (an elected
+lane's arrive after `elect.sync` shows that every lane passed what precedes the
+`elect.sync`, its `wait_group` included). In a role of several warps a warp sync orders
+the lanes of each warp, not the warps. A write of another fixed lane of t's warp that
+t's program order would order, with no warp sync between, is undecided (U2), not a FAIL:
+a warp-synchronizing instruction the KIR does not keep (`shfl.sync`, `vote.sync`,
+`redux.sync`, `match.sync`) may order it.
 
 The lock reading separates FAIL from undecided as P1-1's: waits at `lockPhase`,
 needs of at least the largest fitting lockstep share, named barriers that are
@@ -876,7 +889,7 @@ tensormap a store of one cluster reads is written by another cluster.
 | --------- | --------- |
 | FAIL F1   | a shared-memory write overlapping a store's source, unordered even in the lock reading and not undecided by U2-U4 below (no same-thread order the KIR cannot pin down might order it, it is no landing issued before the store in the lock reading, and neither event follows a blocked wait) |
 | FAIL F2   | the same for a write of the tensormap a store reads; also a tensormap that a store of one cluster reads and another cluster writes (no happens-before across clusters), unless the store or the write follows a blocked wait (U4) |
-| undecided | U1 a pair ordered only in the lock reading; U2 a pair the issuing thread's own program order might order, which the KIR cannot pin down (a fixed lane of the issuer's warp and the elected issuer, a warp-synchronizing write of its warp after the completing wait, or another fixed lane of a fixed-lane issuer's warp, which a `bar.warp.sync` the KIR drops may order); U3 a load's landing issued before the store (in the sound or the lock reading) that its mbarrier's bytes do not show complete before the store is issued; U4 a pair unordered even in the lock reading (a tensormap pair of two clusters too) whose store or write follows a wait the P1 ledger finds blocked in its role (in the lockstep model it never runs: the pair may never run; P0-2 reports the hang; P1-1's U2); U5 a store whose bytes, `[src, src + bytes)` with `src` read signed, meet on the input a run of its KIR `misses` (kir.md change 19: shared bytes written outside the P1-2 events, e.g. an mbarrier object or a write under a data predicate, that the frontend could not keep off a source without static bounds): their order with the store's read is not modeled (the role's trace goes on, so this decides nothing else); F pairs while a named barrier id is used with two counts in no fixed per-phase pattern (not chunk-exact) or in a cluster whose ledger does not converge; a stopped role trace. First line `not decided on this input` |
+| undecided | U1 a pair ordered only in the lock reading; U2 a pair the issuing thread's own program order might order, which the KIR cannot pin down (a fixed lane of the issuer's warp and the elected issuer, a warp-synchronizing write of its warp after the completing wait, or another fixed lane of a fixed-lane issuer's warp with no warp sync between, which a warp-synchronizing instruction the KIR does not keep, such as `shfl.sync`, may order); U3 a load's landing issued before the store (in the sound or the lock reading) that its mbarrier's bytes do not show complete before the store is issued; U4 a pair unordered even in the lock reading (a tensormap pair of two clusters too) whose store or write follows a wait the P1 ledger finds blocked in its role (in the lockstep model it never runs: the pair may never run; P0-2 reports the hang; P1-1's U2); U5 a store whose bytes, `[src, src + bytes)` with `src` read signed, meet on the input a run of its KIR `misses` (kir.md change 19: shared bytes written outside the P1-2 events, e.g. an mbarrier object or a write under a data predicate, that the frontend could not keep off a source without static bounds): their order with the store's read is not modeled (the role's trace goes on, so this decides nothing else); F pairs while a named barrier id is used with two counts in no fixed per-phase pattern (not chunk-exact) or in a cluster whose ledger does not converge; a stopped role trace. First line `not decided on this input` |
 | NOTE N1   | a bulk store no wait of its issuing thread completes before its role ends |
 | NOTE N2   | the P1 ledger finds a blocked wait: happens-before after it is vacuous |
 
@@ -898,16 +911,20 @@ written outside the events)` to the stores where M > 0.
 overlaps the source of a bulk store, and every write of the tensormap it reads, is
 issued after a `cp.async.bulk.wait_group{.read}` of the store's issuing thread
 completed its group and that wait happens before the write (mbarrier and exact
-named-barrier happens-before, the issuing thread's program order), or happens before
-the store is issued, and no store's source meets the shared bytes written outside the
-events that its KIR `misses` lists. `StoreReuse.Holds` is stated over the cursor search
-(`StoreReuse.pairs`): that it misses no pair is argued in its docstring and tested
-against the all-pairs reference (`KV.SelfCheck.storePairsRef`) on every input of the
-fixtures that decide P1-2 (the self-check, `design.md` "Layer 2"), not proved. Trust
-items: the `.read` reading above (a reading of the ISA text, `wait_group` section: if a
-`.read` wait did not cover the tensormap read, a fix that waits with `.read` before a
-descriptor rebuild would PASS wrongly); `elect.sync` electing the same lane for the same
-membermask (ISA `elect.sync`); the frontend's write set (`frontend_ptx.md`, "P1-2 pass":
+named-barrier happens-before, the issuing thread's program order, warp syncs), or
+happens before the store is issued, and no store's source meets the shared bytes
+written outside the events that its KIR `misses` lists. `StoreReuse.Holds` is stated
+over the cursor search (`StoreReuse.pairs`): that it misses no pair is argued in its
+docstring and tested against the all-pairs reference (`KV.SelfCheck.storePairsRef`) on
+every input of the fixtures that decide P1-2 (the self-check, `design.md` "Layer 2"),
+not proved. Trust items: the `.read` reading above (a reading of the ISA text,
+`wait_group` section: if a `.read` wait did not cover the tensormap read, a fix that
+waits with `.read` before a descriptor rebuild would PASS wrongly); `elect.sync`
+electing the same lane for the same membermask (ISA `elect.sync`); the PTX ISA's `.sync`
+qualifier read as an order (no lane of a warp leaves a warp sync before every lane of
+the warp executed it): an order of execution, as P1-2's other orders are, though only
+`bar.warp.sync` is documented to order the lanes' memory accesses too, `elect.sync` is
+not; the frontend's write set (`frontend_ptx.md`, "P1-2 pass":
 every instruction that writes shared memory is an event, refused, or disjoint from every
 store source: provably from one with static bounds, on each input from one without (the
 bytes its store's `misses` lists, U5 where they meet); and every global write of a buffer
@@ -943,7 +960,11 @@ PASS; with slack, another role's arrival, undecided; `every_lane_tpi1`,
 `every_lane_per_warp`: arrivals the KIR does not show every thread issues, undecided;
 `every_lane_mixed`: only the pairs of such a role undecided), `same_thread` (the
 issuing thread's program order; writes of the other lanes of a fixed-lane issuer's
-warp: undecided, U2), `landing` (a TMA load landing in a store
+warp: undecided, U2, PASS after a `bar.warp.sync`), `warp_syncs` (one-warp roles whose
+elected lane arrives after `elect.sync`: PASS, undecided without the warp syncs or with
+the storing role's before its `wait_group`; the lanes of one warp of a two-warp role
+ordered by its warp syncs: PASS, undecided without the second one, FAIL F1 for writes
+of its other warp), `landing` (a TMA load landing in a store
 source: complete before the store by its mbarrier's bytes PASS; a store before the
 wait, a second load without its own `expect_tx`, or a landing without its slot:
 undecided, U3), `pair_chain` (the same in a 2-CTA pair whose loads complete on the

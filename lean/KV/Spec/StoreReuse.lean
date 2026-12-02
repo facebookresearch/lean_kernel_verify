@@ -54,6 +54,19 @@ t's program order orders W before X if X is t's own (`Who` equal: the same lane,
 elected lane of the warp), and X before S if X is t's own or a warp-synchronizing instruction
 (`.sync.aligned`) of t's warp, which t leaves only after every lane executed it.
 
+Warp syncs (KIR `warp_sync`: a `bar.warp.sync` or `elect.sync` with the full member mask,
+executed by every lane of every warp of the role; trust item, the PTX ISA's `.sync`
+qualifier: no lane of a warp leaves such an instruction before every lane of that warp
+executed it, an order of execution as the other orders here are; bar.warp.sync is also
+documented to order the lanes' memory accesses, elect.sync is not). A warp sync between W
+and X orders W before X if X is in t's warp, and one between X and S orders X before S
+(`warpSyncBetween`): a lane leaving it follows every lane's arrival, t's included. In a role
+of one warp, a thread past a warp sync shows that every thread of the role issued it, so the
+role's warp syncs are an exact named barrier of the role alone (`warpSlots`: count 32, phase
+k its k-th warp sync), which raises the role's `all` in the closures of every role, through
+the role's arrives too (an elected lane's arrive after `elect.sync` shows every lane passed
+what precedes the elect).
+
 Lock reading (FAIL vs undecided): waits at `lockPhase` and needs of at least the largest
 fitting lockstep share (`SlotLedger.lockNeeds`), as P1-1, a named barrier that is not exact
 needing of each role what the other roles' arrivals leave of its count (`NamedSlot.needs`),
@@ -69,8 +82,9 @@ Decision. P1-2 holds iff every conflicting pair is ordered in the sound reading.
 a pair unordered even in the lock reading that no same-thread order the KIR cannot pin down
 might order: not when X is a fixed lane of t's warp and t its elected lane (or the reverse) and
 t's program order would order them, nor when X is another fixed lane of t's warp that would be
-ordered were it t's own (a `bar.warp.sync`, which the KIR drops, orders the memory accesses of
-the lanes taking part), nor when X is a warp-synchronizing write of t's warp after W (U2); F2
+ordered were it t's own (a warp-synchronizing instruction the KIR does not keep, such as
+`shfl.sync`, may order them as a warp sync does), nor when X is a warp-synchronizing write of
+t's warp after W (U2); F2
 also a tensormap that a store of one cluster reads and another cluster writes (no
 happens-before across clusters). Undecided: U1 a pair ordered only in the lock reading; U2;
 U3 an asynchronous write (a load's landing) issued before the store in the sound reading, or
@@ -182,6 +196,8 @@ structure Ctx where
   every : Array Bool
   stores : Array Store
   writes : Array Write
+  /-- Per role, the trace positions of its warp syncs (ascending). -/
+  wsyncs : Array (Array Nat)
   /-- Waits the ledger finds blocked: (role, loc). -/
   blocked : Array (Nat × Loc)
   /-- Per role, the trace position of its first wait the ledger finds blocked (its trace
@@ -339,26 +355,51 @@ many threads of the role execute each event, 32 x its warps when every thread do
 `per_warp` arrive is one thread's per warp). -/
 def everyThread (r : Role) : Bool := r.threads_per_issue == 32 * r.warps && !perWarpArrives r.body
 
-/-- The P1-2 view of cluster `cl` with its P1 ledger `L` (`every`: per kernel role,
-`everyThread`). -/
-def build (cl : ClusterTrace) (L : Array SlotLedger) (nkr : Nat) (ctaThreads : Option Nat) (every : Array Bool) : Ctx :=
-  let nr := max 1 nkr
+/-- The warp syncs `wsyncs` (per role, trace positions) of each role of one warp (`warps`) as
+an exact named barrier of that role alone (module doc, "Warp syncs"): count 32, its k-th phase
+the role's k-th warp sync. The slots, indexed from `base` on, and per role its waits on them
+(trace position, slot, phase). -/
+def warpSlots (wsyncs : Array (Array Nat)) (warps : Array Nat) (base : Nat) : Array NamedSlot × Array (Array PWait) :=
+  Id.run do
+  let mut slots : Array NamedSlot := #[]
+  let mut waits : Array (Array PWait) := Array.replicate wsyncs.size #[]
+  for (qs, r) in wsyncs.zipIdx do
+    if warps[r]! != 1 || qs.isEmpty then continue
+    let si := base + slots.size
+    let ks := qs.zipIdx.map fun (q, i) => (q, ((i + 1 : Nat) : Int))
+    slots := slots.push { id := -1, count := 32, consistent := true,
+                          roles := #[{ role := r, arrivals := ks.map fun (q, k) => (q, 32 * k), threads := 32,
+                                       syncOnly := true, ops := qs.map fun _ => (32, true), syncs := qs }] }
+    waits := waits.set! r (ks.map fun (q, k) => ((q, true, si, k, #[]) : PWait))
+  return (slots, waits)
+
+/-- The P1-2 view of cluster `cl` with its P1 ledger `L` (`kroles`: the kernel's roles). -/
+def build (cl : ClusterTrace) (L : Array SlotLedger) (kroles : Array Role) (ctaThreads : Option Nat) : Ctx :=
+  let nr := max 1 kroles.size
   let croles := cl.roles nr
   let n := croles.size
   let (named, nwaits) := namedOf croles nr
   let exact := named.map (·.exact ctaThreads)
   let sizes := croles.map (·.events.size)
-  let every := (Array.range n).map fun g => every.getD (g % nr) false
+  let every := (Array.range n).map fun g => (kroles[g % nr]?.map everyThread).getD false
+  let wsyncs := croles.map fun rt =>
+    (rt.events.zipIdx.filter fun (e, _) => match e.ev with | .warpSync => true | _ => false).map (·.2)
+  -- the closures see the warp syncs of one-warp roles as named slots of their own
+  let (wslots, wwaits) := warpSlots wsyncs ((Array.range n).map fun g => (kroles[g % nr]?.map (·.warps)).getD 0)
+    named.size
+  let nwaits := (nwaits.zip wwaits).map fun (a, b) => a ++ b
+  let (named', exact') := (named ++ wslots, exact ++ wslots.map fun _ => true)
   let (stores, writes) := accessesOf croles nr
   let wanted := (Array.range n).map fun r => stores.any (·.role == r) || writes.any (·.role == r)
   let mbar := waitBounds L n (·.minPhase)
   -- the arrivals that may precede a return also where an `every` role arrives alone (`saturate`)
   let waits := mergedWaits L sizes nwaits mbar fun l => l.roles.any fun rs => !rs.arrivals.isEmpty && every[rs.role]!
   { pid := cl.cid, roles := croles, ledger := L, named, exact, waits, ws := WaitsBySlot.of mbar, ix := L.map (·.txIndex),
-    sizes, every, stores, writes,
+    sizes, every, stores, writes, wsyncs,
     blocked := blockedWaits L, firstBlocked := firstBlockedOf L sizes,
-    sound := closures named exact L every waits false wanted,
-    lock := Thunk.mk fun _ => closures named exact L every (mergedWaits L sizes nwaits (waitBounds L n (·.lockPhase))) true wanted }
+    sound := closures named' exact' L every waits false wanted,
+    lock := Thunk.mk fun _ =>
+      closures named' exact' L every (mergedWaits L sizes nwaits (waitBounds L n (·.lockPhase))) true wanted }
 
 /-! ## Pairs -/
 
@@ -389,20 +430,30 @@ def conflicts (s : Store) (x : Write) : Bool :=
     | none => false
   else x.cta == s.cta && x.sym == s.sym && overlaps s.lo s.hi x.ranges
 
+/-- A warp sync of role `r` lies strictly between positions `lo` and `hi`. -/
+def Ctx.warpSyncBetween (C : Ctx) (r lo hi : Nat) : Bool :=
+  let qs := C.wsyncs[r]!
+  let i := searchFirst qs (· > lo)
+  i < qs.size && qs[i]! < hi
+
 /-- `s` completes before `x`: its completing wait happened in every thread executing `x`
-(`bx`: the closure before `x`; `sm`: `same s x`). -/
+(`bx`: the closure before `x`; `sm`: `same s x`), or `x` runs in the issuer's warp after a warp
+sync that follows the wait (module doc, "Warp syncs"). -/
 def completesBefore (C : Ctx) (bx : Hb) (sm : Same) (s : Store) (x : Write) : Bool :=
-  s.done < C.sizes[s.role]! && (bx.all[s.role]! > s.done || (sm == .sure && s.done < x.pos))
+  s.done < C.sizes[s.role]! && (bx.all[s.role]! > s.done || (sm == .sure && s.done < x.pos) ||
+    (sm != .no && C.warpSyncBetween s.role s.done x.pos))
 
 /-- `x` is issued before `s` (`bs`: the closure before `s`; `sm`: `same s x`), counting the
-issuer's own program order as `Same` allows. -/
-def issuedBeforeWith (bs : Hb) (sm : Same) (s : Store) (x : Write) : Bool :=
-  bs.all[x.role]! > x.pos || ((sm == .sure || sm == .lanes) && x.pos < s.pos)
+issuer's own program order as `Same` allows, and a warp sync of the issuer's warp between
+them. -/
+def issuedBeforeWith (C : Ctx) (bs : Hb) (sm : Same) (s : Store) (x : Write) : Bool :=
+  bs.all[x.role]! > x.pos || ((sm == .sure || sm == .lanes) && x.pos < s.pos) ||
+    (sm != .no && C.warpSyncBetween s.role x.pos s.pos)
 
 /-- `x` is issued before `s` under the closures `H`, counting the issuer's own program order
 as `Same` allows. -/
 def issuedBefore (C : Ctx) (H : Array (Array Hb)) (s : Store) (x : Write) : Bool :=
-  issuedBeforeWith (before C H s.role s.pos) (same s x) s x
+  issuedBeforeWith C (before C H s.role s.pos) (same s x) s x
 
 /-- The ledger slot of the landing `x` and the position of its load: the first transaction
 event of `x`'s role on `x`'s slot after it, with only global accesses between (module doc,
@@ -467,8 +518,8 @@ def ordered (C : Ctx) (H : Array (Array Hb)) (s : Store) (x : Write) : Bool :=
 
 /-- The issuer's own program order might order the pair, which the KIR cannot pin down (U2):
 the write may be the issuer's (`maybe`), or it is another lane's of the issuer's warp, which a
-`bar.warp.sync` of the warp (dropped from the KIR) orders as the issuer's program order
-would (`otherLane`). -/
+warp-synchronizing instruction the KIR does not keep (`shfl.sync`, `vote.sync`, ...) may order
+as a warp sync does (`otherLane`). -/
 def maybeOrdered (C : Ctx) (s : Store) (x : Write) : Bool :=
   match same s x with
   | .maybe | .otherLane => (s.done < C.sizes[s.role]! && s.done < x.pos) || x.pos < s.pos
@@ -481,7 +532,7 @@ inductive PairKind where
   /-- U1: ordered only in the lock reading. -/
   | lockOnly
   /-- U2: unordered in the lock reading, but maybe ordered by the issuer's own program order
-  (for another lane's write: with a `bar.warp.sync` of the warp). -/
+  (for another lane's write: by a warp-synchronizing instruction the KIR does not keep). -/
   | maybeSame
   /-- U3: an asynchronous write issued before the store (sound reading) that may land after
   the store reads: its landing is not known to precede the store's issue (`landed`). -/
@@ -515,12 +566,14 @@ then write: the pairs with `conflicts s x && !ordered C C.sound s x`, found with
 every pair. The stores of one role and issuing thread form a group, in program order, on
 which `same s x` is constant for a write `x`. On a group, the stores that complete before `x`
 (`completesBefore`) are a prefix: `Store.done` does not decrease in program order (a wait
-that completes a store's group completes every earlier group of its thread). For a
-non-asynchronous `x`, those `x` is issued before (`issuedBeforeWith`) are a suffix: the
-closure before a point grows with the point (`closures`). So only the stores between the two
-bounds are tried. The writes come role by role in program order, and both bounds only grow
-with the write's position (a later write has a larger closure before it, and fewer stores are
-issued after it), so they are cursors per group and `same` value, reset at each role; a
+that completes a store's group completes every earlier group of its thread; a warp sync
+after a store's wait follows every earlier store's). For a non-asynchronous `x`, those `x` is
+issued before (`issuedBeforeWith`) are a suffix: the closure before a point grows with the
+point (`closures`), and a warp sync before a store precedes every later one. So only the
+stores between the two bounds are tried. The writes come role by role in program order, and
+both bounds only grow with the write's position (a later write has a larger closure before
+it and more warp syncs before it, and fewer stores are issued after it), so they are cursors
+per group and `same` value, reset at each role; a
 group none of whose stores can conflict with `x` (its CTA, symbols and byte ranges, or its
 tensormaps) is skipped. A landing tries every store after the prefix, its `landed` test
 sharing the cuts of each wait it tries (`landingWait`) over all pairs. -/
@@ -571,7 +624,7 @@ def pairs (C : Ctx) : Array (Nat × Nat × PairKind) := Id.run do
       while lo < g.size && completesBefore C bx sm C.stores[g[lo]!]! x do
         lo := lo + 1
       let mut hi := hi0
-      while hi < g.size && !issuedBeforeWith bs[g[hi]!]! sm C.stores[g[hi]!]! x do
+      while hi < g.size && !issuedBeforeWith C bs[g[hi]!]! sm C.stores[g[hi]!]! x do
         hi := hi + 1
       cur := cur.set! ci (lo, hi)
       let last := if x.async then g.size else hi
@@ -614,9 +667,8 @@ def crossPairs (Cs : Array Ctx) : Array (Nat × Nat × Nat × Nat) := Id.run do
 /-! ## Decision -/
 
 def ctxs (r : Run) (Ls : Ledgers) : Array Ctx :=
-  let nkr := r.host.kernel.roles.length
-  let every := r.host.kernel.roles.toArray.map everyThread
-  (r.clusters.zip Ls).map fun (c, (_, L)) => build c L nkr r.host.kernel.cta_threads every
+  let kroles := r.host.kernel.roles.toArray
+  (r.clusters.zip Ls).map fun (c, (_, L)) => build c L kroles r.host.kernel.cta_threads
 
 /-- In every cluster of `Cs` every conflicting pair is ordered in the sound reading and no
 store's bytes meet a run of its `misses` (U5), and no tensormap a store of one cluster reads is
@@ -684,7 +736,7 @@ def pairIssue (h : Host) (C : Ctx) (i j : Nat) (k : PairKind) (extra : Nat) : Is
     | .fail => s!"{spec}: {x.describe h C} while the {s.describe h C} may still read it: unordered, even under the lockstep reading ({whyNot h C C.lock.get s x})"
     | .lockOnly => s!"{x.describe h C} and the {s.describe h C}: ordered only under the lockstep reading (the ledger's lockstep contents, or mbarrier arrivals taken as every thread's), not by sound happens-before ({whyNot h C C.sound s x})"
     | .maybeSame => if same s x == .otherLane then
-        s!"{x.describe h C} and the {s.describe h C}: ordered only if a bar.warp.sync of their warp orders the write with the store's issuing thread (another lane of its warp), which the KIR does not keep (bar.warp.sync orders the memory accesses of the lanes taking part)"
+        s!"{x.describe h C} and the {s.describe h C}: ordered only if a warp-synchronizing instruction of their warp that the KIR does not keep (such as shfl.sync; it keeps bar.warp.sync and elect.sync) orders the write with the store's issuing thread (another lane of its warp)"
       else s!"{x.describe h C} and the {s.describe h C}: ordered only if the store's issuing thread itself executes the write in program order, which the KIR does not pin down (an elected lane and a fixed lane of one warp, or a warp-collective write after the completing wait)"
     | .landing => s!"{x.describe h C} and the {s.describe h C}: the asynchronous copy is issued before the store, but may land after the store reads (its mbarrier's bytes do not show it complete before the store is issued)"
     | .blocked => s!"{x.describe h C} and the {s.describe h C}: unordered even under the lockstep reading, but {if s.pos > C.firstBlocked[s.role]! then "the store" else "the write"} follows a wait the P1 ledger finds blocked (it never returns in the lockstep model: P0-2), so the pair may never run"

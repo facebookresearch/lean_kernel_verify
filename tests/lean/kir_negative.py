@@ -372,6 +372,14 @@ def split_putter(k):  # handoff: the putter as two parts of one role group
 
 MUTATIONS = [
     (
+        "pipeline_ok",
+        "a warp_sync in a P0 KIR",
+        lambda k: k["roles"][0]["body"].append(
+            {"op": "event", "ev": "warp_sync", "loc": "x.py:1"}
+        ),
+        "P1-2 events in a KIR whose 'p1' does not name P1-2",
+    ),
+    (
         "handoff",
         "a handoff channel put by two roles (KIR change 17)",
         lambda k: role(k, "default")["body"].append(copy.deepcopy(put_ev(k))),
@@ -797,6 +805,14 @@ P1_MUTATIONS = [
         "positive multiple of 32",
     ),
     (
+        "cross_warp",
+        "a warp_sync in a KIR whose p1 does not name P1-2",
+        lambda k: k["roles"][0]["body"].append(
+            {"op": "event", "ev": "warp_sync", "loc": "x.py:1"}
+        ),
+        "P1-2 events in a KIR whose 'p1' does not name P1-2",
+    ),
+    (
         "named_bars",
         "named_bar all in a P1 KIR",
         lambda k: k["roles"][0]["body"][2]["then"][0].update({"all": True}),
@@ -917,6 +933,12 @@ P1_2_MUTATIONS = [
             misses=[{"lo": 0, "hi": 4, "what": "an mbarrier object"}]
         ),
         "unknown field 'misses'",
+    ),
+    (
+        "same_thread",
+        "a warp_sync with a field",
+        lambda k: first(k, "warp_sync").update(warp=c(0)),
+        "unknown field 'warp'",
     ),
     (
         "staging",

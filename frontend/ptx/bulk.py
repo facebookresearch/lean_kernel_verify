@@ -17,6 +17,8 @@ bulk store reads, read off the PTX instructions.
                                      it, cp.async and bulk loads, tcgen05.alloc, CLC
                                      responses, writes of another CTA's shared memory;
                                      `maybe`: under a predicate that depends on data
+    warp_sync(tr, i, mn)             a WARP_SYNC instruction not under a data predicate
+                                     (tmem.P1.execute)
     store(st, tr, i, kind, src, nbytes, tmap)
                                      a bulk store (tma.py: cp{.reduce}.async.bulk{.tensor}
                                      .global.shared::cta.bulk_group)
@@ -60,7 +62,16 @@ undecided). A write of another CTA's shared memory
 an `async` smem_write with `cta`, the destination's rank; so is each landing of a multicast
 TMA load, one per CTA its constant CTA mask names, at the same offset (no mbarrier slot:
 ordered only by its issue). tensormap.cp_fenceproxy is a `tmap_write` of every warp
-executing it (`.sync.aligned`).
+executing it (`.sync.aligned`). A `bar.warp.sync` or `elect.sync` with the full member mask
+(-1) that every lane of every warp of the role executes is a `warp_sync` of the role (the
+P0 pass drops bar.warp.sync; elect.sync is no event there): trust item, the PTX ISA's `.sync`
+qualifier, no lane of a warp leaves the instruction before every lane of the warp executed
+it (an order of execution; only bar.warp.sync is documented to order memory too), so it
+orders the lanes of each warp as one thread's program order would (StoreReuse, "Warp
+syncs"). Under a mask other than the full warp, a lane condition, part of the role or
+a data predicate it is no event (an order left out, never one added). The other `.sync`
+warp instructions (shfl.sync, vote.sync, redux.sync, match.sync) synchronize the same way
+but are no event: P1-2 leaves a pair they might order undecided (U2), not FAIL.
 
 Checks, refusals (the P1-2 pass refuses; P0 is unaffected): every executing thread of a write
 must be statically known (no lane condition that depends on runtime values), and so must
@@ -85,8 +96,9 @@ meet is in those runs and is no event.
 
 Pruning: a `smem_write` whose bytes are statically disjoint from every store source of its
 symbol is dropped (no pair can involve it); the static intervals are computed over the
-issuing threads (an offset with a loop-carried part keeps its event); the loops and ifs
-left empty are dropped.
+issuing threads (an offset with a loop-carried part keeps its event); the `warp_sync`s of a
+role left with no store and no write are dropped (they order only its own stores and writes);
+the loops and ifs left empty are dropped.
 """
 
 import weakref
@@ -96,6 +108,10 @@ from . import cluster, expr as E, interp
 
 _COMMIT = "cp.async.bulk.commit_group"
 _WAIT = "cp.async.bulk.wait_group"
+# the full-warp `.sync` instructions a `warp_sync` stands for: the operand of the member mask
+WARP_SYNC = {"bar.warp.sync": 0, "elect.sync": 1}
+# the events a warp_sync orders (StoreReuse): a role without them needs none
+_ACCESSES = ("bulk_store", "smem_write", "tmap_write")
 # The kinds of shared-memory writes (interp.shared_write) P1-2 reads elsewhere: a TMA
 # tensor load's landing and a tensormap staging buffer (tensormap.replace) in tma.py,
 # mbarrier objects in finish; mbarrier.inval is refused in a P1 pass (sync.py)
@@ -596,6 +612,21 @@ def _group(st: State, tr, i, mn: str) -> None:
     tr._emit_under(uni, stmt)
 
 
+def warp_sync(tr, i, mn: str) -> None:
+    """bar.warp.sync -1 / elect.sync d|p, -1 (module doc): a `warp_sync` of the role if every
+    lane of every warp of the role executes it with the full member mask, else no event."""
+    k = WARP_SYNC[mn]
+    if k >= len(i.operands):
+        return
+    m = tr.operand(i, k, 32)
+    if isinstance(m, interp.Data) or not E.is_const(m, -1):
+        return
+    uni, var = tr.split_mask()
+    act = tr.active(var)
+    if act is not None and len(act) == 32 * tr.nw:
+        tr._emit_under(uni, {"op": "event", "ev": "warp_sync", "loc": tr.loc()})
+
+
 # ------------------------------------------------------------------ finish
 
 
@@ -637,6 +668,14 @@ def _prune(stmts: list, keep) -> list:
             continue
         out.append(s)
     return out
+
+
+def _lone_warp_syncs_dropped(stmts: list) -> list:
+    """stmts without their `warp_sync`s if no store and no write is left in them: a warp sync
+    orders only its role's own stores and writes (module doc, "Pruning")."""
+    if any(s["ev"] in _ACCESSES for s in _events(stmts)):
+        return stmts
+    return _prune(stmts, lambda s: s["ev"] != "warp_sync")
 
 
 def _overlap(a, b) -> bool:
@@ -751,7 +790,7 @@ def finish(st: State, translators: list) -> bool:
         return False
 
     for tr in translators:
-        tr.stmts[:] = _prune(tr.stmts, keep)
+        tr.stmts[:] = _lone_warp_syncs_dropped(_prune(tr.stmts, keep))
     _misses(unbounded, misses)  # (after every role's pruning: every role's writes)
     for tr in translators:
         _unbound_slots(tr.stmts, set(tr.k.mem.used_params))

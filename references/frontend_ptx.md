@@ -571,10 +571,11 @@ geometry also `<spec>@cluster<dims>.p1.json`, all clusters preferred: "Clusters,
 tcgen05, CLC"). It holds the P0 events, `named_bar` events and the events of the specs it
 decides: for P1-1 `tmem` and `tmem_wait` events and the top-level `tmem` (`kir.md`
 change 10; `frontend/ptx/tmem.py`, `ir_ops_ptx.md`, "tcgen05"), for P1-2 the bulk store,
-group and write events below and the top-level `p1` and `cta_threads`, the block's
-threads (`kir.md` change 15; `frontend/ptx/bulk.py`, `ir_ops_ptx.md`, "P1-2"). The
-top-level `p1` names the specs the KIR decides; a KIR with `tmem` and no `p1` decides
-P1-1 alone (so a CuTe P1 KIR without a bulk store is the one the CuTe pass always made).
+group, write and warp-sync events below and the top-level `p1` and `cta_threads`, the
+block's threads (`kir.md` changes 15 and 20; `frontend/ptx/bulk.py`, `ir_ops_ptx.md`,
+"P1-2"). The top-level `p1` names the specs the KIR decides; a KIR with `tmem` and no
+`p1` decides P1-1 alone (so a CuTe P1 KIR without a bulk store is the one the CuTe pass
+always made).
 
 One pass decides both specs (`translate.translate_p1`), and one spec's refusal never
 takes the other's verdict: a refusal tagged by one spec's rules (R1-R3, R5, R6 and R10
@@ -672,9 +673,16 @@ pair leader's mbarrier names that slot with `leader`, as its `tma_load` does; a 
 message of a Triton block (no `tma_load` of its own), a multicast load, one whose
 mbarrier is a select between arrays or one whose load computes the slot index only after
 the landing names none.
-`tensormap.cp_fenceproxy` is a `tmap_write` of each executing warp. Shared symbols:
-every `.extern .shared` variable starts at the dynamic shared memory, so all of them are
-the first one.
+`tensormap.cp_fenceproxy` is a `tmap_write` of each executing warp. A `bar.warp.sync` or
+`elect.sync` with the constant full member mask (-1) that every lane of every warp of the
+role executes, not under a data predicate, is a `warp_sync` of the role (`kir.md` change
+20; `bulk.warp_sync`); with another or a runtime mask, under a lane condition, executed by
+part of the role or under a data predicate it is no event, which only leaves an order out
+(the P0 pass drops `bar.warp.sync`, and `elect.sync` is no event there). The other `.sync`
+warp instructions (`shfl.sync`, `vote.sync`, `redux.sync`, `match.sync`) synchronize the
+same way but are no event: P1-2 leaves a pair they might order undecided (U2), not FAIL.
+Shared symbols: every `.extern .shared` variable starts at the dynamic shared memory, so
+all of them are the first one.
 
 Pruning and disjointness. The byte interval each write, store and fixed object covers
 is bounded statically over its executing threads (`expr.interval`, plus urem and srem
@@ -690,7 +698,8 @@ data). A TMA through a packed sub-byte descriptor covers its shared image: 16U4_
 and 16U6_ALIGN16B put each 8 / 12 packed bytes at the start of 16 shared bytes,
 16U4_ALIGN8B packs them (measured: `tests/ptx/test_gpu_tma_subbyte.py`). A
 `smem_write` that cannot meet any store source of its symbol is dropped, and so are the
-loops and ifs it leaves empty (a loop left with `let`s stays: they may carry values out
+`warp_sync`s of a role left with no store and no write (they order only its own) and the
+loops and ifs they leave empty (a loop left with `let`s stays: they may carry values out
 of it). Shared bytes written outside the events must not meet a store source: the
 mbarrier objects (8 bytes per initialized slot), tensormap staging buffers
 (`tensormap.replace`, 128 bytes), tcgen05.alloc's address slot (4 bytes) and CLC

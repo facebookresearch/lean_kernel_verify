@@ -286,7 +286,7 @@ def event(s):
         return ctor(ev, "." + s["kind"], expr(s["warp"]), opt_expr(s.get("lane")),
                     lstr(s["sym"]), expr(s["src"]), str(s["bytes"]), tmap,
                     byte_runs(s.get("misses", [])), loc)  # fmt: skip
-    if ev == "bulk_commit":
+    if ev in ("bulk_commit", "warp_sync"):
         return ctor(ev, loc)
     if ev == "bulk_wait":  # P1-2 takes `read` and plain waits alike (IR.lean)
         return ctor(ev, str(s["n"]), loc)

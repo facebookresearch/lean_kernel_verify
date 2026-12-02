@@ -188,6 +188,10 @@ inductive Event where
   every lane of warp `warp` in one warp-synchronizing instruction (`tensormap.cp_fenceproxy`,
   P1-2). -/
   | tmap_write (base : String) (addr : Expr) (warp : Expr) (loc : Loc)
+  /-- A full-warp `.sync` instruction (`bar.warp.sync` or `elect.sync` with the full member
+  mask) of every warp of the role (P1-2): no lane of a warp leaves it before every lane of
+  that warp executed it (PTX ISA, the `.sync` qualifier). -/
+  | warp_sync (loc : Loc)
   /-- The role's value of handoff channel `chan` (a shared-memory word another role reads) is
   now `value` (w=32); each later `arrive` of the role records it for that arrive (KIR change
   17). -/

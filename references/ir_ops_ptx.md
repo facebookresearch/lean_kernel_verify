@@ -95,7 +95,7 @@ whose operands are uniform: a `for` over its statically known issuers).
 | `%cluster_ctarank`, `%cluster_nctarank`, `%clusterid`, `%nclusterid`, `%cluster_ctaid`, `%cluster_nctaid`, `%is_explicit_cluster` | from the LaunchRecord's cluster dims c: `x % cx + (y % cy) cx + (z % cz) cx cy` over `pid`, its product, `pid / c`, `nprog / c`, `pid % c`, `c`, `c != (1, 1, 1)` |
 | `%warpid` | refused (ISA: it may change during execution) |
 | other special registers (`%clock`, ...) | Data |
-| `elect.sync d\|p, -1` | p: a fresh elect symbol (one lane of each warp, which one the ISA does not say); d: Data |
+| `elect.sync d\|p, -1` | p: a fresh elect symbol (one lane of each warp, which one the ISA does not say); d: Data; in the P1-2 pass also a `warp_sync` ("TMA and bulk copies", P1-2) |
 | `shfl.sync.{idx,up,down,bfly} d\|p, a, b, c, -1` | lane l gets `a` at source lane j(l) with the ISA's rule (`bval = b[4:0]`, `segmask = c[12:8]`, minLane/maxLane), its own `a` where j(l) is out of range, p telling which: a table over the lanes |
 | `vote.sync.{ballot,any,all,uni} d, p, -1` | from p at each lane; on Data, a value uniform per warp (a branch on it keeps each warp together) |
 | `redux.sync.{add,min,max,and,or,xor} d, a, -1` (integer) | every lane gets the op over the 32 lanes' a (from a at each lane, as vote.sync); on Data, a value uniform per warp; on floats: drop |
@@ -254,6 +254,7 @@ shared memory, also give these events in the P1 KIR:
 | `stmatrix.sync.aligned.m8n8.x{1,2,4}{.trans}.shared.b16` | `smem_write` (`sync`) of 16 bytes per address-providing lane |
 | TMA load, bulk g2s, `cp.async.{ca,cg}` | `smem_write` (`async`) of the landing (a TMA load's hardware box, a packed format's shared image; `bar`, `idx` and `leader` of its `tma_load`'s slot where it has one); a multicast TMA load: one per CTA of its constant mask (`cta`), no slot |
 | `tensormap.cp_fenceproxy` | `tmap_write` per executing warp |
+| `bar.warp.sync -1`, `elect.sync d\|p, -1` (the constant full member mask) executed by every lane of every warp of the role, not under a data predicate | `warp_sync` of the role (kir.md change 20), dropped from a role left with no store and no write; any other mask, a lane condition, part of the role or a data predicate: no event (an order left out) |
 | `st.async`, `red.async`, `cp{.reduce}.async.bulk.shared::cluster.shared` into another CTA | `smem_write` (`async`, `cta`: the destination's rank) |
 | `mbarrier.*` (but `mbarrier.inval`, which the P1 pass refuses), `tensormap.replace.*.shared`, `tcgen05.alloc`, `clusterlaunchcontrol.try_cancel` | no event: their bytes must miss every store source: checked statically against a source with static bounds, per input by P1-2 against one without (the store's `misses`, kir.md change 19: undecided, U5, where they meet) |
 | a global store or atomic (`gstore`, `gatomic`: `st`, `atom`, `red`, a non-tensor bulk store or reduce) into a buffer that holds a bulk store's tensormap | refused |
@@ -264,7 +265,7 @@ shared memory, also give these events in the P1 KIR:
 |---|---|---|
 | `bar.sync`, `bar.arrive`, `barrier.sync{.aligned}`, `barrier.arrive{.aligned}` `id{, count}` | no event (with policy `gsync` and a sync tensor: the P1 column's `named_bar`, for P0-7); the aligned forms need a mask uniform per warp | `named_bar` of the whole role: id and count constants (one uniform per warp but not per role splits the role), count a positive multiple of 32, absent: the block's threads |
 | `barrier.red.{and,or,popc}{.aligned}`, `bar.red.*` `d, id{, count}, p` | as `bar.sync`; d: "Values" | as `bar.sync` |
-| `bar.warp.sync` | drop | drop (P1-2: a pair it may order, of a fixed-lane store issuer and another lane of its warp, is undecided, U2) |
+| `bar.warp.sync` | drop | drop; in the P1-2 pass a `warp_sync` with the full member mask, executed by every lane of every warp of the role ("TMA and bulk copies", P1-2), else no event (P1-2: a pair it may order, of a fixed-lane store issuer and another lane of its warp, is undecided, U2) |
 | `barrier.cluster.arrive{.relaxed}{.aligned}` / `.wait{.aligned}` | `arrive` of every thread of the role / `wait` on `cluster_barrier` | as P0 |
 
 P0-6 (`frontend_ptx.md` "The P0-6 barrier pass") counts a `barrier.sync`/`barrier.arrive`
@@ -362,7 +363,8 @@ entry is the stolen cluster's first CTA, to which TLX adds `%cluster_ctarank`):
 ## Drop and refuse
 
 Drop (no P0 event; results are Data; the P1-2 pass reads the shared-memory writes,
-`stmatrix` and the `cp.async.bulk` commit/wait groups: "TMA and bulk copies"):
+`stmatrix`, `bar.warp.sync` and the `cp.async.bulk` commit/wait groups: "TMA and bulk
+copies"):
 floating-point arithmetic, comparison, moves
 and conversions (`<op>.f`), `ld.shared`/`st.shared` and `atom`/`red.shared` (except the
 tensormap staging buffer's zeroing, the CLC response read and a TLX worker's load of a

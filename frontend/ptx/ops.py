@@ -506,7 +506,8 @@ _ROWS = [
     ),
     (
         "drop",
-        "warp convergence only (ISA: bar.warp.sync): no ordering across warps",
+        "warp convergence only (ISA: bar.warp.sync): no ordering across warps (a P1-2 "
+        "pass orders the lanes of a warp by it, bulk.py `warp_sync`)",
         ["bar.warp.sync"],
     ),
     (

@@ -106,7 +106,8 @@ class Events(unittest.TestCase):
         f = p12(STEP)
         self.assertEqual((f.refusals, f.p1), ([], ["P1-2"]))
         names = [e["ev"] for e in events(f) if e["ev"] != "gstore"]
-        self.assertEqual(names, ["bulk_wait", "named_bar", "smem_write", "named_bar",
+        # PRE's elect.sync: a warp_sync (WarpSync)
+        self.assertEqual(names, ["warp_sync", "bulk_wait", "named_bar", "smem_write", "named_bar",
                                  "bulk_store", "bulk_commit"])  # fmt: skip
         (w,) = events(f, "bulk_wait")
         self.assertEqual((w["n"], w["read"]), (0, True))
@@ -961,7 +962,8 @@ LOOP:
         f = p12(body)
         self.assertEqual(f.refusals, [])
         (r,) = f.roles
-        self.assertEqual([s["op"] for s in r["body"]], ["event"] * 3)
+        # PRE's warp_sync, the store, its gstore footprint and the commit
+        self.assertEqual([s["op"] for s in r["body"]], ["event"] * 4)
         self.assertEqual(kir_errors(f), [])
 
 
@@ -998,6 +1000,70 @@ class ThreadsPerIssue(unittest.TestCase):
                  family="cute")  # fmt: skip
         (a,) = events(p0, "arrive")
         self.assertEqual((p0.roles[0]["threads_per_issue"], a.get("n", 1)), (32, 1))
+
+
+class WarpSync(unittest.TestCase):
+    """A full-warp bar.warp.sync or elect.sync that every lane of the role executes is a
+    `warp_sync` of the role (bulk.py; PRE's elect.sync is one), else no event; a role left
+    without stores and writes keeps none; the P0 KIR has none."""
+
+    # a 1-warp kernel: lane 0 stores [0, 1024), waits, syncs, lane 5 writes at 0
+    BODY = """
+    setp.eq.s32 %p12, %r1, 0;
+    setp.eq.s32 %p13, %r1, 5;
+    @%p12 cp.async.bulk.global.shared::cta.bulk_group [%rd1], [%r10], 1024;
+    cp.async.bulk.commit_group;
+    cp.async.bulk.wait_group.read 0;
+    {sync}
+    @%p13 st.shared.u32 [%r10], %r1;
+"""
+
+    def syncs(self, sync: str, **kw) -> list:
+        f = p12(self.BODY.format(sync=sync), threads=32, **kw)
+        self.assertEqual((f.refusals, kir_errors(f)), ([], []))
+        evs = ("bulk_wait", "warp_sync", "smem_write")
+        return [e["ev"] for e in events(f) if e["ev"] in evs]
+
+    def test_bar_warp_sync(self) -> None:
+        got = self.syncs("bar.warp.sync -1;")
+        self.assertEqual(got, ["warp_sync", "bulk_wait", "warp_sync", "smem_write"])
+
+    def test_elect_sync(self) -> None:
+        got = self.syncs("elect.sync %r8|%p4, -1;", family="cute")
+        self.assertEqual(got, ["warp_sync", "bulk_wait", "warp_sync", "smem_write"])
+
+    def test_part_of_the_warp(self) -> None:
+        half = "setp.lt.u32 %p14, %r1, 16;\n    @%p14 bar.warp.sync -1;"
+        data = "ld.shared.u32 %r30, [%r10+64];\n    setp.eq.u32 %p15, %r30, 0;\n    @%p15 bar.warp.sync -1;"
+        for sync in ("bar.warp.sync 65535;", half, data):
+            got = self.syncs(sync)
+            self.assertEqual(got, ["warp_sync", "bulk_wait", "smem_write"], sync)
+
+    def test_role_without_stores_or_writes(self) -> None:
+        # thread 0's arrive splits the 2-warp role: warp 1 keeps no warp sync
+        body = """
+    setp.eq.s32 %p12, %r1, 0;
+    @%p12 mbarrier.init.shared::cta.b64 [%r10+4096], 1;
+    @%p12 mbarrier.arrive.shared::cta.b64 _, [%r10+4096];
+    @%p3 cp.async.bulk.global.shared::cta.bulk_group [%rd1], [%r10], 1024;
+    cp.async.bulk.commit_group;
+    cp.async.bulk.wait_group.read 0;
+    bar.warp.sync -1;
+"""
+        f = p12(body, threads=64)
+        self.assertEqual((f.refusals, kir_errors(f)), ([], []))
+        per = [
+            [s["ev"] for s in statements(r["body"]) if s["op"] == "event"]
+            for r in f.roles
+        ]
+        self.assertEqual(len(per), 2)
+        self.assertEqual([("bulk_store" in p, p.count("warp_sync")) for p in per],
+                         [(True, 2), (False, 0)])  # fmt: skip
+
+    def test_p0_unchanged(self) -> None:
+        body = self.BODY.format(sync="bar.warp.sync -1;")
+        p0 = run(PRE + body + "\n    ret;\n", threads=32)
+        self.assertEqual([e for e in events(p0) if e["ev"] == "warp_sync"], [])
 
 
 if __name__ == "__main__":

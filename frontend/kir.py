@@ -88,7 +88,9 @@ Rules of kir.md beyond its field tables, which lean/KV relies on:
   `idx`, both or neither, only with `async` and without `cta`: the mbarrier the copy
   completes its bytes on, in the issuing CTA or, with the optional boolean `leader` (only
   with them), in its pair leader's) and
-  `tmap_write` (`base` a string, `addr` an Expr, w=32 `warp`). A P1-2 KIR may give
+  `tmap_write` (`base` a string, `addr` an Expr, w=32 `warp`), and `warp_sync` (no
+  fields: a full-warp bar.warp.sync or elect.sync of every warp of the role). A P1-2 KIR
+  may give
   "cta_threads", the CTA's thread count (a positive multiple of 32, at least the roles'
   threads).
 * Clusters (kir.md, change 11): an optional top-level "cluster" [x, y, z] of positive ints
@@ -196,6 +198,7 @@ EVENT_FIELDS = {
         {"lane", "sync", "async", "cta", "bar", "idx", "leader"},
     ),
     "tmap_write": ({"base", "addr", "warp"}, set()),
+    "warp_sync": (set(), set()),
     "handoff_put": ({"chan", "value"}, set()),
     "handoff_get": ({"chan", "var"}, set()),
     "gsig": ({"tensor", "index", "value"}, {"data_lo"}),
@@ -209,7 +212,14 @@ P1_EVENTS = ("tmem", "tmem_wait", "named_bar")
 NB_EVENTS = ("named_bar", "nb_open", "nb_rep")
 NB_KINDS = ("lane", "cond", "loop", "operand", "dispatch")
 # P1-2 "async store sources reuse ordered" events (kir.md, change 15)
-P1_2_EVENTS = ("bulk_store", "bulk_commit", "bulk_wait", "smem_write", "tmap_write")
+P1_2_EVENTS = (
+    "bulk_store",
+    "bulk_commit",
+    "bulk_wait",
+    "smem_write",
+    "tmap_write",
+    "warp_sync",
+)
 BULK_KINDS = ("tensor", "tensor_reduce", "bulk", "bulk_reduce")
 # The specs (references/specs.md), in report order: label -> (Lean `KV.SpecId`, title).
 SPECS = {
@@ -904,13 +914,14 @@ class _Checker:
                 self.expr_w(f"{path}.{f}", s[f], scope)
 
     def p1_2_event(self, path, ev, s, scope):
-        """bulk_store / bulk_commit / bulk_wait / smem_write / tmap_write (kir.md, change 15)."""
+        """bulk_store / bulk_commit / bulk_wait / smem_write / tmap_write (kir.md, change 15),
+        warp_sync."""
         self.p1_2_events += 1
         if ev == "bulk_wait":
             self.int_field(f"{path}.n", s["n"], 0)
             self.bool_field(f"{path}.read", s["read"])
             return
-        if ev == "bulk_commit":
+        if ev in ("bulk_commit", "warp_sync"):
             return
         self._who(path, s, scope)
         if ev == "tmap_write":
