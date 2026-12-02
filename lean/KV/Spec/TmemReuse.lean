@@ -62,10 +62,14 @@ used with two counts orders nothing.
 
 Decision. A conflicting cross-role pair (a, b) is ordered under a closure when a completes
 before b is issued or b before a. P1-1 holds iff every such pair is ordered under `sound`
-and every access is in range. FAIL: a pair not ordered even under `lock` (F1); an access
+and every access is in range. FAIL: a pair not ordered even under `lock` (F1) whose
+accesses both precede their roles' first waits the P1 ledger finds blocked; an access
 outside lanes [0, 128) or the allocation's columns (F2); an ld/st outside the lane quarter
-of its warp (F3). Undecided (the theorem is refuted, the report says `not decided`): U1 a
-pair ordered under `lock` but not under `sound`, when no certain counterexample exists; an
+of its warp (F3). Undecided (the theorem is refuted, the report says `not decided`), when
+no certain counterexample exists: U1 a pair ordered under `lock` but not under `sound`; U2
+a pair not ordered even under `lock` one of whose accesses follows a wait the P1 ledger
+finds blocked in its role (`P1Cta.firstBlocked`: in the lockstep model that access never
+runs, so the pair may never run; P0-2 reports the hang), as P1-2's U4. Undecided too: an
 F1 pair in a cluster with a named barrier used with two counts, or whose ledger does not
 converge (its lockstep contents, and so `lock`, are one round's: Ledger.lean).
 Notes (no effect on the verdict): N1 a same-role pair involving a cp/mma that conflicts, is
@@ -218,6 +222,12 @@ def blockedWaits (L : Array SlotLedger) : Array (Nat × Loc) :=
   L.foldl (init := #[]) fun acc l => l.roles.foldl (init := acc) fun acc rs =>
     rs.waits.foldl (init := acc) fun acc w => if w.blocked.isSome then acc.push (rs.role, w.loc) else acc
 
+/-- Per role, the trace position of its first wait the ledger finds blocked (its trace size,
+`sizes`, if none): in the lockstep model the role's later events never run. -/
+def firstBlockedOf (L : Array SlotLedger) (sizes : Array Nat) : Array Nat :=
+  L.foldl (init := sizes) fun acc l => l.roles.foldl (init := acc) fun acc rs =>
+    rs.waits.foldl (init := acc) fun acc w => if w.blocked.isSome then acc.modify rs.role (min · w.pos) else acc
+
 /-- Grow `h` to a fixpoint (Ledger.saturate's) over the waits inside the prefixes `done h`, each
 credited by the spec's rule `apply`; `applied` counts per role the waits already applied. -/
 @[specialize] def saturateWith {σ : Type} (done : σ → Array Nat) (apply : σ → PWait → σ)
@@ -363,6 +373,9 @@ structure P1Cta where
   lock : Thunk (Array Hb)
   /-- Waits the ledger finds blocked in the optimistic progress pass: (role, loc). -/
   blocked : Array (Nat × Loc)
+  /-- Per role, the trace position of its first wait the ledger finds blocked (its trace
+  size if none; `firstBlockedOf`): the role's later events do not run in the lockstep model. -/
+  firstBlocked : Array Nat
   deriving Inhabited
 
 /-- Grow `h` to a fixpoint (Ledger.saturate with named barriers and commit landing) over
@@ -461,7 +474,7 @@ def build (cl : ClusterTrace) (L : Array SlotLedger) (roleWarps : Array Nat) (ct
   let C : P1Cta := { pid := cl.cid, roles := croles, ledger := L, named, exact, idle, commitOnly,
                      waits := mergedWaits L sizes nwaits (waitBounds L n (·.minPhase)),
                      warps, sizes, syncs := nwaits.map (·.map (·.1)), accesses, sound := #[], lock := Thunk.pure #[],
-                     blocked := blockedWaits L }
+                     blocked := blockedWaits L, firstBlocked := firstBlockedOf L sizes }
   let C := { C with sound := closures C C.waits false }
   return { C with lock := Thunk.mk fun _ => closures C (mergedWaits L sizes nwaits (waitBounds L n (·.lockPhase))) true }
 
@@ -487,7 +500,14 @@ inductive PairKind where
   | sameRole
   /-- N2: an intra-role cross-warp ld/st pair not separated by a bar.sync of the role. -/
   | crossWarp
+  /-- U2: a cross-role pair not ordered even under `lock`, one of whose accesses follows a
+  wait the ledger finds blocked in its role (`P1Cta.afterBlocked`): in the lockstep model
+  that access never runs (P1-2's U4). -/
+  | blocked
   deriving BEq, Inhabited
+
+/-- `a` follows its role's first wait the ledger finds blocked (`P1Cta.firstBlocked`). -/
+def P1Cta.afterBlocked (C : P1Cta) (a : Access) : Bool := a.pos > C.firstBlocked[a.role]!
 
 /-- Column group of a column (groups of 32, clamped to `[0, nb)`). -/
 def group (nb : Nat) (c : Int) : Nat := min (nb - 1) (if c < 0 then 0 else (c / 32).toNat)
@@ -515,7 +535,8 @@ def Access.kind (a : Access) : Nat := match a.inst with | .ld => 0 | .st => 1 | 
 first within a role), each once, by column group of the first conflict (`firstConflict`),
 then by index: every pair (i, j), i < j, sharing a CTA's TMEM, that
 * across roles conflicts and is not ordered under `sound` (`completes a C.sound[j]` or
-  `completes b C.sound[i]`): F1, or U1 if ordered under `lock`;
+  `completes b C.sound[i]`): U1 if ordered under `lock`, else U2 if one of the two follows
+  a wait the ledger finds blocked in its role (`P1Cta.afterBlocked`), else F1;
 * in one role (i issued first), ld/st of two warps, conflicts and has no bar.sync of the role
   between i's completion and j: N2;
 * in one role with a cp or mma, conflicts in a pair the ISA does not pipeline (`pipelined`)
@@ -570,7 +591,8 @@ def pairs (C : P1Cta) (cols : Nat) : Array (Nat × Nat × PairKind) := Id.run do
             let a := C.accesses[i]!
             if a.shareCta b && firstConflict nb a b (fun _ _ => false) == some g then
               let ord (H : Array Hb) := completes a H[j]! || completes b H[i]!
-              out := out.push (g, i, j, if ord C.lock.get then .lockOnly else .fail)
+              out := out.push (g, i, j, if ord C.lock.get then .lockOnly
+                else if C.afterBlocked a || C.afterBlocked b then .blocked else .fail)
         else
           -- one role: a issued before b
           let hi := searchFirst run (· ≥ j)
@@ -608,9 +630,10 @@ def Access.inRange (cols : Nat) (a : Access) : Bool :=
 def Access.inQuarter (a : Access) : Bool :=
   a.async || a.rects.all fun r => 32 * (a.warp % 4) ≤ r.l0 && r.l1 ≤ 32 * (a.warp % 4) + 32
 
-/-- Every access is in range and no pair of `ps` (`pairs C cols`) is F1 or U1. -/
+/-- Every access is in range and no pair of `ps` (`pairs C cols`) is F1, U1 or U2. -/
 def ctaOkWith (cols : Nat) (C : P1Cta) (ps : Array (Nat × Nat × PairKind)) : Bool :=
-  C.accesses.all (fun a => a.inRange cols && a.inQuarter) && ps.all fun (_, _, k) => k != .fail && k != .lockOnly
+  C.accesses.all (fun a => a.inRange cols && a.inQuarter) &&
+    ps.all fun (_, _, k) => k != .fail && k != .lockOnly && k != .blocked
 
 /-- Every access is in range and every conflicting cross-role pair is ordered under `sound`. -/
 def ctaOk (cols : Nat) (C : P1Cta) : Bool := ctaOkWith cols C (pairs C cols)
@@ -682,6 +705,9 @@ def pairIssue (h : Host) (C : P1Cta) (i j : Nat) (k : PairKind) (extra : Nat) : 
     | .lockOnly => s!"{d p}; {d q}: ordered only under the lockstep contents of the ledger, an assumption (no sound happens-before edge: {whyNot h C q p C.sound[pi]!}; {whyNot h C p q C.sound[qi]!})"
     | .sameRole => s!"{d a}, then {d b}: same-role hazard (not a PTX pipelined pair, and no completion of the first lies between them)"
     | .crossWarp => s!"{d a}, then {d b}: intra-role cross-warp pair ordered only by the lockstep reading of the role (no bar.sync of the role after the first one completes)"
+    | .blocked =>
+      let x := if C.afterBlocked p then p else q
+      s!"{d p}; {d q}: unordered, even under the lockstep reading, but the {instName x.inst} at {x.where_} follows a wait the P1 ledger finds blocked (it never returns in the lockstep model: P0-2), so the pair may never run"
   { loc := p.loc, context := ctx h C a b, msg := msg ++ more }
 
 /-- Pairs of kind `k`, one line per distinct (line, partner line) with a count. -/
@@ -711,6 +737,8 @@ structure P1Out where
   pairs : Nat
   /-- U1 pairs (ordered only under the lockstep reading). -/
   lockOnly : Nat
+  /-- U2 pairs (unordered, one access after a wait the ledger finds blocked). -/
+  afterBlocked : Nat
   named : Nat
   inconsistent : Array Int
   blocked : Nat
@@ -719,7 +747,7 @@ structure P1Out where
 order: a stopped-trace line, then per CTA the certain counterexamples (F2, F3, and F1 where
 every named barrier has one count and the ledger converged) or, with an inconsistent named
 barrier or a ledger that does not converge, a `not decided` line and its F1 lines; then the
-U1 lines, after a `not decided` line if nothing above is certain. -/
+U1 and U2 lines of each CTA, after a `not decided` line if nothing above is certain. -/
 def analyze (r : Run) (Ls : Ledgers) : P1Out :=
   analyzeWith r ((p1Ctas r Ls).map fun C => (C, pairs C (cols r)))
 where
@@ -729,8 +757,9 @@ where
   let h := r.host
   let mut issues : Array Issue := #[]
   let mut certain := false
-  let mut lockLines : Array Issue := #[]
+  let mut undec : Array Issue := #[]
   let mut nlock := 0
+  let mut nafter := 0
   let mut notes : Array Issue := #[]
   let mut nacc := 0
   let mut npairs := 0
@@ -746,19 +775,23 @@ where
       "the lockstep contents the pairs below are judged under are one round's, not a fixpoint's; they may be ordered under another round's"
     certain := certain || !ranges.isEmpty || (why.isNone && !fails.isEmpty)
     issues := issues ++ ranges ++ und ++ fails
-    lockLines := lockLines ++ pairIssues h C ps .lockOnly
+    undec := undec ++ pairIssues h C ps .lockOnly ++ pairIssues h C ps .blocked
     nlock := nlock + (ps.filter (·.2.2 == .lockOnly)).size
+    nafter := nafter + (ps.filter (·.2.2 == .blocked)).size
     notes := notes ++ pairIssues h C ps .sameRole ++ pairIssues h C ps .crossWarp ++ blockedNote h C.pid C.blocked "P1-1"
     nacc := nacc + C.accesses.size
     npairs := npairs + ps.size
     nnamed := nnamed + C.named.size
     incons := incons ++ (C.named.filter (!·.consistent)).map (·.id)
     nblocked := nblocked + C.blocked.size
-  -- U1: not certain; the input is undecided unless a certain counterexample exists
-  issues := withUndecided issues certain lockLines
-    s!"{nlock} conflicting pair(s) of TMEM accesses are ordered only under the ledger's lockstep contents (an assumption), not by sound happens-before; P1-1 is proved only if sound happens-before orders every pair"
+  -- U1, U2: not certain; the input is undecided unless a certain counterexample exists
+  let lockMsg := s!"{nlock} conflicting pair(s) of TMEM accesses are ordered only under the ledger's lockstep contents (an assumption), not by sound happens-before"
+  let afterMsg := s!"{nafter} conflicting pair(s) of TMEM accesses are unordered, but one access of each follows a wait the P1 ledger finds blocked (it never returns in the lockstep model: P0-2), so they may never run"
+  issues := withUndecided issues certain undec <|
+    (if nafter == 0 then lockMsg else if nlock == 0 then afterMsg else s!"{lockMsg}; {afterMsg}") ++
+      "; P1-1 is proved only if sound happens-before orders every pair"
   -- a stopped role trace leaves P1-1 undecided (as P0-2..P0-5)
-  return { issues := undecided r ++ issues, notes, certain, accesses := nacc, pairs := npairs, lockOnly := nlock, named := nnamed,
-           inconsistent := incons, blocked := nblocked }
+  return { issues := undecided r ++ issues, notes, certain, accesses := nacc, pairs := npairs, lockOnly := nlock,
+           afterBlocked := nafter, named := nnamed, inconsistent := incons, blocked := nblocked }
 
 end KV.TmemReuse

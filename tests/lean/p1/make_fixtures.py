@@ -389,7 +389,10 @@ def lockstep_only():
     before arriving, so the drain wait of m-block m sees at most m of its arrivals: PASS.
     MODE 3: as 0, plus an unordered pair (the MMA copies into cols [200, 204) at the start
     of every m-block, the reader stores there at its end): a certain FAIL (F1), so the
-    input is decided and the U1 pair is listed after it without a `not decided` line."""
+    input is decided and the U1 pair is listed after it without a `not decided` line.
+    MODE 4: as 0, plus an unordered pair after a wait that never returns (the credit role
+    waits on `never`, then stores cols [300, 304) of lane quarter 1, which the MMA copies
+    into after its loop): U2, so the `not decided` line counts both kinds."""
     f = "lockstep_only.py"
     m = var("m")
     plain = cmp("ne", var("MODE"), c(1))
@@ -453,6 +456,19 @@ def lockstep_only():
             f"{f}:50",
         )
     ]
+    w4 = [if_(mode_is(4), [cp(300, f"{f}:42")], [], f"{f}:42")]
+    h4 = [
+        if_(
+            mode_is(4),
+            [
+                wait("never", c(0), f"{f}:52"),
+                tmem("st", c(1), [rect("data", True, c(32), 32, c(300), 4)], f"{f}:53"),
+                twait(False, f"{f}:54"),
+            ],
+            [],
+            f"{f}:52",
+        )
+    ]
     r1 = [
         if_(
             mode_is(1),
@@ -466,20 +482,23 @@ def lockstep_only():
         )
     ]
     roles = [
-        role("mma", 1, [for_("m", c(0), var("M"), mma_body, f"{f}:9")] + w1),
-        role("credit", 1, [for_("m", c(0), var("M"), credit_body, f"{f}:29")] + h1),
+        role("mma", 1, [for_("m", c(0), var("M"), mma_body, f"{f}:9")] + w1 + w4),
+        role(
+            "credit", 1, [for_("m", c(0), var("M"), credit_body, f"{f}:29")] + h1 + h4
+        ),
         role("reader", 1, [for_("m", c(0), var("M"), rd_body, f"{f}:19")] + r1),
     ]
     return kernel(
         "lockstep_only",
         roles,
-        [("go", 1), ("drain", 2), ("ready", 2)],
+        [("go", 1), ("drain", 2), ("ready", 2), ("never", 1)],
         [
             inp("credit_two_mblocks", M=2, MODE=0),
             inp("credit_three_mblocks", M=3, MODE=0),
             inp("commit_landing", M=1, MODE=1),
             inp("waited_credit", M=3, MODE=2),
             inp("credit_and_race", M=4, MODE=3),
+            inp("credit_and_blocked", M=2, MODE=4),
         ],
     )
 
@@ -776,8 +795,9 @@ def partial_sync():
     `drain` has count 3 and a credit role arrives twice up front: phase 1 needs one compute
     arrival, so the first copy may overwrite the columns while the other warp still loads;
     the lockstep contents (1 + 2) order it: undecided (U1; it used to PASS). MODE 1: the
-    credit role arrives once, so phase 2 never completes (a hang): FAIL. MODE 2: no credit,
-    count-2 `drain2`: each phase needs both compute arrivals (PASS)."""
+    credit role arrives once, so phase 2 never completes (a hang P0-2 reports): the second
+    copy follows that blocked wait, so its unordered pairs are U2, undecided (they were F1).
+    MODE 2: no credit, count-2 `drain2`: each phase needs both compute arrivals (PASS)."""
     f = "partial_sync.py"
     two = mode_is(2)
 
@@ -1135,11 +1155,22 @@ def tmem_reuse_tlx():
 
 
 def hang():
-    """A wait that never returns (nobody arrives on `never`) before an unordered copy: FAIL
-    with the N3 note that happens-before after the blocked wait is vacuous."""
+    """A wait that never returns (nobody arrives on `never`) and an unordered pair of a copy
+    of role w into cols [0, 4) and a load of role r there. MODE 0: the copy follows the
+    blocked wait: U2 (in the lockstep model the copy never runs), UNDECIDED, with the N3 note
+    that happens-before after the blocked wait is vacuous; 1: its twin without the wait:
+    FAIL (F1); 2: the copy precedes the blocked wait: FAIL (F1, with the note); 3: the load
+    follows a blocked wait of role r: UNDECIDED (U2); 4: as 0, with a copy into cols [4, 8)
+    before the blocked wait too: FAIL (that copy's F1 is certain), the U2 pair listed after it."""
     f = "hang_vacuous.py"
-    w_body = [wait("never", c(0), f"{f}:10"), cp(0, f"{f}:11")]
+    w_body = [
+        if_(mode_is(4), [cp(4, f"{f}:13")], [], f"{f}:13"),
+        if_(mode_is(0, 4), [wait("never", c(0), f"{f}:10")], [], f"{f}:10"),
+        cp(0, f"{f}:11"),
+        if_(mode_is(2), [wait("never", c(0), f"{f}:12")], [], f"{f}:12"),
+    ]
     r_body = [
+        if_(mode_is(3), [wait("never", c(0), f"{f}:19")], [], f"{f}:19"),
         tmem("ld", c(0), [rect("data", False, c(0), 32, c(0), 32)], f"{f}:20"),
         twait(True, f"{f}:21"),
     ]
@@ -1147,7 +1178,13 @@ def hang():
         "hang_vacuous",
         [role("w", 1, w_body), role("r", 1, r_body)],
         [("never", 1)],
-        [inp("blocked", M=0, MODE=0)],
+        [
+            inp("blocked", M=0, MODE=0),
+            inp("no_wait", M=0, MODE=1),
+            inp("wait_after", M=0, MODE=2),
+            inp("reader_blocked", M=0, MODE=3),
+            inp("blocked_and_race", M=0, MODE=4),
+        ],
     )
 
 

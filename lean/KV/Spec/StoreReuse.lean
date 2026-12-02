@@ -72,7 +72,7 @@ in the lock reading (its landing may then complete before the store reads), whos
 not known to precede the store's issue (below); U4 a pair unordered even in the lock reading
 (also a tensormap pair of two clusters) whose store or write follows a wait the P1 ledger
 finds blocked in its role (`firstBlocked`: in the lockstep model that event never runs, so the
-pair may never run); U5 a store whose bytes meet, on the input, a run of its KIR `misses`
+pair may never run; P1-1's U2); U5 a store whose bytes meet, on the input, a run of its KIR `misses`
 (change 19: shared bytes written outside the P1-2 events, e.g. an mbarrier object or a write
 under a data predicate, that the frontend could not keep off a source without static
 bounds): their order with the store's read is not modeled (`Store.meets`; the role's trace
@@ -100,8 +100,8 @@ import KV.Spec.TmemReuse
 
 namespace KV.StoreReuse
 
-open TmemReuse (NamedRole NamedSlot PWait namedOf mergedWaits blockedWaits saturateWith closuresWith locAt ctxName
-  groupPairs failsUndecided blockedNote withUndecided)
+open TmemReuse (NamedRole NamedSlot PWait namedOf mergedWaits blockedWaits firstBlockedOf saturateWith closuresWith
+  locAt ctxName groupPairs failsUndecided blockedNote withUndecided)
 
 structure Store where
   role : Nat
@@ -176,7 +176,7 @@ structure Ctx where
   /-- Waits the ledger finds blocked: (role, loc). -/
   blocked : Array (Nat × Loc)
   /-- Per role, the trace position of its first wait the ledger finds blocked (its trace
-  size if none): the role's later events do not run in the lockstep model. -/
+  size if none; `firstBlockedOf`): the role's later events do not run in the lockstep model. -/
   firstBlocked : Array Nat
   /-- Per role, the closure before its point after k of its waits, k = 0, 1, ...
   (sound reading; computed only for roles with stores or writes). -/
@@ -318,13 +318,11 @@ def build (cl : ClusterTrace) (L : Array SlotLedger) (nkr : Nat) (ctaThreads : O
   let sizes := croles.map (·.events.size)
   let (stores, writes) := accessesOf croles nr
   let wanted := (Array.range n).map fun r => stores.any (·.role == r) || writes.any (·.role == r)
-  let firstBlocked := L.foldl (init := sizes) fun acc l => l.roles.foldl (init := acc) fun acc rs =>
-    rs.waits.foldl (init := acc) fun acc w => if w.blocked.isSome then acc.modify rs.role (min · w.pos) else acc
   let mbar := waitBounds L n (·.minPhase)
   let waits := mergedWaits L sizes nwaits mbar
   { pid := cl.cid, roles := croles, ledger := L, named, exact, waits, ws := WaitsBySlot.of mbar, ix := L.map (·.txIndex),
     sizes, stores, writes,
-    blocked := blockedWaits L, firstBlocked,
+    blocked := blockedWaits L, firstBlocked := firstBlockedOf L sizes,
     sound := closures named exact L waits false wanted,
     lock := Thunk.mk fun _ => closures named exact L (mergedWaits L sizes nwaits (waitBounds L n (·.lockPhase))) true wanted }
 

@@ -222,7 +222,8 @@ UNDECIDED; an instruction without a row of the PTX op table is an error, ERROR).
   a repeated region, an arrival the warp-ahead reading held, an instance that a role
   outside it could have joined), P1-1 with only pairs that the lockstep
   contents, named barriers used with two counts or another round of a ledger that does
-  not converge might order, and P1-2 with only pairs it cannot decide (U1-U4, and F
+  not converge might order, or unordered pairs after a wait the P1 ledger finds blocked
+  (U2), and P1-2 with only pairs it cannot decide (U1-U4, and F
   pairs in a cluster with a named barrier used with two counts or a ledger that does
   not converge) or stores whose source meets shared bytes written outside its events
   (U5; `specs.md` "P1-2"). `lkv.py` reports it as UNDECIDED (a known limit),
@@ -266,10 +267,11 @@ every access is inside the allocation and its warp's lane quarter; the Prop is s
 over the window search (`TmemReuse.pairs`), which finds those pairs without trying
 every pair: that it misses none is argued in its docstring and tested against the
 all-pairs reference (the self-check above), not proved (trust item 6). FAIL (F1) on
-a pair unordered even under the most generous lockstep reading; undecided (U1)
-on a pair only that reading orders; notes for same-role hazards, intra-role
-cross-warp pairs and blocked waits (`specs.md`, "P1-1"). Reported apart; its
-FAIL and UNDECIDED are part of the outcome and exit status only with
+a pair unordered even under the most generous lockstep reading, neither access after a
+wait the P1 ledger finds blocked; undecided on a pair only that reading orders (U1) or
+an unordered one with an access after such a wait (U2, as P1-2's U4); notes for
+same-role hazards, intra-role cross-warp pairs and blocked waits (`specs.md`, "P1-1").
+Reported apart; its FAIL and UNDECIDED are part of the outcome and exit status only with
 `--p1-strict`, its ERRORs (a failed P1 translation, a Lean error) always.
 
 **P1-2 async store sources reuse ordered** (`lean/KV/Spec/StoreReuse.lean`, P1 KIR

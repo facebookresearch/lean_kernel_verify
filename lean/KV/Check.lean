@@ -25,9 +25,10 @@ Entry points.
   a later phase than their issue order shows (Ledger.lean, "Landers"), for P0-6 on an
   `nb_open` not marked certain or a pairing it cannot decide (NamedBarriers.lean), or for
   P1-1 and P1-2 pairs that only the lockstep reading, named barriers used with two counts
-  or another round of a ledger that does not converge might order, P1-2's other
-  undecided pairs and its stores whose bytes meet shared bytes written outside its events
-  (KIR change 19; TmemReuse.lean, StoreReuse.lean). The evaluation-error line names the
+  or another round of a ledger that does not converge might order, P1-1 and P1-2 pairs
+  after a wait the P1 ledger finds blocked, P1-2's other undecided pairs and its stores
+  whose bytes meet shared bytes written outside its events (KIR change 19; TmemReuse.lean,
+  StoreReuse.lean). The evaluation-error line names the
   kind (Eval.lean `ErrKind`).
 * A role that loads metadata outside the tensor stops there (Eval.lean): P0-1 fails with
   that load, and P0-2..P0-6, P1-1 and P1-2 hold only on runs where every role trace is
@@ -237,8 +238,9 @@ theorem Run.certainPart_eq_self (r : Run) (h : r.assumeStopped = false) : r.cert
   simp [hbad]
 
 /-- Spec `s`'s result with verdict `holds` and its part of the P1 summary line (P1-1: accesses,
-conflicting pairs, named barriers, blocked waits; P1-2: bulk stores, writes, unordered pairs), from
-one analysis of the shared pair searches `sh` (`s` is `.tmemReuse` or `.storeReuse`). -/
+conflicting pairs, those after a blocked wait if any, named barriers, blocked waits; P1-2: bulk
+stores, writes, unordered pairs), from one analysis of the shared pair searches `sh` (`s` is
+`.tmemReuse` or `.storeReuse`). -/
 def SpecId.p1Part (s : SpecId) (r : Run) (sh : Shared) (holds : Bool) : SpecResult × String :=
   let slots (named : Nat) (incons : Array Int) (blocked : Nat) : String :=
     s!"{named} named-barrier slot(s)" ++
@@ -246,7 +248,8 @@ def SpecId.p1Part (s : SpecId) (r : Run) (sh : Shared) (holds : Bool) : SpecResu
   if s matches .tmemReuse then
     let o := TmemReuse.analyze.analyzeWith r sh.tmem.get
     ({ spec := s, holds, issues := o.issues, notes := o.notes, certain := o.certain },
-     s!"{o.accesses} TMEM accesses, {o.pairs} conflicting pair(s) classified ({o.lockOnly} ordered only under the lockstep contents), " ++
+     s!"{o.accesses} TMEM accesses, {o.pairs} conflicting pair(s) classified ({o.lockOnly} ordered only under the lockstep contents" ++
+       (if o.afterBlocked == 0 then "" else s!", {o.afterBlocked} unordered after a blocked wait") ++ "), " ++
        slots o.named o.inconsistent o.blocked)
   else
     let o := StoreReuse.analyze.analyzeWith r sh.store.get

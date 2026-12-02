@@ -172,7 +172,9 @@ def tmemPairsRef (C : P1Cta) (cols : Nat) : Array (Nat × Nat × PairKind) := Id
         else if a.role != b.role then
           if firstConflict nb a b (fun _ _ => false) == some g then
             let ord (H : Array Hb) := completes a H[j]! || completes b H[i]!
-            if !ord C.sound then out := out.push (i, j, if ord C.lock.get then .lockOnly else .fail)
+            let blocked := a.pos > C.firstBlocked[a.role]! || b.pos > C.firstBlocked[b.role]!
+            if !ord C.sound then
+              out := out.push (i, j, if ord C.lock.get then .lockOnly else if blocked then .blocked else .fail)
         else
           -- one role: a is issued first (i < j, and `C.accesses` is role-major with positions
           -- strictly increasing within a role), so the old search's swap of a and b is gone

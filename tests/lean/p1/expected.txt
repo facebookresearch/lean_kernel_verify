@@ -2,9 +2,10 @@
 # make_fixtures.py); run_all.sh compares them with the VERDICT lines KV.runP1 prints and
 # with the native_decide theorems. An undecided input (an out-of-bounds metadata load or an
 # assumption that does not hold, an unordered pair under an inconsistent named barrier or
-# in a CTA whose ledger does not converge, or a pair ordered only under the lockstep
-# contents) is a refuted theorem without a certain counterexample: UNDECIDED here (Lean
-# prints `UNDECIDED <input> P1-1`).
+# in a CTA whose ledger does not converge, a pair ordered only under the lockstep
+# contents, or an unordered pair after a wait the P1 ledger finds blocked) is a refuted
+# theorem without a certain counterexample: UNDECIDED here (Lean prints
+# `UNDECIDED <input> P1-1`).
 # fixture              input                       P1-1
 s2t_race               one_mblock                  PASS
 s2t_race               two_mblocks                 FAIL
@@ -38,6 +39,7 @@ lockstep_only          credit_three_mblocks        UNDECIDED
 lockstep_only          commit_landing              UNDECIDED
 lockstep_only          waited_credit               PASS
 lockstep_only          credit_and_race             FAIL
+lockstep_only          credit_and_blocked          UNDECIDED
 named_bars             bar_sync                    PASS
 named_bars             bar_arrive_sync             PASS
 named_bars             no_barrier                  FAIL
@@ -60,7 +62,7 @@ partial_event          count_one                   FAIL
 partial_event_control  all_warps_needed            PASS
 partial_event_control  credit_three                UNDECIDED
 partial_sync           credit_two                  UNDECIDED
-partial_sync           credit_one                  FAIL
+partial_sync           credit_one                  UNDECIDED
 partial_sync           no_credit                   PASS
 partial_split          run_ahead_one               UNDECIDED
 partial_split          one_each                    PASS
@@ -78,7 +80,11 @@ meta_oob_p1            in_bounds                   PASS
 meta_oob_p1            oob                         UNDECIDED
 assume_p1              holds                       PASS
 assume_p1              fails                       UNDECIDED
-hang_vacuous           blocked                     FAIL
+hang_vacuous           blocked                     UNDECIDED
+hang_vacuous           no_wait                     FAIL
+hang_vacuous           wait_after                  FAIL
+hang_vacuous           reader_blocked              UNDECIDED
+hang_vacuous           blocked_and_race            FAIL
 cluster_pair           ordered                     PASS
 cluster_pair           last_unwaited               FAIL
 cluster_pair           last_unwaited_one_block     PASS

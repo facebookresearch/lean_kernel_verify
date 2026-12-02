@@ -141,8 +141,9 @@ python3 -I $S/scripts/lkv.py check K.kir.json... --out DIR   # Layer 2 alone on 
   CTA's TMA bytes that balance only if a landing completes a later phase than its
   issue order shows (P0-4), a named barrier P0-6 cannot count or pair for certain
   (an `nb_open` not marked certain, a pairing that may depend on timing), P1-1
-  pairs only the lockstep contents or a named barrier used with two counts might
-  order, P1-2's undecided pairs U1-U4 and stores whose source meets shared bytes
+  pairs only the lockstep contents (U1) or a named barrier used with two counts
+  might order and unordered pairs after a wait the ledger finds blocked (U2),
+  P1-2's undecided pairs U1-U4 and stores whose source meets shared bytes
   written outside its events, U5). A variant
   without verdicts gives every spec of each of its inputs its outcome (UNDECIDED if
   refused by design, else ERROR).
@@ -208,7 +209,7 @@ wrapper rule out, and opt-in modes nobody uses.
 
 | P1  | Spec                                                                                                                                                                                                                                                                                                                                                                                                                                                                         | FAIL / undecided                                                                                                                                                                                                                                                                     | NOTE                                                                                                                          |
 | --- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------- |
-| 1   | TMEM reuse ordered: every pair of tcgen05 ld/st/cp/mma accesses of different roles that touch a common TMEM cell (lane x 32-bit column), one writing, is ordered: one completes (ld/st at the role's next `tcgen05.wait::ld/st`, cp/mma at a landed later commit of the same warp) before the other is issued, under sound mbarrier and named-barrier happens-before between roles (trust item 6, with partial credit of a multi-warp role's arrivals; no lockstep contents) | F1 a conflicting cross-role pair unordered even under the most generous lockstep reading; F2 an access outside the allocation; F3 an ld/st outside its warp's lane quarter; undecided: (U1) a pair ordered only under the ledger's lockstep contents, with no certain counterexample; F1 pairs while a named barrier id is used with two counts or the cluster's ledger does not converge | N1 same-role hazards that are not PTX pipelined pairs; N2 intra-role cross-warp pairs no `bar.sync` orders; N3 a blocked wait |
+| 1   | TMEM reuse ordered: every pair of tcgen05 ld/st/cp/mma accesses of different roles that touch a common TMEM cell (lane x 32-bit column), one writing, is ordered: one completes (ld/st at the role's next `tcgen05.wait::ld/st`, cp/mma at a landed later commit of the same warp) before the other is issued, under sound mbarrier and named-barrier happens-before between roles (trust item 6, with partial credit of a multi-warp role's arrivals; no lockstep contents) | F1 a conflicting cross-role pair unordered even under the most generous lockstep reading, neither access after a wait the ledger finds blocked; F2 an access outside the allocation; F3 an ld/st outside its warp's lane quarter; undecided, with no certain counterexample: U1 a pair ordered only under the ledger's lockstep contents, U2 an unordered pair with an access after a wait the ledger finds blocked (in the lockstep model it never runs; P1-2's U4), F1 pairs while a named barrier id is used with two counts or the cluster's ledger does not converge | N1 same-role hazards that are not PTX pipelined pairs; N2 intra-role cross-warp pairs no `bar.sync` orders; N3 a blocked wait (unordered pairs after it: U2) |
 
 Decided on the P1 KIR, reported in its own report section and `report.json`
 `variants_p1`. In the PTX translation (the default) both frontends make one P1 KIR per
@@ -378,13 +379,15 @@ When you report:
   P0-2/P0-4 PASS is not deadlock or race freedom. A P1-1 FAIL is an unordered
   pair in the model: confirm the missing edge in the source; a P1-1 UNDECIDED
   input names pairs only the lockstep contents order (check whether a role's
-  arrivals can run ahead, e.g. credits arriving without a wait); a P1-1 PASS
-  covers TMEM ordering only, on the case inputs, and assumes no warp of a role
-  runs so far ahead that its arrivals stand in for another warp's (trust item
-  6). A P0-6 FAIL names the barrier and the condition, loop or count its warps do
-  not share: confirm it in the source; a P0-6 PASS of a variant report.md lists
-  under "P0-6 under the warp-ahead reading" assumes no role runs a whole instance
-  of a named barrier ahead of the others (trust item 7). A P1-2 FAIL is a write of
+  arrivals can run ahead, e.g. credits arriving without a wait) or unordered
+  pairs after a wait that never returns in the lockstep model (U2: see the hang
+  P0-2 reports); a P1-1 PASS covers TMEM ordering only, on the case inputs, and
+  assumes no warp of a role runs so far ahead that its arrivals stand in for
+  another warp's (trust item 6). A P0-6 FAIL names the barrier and the condition,
+  loop or count its warps do not share: confirm it in the source; a P0-6 PASS of
+  a variant report.md lists under "P0-6 under the warp-ahead reading" assumes no
+  role runs a whole instance of a named barrier ahead of the others (trust item
+  7). A P1-2 FAIL is a write of
   a bulk store's source (F1) or tensormap (F2) that no
   `cp.async.bulk.wait_group{.read}` of the store's thread orders in the model:
   confirm the missing wait or barrier in the source; a P1-2 PASS covers

@@ -98,7 +98,8 @@ A verdict is per (KIR variant, input, spec), and it has one of four outcomes:
              converge (P0-2, P0-4), another CTA's TMA bytes that balance only if a
              landing completes a later phase than its issue order shows (P0-4), a named
              barrier P0-6 cannot count or pair for certain, P1-1 pairs that only the
-             lockstep contents or named barriers used with two counts might order, or
+             lockstep contents or named barriers used with two counts might order or
+             that follow a wait that never returns in the lockstep model, or
              P1-2 pairs that only the lockstep reading or an issuing thread's program
              order the KIR does not pin down might order, that involve a load's landing
              not known to complete before the store is issued, or that follow a wait
@@ -1369,7 +1370,8 @@ P1_TEXT = {
             "completes before the other is issued) under sound mbarrier and named-barrier",
             'happens-before (references/specs.md, "P1-1"). A FAIL is a pair unordered even under',
             "the most generous lockstep reading of the ledger: confirm it in the source before",
-            "calling it a race. An UNDECIDED input has pairs only the lockstep contents order.",
+            "calling it a race. An UNDECIDED input has pairs only the lockstep contents order,",
+            "or pairs after a wait that never returns in the lockstep model.",
         ],
         [
             "N1 same-role hazards; N2 intra-role cross-warp pairs; N3 a blocked wait makes",

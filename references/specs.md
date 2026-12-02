@@ -39,9 +39,10 @@ reference for what each verdict means. The Lean definitions are the authority; e
   nothing certain outside a slot whose bytes from another CTA balance only if a
   landing completes a later phase than its issue order shows (P0-4), P0-6 with
   only `nb_open`s not marked certain or a pairing it cannot decide (one that
-  depends on timing, or on repeated regions; P0-6), P1-1 with only U1 pairs or
-  F1 pairs that a named barrier used with two counts, or another round of a
-  ledger that does not converge, might order, and P1-2 with only U1-U4 pairs, U5 stores
+  depends on timing, or on repeated regions; P0-6), P1-1 with only U1 pairs, U2
+  pairs (unordered, one access after a wait the P1 ledger finds blocked) or F1 pairs
+  that a named barrier used with two counts, or another round of a ledger that does
+  not converge, might order, and P1-2 with only U1-U4 pairs, U5 stores
   (a source that meets shared bytes written outside its events) or F pairs such a named
   barrier or ledger might order. `lkv.py` reports such a spec as
   ERROR after an `unexpected` evaluation error (the case or LKV must be fixed),
@@ -683,21 +684,30 @@ cross-role pair is ordered under `sound`.
 
 | Kind      | Condition                                                                                                                                                                                                                                                                                                                                                                                                                                            |
 | --------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| FAIL F1   | a conflicting cross-role pair not ordered even under `lock`: a timing-dependent TMEM race in the model under every fitting reading of the lockstep contents                                                                                                                                                                                                                                                                                          |
+| FAIL F1   | a conflicting cross-role pair not ordered even under `lock`, neither of whose accesses follows a wait the P1 ledger finds blocked in its role (else U2): a timing-dependent TMEM race in the model under every fitting reading of the lockstep contents                                                                                                                                                                                              |
 | FAIL F2   | a rectangle outside lanes [0, 128) or columns [0, cols)                                                                                                                                                                                                                                                                                                                                                                                              |
 | FAIL F3   | an ld/st outside lanes [32 (w mod 4), +32) of its warp w                                                                                                                                                                                                                                                                                                                                                                                             |
-| undecided | a role trace stopped (an out-of-bounds metadata load, an assumption that does not hold); F1 pairs while a named barrier id is used with two counts, or in a cluster whose ledger does not converge; or (U1) cross-role pairs ordered under `lock` but not under `sound` when no certain counterexample (F1 with consistent named barriers, F2, F3) exists. First line `not decided on this input`; U1 pairs are listed as counterexamples (`ordered only under the lockstep contents of the ledger`) also when the input FAILs anyway |
+| undecided | a role trace stopped (an out-of-bounds metadata load, an assumption that does not hold); F1 pairs while a named barrier id is used with two counts, or in a cluster whose ledger does not converge; or (U1) cross-role pairs ordered under `lock` but not under `sound`, or U2 pairs (below), when no certain counterexample (F1 with consistent named barriers, F2, F3) exists. First line `not decided on this input`; U1 and U2 pairs are listed as counterexamples (U1: `ordered only under the lockstep contents of the ledger`) also when the input FAILs anyway |
+| undecided | U2 a conflicting cross-role pair not ordered even under `lock`, one of whose accesses follows a wait the P1 ledger finds blocked in its role (`P1Cta.firstBlocked`): in the lockstep model that access never runs, so the pair may never run (P0-2 reports the hang); P1-2's U4. Its line names that access (`... but the <inst> at <loc> follows a wait the P1 ledger finds blocked`)                                                               |
 | NOTE N1   | a same-role pair involving a cp/mma that conflicts, is not a PTX pipelined pair (mma A/SF read -> mma D or cp; mma D -> mma D at the same address and shape; cp -> mma A/SF read at the same address; ld/st -> ld/st) and is not separated by a completion of the first                                                                                                                                                                              |
 | NOTE N2   | an intra-role cross-warp ld/st pair with no bar.sync of the role between the first one's completion and the second (only the lockstep reading of a role orders it)                                                                                                                                                                                                                                                                                   |
-| NOTE N3   | the P1 ledger finds a blocked wait: happens-before after it is vacuous                                                                                                                                                                                                                                                                                                                                                                               |
+| NOTE N3   | the P1 ledger finds a blocked wait: happens-before after it is vacuous; a pair unordered even under `lock` with an access after it is U2, not F1                                                                                                                                                                                                                                                                                                     |
 
-Lines are located at the non-MMA access that writes (else the other), with the
-partner, both rectangles and why neither direction is ordered; one line per
-(line, partner line) and cluster (a CTA without clusters) with a count of the other
-pairs there. An MMA access is located where its line info puts it (in a CuTe DSL
-kernel, the DSL helper that emits it); its `site` is the closest preceding location in
-another file, the kernel line that reached the helper (none under DSL 4.4.2, whose PTX
-names one file).
+Lines are located at the non-MMA access that writes (else the other), with the partner,
+both rectangles and why neither direction is ordered (a U2 line names the access that
+follows the blocked wait instead); one line per (line, partner line) and cluster (a CTA
+without clusters) with a count of the other pairs there. An MMA access is located where
+its line info puts it (in a CuTe DSL kernel, the DSL helper that emits it); its `site`
+is the closest preceding location in another file, the kernel line that reached the
+helper (none under DSL 4.4.2, whose PTX names one file). The U1, then the U2 lines of
+each cluster come after every F1, F2 and F3 line; with nothing certain, one `not decided
+on this input` head line before them counts the U1 pairs (`N conflicting pair(s) of TMEM
+accesses are ordered only under the ledger's lockstep contents ...`), the U2 pairs (`...
+are unordered, but one access of each follows a wait the P1 ledger finds blocked ...`)
+or both, and ends with `P1-1 is proved only if sound happens-before orders every pair`.
+The summary's P1-1 part (`N TMEM accesses, M conflicting pair(s) classified (K ordered
+only under the lockstep contents), ...`) adds `, J unordered after a blocked wait` in
+the parentheses where J > 0.
 
 **What a PASS means**: every pair of TMEM accesses of different roles in the
 extracted model that touch a common cell, one writing, is ordered under mbarrier
@@ -726,8 +736,10 @@ shared-memory reuse. Write "P1-1 holds for case C, inputs I, at REV".
 block-scaled attention backward in which the MMA warp's scale-factor copy into a TMEM
 region races the compute warps' load of that region: `s2t_race` (no barrier orders
 them: FAIL from the second m-block on), `s2t_drain` (a drain barrier orders them:
-PASS), the persistent-handoff and split-role variants around them, and `ranges_relative`
-(addresses relative to a 256-column allocation) (`tests/lean/p1/expected.txt`). The
+PASS), the persistent-handoff and split-role variants around them, `ranges_relative`
+(addresses relative to a 256-column allocation) and `hang_vacuous` (an unordered copy
+and load: undecided, U2, where one of them follows a wait nothing arrives on; FAIL where
+neither does) (`tests/lean/p1/expected.txt`). The
 end-to-end TLX case `tests/e2e/cases/tmem_reuse_tlx.json` (an MMA warp overwriting a
 TMEM accumulator the default partition still loads, with and without the drain
 barrier) runs the race through the real frontend.
@@ -842,7 +854,7 @@ tensormap a store of one cluster reads is written by another cluster.
 | --------- | --------- |
 | FAIL F1   | a shared-memory write overlapping a store's source, unordered even in the lock reading and not undecided by U2-U4 below (no same-thread order the KIR cannot pin down might order it, it is no landing issued before the store in the lock reading, and neither event follows a blocked wait) |
 | FAIL F2   | the same for a write of the tensormap a store reads; also a tensormap that a store of one cluster reads and another cluster writes (no happens-before across clusters), unless the store or the write follows a blocked wait (U4) |
-| undecided | U1 a pair ordered only in the lock reading; U2 a pair the issuing thread's own program order might order, which the KIR cannot pin down (a fixed lane of the issuer's warp and the elected issuer, a warp-synchronizing write of its warp after the completing wait, or another fixed lane of a fixed-lane issuer's warp, which a `bar.warp.sync` the KIR drops may order); U3 a load's landing issued before the store (in the sound or the lock reading) that its mbarrier's bytes do not show complete before the store is issued; U4 a pair unordered even in the lock reading (a tensormap pair of two clusters too) whose store or write follows a wait the P1 ledger finds blocked in its role (in the lockstep model it never runs: the pair may never run; P0-2 reports the hang); U5 a store whose bytes, `[src, src + bytes)` with `src` read signed, meet on the input a run of its KIR `misses` (kir.md change 19: shared bytes written outside the P1-2 events, e.g. an mbarrier object or a write under a data predicate, that the frontend could not keep off a source without static bounds): their order with the store's read is not modeled (the role's trace goes on, so this decides nothing else); F pairs while a named barrier id is used with two counts or in a cluster whose ledger does not converge; a stopped role trace. First line `not decided on this input` |
+| undecided | U1 a pair ordered only in the lock reading; U2 a pair the issuing thread's own program order might order, which the KIR cannot pin down (a fixed lane of the issuer's warp and the elected issuer, a warp-synchronizing write of its warp after the completing wait, or another fixed lane of a fixed-lane issuer's warp, which a `bar.warp.sync` the KIR drops may order); U3 a load's landing issued before the store (in the sound or the lock reading) that its mbarrier's bytes do not show complete before the store is issued; U4 a pair unordered even in the lock reading (a tensormap pair of two clusters too) whose store or write follows a wait the P1 ledger finds blocked in its role (in the lockstep model it never runs: the pair may never run; P0-2 reports the hang; P1-1's U2); U5 a store whose bytes, `[src, src + bytes)` with `src` read signed, meet on the input a run of its KIR `misses` (kir.md change 19: shared bytes written outside the P1-2 events, e.g. an mbarrier object or a write under a data predicate, that the frontend could not keep off a source without static bounds): their order with the store's read is not modeled (the role's trace goes on, so this decides nothing else); F pairs while a named barrier id is used with two counts or in a cluster whose ledger does not converge; a stopped role trace. First line `not decided on this input` |
 | NOTE N1   | a bulk store no wait of its issuing thread completes before its role ends |
 | NOTE N2   | the P1 ledger finds a blocked wait: happens-before after it is vacuous |
 
@@ -1304,9 +1316,10 @@ with at least one note, whatever their outcome (a PASS can have notes).
 - Happens-before treats every wait inside a prefix that surely ran as returned.
   On an input where some wait never returns (a P0-2 FAIL) the conclusions drawn
   after it are vacuous, so the other notes and counterexamples of that input
-  (laps, blocked waits downstream of the hang) may be consequences of the hang.
-  On the real kernels checked so far, this happens only on inputs that already
-  FAIL P0-2.
+  (laps, blocked waits downstream of the hang) may be consequences of the hang;
+  P1-1 and P1-2 take a pair unordered even in the lockstep reading with an event
+  after such a wait as undecided (U2, U4), not as a FAIL. On the real kernels
+  checked so far, this happens only on inputs that already FAIL P0-2.
 - Arrivals alone decide K; a phase whose bytes never land is reported by P0-4
   (bytes of a waited phase), not as a P0-2 hang.
 - A static waiter of a barrier array is expected on every completing slot with

@@ -287,3 +287,11 @@ First public release.
   writes `fill`/`lastuse` pairs, which the op table refused (every PTX variant of such a
   kernel an ERROR). `use` and `lastuse` read the copy of A an earlier `fill` kept: P1-1
   takes them as reads of A's operand (more reads than the hardware makes).
+- P1-1: a conflicting cross-role pair unordered even under the lockstep reading, one of
+  whose accesses follows a wait the P1 ledger finds blocked in its role, is undecided
+  (U2), as P1-2's U4, no longer a certain FAIL (F1): in the lockstep model that access
+  never runs (P0-2 reports the hang), so the pair may never run. Its line names that
+  access; the U2 lines follow the U1 lines under one `not decided on this input` head
+  line that counts both, and the summary's P1-1 part adds `M unordered after a blocked
+  wait` where M > 0 (`tests/lean/p1/hang_vacuous`, `lockstep_only` `credit_and_blocked`;
+  `partial_sync` `credit_one` and `hang_vacuous` `blocked`, FAIL before, are UNDECIDED).
