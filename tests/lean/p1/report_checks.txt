@@ -2,6 +2,8 @@
 # <fixture> <text> must occur in the fixture's Lean output, <fixture> !<text> must not.
 s2t_drain !roles mma / compute
 s2t_drain !then tcgen05.cp at s2t_drain.py:15
+s2t_drain_scale P1: 13998 TMEM accesses, 1998 conflicting pair(s) classified (0 ordered only under the lockstep contents)
+s2t_drain_scale !roles mma / compute
 s2t_race 19 TMEM accesses, 10 conflicting pair(s) classified (0 ordered only under the lockstep contents), 0 named-barrier slot(s), 0 blocked wait(s)
 split_drain 0 conflicting pair(s) classified (0 ordered only under the lockstep contents)
 split_drain !NOTES
@@ -40,3 +42,4 @@ misses_p1 !role trace(s) stop
 misses_p1 !UNDECIDED meets P1-1
 tmem_reuse_tlx 15 TMEM accesses, 12 conflicting pair(s) classified (0 ordered only under the lockstep contents)
 tmem_reuse_tlx !NOTES
+cross_warp_mbar NOTES one P1-1 1

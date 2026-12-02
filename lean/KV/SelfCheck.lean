@@ -33,17 +33,27 @@ input:
    report, P0-1's per-event checks, P0-7's analysis with the shared ledgers) against
    `resultRef`, which computes each from scratch with the decisions `decide (s.Holds r)`, as the
    report did before;
+3. if SPECS has P1-1 or P1-2, the pairs of that spec's search the decision and the report use
+   (`Shared`: `TmemReuse.pairs`, the window search; `StoreReuse.pairs`, the cursor search)
+   against a search that tries every pair (`tmemPairsRef`: every pair of accesses of a column
+   group, the search the window search replaced; `storePairsRef`: every (store, write) pair, by
+   `StoreReuse.pairs`' definition), in every cluster: the same pairs in the same order;
 
-then prints `SELFCHECK <input> OK <counts>`, or `SELFCHECK <input> DIFF <what>` at the first
+then prints `SELFCHECK <input> OK <counts>` (with 3., `same pairs as the reference searches:`
+and per search its clusters and pairs), or `SELFCHECK <input> DIFF <what>` at the first
 difference. tests/lean/fast_paths.lean checks the same lane loops on synthetic operands (every
-operation and width, edge values).
+operation and width, edge values). The reference searches are quadratic in a cluster's accesses
+(P1-2: stores times writes), so tests/lean/run_all.sh runs its fixture sized for the window
+search's cost (p1/s2t_drain_scale) without self-checks.
 
 The `BitVec` operations (KV/BV.lean), `binBV`, `wraps`, `cmpBV`, `select3`, the parallel maps
 (`parMap_eq`, `Run.ledgersPar_eq`, `Run.ledgersP1Par_eq`, `Run.collect_eq`), the fast decisions
 (`Bounds.eventOkB_eq`, `Bounds.holdsPar_eq`, `Coverage.writeOkB_iff`, `Coverage.okB_eq`,
 `TmemReuse.holdsB_eq`, `StoreReuse.holdsOnB_eq`) and the decisions from the shared analyses
 (`holdsWith_of`, `checkAll_snd`) are proved equal to what they replace; 2. checks the report
-lines, which no theorem covers.
+lines, which no theorem covers, and 3. the pair searches: `TmemReuse.Holds` and
+`StoreReuse.Holds` are stated over them, and that they miss no pair is argued in their
+docstrings, not proved.
 -/
 import KV.Check
 
@@ -134,6 +144,91 @@ def sameResult (a b : SpecResult) : Bool :=
   a.holds == b.holds && a.certain == b.certain &&
   a.issues.map (·.render) == b.issues.map (·.render) && a.notes.map (·.render) == b.notes.map (·.render)
 
+open TmemReuse in
+/-- `TmemReuse.pairs` as it was before its window search: every pair (i, j), i < j, of the
+accesses of a column group tried, tested in the group of its first conflict and classified as
+`TmemReuse.pairs`' docstring states. -/
+def tmemPairsRef (C : P1Cta) (cols : Nat) : Array (Nat × Nat × PairKind) := Id.run do
+  let nb := max 1 ((cols + 31) / 32)
+  let mut buckets : Array (Array Nat) := Array.replicate nb #[]
+  for (a, i) in C.accesses.zipIdx do
+    let mut gs : Array Nat := #[]
+    for x in a.rects do
+      for g in [group nb x.c0 : group nb (x.c1 - 1) + 1] do
+        if !gs.contains g then gs := gs.push g
+    for g in gs do
+      buckets := buckets.modify g (·.push i)
+  let mut out := #[]
+  for g in [0:nb] do
+    let bs := buckets[g]!
+    for u in [0:bs.size] do
+      for v in [u + 1:bs.size] do
+        let i := bs[u]!
+        let j := bs[v]!
+        let a := C.accesses[i]!
+        let b := C.accesses[j]!
+        if !a.shareCta b then
+          pure ()
+        else if a.role != b.role then
+          if firstConflict nb a b (fun _ _ => false) == some g then
+            let ord (H : Array Hb) := completes a H[j]! || completes b H[i]!
+            if !ord C.sound then out := out.push (i, j, if ord C.lock.get then .lockOnly else .fail)
+        else
+          -- one role: a is issued first (i < j, and `C.accesses` is role-major with positions
+          -- strictly increasing within a role), so the old search's swap of a and b is gone
+          if a.warp != b.warp && !a.async && !b.async then
+            if firstConflict nb a b (fun _ _ => false) == some g
+                && !(a.done < b.pos && syncBetween C a.role a.done b.pos) then
+              out := out.push (i, j, .crossWarp)
+          else if a.async || b.async then
+            if firstConflict nb a b (pipelined a · b ·) == some g && !completes a C.sound[j]! then
+              out := out.push (i, j, .sameRole)
+  return out
+
+/-- `StoreReuse.pairs` by its definition: every (store, write) pair with
+`conflicts s x && !ordered C C.sound s x`, by store then write, with its `pairKind`. -/
+def storePairsRef (C : StoreReuse.Ctx) : Array (Nat × Nat × StoreReuse.PairKind) := Id.run do
+  let mut out := #[]
+  for (s, i) in C.stores.zipIdx do
+    for (x, j) in C.writes.zipIdx do
+      if StoreReuse.conflicts s x && !StoreReuse.ordered C C.sound s x then
+        out := out.push (i, j, StoreReuse.pairKind C s x)
+  return out
+
+/-- Pairs `ps` against the reference search's `ref`: their sizes and their first difference
+(index, (i, j) on each side, `another kind` if only the kinds differ). -/
+def pairsDiff {κ : Type} [BEq κ] (ps ref : Array (Nat × Nat × κ)) : String :=
+  let k := ((List.range (max ps.size ref.size)).find? fun k => ps[k]? != ref[k]?).getD 0
+  let ij (x : Option (Nat × Nat × κ)) := x.map fun (i, j, _) => (i, j)
+  let at_ (x : Option (Nat × Nat × κ)) : String := ((ij x).map fun (i, j) => s!"({i}, {j})").getD "none"
+  s!"{ps.size} pair(s), the reference search {ref.size}; at index {k} {at_ ps[k]?}, the reference {at_ ref[k]?}" ++
+    (if ij ps[k]? == ij ref[k]? then " (another kind)" else "")
+
+/-- 3.: the pairs of the P1 specs' searches in `sh` (those of the specs `ss`) against the
+reference searches, in every cluster, each reference computed once; per search compared, its
+name with the clusters and pairs, or the first cluster where they differ. -/
+def pairSearches (r : Run) (sh : Shared) (ss : List SpecId) : Except String (Array String) := do
+  let mut out := #[]
+  if ss.contains .tmemReuse then
+    let cps := sh.tmem.get
+    let mut n := 0
+    for (C, ps) in cps do
+      let ref := tmemPairsRef C (TmemReuse.cols r)
+      if ps != ref then
+        throw s!"TmemReuse.pairs in cluster {pidStr C.pid}: {pairsDiff ps ref}"
+      n := n + ps.size
+    out := out.push s!"TmemReuse.pairs ({cps.size} cluster(s), {n} pair(s))"
+  if ss.contains .storeReuse then
+    let cps := sh.store.get.1
+    let mut n := 0
+    for (C, ps) in cps do
+      let ref := storePairsRef C
+      if ps != ref then
+        throw s!"StoreReuse.pairs in cluster {pidStr C.pid}: {pairsDiff ps ref}"
+      n := n + ps.size
+    out := out.push s!"StoreReuse.pairs ({cps.size} cluster(s), {n} pair(s))"
+  return out
+
 def run (k : Kernel) (i : Input) (ss : List SpecId := SpecId.all) : IO Unit := do
   let say (s : String) : IO Unit := IO.println s!"SELFCHECK {i.name} {s}"
   match eval k i, evalRef k i with
@@ -161,6 +256,10 @@ def run (k : Kernel) (i : Input) (ss : List SpecId := SpecId.all) : IO Unit := d
         say s!"DIFF {s.label} result from the shared analyses"
         return
       lines := lines + a.issues.size + a.notes.size
-    say s!"OK ({r.ctas.size} CTAs, {r.events} events, {lines} report lines)"
+    match pairSearches r sh ss with
+    | .error e => say s!"DIFF {e}"
+    | .ok xs =>
+      let same := if xs.isEmpty then "" else s!"; same pairs as the reference searches: {", ".intercalate xs.toList}"
+      say s!"OK ({r.ctas.size} CTAs, {r.events} events, {lines} report lines{same})"
 
 end KV.SelfCheck

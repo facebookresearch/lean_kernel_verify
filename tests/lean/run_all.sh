@@ -29,9 +29,7 @@
 #    p1/expected_messages.txt and p1/report_checks.txt, and for every
 #    tests/lean/p1_2 fixture (P1-2 async store sources reuse ordered; written by
 #    p1_2/make_fixtures.py into $LKV_TEST_OUT/gen/p1_2) against p1_2/expected.txt (one P1-2
-#    column) and its message files;
-#    and p1_2/pairs_eq.py, in each of those fixtures' own Lean run: on every input,
-#    StoreReuse.pairs (the cursor search) finds exactly the pairs of its definition.
+#    column) and its message files.
 # 4. The same for every tests/lean/nb fixture (P0-6 KIR, named barriers convergent; written
 #    by nb/make_fixtures.py into $LKV_TEST_OUT/gen/nb) against nb/expected.txt (one P0-6
 #    column), nb/expected_messages.txt and nb/report_checks.txt.
@@ -43,8 +41,12 @@
 #    checks by emit_lean.py --with-selfcheck, so in the same Lean run) on every fixture of
 #    2.-5.: on every input, the evaluation (CTAs in parallel
 #    tasks, the fast lane loops) gives the same run, event by event, as the sequential one with
-#    the reference loops, and every spec's result in the report (from the shared analyses) is
-#    the one computed from scratch; one `SELFCHECK <input> OK` line per input. emit_shared.py: the
+#    the reference loops, every spec's result in the report (from the shared analyses) is
+#    the one computed from scratch, and in every cluster of a P1 KIR the pair searches find
+#    the pairs of a search that tries every pair, in the same order (TmemReuse.pairs, the window
+#    search, on every input of a p1 fixture, StoreReuse.pairs, the cursor search, on every input
+#    of a p1_2 fixture, and each wherever the KIR names its spec); one `SELFCHECK <input> OK`
+#    line per input. The fixtures of NO_SELFCHECK below have none. emit_shared.py: the
 #    emitted Lean's shared terms (`sx<n>`) are defined before their uses and emits from
 #    several threads equal the serial ones.
 #
@@ -77,22 +79,31 @@ check_theorems() {
   fi
 }
 
-# check_self NAME LEAN OUT: one `SELFCHECK <input> OK` line in OUT per self-check of LEAN
-# (emit_lean.py --with-selfcheck; p1_2/pairs_eq.py's `PairsEq.check`), and no DIFF line.
+# check_self NAME LEAN OUT [SEARCH]: one `SELFCHECK <input> OK` line in OUT per self-check of
+# LEAN (emit_lean.py --with-selfcheck), no DIFF line, and with SEARCH (TmemReuse, StoreReuse)
+# every one of them compared SEARCH.pairs with its reference search (lean/KV/SelfCheck.lean 3.).
 nself=0
 npairs=0
 check_self() {
-  local want pairs got
+  local want got n
   want="$(grep -c '^#eval KV.SelfCheck.run' "$2")"
-  pairs="$(grep -c '^#eval PairsEq.check' "$2")"
   got="$(grep -c '^SELFCHECK .* OK' "$3")"
-  if (( want + pairs != got )) || grep -q '^SELFCHECK .* DIFF' "$3"; then
-    bad "$1: self-check: $got of $((want + pairs)) OK (output in $3)"
+  if (( want != got )) || grep -q '^SELFCHECK .* DIFF' "$3"; then
+    bad "$1: self-check: $got of $want OK (output in $3)"
     grep '^SELFCHECK .* DIFF' "$3" | sed 's/^/    /'
   fi
+  if [[ -n "${4:-}" ]]; then
+    n="$(grep -c "^SELFCHECK .* OK .*$4\.pairs (" "$3")"
+    (( n == got )) || bad "$1: $4.pairs not compared with its reference search on $((got - n)) of $got inputs (output in $3)"
+  fi
   nself=$((nself + want))
-  npairs=$((npairs + pairs))
+  npairs=$((npairs + $(grep '^SELFCHECK .* OK' "$3" | grep -o 'Reuse\.pairs (' | wc -l)))
 }
+
+# Fixtures emitted without the self-checks: p1/s2t_drain_scale, 13998 TMEM accesses in one CTA
+# for the cost of TmemReuse.pairs (about 2 s; with the reference search, which tries every pair,
+# about 12 s more).
+NO_SELFCHECK=(p1/s2t_drain_scale)
 
 python3 -I "$T/kir_negative.py" || bad "kir_negative.py"
 python3 -I "$T/emit_shared.py" || bad "emit_shared.py"
@@ -108,8 +119,9 @@ nverdicts=0
 check_fixtures() {
   local sub="$1" kirs="$2"
   shift 2
-  local dir="$T${sub:+/$sub}" labels="$*" re f n name lean out status want got fx line
+  local dir="$T${sub:+/$sub}" labels="$*" re f n name lean out status want got fx line self search
   re="(${labels// /|})"
+  case "$sub" in p1) search=TmemReuse ;; p1_2) search=StoreReuse ;; *) search= ;; esac
   local checks=("$dir/expected_messages.txt")
   [[ -f "$dir/report_checks.txt" ]] && checks+=("$dir/report_checks.txt")
   for f in "$kirs"/*.kir.json; do
@@ -118,11 +130,10 @@ check_fixtures() {
     lean="$OUT/${sub:+${sub}_}$n.lean"
     out="$OUT/${sub:+${sub}_}$n.out"
     nfix=$((nfix + 1))
-    python3 -I "$S/frontend/emit_lean.py" "$f" --with-selfcheck -o "$lean" ||
+    self=(--with-selfcheck)
+    [[ " ${NO_SELFCHECK[*]} " == *" $name "* ]] && self=()
+    python3 -I "$S/frontend/emit_lean.py" "$f" "${self[@]}" -o "$lean" ||
       { bad "$name: invalid KIR or emit_lean.py failed (its errors above)"; continue; }
-    if [[ "$sub" == p1_2 ]]; then
-      python3 -I "$T/p1_2/pairs_eq.py" "$lean" || { bad "$name: pairs_eq.py failed"; continue; }
-    fi
     "$S/scripts/run_lean_check.sh" "$lean" >"$out" 2>&1
     status=$?
 
@@ -145,7 +156,7 @@ check_fixtures() {
     nverdicts=$((nverdicts + $(grep -c . <<<"$want")))
 
     check_theorems "$name" "$out" "$want" "$status" "$re"
-    check_self "$name" "$lean" "$out"
+    check_self "$name" "$lean" "$out" "$search"
 
     while IFS=' ' read -r fx line; do
       [[ "$fx" == "$n" ]] || continue
@@ -162,10 +173,11 @@ for sub in p1 p1_2 nb gsync; do
   python3 -I "$T/$sub/make_fixtures.py" "$OUT/gen/$sub" || bad "$sub/make_fixtures.py"
 done
 check_fixtures "" "$T" P0-1 P0-2 P0-3 P0-4 P0-5
-# P1 fixtures: one P1-1 verdict per input (KV.runP1, theorem KV.Holds .tmemReuse).
+# P1 fixtures: one P1-1 verdict per input (KV.runP1, theorem KV.Holds .tmemReuse); every
+# self-check compares TmemReuse.pairs with its reference search.
 check_fixtures p1 "$OUT/gen/p1" P1-1
-# P1-2 fixtures: one P1-2 verdict per input (#lkv_check_p1, theorem KV.Holds .storeReuse);
-# check_fixtures adds p1_2/pairs_eq.py's check to each fixture's Lean file.
+# P1-2 fixtures: one P1-2 verdict per input (#lkv_check_p1, theorem KV.Holds .storeReuse); every
+# self-check compares StoreReuse.pairs with its reference search.
 check_fixtures p1_2 "$OUT/gen/p1_2" P1-2
 # P0-6 fixtures: one P0-6 verdict per input (#lkv_check_nb, theorem KV.Holds .namedBarriers).
 check_fixtures nb "$OUT/gen/nb" P0-6
@@ -182,4 +194,4 @@ if (( failures )); then
   echo "run_all: $failures check(s) failed ($nfix fixtures, outputs in $OUT)"
   exit 1
 fi
-echo "run_all: OK: $nfix fixtures, $nverdicts (input, spec) verdicts as expected, theorems match, counterexample, note and report-check texts as expected; $nself self-checked inputs, StoreReuse.pairs on $npairs"
+echo "run_all: OK: $nfix fixtures, $nverdicts (input, spec) verdicts as expected, theorems match, counterexample, note and report-check texts as expected; $nself self-checked inputs, the pair searches (TmemReuse.pairs, StoreReuse.pairs) on $npairs"

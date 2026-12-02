@@ -9,15 +9,20 @@
 s2t_race               one_mblock                  PASS
 s2t_race               two_mblocks                 FAIL
 s2t_race               three_mblocks               FAIL
+s2t_race               many_mblocks                FAIL
 s2t_drain              one_mblock                  PASS
 s2t_drain              two_mblocks                 PASS
 s2t_drain              three_mblocks               PASS
+s2t_drain              many_mblocks                PASS
+s2t_drain_scale        two_thousand_mblocks        PASS
 drain_before_wait_ld   one_mblock                  PASS
 drain_before_wait_ld   two_mblocks                 FAIL
 drain_before_wait_ld   three_mblocks               FAIL
+drain_before_wait_ld   many_mblocks                FAIL
 drain_not_waited       one_mblock                  PASS
 drain_not_waited       two_mblocks                 FAIL
 drain_not_waited       three_mblocks               FAIL
+drain_not_waited       many_mblocks                FAIL
 handoff                commit_then_wait            PASS
 handoff                plain_arrive_after_commit   FAIL
 handoff                mixed_commit_slot           FAIL
@@ -86,3 +91,5 @@ misses_p1              race_meets                  FAIL
 tmem_reuse_tlx         drain_three_tiles           PASS
 tmem_reuse_tlx         race_one_tile               PASS
 tmem_reuse_tlx         race_three_tiles            FAIL
+ldst_runs              one                         FAIL
+cross_warp_mbar        one                         PASS

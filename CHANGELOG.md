@@ -232,6 +232,16 @@ First public release.
   searches run per CTA or cluster in parallel and serve the decision and the report alike
   (`TmemReuse.holdsB_eq`, `StoreReuse.holdsOnB_eq`). The self-check also compares every
   spec's report lines with the ones computed from scratch. Same verdicts and reports.
+- Lean: P1-1's pair search (`TmemReuse.pairs`) tries, per column group, only the accesses of
+  each run of one role, warp and kind that lie between two bounds found by binary search
+  (those completing before the later access, those before which it completes, and for two
+  warps of a role those a bar.sync orders), as P1-2's cursor search does, instead of every
+  pair of the group; it skips the ld/st of the later access's own warp. Same pairs, in the
+  same order: the self-check compares it, and P1-2's cursor search, with the all-pairs
+  searches (`KV.SelfCheck.tmemPairsRef`, `storePairsRef`, compiled into libKV) on every
+  cluster of every P1 fixture input; `p1/ldst_runs` and `p1/cross_warp_mbar` pin the run
+  keys, `p1/s2t_drain_scale` (14000 accesses) its cost. A P1 KIR with 40000 to 73000 TMEM
+  accesses per cluster, most of them mma of one warp, checks in a quarter of the time.
 - TTGIR to_kir: the P0, P0-6 and P1-2 translations of every specialization and cluster
   geometry are tasks of one fork pool, up to `--jobs` processes (one KIR each; `lkv.py
   run --jobs`), so the specializations of a kernel translate in parallel; each process

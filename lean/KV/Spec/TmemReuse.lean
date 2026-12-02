@@ -507,44 +507,94 @@ def firstConflict (nb : Nat) (a b : Access) (skip : Rect → Rect → Bool) : Op
 def syncBetween (C : P1Cta) (r : Nat) (lo hi : Nat) : Bool :=
   C.syncs[r]!.any fun p => lo < p && p < hi
 
+/-- How an access completes (`completes`): 0 a tcgen05.ld and 1 a tcgen05.st (at the role's
+next wait of the kind, `Access.done`), 2 a cp or mma (when a later commit has landed). -/
+def Access.kind (a : Access) : Nat := match a.inst with | .ld => 0 | .st => 1 | _ => 2
+
 /-- The classified conflicting pairs of the CTA (indices into `C.accesses`, first issued
-first within a role), each once. -/
+first within a role), each once, by column group of the first conflict (`firstConflict`),
+then by index: every pair (i, j), i < j, sharing a CTA's TMEM, that
+* across roles conflicts and is not ordered under `sound` (`completes a C.sound[j]` or
+  `completes b C.sound[i]`): F1, or U1 if ordered under `lock`;
+* in one role (i issued first), ld/st of two warps, conflicts and has no bar.sync of the role
+  between i's completion and j: N2;
+* in one role with a cp or mma, conflicts in a pair the ISA does not pipeline (`pipelined`)
+  and i does not complete before j (`completes a C.sound[j]`): N1;
+found without trying every pair. Within a column group (accesses touching its 32 columns), the
+accesses of one role, warp and `Access.kind` form a run in program order, on which, for a
+later access b:
+* those that complete before b is issued (`completes _ C.sound[j]`) are a prefix: `done`
+  does not decrease within a kind and a cp/mma's position increases;
+* those before which b completes (`completes b C.sound[i]`) are a suffix: the closure before a
+  point grows with the point (`closures`);
+* those with a bar.sync of the role between their completion and b (`syncBetween`) are a
+  prefix: those whose `done` lies before the role's last bar.sync before b.
+So only the accesses between the two bounds (binary search) are tried; a run of b's own warp's
+ld/st, which the ISA pipelines with b's ld/st, is skipped. -/
 def pairs (C : P1Cta) (cols : Nat) : Array (Nat × Nat × PairKind) := Id.run do
   let nb := max 1 ((cols + 31) / 32)
-  let mut buckets : Array (Array Nat) := Array.replicate nb #[]
+  -- per column group: its accesses (ascending index) and their runs (role, warp, kind)
+  let mut all : Array (Array Nat) := Array.replicate nb #[]
+  let mut keys : Array (Array (Nat × Int × Nat)) := Array.replicate nb #[]
+  let mut runs : Array (Array (Array Nat)) := Array.replicate nb #[]
   for (a, i) in C.accesses.zipIdx do
     let mut gs : Array Nat := #[]
     for x in a.rects do
       for g in [group nb x.c0 : group nb (x.c1 - 1) + 1] do
         if !gs.contains g then gs := gs.push g
+    let key := (a.role, a.warp, a.kind)
     for g in gs do
-      buckets := buckets.modify g (·.push i)
-  let mut out := #[]
+      all := all.modify g (·.push i)
+      match keys[g]!.findIdx? (· == key) with
+      | some t => runs := runs.modify g (·.modify t (·.push i))
+      | none =>
+        keys := keys.modify g (·.push key)
+        runs := runs.modify g (·.push #[i])
+  let H := C.sound
+  let mut out : Array (Nat × Nat × Nat × PairKind) := #[]
   for g in [0:nb] do
-    let bs := buckets[g]!
-    for u in [0:bs.size] do
-      for v in [u + 1:bs.size] do
-        let i := bs[u]!
-        let j := bs[v]!
-        let a := C.accesses[i]!
-        let b := C.accesses[j]!
-        if !a.shareCta b then
-          pure ()
-        else if a.role != b.role then
-          if firstConflict nb a b (fun _ _ => false) == some g then
-            let ord (H : Array Hb) := completes a H[j]! || completes b H[i]!
-            if !ord C.sound then out := out.push (i, j, if ord C.lock.get then .lockOnly else .fail)
+    for j in all[g]! do
+      let b := C.accesses[j]!
+      -- the role's last bar.sync before b (N2)
+      let ss := C.syncs[b.role]!
+      let k := searchFirst ss (· ≥ b.pos)
+      let lastSync := if k == 0 then none else ss[k - 1]?
+      for ((r, w, kind), run) in keys[g]!.zip runs[g]! do
+        if r > b.role then continue
+        if r < b.role then
+          -- across roles: neither completes before the other is issued under `sound`
+          let lo := searchFirst run fun i => !completes C.accesses[i]! H[j]!
+          let hi := searchFirst run fun i => completes b H[i]!
+          for u in [lo:hi] do
+            let i := run[u]!
+            let a := C.accesses[i]!
+            if a.shareCta b && firstConflict nb a b (fun _ _ => false) == some g then
+              let ord (H : Array Hb) := completes a H[j]! || completes b H[i]!
+              out := out.push (g, i, j, if ord C.lock.get then .lockOnly else .fail)
         else
-          -- same role: i is issued before j (role-major, ascending positions)
-          let (i, j, a, b) := if a.pos ≤ b.pos then (i, j, a, b) else (j, i, b, a)
-          if a.warp != b.warp && !a.async && !b.async then
-            if firstConflict nb a b (fun _ _ => false) == some g
-                && !(a.done < b.pos && syncBetween C a.role a.done b.pos) then
-              out := out.push (i, j, .crossWarp)
-          else if a.async || b.async then
-            if firstConflict nb a b (pipelined a · b ·) == some g && !completes a C.sound[j]! then
-              out := out.push (i, j, .sameRole)
-  return out
+          -- one role: a issued before b
+          let hi := searchFirst run (· ≥ j)
+          if !b.async && kind != 2 then
+            -- ld/st pairs: of b's warp the ISA pipelines; of another warp, N2
+            if w == b.warp then continue
+            let lo := match lastSync with
+              | some p => searchFirst run fun i => C.accesses[i]!.done ≥ p
+              | none => 0
+            for u in [lo:hi] do
+              let i := run[u]!
+              let a := C.accesses[i]!
+              if a.shareCta b && firstConflict nb a b (fun _ _ => false) == some g then
+                out := out.push (g, i, j, .crossWarp)
+          else
+            let lo := searchFirst run fun i => !completes C.accesses[i]! H[j]!
+            for u in [lo:hi] do
+              let i := run[u]!
+              let a := C.accesses[i]!
+              if a.shareCta b && firstConflict nb a b (pipelined a · b ·) == some g then
+                out := out.push (g, i, j, .sameRole)
+  let lt (x y : Nat × Nat × Nat × PairKind) : Bool :=
+    x.1 < y.1 || (x.1 == y.1 && (x.2.1 < y.2.1 || (x.2.1 == y.2.1 && x.2.2.1 < y.2.2.1)))
+  return (out.qsort lt).map fun (_, i, j, k) => (i, j, k)
 
 /-! ## Decision -/
 

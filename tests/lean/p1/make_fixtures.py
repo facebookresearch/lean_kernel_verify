@@ -147,10 +147,12 @@ def kernel(
 # ----------------------------------------------------------------------- the bug
 
 
-def s2t(name, drain_mode):
+def s2t(name, drain_mode, ins=None):
     """drain_mode: None = the parent (no S_drain); "fix" = compute arrives S_drain after
     the wait::ld and the MMA waits it before the copy; "early" = the arrive precedes the
-    wait::ld; "nowait" = the arrive is there but the MMA does not wait."""
+    wait::ld; "nowait" = the arrive is there but the MMA does not wait. Inputs `ins`, by
+    default 1, 2, 3 and 48 m-blocks (many_mblocks: for TmemReuse.pairs' window search, runs
+    of 48 ld or st per compute warp and of 142 cp/mma in column group 2)."""
     f = f"{name}.py"
     m = var("m")
     mma_body = [
@@ -198,12 +200,21 @@ def s2t(name, drain_mode):
     bars = [("S_full", 1), ("S_empty", 2), ("dS_full", 2), ("dQ_full", 1)]
     if drain_mode:
         bars.append(("S_drain", 2))
-    ins = [
+    ins = ins or [
         inp("one_mblock", M=1, MODE=0),
         inp("two_mblocks", M=2, MODE=0),
         inp("three_mblocks", M=3, MODE=0),
+        inp("many_mblocks", M=48, MODE=0),
     ]
     return kernel(name, roles, bars, ins)
+
+
+def s2t_drain_scale():
+    """s2t_drain on 2000 m-blocks: 13998 TMEM accesses in the CTA, in runs of up to 5998,
+    for the cost of TmemReuse.pairs' window search: about 2 s for the whole file, about 12 s
+    with the search it replaced (every pair of a column group). run_all.sh runs it without
+    the self-checks, whose reference search is that quadratic one."""
+    return s2t("s2t_drain_scale", "fix", [inp("two_thousand_mblocks", M=2000, MODE=0)])
 
 
 # ------------------------------------------------------------ completion rules
@@ -1253,9 +1264,54 @@ def ledger_cycle():
     return k
 
 
+def ldst_runs():
+    """Window search (TmemReuse.pairs): role e (one warp) loads cols [0, 8) and stores cols
+    [16, 24) of its lane quarter in column group 0, waits for the store, arrives `ready`, and
+    only then waits for the load; the MMA waits `ready` and writes D cols [0, 32). The load is
+    unordered (F1, FAIL), the store ordered. The two are in one column group of one warp, with
+    `done` (the next wait of the kind) 4 for the load and 2 for the store: a search whose runs
+    mixed ld and st would bound them with a non-monotone predicate and miss the load."""
+    f = "ldst_runs.py"
+    e_body = [
+        tmem("ld", c(1), [rect("data", False, c(32), 32, c(0), 8)], f"{f}:10"),
+        tmem("st", c(1), [rect("data", True, c(32), 32, c(16), 8)], f"{f}:11"),
+        twait(False, f"{f}:12"),
+        arrive("ready", f"{f}:13"),
+        twait(True, f"{f}:14"),
+    ]
+    mma_body = [wait("ready", c(0), f"{f}:20"), mma(0, f"{f}:21", ncols=32)]
+    return kernel(
+        "ldst_runs",
+        [role("e", 1, e_body), role("mma", 1, mma_body)],
+        [("ready", 1)],
+        [inp("one", M=0, MODE=0)],
+    )
+
+
+def cross_warp_mbar():
+    """As cross_warp, with an mbarrier wait of the role (on `go`, which role `other`
+    completes) and no bar.sync between warp 0's completed load and warp 4's store: N2 (only
+    a bar.sync of the role orders intra-role cross-warp pairs), PASS with a note."""
+    f = "cross_warp_mbar.py"
+    body = [
+        tmem("ld", c(0), [rect("data", False, c(0), 32, c(0), 32)], f"{f}:10"),
+        twait(True, f"{f}:11"),
+        wait("go", c(0), f"{f}:12"),
+        tmem("st", c(4), [rect("data", True, c(0), 32, c(0), 32)], f"{f}:13"),
+        twait(False, f"{f}:14"),
+    ]
+    return kernel(
+        "cross_warp_mbar",
+        [role("pair", 2, body), role("other", 1, [arrive("go", f"{f}:20")])],
+        [("go", 1)],
+        [inp("one", M=0, MODE=0)],
+    )
+
+
 FIXTURES = {
     "s2t_race": lambda: s2t("s2t_race", None),
     "s2t_drain": lambda: s2t("s2t_drain", "fix"),
+    "s2t_drain_scale": s2t_drain_scale,
     "drain_before_wait_ld": lambda: s2t("drain_before_wait_ld", "early"),
     "drain_not_waited": lambda: s2t("drain_not_waited", "nowait"),
     "handoff": handoff,
@@ -1282,6 +1338,8 @@ FIXTURES = {
     "hang_vacuous": hang,
     "cluster_pair": cluster_pair,
     "ledger_cycle": ledger_cycle,
+    "ldst_runs": ldst_runs,
+    "cross_warp_mbar": cross_warp_mbar,
 }
 
 
