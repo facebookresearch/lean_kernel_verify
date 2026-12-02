@@ -555,18 +555,21 @@ row that may be a barrier or a branch is an ERROR (any other only computes data)
 
 ## P1-1 TMEM reuse ordered (`KV.TmemReuse.Holds`)
 
-Decided on a P1 KIR (`<kernel>__<digest>.p1.json`, written by the CuTe
-frontend's second translation pass; `kir.md` change 10) per input, over the
-clusters (a CTA without clusters) whose role traces are all complete.
+Decided on a P1 KIR with a top-level `tmem` (`kir.md` change 10; written by either
+frontend's second translation pass in the PTX translation, `<spec>.p1.json` TTGIR and
+`<kernel>__<digest>.p1.json` CuTe, `frontend_ptx.md` "P1 pass"; in the legacy
+translations by the CuTe frontend only) per input, over the clusters (a CTA without
+clusters) whose role traces are all complete.
 `#lkv_check_p1 kernel input tmemReuse` prints the report (`KV.runP1 kernel input
 [.tmemReuse]`); the theorem is `KV.Holds .tmemReuse kernel input`. P1-1 never changes a
 P0 verdict, is reported in its own section of report.md, and does not affect
 `lkv.py`'s outcome and exit status with its FAIL and UNDECIDED verdicts unless
 `--p1-strict` (then a P1 translation refused by design counts as UNDECIDED); its
 ERRORs always count (a failed P1 translation: an internal error of the P1 pass
-or invalid P1 KIR; a Lean error; an INCONSISTENT verdict). TTGIR variants are
-"not checked" (no TMEM events); a refused P1 translation is UNDECIDED with the
-reason (frontend_cute.md, refusals R1-R9), counted in `totals_p1`.
+or invalid P1 KIR; a Lean error; an INCONSISTENT verdict). Variants of the legacy
+TTGIR translation are "not checked" (no TMEM events); a refused P1-1 translation is
+UNDECIDED with the reason (`frontend_ptx.md`, refusals R1-R10; legacy CuTe:
+frontend_cute.md, R1-R9), counted in `totals_p1`.
 
 **Model.** A cell is (lane, 32-bit column), lane in [0, 128), column in [0,
 cols) of the CTA's single allocation (KIR `tmem.cols`; with `base = zero` the
@@ -709,17 +712,17 @@ PASS), and the persistent-handoff and split-role variants around them
 
 ## P1-2 async store sources reuse ordered (`KV.StoreReuse.Holds`)
 
-Decided on a P1 KIR whose top-level `p1` names P1-2 (`kir.md` change 15; the
-TTGIR frontend writes `<spec>.p1.json` in the PTX translation, its default, for every
-specialization with a bulk store, and `<spec>@cluster<dims>.p1.json` for a preferred
-cluster geometry, `frontend_ptx.md` "P1-2 pass") per input, over
+Decided on a P1 KIR whose top-level `p1` names P1-2 (`kir.md` change 15; either
+frontend writes it in the PTX translation, its default, for every variant with a bulk
+store: `<spec>.p1.json` TTGIR, also `<spec>@cluster<dims>.p1.json` for a preferred
+cluster geometry, and `<kernel>__<digest>.p1.json` CuTe, the KIR P1-1 is decided on,
+`frontend_ptx.md` "P1-2 pass") per input, over
 the clusters (a CTA without clusters) whose role traces are all complete.
 `#lkv_check_p1 kernel input storeReuse` prints the report (`KV.runP1 kernel input
 [.storeReuse]`); the theorem is `KV.Holds .storeReuse kernel input`. Like P1-1 it never changes a P0 verdict, is
 reported in its own section, and counts toward `lkv.py`'s outcome only with
-`--p1-strict` (its ERRORs always count). The legacy TTGIR translation does not check it
-(its specializations are `not_checked` for P1-2), nor does the CuTe frontend, which has
-no P1-2 pass (its runs report nothing for P1-2).
+`--p1-strict` (its ERRORs always count). The legacy translations do not check it
+(their variants are `not_checked` for P1-2).
 
 **Model** (PTX ISA 8.7 to 9.5, identical wording; sections "Completion Mechanisms
 for Asynchronous Copy Operations", "Bulk async-group completion mechanism",
@@ -1178,8 +1181,9 @@ with at least one note, whatever their outcome (a PASS can have notes).
   overwriting a tile other warps still read), deadlocks that depend on timing or
   ring depth, TMEM allocation lifetime and tcgen05 fences, proxy fences, TMA
   descriptor legality, writer/reader layout agreement, numerics and scale factors
-  (`bug_taxonomy.md`). P1-1 (TMEM reuse ordering) is CuTe only, P1-2 (bulk store
-  sources) the PTX translation of TLX/Triton kernels only. Named barriers and CTA
+  (`bug_taxonomy.md`). P1-1 (TMEM reuse ordering) and P1-2 (bulk store sources)
+  are decided in the PTX translation of every family (the legacy CuTe translation:
+  P1-1 only, the legacy TTGIR one: neither). Named barriers and CTA
   syncs order nothing in P0-2/P0-4 (a P0 KIR has none): P0-6 checks their
   convergence on the P0-6 KIR, and P1-1 and P1-2 use them in their happens-before.
 - Only concrete inputs are checked. CLC is analyzed under 3 schedules. Variants

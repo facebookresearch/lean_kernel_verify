@@ -63,16 +63,18 @@ follow items 1 to 3, 6 and 8.
    may return at once), the lockstep contents only turn stale repeated parities
    into presumed skips, and P0-4's transaction clauses are judged under every
    fitting share assignment (references/specs.md).
-10. **P1 KIR (P1-1 TMEM reuse ordered; CuTe only).** A P1 KIR (file suffix
-    `.p1.json`, written next to the P0 KIR by the CuTe frontend's second
-    translation pass) is a full KIR plus a top-level `tmem` and the `tmem`,
+10. **P1 KIR (P1-1 TMEM reuse ordered).** A P1 KIR (file suffix `.p1.json`,
+    written next to the P0 KIR by a frontend's second translation pass: either
+    frontend's in the PTX translation, the CuTe one's in the legacy translations;
+    with a top-level `p1` it decides the specs `p1` names, change 15) is a full KIR
+    plus a top-level `tmem` and the `tmem`,
     `tmem_wait` and `named_bar` events below. A P0 KIR contains none of them, so
     P0 KIRs and verdicts do not change. `emit_lean.py` emits
     `tmem := some {...}`, `#eval KV.runP1` and the P1-1 theorems
     (`KV.Holds .tmemReuse`) for a P1 KIR, and the P0 output for a P0 KIR byte
     for byte. In a P1 KIR every `wait`, `arrive` and `commit_arrive` of a role
     of several warps is issued by all its warps (P1-1 takes such an event as
-    every warp's and credits arrivals per warp; the CuTe P1 pass splits a role
+    every warp's and credits arrivals per warp; the P1 pass splits a role
     whose warps issue one only in part); `frontend/kir.py` checks that an
     `arrive` of such a role gives at least `warps` arrivals.
 11. **Thread-block clusters.** An optional top-level `cluster` (default
@@ -117,9 +119,10 @@ follow items 1 to 3, 6 and 8.
     threads that exit release (PTX ISA `exit`); IR.lean's `named_bar` gained the flag
     (false in every other KIR).
 15. **P1-2 (async store sources reuse ordered).** A P1 KIR may name the P1 specs
-    it is decided for in a top-level `p1` (`["P1-2"]`, as the TTGIR frontend's
-    PTX translation writes; absent: `["P1-1"]`, change 10, so the CuTe P1 KIRs do
-    not change): `tmem` is present iff `p1` names P1-1, the `tmem` and
+    it is decided for in a top-level `p1` (the PTX translation writes `["P1-1",
+    "P1-2"]` or `["P1-2"]` for a KIR that decides P1-2; absent: `["P1-1"]`,
+    change 10, so a P1 KIR deciding P1-1 alone does not change): `tmem` is present
+    iff `p1` names P1-1, the `tmem` and
     `tmem_wait` events need P1-1 and `named_bar` either. P1-2 adds the events
     `bulk_store`, `bulk_commit`, `bulk_wait`, `smem_write` and `tmap_write`
     (below) and an optional top-level `cta_threads`, the CTA's thread count (idle

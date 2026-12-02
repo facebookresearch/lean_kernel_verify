@@ -204,9 +204,8 @@ tests/         lean/ (Lean layer), ptx/ (PTX translator), ttgir/ and cute/ (host
   `cta_group::2` MMA or copy accesses the TMEM of both CTAs of its pair). A launch with a
   preferred cluster is checked with every cluster regular and with every cluster
   preferred.
-- Not yet the same for every language: P1-1 runs on CuTe DSL kernels only and P1-2 on
-  TLX/Triton kernels only, and CuTe DSL kernels with cluster launch control or launched
-  with a preferred cluster are refused.
+- Not yet the same for every language: CuTe DSL kernels with cluster launch control or
+  launched with a preferred cluster are refused.
 - Refused, with a message naming the PTX instruction and its source line: constructs the
   translator cannot translate exactly, among them im2col TMA
   ([references/frontend_ptx.md](references/frontend_ptx.md), "Refusals").

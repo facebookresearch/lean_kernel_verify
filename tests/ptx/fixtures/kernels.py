@@ -82,6 +82,7 @@ def kir_errors(facts) -> list:
     """frontend/kir.py's errors for a KIR around the Facts (1-D tensors of 4096 elements,
     every param 1, the barriers, roles, cluster and P1 `tmem` as they are)."""
     from ....frontend import kir
+    from ....frontend.ptx import translate as T
 
     tensors = [{"name": n, "kind": "global", "elem_bytes": t["elem_bytes"],
                 "shape": [{"e": "const", "w": 64, "v": 4096}], "strides": [{"e": "const", "w": 64, "v": 1}],
@@ -103,8 +104,7 @@ def kir_errors(facts) -> list:
                             "metadata": True})  # fmt: skip
             metadata[n] = [0] * 4 ** len(strides)
     obj = {"kir_version": 1, "kernel": "k", "source": "k.py", "ir": "ptx", "target": "sm_100",
-           **({"tmem": facts.tmem} if facts.tmem else {}),  # a P1 pass's (tmem.py)
-           **({"p1": facts.p1, "cta_threads": facts.cta_threads} if facts.p1 else {}),  # P1-2's
+           **T.p1_top(facts),  # a P1 pass's: tmem (P1-1), p1 and cta_threads (P1-2)
            **({"cluster": list(facts.cluster)} if facts.cluster != (1, 1, 1) else {}),
            **({"representative": list(facts.representative)} if facts.representative else {}),
            "grid": [{"e": "const", "w": 32, "v": 1}] * 3,

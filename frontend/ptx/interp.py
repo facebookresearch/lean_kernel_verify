@@ -149,6 +149,16 @@ class WarpData(Data):
     """Data that is the same in all lanes of each warp (module doc)."""
 
 
+@dataclass(frozen=True)
+class AddrBits(Data):
+    """Data that is a shared-memory address under bit operations, in a P1-2 pass: shifts
+    and and / or / xor carry its expression `expr` on (Translator._value), so that a
+    swizzle of the address can give an exact address again (bulk.unswizzle); everything
+    else reads it as data."""
+
+    expr: tuple = ()
+
+
 @dataclass
 class Kernel:
     """State shared by the roles of one kernel (mem.Memory holds the memory model)."""
@@ -238,6 +248,38 @@ class BarrierUse:
     select: tuple | None = None
 
 
+def _whole(bs: list, w: int):
+    """v if the w // 8 bytes bs are the bytes of one w-bit value v, as _capture_values takes
+    them apart (byte j: trunc(v >> 8j, 8)), else None."""
+    if w <= 8 or len(bs) != w // 8 or bs[0][0] != "trunc" or E.width(bs[0][2]) != w:
+        return None
+    v = bs[0][2]
+    for j, b in enumerate(bs[1:], 1):
+        x = b[2] if b[0] == "trunc" else None
+        if (
+            x is None
+            or x[0] != "bin"
+            or x[2] != "lshr"
+            or x[3] is not v
+            or not E.is_const(x[4], 8 * j)
+        ):
+            return None
+    return v
+
+
+def _bytes_value(bs: list, w: int):
+    """The w-bit value of the bytes bs (the low byte first). The bytes of one value (_whole)
+    that holds the TMEM allocation's address (tmem.TMEM_BASE) give that value: it is not
+    taken apart."""
+    whole = _whole(bs, w)
+    if whole is not None and "%T:tmem" in E.free_vars(whole):
+        return whole
+    v = E.ext(bs[0], w, False) if w > 8 else bs[0]
+    for j, b in enumerate(bs[1:], 1):
+        v = E.bin("or", v, E.bin("shl", E.ext(b, w, False), E.const(8 * j, w)))
+    return v
+
+
 def _launch_only(e, params, created) -> bool:
     """e depends on nothing but the launch: no thread variable, no variable of a role
     (one it created), only parameters and the frontend's reserved symbols."""
@@ -271,9 +313,11 @@ class _Loop:
 
 
 class Translator:
-    def __init__(self, k: Kernel, tree, w0: int, nw: int, name: str):
+    def __init__(self, k: Kernel, tree, w0: int, nw: int, name: str, orig=None):
         self.k, self.tree = k, tree
         self.w0, self.nw, self.name = w0, nw, name
+        # (first warp, warps) of the role before warp splitting (translate.split_role)
+        self.ow0, self.onw = orig or (w0, nw)
         self.env: dict = {}
         self.stmts: list = []
         self.mask = E.TRUE
@@ -2039,7 +2083,7 @@ class Translator:
                 self.k.mem.execute(self, i, mn)  # (sync.py)
                 return
             self._shared_drop(i, mn)
-            if mn == "ld.shared" and self._capture_load(i):
+            if mn == "ld.shared" and self._known_load(i):
                 return
             if self._handoff_load(i, mn):
                 return
@@ -2166,6 +2210,13 @@ class Translator:
                     for b in range(w // 8)]  # fmt: skip
         return out if len(out) == nb else None
 
+    def _known_load(self, i) -> bool:
+        """An ld.shared whose destinations the model knows: a capture (_capture_load) or, in
+        a P1 pass, of tcgen05.alloc's slot, the TMEM allocation's address (tmem.py)."""
+        return self._capture_load(i) or (
+            self.k.p1 is not None and self.k.p1.base_load(self, i)
+        )
+
     def _capture_load(self, i) -> bool:
         """A worker's ld.shared between its first and second fork barrier of every byte
         the default stored before its first one (_capture_store): its destination(s) get
@@ -2186,10 +2237,7 @@ class Translator:
         if any(r is None for r in regs) or len(regs) * w // 8 != len(where):
             return False
         for k, r in enumerate(regs):
-            bs = [caps[b] for b in where[k * w // 8 : (k + 1) * w // 8]]
-            v = E.ext(bs[0], w, False) if w > 8 else bs[0]
-            for j, b in enumerate(bs[1:], 1):
-                v = E.bin("or", v, E.bin("shl", E.ext(b, w, False), E.const(8 * j, w)))
+            v = _bytes_value([caps[b] for b in where[k * w // 8 : (k + 1) * w // 8]], w)
             rw = _reg_width(self.k.fn.regs.get(r, "b32"))
             self.write(r, E.ext(v, rw, signed) if rw > w else v)
         self.k.capture_forwarded.update(where)
@@ -2517,11 +2565,22 @@ class Translator:
         if not isinstance(v, Data) and E.reserved(v) and _transformed(v):
             # Bit operations on an address (a tcgen05 smem descriptor): the value depends
             # on where the buffer is, which the model does not know; but the peer-bit
-            # mask of a CTA pair's barrier names the pair's even CTA (cluster.py).
-            from .cluster import peer  # cluster.py imports this module
+            # mask of a CTA pair's barrier names the pair's even CTA (cluster.py), and in
+            # a P1-2 pass a swizzle below the symbol's alignment keeps the address exact
+            # (bulk.unswizzle).
+            from . import bulk  # (they import this module)
+            from .cluster import peer
 
             op = self.cur.opcode if self.cur else "?"
-            v = peer(self, v) or Data(f"an address transformed by {op} at {self.loc()}")
+            origin = f"an address transformed by {op} at {self.loc()}"
+            p12 = bulk.of(self) is not None and any(
+                n.startswith("%s:") for n in E.free_vars(v)
+            )
+            v = (
+                peer(self, v)
+                or (bulk.unswizzle(self, v) if p12 else None)
+                or (AddrBits(origin, v) if p12 else Data(origin))
+            )
         if not isinstance(v, Data):
             v = self.scalarize(v)
             if v[0] not in ("const", "var", "pid", "nprog"):
@@ -2656,6 +2715,20 @@ class Translator:
             args = [self.operand(i, 1, w)]
         else:
             args = [self.operand(i, k, w, signed) for k in range(1, n)]
+        return self._result(i, mn, base, args, w, signed)
+
+    def _result(self, i, mn, base, args, w, signed) -> list:
+        """_value's results from its operands `args`: data if an operand is data, else the
+        arithmetic; a swizzle's bit operations on an address (AddrBits, P1-2) are exact,
+        for bulk.unswizzle."""
+        if base in ("shl", "shr", "and", "or", "xor") and any(
+            isinstance(a, AddrBits) for a in args
+        ):
+            ex = [a.expr if isinstance(a, AddrBits) else a for a in args]
+            if not any(isinstance(a, Data) for a in ex) and all(
+                E.width(a) == w for a in ex[: 1 if base in ("shl", "shr") else 2]
+            ):
+                return [self._arith(i, mn, base, ex, w, signed)]
         data = next((a for a in args if isinstance(a, Data)), None)
         if data is not None:
             return [self._data(data.origin, args)] * len(_dest_regs(i))
@@ -2994,6 +3067,12 @@ class Translator:
                 i, "shfl.sync of a value that depends on which lane elect.sync picks"
             )
         src = E.select(ok, j, lane)
+        if E.is_const(src) and self.k.p1 is not None and "P1-1" in self.k.p1.specs:
+            # a broadcast from one source lane: its value there, an expression of the warp
+            # (a P1-1 pass: a TMEM address of each warp's lane quarter, kept by a uniform
+            # loop slot plus its warp part; the P0 pass keeps its lane table)
+            self.write(regs[0][1], E.subst(v, {"%lane": src}))
+            return
         out, vw = [], {}  # vw: v in each warp
         for w, ln in self.threads():
             s = E.subst(src, self.thread_subst(w, ln))

@@ -101,12 +101,12 @@ one to one as the constructors of `lean/KV/IR.lean`. In short:
   `gstore` / `gatomic`, and `work` (the work item a role is processing).
 - Every statement and event keeps the IR `loc` for reporting.
 - A P1 KIR (`.p1.json`) comes from a second translation pass, so P0 KIRs do not
-  change: the CuTe frontend's adds the TMEM events `tmem` (ld/st/cp/mma with exact
-  lane x column rectangles), `tmem_wait` and `named_bar`, and the top-level `tmem`
-  allocation (P1-1, `kir.md` change 10); the TTGIR frontend's, in the PTX
-  translation, adds `bulk_store`, `bulk_commit`, `bulk_wait`, `smem_write`,
-  `tmap_write` and `named_bar`, and the top-level `p1` and `cta_threads` (P1-2,
-  change 15).
+  change; in the PTX translation either frontend's decides P1-1 and P1-2 together.
+  For P1-1 it adds the TMEM events `tmem` (ld/st/cp/mma with exact lane x column
+  rectangles), `tmem_wait` and `named_bar`, and the top-level `tmem` allocation
+  (`kir.md` change 10); for P1-2 `bulk_store`, `bulk_commit`, `bulk_wait`,
+  `smem_write`, `tmap_write` and `named_bar`, and the top-level `p1` and
+  `cta_threads` (change 15). The legacy CuTe translation's decides P1-1 only.
 - A P0-6 KIR (`.nb.json`, from every variant's PTX whatever the translation) has the
   events `named_bar`, `nb_open` and `nb_rep` and the top-level `nbar` (change 14).
 - Host-selected flags (constexprs such as FULL_TILES) are resolved at compile
@@ -315,13 +315,16 @@ it names in `elision_flags` the flags that select a mask-elided fast path.
    PTX, not SASS; the commits that complete them by the same lane: the DSL does not
    elect a commit (checked), so this rests on the kernel's `elect_one` around it or on
    a whole-warp commit, not checked) and the PTX completion rules it encodes (ld/st
-   complete at `tcgen05.wait`, cp/mma at a landed later commit of the same thread).
+   complete at `tcgen05.wait`, cp/mma at a landed later commit of the same thread);
+   for addresses relative to the allocation, that the slot `tcgen05.alloc` wrote,
+   read back after a barrier with no shared-memory write between (checked), holds
+   the allocation's address: no other role writes it (not checked).
 6. For P1-1 only: the P1 ledger (`Run.ledgersP1`: item 4's ledger whose
    happens-before also uses per-wait needs, `k x count` minus the other roles'
    arrivals that may precede the wait's return, `SlotLedger.needsWith`; argued
    sound in Ledger.lean, not proved), named-barrier semantics (a thread blocked
    in `bar.sync` arrives once per phase) and the reading of a role of several
-   warps on which every P1-1 PASS rests. The CuTe P1 pass makes every warp of a
+   warps on which every P1-1 PASS rests. The P1 pass makes every warp of a
    role issue each of its mbarrier waits, arrives and commits (it splits a role
    whose warps issue one only in part, e.g. a thread-0 arrive or wait, and
    refuses one under a runtime lane condition, R7). Its warps need not be at one

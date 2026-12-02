@@ -29,12 +29,15 @@ cluster dims the all-preferred geometry `<spec>@cluster<dims>` or the refused
 `<spec>@cluster`, decided before anything is translated; a launch whose function's
 required cluster differs from its cluster dims refuses each of them.
 
-P1 pass (LKV_FRONTEND=ptx only; LKV_P1=0 skips it): the PTX core's P1-2 events
-(frontend/ptx/bulk.py; references/kir.md change 15) give a P1 KIR <spec>.p1.json per
-specialization with a bulk async store (and per all-preferred geometry; where
-preferred_geometry fails: `<spec>@cluster` refused), logged as
-`[to_kir] <spec>: P1 (P1-2): ...`, or `P1 refused|error|not_applicable: <why>`; it never
-changes the P0 KIR or the exit status.
+P1 pass (LKV_FRONTEND=ptx only; LKV_P1=0 skips it): the PTX core's P1 pass of both P1
+specs (frontend/ptx/translate.py translate_p1: the TMEM events of P1-1, tmem.py, and the
+bulk store events of P1-2, bulk.py; references/kir.md changes 10 and 15) gives a P1 KIR
+<spec>.p1.json per specialization that allocates TMEM or has a bulk async store (and per
+all-preferred geometry; where preferred_geometry fails: `<spec>@cluster` refused), deciding
+the specs that translate (a refusal of one spec's rules leaves the other's verdicts),
+logged as `[to_kir] <spec>: P1 (<specs>): ...` and, per spec it does not decide,
+`<spec> refused|error|not_applicable: <why>`; it never changes the P0 KIR or the exit
+status.
 
 P0-6 pass (whatever the translation): the PTX's barrier pass (build_nb,
 frontend/ptx/nbar.py; references/kir.md change 14) gives a P0-6 KIR <spec>.nb.json per
@@ -52,10 +55,12 @@ humans): one entry per variant (`<spec>`, `<spec>@cluster<dims>`, `<spec>@cluste
 spec order, each specialization's regular variant first), as in the CuTe frontend's
 kir/report.json: {variant, kernel, inputs (those with a launch of the specialization),
 the P0 translation's "kir" or "error" and "kind" (none for a geometry the legacy P0
-translation does not check), "nb": {status, kir | error} (P0-6), "p1": {status, kir |
-error, specs} (P1-2; not_checked in the legacy translation)}. It is written before the
-first task, every result still to come an error (to_kir stopped before it), and again as
-each line is logged, so a to_kir that stops leaves every result it logged.
+translation does not check), "nb": {status, kir | error} (P0-6), "p1": [{status, kir |
+error, specs}] (one entry per result of the P1 pass, each P1 spec in one: the P1 KIR and
+the specs it decides first; both specs not_checked in the legacy translation)}. It is
+written before the first task, every result still to come an error (to_kir stopped before
+it), and again as each line is logged, so a to_kir that stops leaves every result it
+logged.
 """
 
 import argparse
@@ -72,7 +77,7 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 from .. import kir as kir_contract
-from ..ptx import launch as ptx_launch
+from ..ptx import launch as ptx_launch, p1specs
 from . import kir_build as K, op_table, var_names
 from .mlir_text import (
     Block,
@@ -1603,17 +1608,19 @@ def build_ptx(
     case: dict,
     geometry: tuple | None = None,
     p1: bool = False,
-) -> dict | None:
+) -> dict | tuple:
     """The KIR of a specialization from its PTX (LKV_FRONTEND=ptx): the PTX
     core's Facts (frontend/ptx/translate.py) assembled as build() assembles the
     Translator's, with the same names, tensors (host descriptors and the CLC tables
     included), params, inputs and checks. `geometry`: the cluster dims every cluster
     of the launches has instead of their regular ones (preferred_geometry: dims that
-    divide every grid). With `p1` the P1 KIR of P1-2 (policy p1 ["P1-2"];
-    top-level `p1`), None if the kernel has no bulk store (seen in the parsed PTX, before
-    anything is translated) or none the P1 pass finds. The PTX is parsed once: the core
-    translates the parsed module. A launch's required cluster is refused by the caller
-    (geometries), as for every pass."""
+    divide every grid). With `p1` the P1 pass of both P1 specs (translate_p1): (the P1
+    KIR, with the top-level `tmem` / `p1` / `cta_threads` of the specs it decides, or None
+    if it decides none, {spec: (kind, text)}); a kernel with neither tcgen05 instructions
+    nor a bulk store (seen in the parsed PTX, before anything is translated) gives (None,
+    "none" for both). The PTX is parsed once: the core translates the parsed module. A
+    launch's required cluster is refused by the caller (geometries), as for every
+    pass."""
     # Imported here: the legacy translation must not depend on the new core while both run.
     from ..ptx import anchors, parse as ptx_parse, translate as T
 
@@ -1630,8 +1637,8 @@ def build_ptx(
         fn = module.function(records[0]["entry"])
     except (ptx_parse.PtxSyntaxError, KeyError) as e:
         raise KirError(f"{spec['ptx']}: {type(e).__name__}: {e}", kind="error") from e
-    if p1 and not any(T._BULK_STORE.match(i.opcode) for i in fn.instructions()):
-        return None  # nothing for P1-2 to check, whatever the translation would give
+    if p1 and not any(T.p1_present(fn.instructions()).values()):
+        return None, {s: ("none", p1specs.NONE[s]) for s in p1specs.SPECS}
     work = case.get("work", {})
     try:
         sites, _notes = anchors.resolve(
@@ -1644,12 +1651,16 @@ def build_ptx(
                    tensors={n: {"elem_bytes": a["elem_bytes"], "float": a["dtype"].startswith(("float", "bfloat"))}
                             for n, a in snap0.items() if a["kind"] == "tensor"}, blocks=_desc_blocks(launches),
                    work={"fields": list(work), "mode": "gate", "per": per, "sites": sites},
-                   **({"p1": ["P1-2"]} if p1 else {}), **_gsync_policy(case))  # fmt: skip
-    facts = T.translate(text, fn.name, records, pol, module)
-    if facts.refusals:
-        raise KirError(facts.refusals[0]["msg"], kind=facts.refusals[0]["kind"])
-    if p1 and not facts.p1:
-        return None
+                   **_gsync_policy(case))  # fmt: skip
+    results = None
+    if p1:
+        facts, results = T.translate_p1(text, fn.name, records, pol, module)
+        if facts is None:
+            return None, results
+    else:
+        facts = T.translate(text, fn.name, records, pol, module)
+        if facts.refusals:
+            raise KirError(facts.refusals[0]["msg"], kind=facts.refusals[0]["kind"])
     roles = [{k: r[k] for k in ("name", "warps", "threads_per_issue", "body", "group") if k in r}
              for r in facts.roles]  # fmt: skip
     metadata = {n for n, t in facts.tensors.items() if t["metadata"]}
@@ -1702,11 +1713,10 @@ def build_ptx(
     if geometry is not None:
         doc["case"]["name"] += geometry_suffix(geometry)
     if p1:
-        doc["p1"] = facts.p1
-        doc["cta_threads"] = facts.cta_threads
+        doc |= T.p1_top(facts)
     if facts.representative:  # kir.md change 18
         doc["representative"] = list(facts.representative)
-    return doc
+    return (doc, results) if p1 else doc
 
 
 def _geometry_launches(launches: list, geometry: tuple) -> list:
@@ -1871,14 +1881,17 @@ PASS_NAME = {"p0": "P0 translation", "nb": "P0-6 pass", "p1": "P1 pass"}
 class Done(NamedTuple):
     """What a task (translate_all) sends back, all its log line needs (_line): `kind`
     "kir" with the KIR's summary in `text` (and for a P1 KIR the P1 specs it decides,
-    `p1`), "none" for a P1 pass on a kernel without a bulk store (why in `text`), or the
-    failure kind "gap" or "error" (failure_kind) with its message in `text` and the
-    exception's class in `exc` (_loaded gives it back)."""
+    `p1`), "none" for a P1 pass that has nothing to check (why in `text`), or the failure
+    kind "gap" or "error" (failure_kind) with its message in `text` and the exception's
+    class in `exc` (_loaded gives it back). A P1 pass's `others`: (spec, kind, text) of
+    each P1 spec its KIR does not decide (translate_p1's results: "none", "gap",
+    "error"); without them a failure of the P1 pass is both specs'."""
 
     kind: str
     text: str = ""
     p1: tuple = ()
     exc: str = ""
+    others: tuple = ()
 
 
 def geometries(dump: dict, key: str) -> list:
@@ -1917,15 +1930,14 @@ def _variants(dump: dict, key: str, pas: str) -> list:
     return geometries(dump, key)
 
 
-def _kir(
-    where: Path, dump: dict, case: dict, pas: str, key: str, geometry
-) -> dict | None:
-    """Pass `pas` of one variant: its KIR, checked against the KIR contract, or None (the
-    P1 pass on a kernel without a bulk store)."""
+def _kir(where: Path, dump: dict, case: dict, pas: str, key: str, geometry) -> tuple:
+    """Pass `pas` of one variant: (its KIR, checked against the KIR contract, or None for
+    a P1 pass that decides no spec; the P1 pass's results per spec, else None)."""
+    results = None
     if pas == "nb":
         kir, what = build_nb(where, dump, key, case, geometry), "P0-6 KIR contract"
     elif pas == "p1":
-        kir, what = (
+        (kir, results), what = (
             build_ptx(where, dump, key, case, geometry, p1=True),
             "P1 KIR contract",
         )
@@ -1938,7 +1950,7 @@ def _kir(
     if violations:
         raise KirError(f"{what} (frontend/kir.py): {'; '.join(violations[:5])}",
                        kind="error")  # fmt: skip
-    return kir
+    return kir, results
 
 
 def _task(where: Path, dump: dict, case: dict, task: tuple) -> Done:
@@ -1949,17 +1961,22 @@ def _task(where: Path, dump: dict, case: dict, task: tuple) -> Done:
     P1 passes never stop the P0 KIRs)."""
     pas, name, key, geometry = task
     try:
-        kir = _kir(where, dump, case, pas, key, geometry)
+        kir, results = _kir(where, dump, case, pas, key, geometry)
     except (KirError, SliceError, OpError, ParseError) as e:
         return Done(failure_kind(e), str(e), exc=type(e).__name__)
     except Exception as e:  # noqa: BLE001 - see the docstring
         traceback.print_exc()
         why = PASS_NAME[pas] + ("" if pas == "nb" else " internal error")
         return Done("error", f"{why}: {type(e).__name__}: {e}")
-    if kir is None:
-        return Done("none", "the kernel has no bulk async store")
+    others = tuple((s, k, t) for s, (k, t) in (results or {}).items() if k != "kir")
+    if kir is None:  # a P1 pass that decides no spec: its first refusal, else "none"
+        first = [(k, t) for _s, k, t in others if k != "none"] + [x[1:] for x in others]
+        return Done(
+            *(first[0] if first else ("none", "nothing to check")), others=others
+        )
     (where / f"{name}{KIR_SUFFIX[pas]}").write_text(json.dumps(kir))
-    return Done("kir", summary(kir), tuple(kir["p1"]) if pas == "p1" else ())
+    decided = tuple(s for s, (k, _t) in (results or {}).items() if k == "kir")
+    return Done("kir", summary(kir), decided, others=others)
 
 
 def _child(where: Path, dump: dict, case: dict, task: tuple, conn) -> None:
@@ -2015,13 +2032,24 @@ def _plan(dump: dict, passes: tuple) -> tuple[list, list]:
     return order, tasks
 
 
-# report.json's status of a P0-6 or P1 result (Report), by the kind of its Done.
-STATUS = {"kir": "checked", "none": "not_applicable", "gap": "refused", "error": "error",
-          "not_checked": "not_checked"}  # fmt: skip
 # The P1 result of a variant of the legacy translation, which has no P1 pass.
 LEGACY_P1 = Done(
-    "not_checked", "P1-2 not checked: the legacy TTGIR translation has no P1 pass"
+    "not_checked",
+    "P1-1 and P1-2 not checked: the legacy TTGIR translation has no P1 pass",
 )
+
+
+def p1_entries(kir: str, r: Done) -> list:
+    """report.json's "p1" of a P1 pass's result (p1specs.entries): the P1 KIR (`kir`) and
+    the specs it decides, if any, then one entry per (status, why) of the specs it does not
+    decide; a result without `others` (a failure of the whole pass, the legacy translation,
+    to_kir stopped) is both specs'."""
+    if r.kind == "kir":
+        checked = {"status": "checked", "kir": kir, "specs": list(r.p1)}
+        return p1specs.entries(checked, r.others)
+    return p1specs.entries(
+        None, r.others or [(s, r.kind, r.text) for s in p1specs.SPECS]
+    )
 
 
 class Report:
@@ -2067,10 +2095,9 @@ class Report:
                 if pas == "p0":  # at the top, as in the CuTe frontend's kir/report.json
                     e |= out if r.kind == "kir" else {**out, "kind": r.kind}
                 elif pas == "nb":
-                    e["nb"] = {"status": STATUS[r.kind], **out}
+                    e["nb"] = {"status": p1specs.STATUS[r.kind], **out}
                 else:
-                    specs = list(r.p1) if r.kind == "kir" else ["P1-2"]
-                    e["p1"] = {"status": STATUS[r.kind], **out, "specs": specs}
+                    e["p1"] = p1_entries(out.get("kir", ""), r)
             entries.append(e)
         tmp = self.path.with_name(self.path.name + ".tmp")
         tmp.write_text(json.dumps(entries, indent=1))
@@ -2750,10 +2777,11 @@ def translate(dump_path: Path, case: dict) -> dict:
 
 
 def translate_p1(dump_path: Path, case: dict) -> dict:
-    """The P1 pass (module doc): {name: P1 KIR, None (no bulk store) or the exception that
-    refused it} per specialization and, with a preferred cluster geometry, also for the
-    all-preferred geometry (`<spec>@cluster<dims>`, or `<spec>@cluster` refused: the
-    variants of translate, geometries); writes <name>.p1.json for each P1 KIR
+    """The P1 pass (module doc): {name: P1 KIR, None (nothing to check) or the exception
+    that refused it (a refusal of every spec; one that leaves a spec decided is in the
+    report, report.json "p1")} per specialization and, with a preferred cluster geometry,
+    also for the all-preferred geometry (`<spec>@cluster<dims>`, or `<spec>@cluster`
+    refused: the variants of translate, geometries); writes <name>.p1.json for each P1 KIR
     (translate_all's P1 pass)."""
     return _loaded(dump_path, translate_all(dump_path, case, ("p1",)))
 
@@ -2768,13 +2796,11 @@ def _line(pas: str, name: str, r: Done) -> str:
         if r.kind == "kir":
             return f"[to_kir] {name}: P0-6 {name}.nb.json ({r.text})"
         return f"[to_kir] {name}: P0-6 FAILED ({r.kind}): {r.text}"
-    if r.kind == "kir":
-        return f"[to_kir] {name}: P1 ({', '.join(r.p1)}): {name}.p1.json ({r.text})"
-    if r.kind == "none":
-        return f"[to_kir] {name}: P1 not_applicable: {r.text}"
-    return (
-        f"[to_kir] {name}: P1 {'error' if r.kind == 'error' else 'refused'}: {r.text}"
-    )
+    lines = [f"[to_kir] {name}: P1 ({', '.join(r.p1)}): {name}.p1.json ({r.text})"
+             ] if r.kind == "kir" else []  # fmt: skip
+    lines += [f"[to_kir] {name}: {'/'.join(e['specs'])} {e['status']}: {e['error']}"
+              for e in p1_entries("", r) if e["status"] != "checked"]  # fmt: skip
+    return "\n".join(lines)
 
 
 def events_of(stmts: list):

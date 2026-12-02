@@ -13,7 +13,16 @@ and ::st, cp and shift and mma (dense with a TMEM A, block-scaled with its scale
 an instruction descriptor known only in its shape bits, cta_group::2 with the pair's
 cta_mask, the .collector::a qualifiers) by one thread, named barriers; their order next
 to the mbarrier events; the allocation and the KIR `tmem`; the role split by an mbarrier
-event part of a role issues. Refusals R1, R2, R3, R5, R6, R7 and R10, the Triton family, and the P0 pass
+event part of a role issues. Addresses relative to the allocation (either family): the
+allocation's address read back from tcgen05.alloc's slot after a barrier (also by a part of
+the role a split leaves without the allocating warp), plus an offset; a warp id a shuffle
+broadcasts keeps a loop-carried address per warp. The read is the allocation's address only
+after a sync of every thread that runs its block (no count, or one of at least the role's
+threads before a split; not an arrive, a guarded barrier or a smaller count, a count
+register's value where the barrier reads it), in the alloc's block, with no redefinition of
+the alloc's address register (scalar, vector, pair destination) or a read wider than the
+slot, and in P1-1 passes only, as the shuffle's broadcast (the P0 pass and a P1-2 pass alone
+keep data and lane tables). Refusals R1, R2, R3, R5, R6, R7 and R10, and the P0 pass
 unchanged.
 """
 
@@ -29,7 +38,13 @@ if __package__ in (None, ""):
     sys.modules["lkv_root"] = _root
     __package__ = "lkv_root.tests.ptx"  # noqa: A001
 
-from .fixtures.kernels import events, kir_errors, run, statements  # noqa: E402
+from .fixtures.kernels import (  # noqa: E402
+    evaluate,
+    events,
+    kir_errors,
+    run,
+    statements,
+)
 
 # thread id, n, the shared array, warp, thread 0, warp 0, the pointer x, an elected lane,
 # and the 512-column allocation by warp 0 (its address at smem+16).
@@ -49,8 +64,8 @@ ALLOC = """
 """
 
 
-def p1(body, alloc=ALLOC, threads=32, **kw):
-    return run(PRE + alloc + body + "\n    ret;\n", family="cute", p1=True,
+def p1(body, alloc=ALLOC, threads=32, family="cute", **kw):
+    return run(PRE + alloc + body + "\n    ret;\n", family=family, p1=True,
                threads=threads, **kw)  # fmt: skip
 
 
@@ -326,9 +341,222 @@ L:
             (f.refusals, f.tmem), ([], None)
         )  # nothing allocated or accessed
 
-    def test_triton_family(self):
-        f = run(PRE + ALLOC + "    ret;\n", family="ttgir", p1=True)
-        self.assertIn("no P1-1 pass for Triton kernels", refusal(f))
+
+class RelativeAddresses(unittest.TestCase):
+    # Triton's addresses: the allocation's (read back from its slot at smem+16 after a
+    # barrier) plus a lane quarter and 64 columns, in a 128-column allocation
+    ALLOC128 = ALLOC.replace("%r9;", "128;")
+    READ = """
+    bar.sync 0;
+    ld.shared.b32 %r40, [smem+16];
+    add.s32 %r41, %r40, 64;
+    and.b32 %r20, %r3, 3;
+    shl.b32 %r21, %r20, 21;
+    add.s32 %r22, %r41, %r21;
+    tcgen05.ld.sync.aligned.32x32b.x2.b32 {%r30, %r31}, [%r22];
+    tcgen05.wait::ld.sync.aligned;"""
+
+    def check(self, f, warps=4):
+        self.assertEqual(f.refusals, [])
+        self.assertEqual(f.tmem, {"cols": 128, "base": "relative"})
+        got = []
+        for r in f.roles:
+            for lp in (s for s in statements(r["body"]) if s["op"] == "for"):
+                ev = lp["body"][-1]
+                for w in range(lp["ub"]["v"]):
+                    env = {lp["var"]: w}
+                    env.update(
+                        {s["var"]: value(s["expr"], env) for s in lp["body"][:-1]}
+                    )
+                    got.append((value(ev["warp"], env), rects(ev, env)))
+            got += [(e["warp"]["v"], rects(e)) for e in events(f, "tmem", r["name"])
+                    if isinstance(e["warp"], dict) and e["warp"]["e"] == "const"]  # fmt: skip
+        self.assertEqual(sorted(got), [(w, [("data", False, 32 * w, 32, 64, 2)])
+                                       for w in range(warps)])  # fmt: skip
+        self.assertEqual(kir_errors(f), [])
+
+    def test_either_family(self):
+        for family in ("cute", "ttgir"):
+            with self.subTest(family=family):
+                self.check(
+                    p1(self.READ, alloc=self.ALLOC128, threads=128, family=family)
+                )
+
+    def test_part_without_the_allocating_warp(self):
+        # a thread-0 arrive splits the role: warps 1-3 read the slot after the barrier
+        # warp 0 passed once it allocated; a count must cover the role before the split (a
+        # barrier of 96 threads may complete with warps 1-3 alone)
+        arrive = "    @%p12 mbarrier.arrive.shared::cta.b64 _, [%r10];\n"
+        for bar in ("bar.sync 0;", "bar.sync 0, 128;"):
+            with self.subTest(bar=bar):
+                body = self.READ.replace("bar.sync 0;", bar)
+                f = p1(body, alloc=arrive + self.ALLOC128, threads=128)
+                self.assertEqual([r["name"] for r in f.roles], ["warps0_0", "warps1_3"])
+                self.check(f)
+        f = p1(self.READ.replace("bar.sync 0;", "bar.sync 0, 96;"),
+               alloc=arrive + self.ALLOC128, threads=128)  # fmt: skip
+        self.assertIn("R1: tcgen05.ld: data value from ld.shared.b32", refusal(f))
+
+    def test_slot_read_in_p1_1_passes_only(self):
+        # the slot gives the allocation's address in a P1-1 pass only: in the P0 pass and
+        # a P1-2 pass alone it is data, as before (a branch on it, around a write into a
+        # bulk store's source, is a branch on data there)
+        body = (
+            self.ALLOC128
+            + """
+    bar.sync 0;
+    ld.shared.b32 %r40, [smem+16];
+    setp.eq.s32 %p20, %r40, 0;
+    @%p20 bra SKIP;
+    st.shared.u32 [%r10+256], %r1;
+SKIP:
+    @%p12 cp.async.bulk.global.shared::cta.bulk_group [%rd1], [%r10+256], 2048;
+    @%p12 cp.async.bulk.commit_group;
+    @%p12 cp.async.bulk.wait_group.read 0;
+"""
+        )
+        got = {str(specs): refusal(run(PRE + body + "\n    ret;\n", threads=128, p1=specs))
+               for specs in ([], ["P1-1"], ["P1-2"], ["P1-1", "P1-2"])}  # fmt: skip
+        data = (
+            "data value from setp of data at fbcode/k.py:1 reaches a branch condition"
+        )
+        base = "data value from an address transformed by setp.eq.s32 at fbcode/k.py:1"
+        self.assertEqual({k: (data in v, base in v) for k, v in got.items()}, {
+            "[]": (True, False), "['P1-2']": (True, False),
+            "['P1-1']": (False, True), "['P1-1', 'P1-2']": (False, True)})  # fmt: skip
+
+    def test_broadcast_in_p1_1_passes_only(self):
+        # a shuffle broadcasting lane 0's tid * tid, a global store's offset: in a P1-1 pass
+        # its value there (an expression of the warp), in the P0 pass and a P1-2 pass alone
+        # the lane table as before; the offsets are the same
+        body = (
+            ALLOC
+            + """
+    mul.lo.u32 %r49, %r1, %r1;
+    shfl.sync.idx.b32 %r50, %r49, 0, 31, -1;
+    mul.wide.u32 %rd5, %r50, 4;
+    add.s64 %rd6, %rd1, %rd5;
+    st.global.u32 [%rd6], %r1;
+    @%p12 cp.async.bulk.global.shared::cta.bulk_group [%rd1], [%r10+4096], 2048;
+    @%p12 cp.async.bulk.commit_group;
+    @%p12 cp.async.bulk.wait_group.read 0;
+"""
+        )
+        got = {}
+        for specs in ([], ["P1-1"], ["P1-2"], ["P1-1", "P1-2"]):
+            f = run(PRE + body + "\n    ret;\n", family="cute", threads=128, p1=specs)
+            self.assertEqual(f.refusals, [])
+            offs = sorted(
+                o for t in evaluate(f, {"n": 1}) if t[0] == "gstore" for o in t[2]
+            )
+            got[str(specs)] = (events(f, "gstore")[0]["offsets"], offs)
+        self.assertEqual(got["[]"], got["['P1-2']"])
+        self.assertEqual(got["['P1-1']"], got["['P1-1', 'P1-2']"])
+        self.assertNotEqual(got["[]"][0], got["['P1-1']"][0])
+        self.assertEqual(got["[]"][1], got["['P1-1']"][1])
+
+    def test_barriers(self):
+        # the barrier between the allocation and the read orders the allocating warp with
+        # every thread of the role (128): a sync (not an arrive) that every thread runs (no
+        # guard), with no thread count or a count of at least 128 (a register's too, read
+        # where the barrier reads it)
+        ok = [
+            "bar.sync 1, 128;",
+            "barrier.sync 1, 128;",
+            "bar.red.popc.u32 %r15, 1, %p11;",
+            "bar.red.popc.u32 %r15, 1, 128, %p11;",
+            "mov.b32 %r14, 128;\n    bar.sync 1, %r14;",
+        ]
+        refused = ["bar.sync 1, 32;", "barrier.sync.aligned 1, 96;", "bar.arrive 0, 128;",
+                   "bar.red.popc.u32 %r15, 1, 32, %p11;",
+                   "setp.ne.s32 %p13, %r2, 0;\n    @%p13 bar.sync 0;",
+                   "mov.b32 %r14, 32;\n    bar.sync 1, %r14;\n    mov.b32 %r14, 128;"]  # fmt: skip
+        for bar in ok + refused:
+            with self.subTest(bar=bar):
+                body = self.READ.replace("bar.sync 0;", bar)
+                f = p1(body, alloc=self.ALLOC128, threads=128, family="ttgir")
+                if bar in ok:
+                    self.check(f)
+                else:
+                    self.assertIn(
+                        "R1: tcgen05.ld: data value from ld.shared.b32", refusal(f)
+                    )
+
+    def test_broadcast_warp_id_in_a_loop(self):
+        # the lane quarter from a shuffle's broadcast of the warp id, the address carried
+        # by a loop (+32 columns a trip): one uniform slot plus the warp's part
+        body = """
+    bar.sync 0;
+    ld.shared.b32 %r40, [smem+16];
+    shfl.sync.idx.b32 %r50, %r3, 0, 31, -1;
+    and.b32 %r51, %r50, 3;
+    shl.b32 %r52, %r51, 21;
+    add.s32 %r53, %r40, %r52;
+    mov.b32 %r60, 0;
+L:
+    tcgen05.ld.sync.aligned.32x32b.x2.b32 {%r30, %r31}, [%r53];
+    tcgen05.wait::ld.sync.aligned;
+    add.s32 %r53, %r53, 32;
+    add.s32 %r60, %r60, 1;
+    setp.lt.s32 %p13, %r60, %r2;
+    @%p13 bra L;"""
+        f = p1(body, alloc=self.ALLOC128, threads=128, family="ttgir")
+        self.assertEqual((f.refusals, f.tmem), ([], {"cols": 128, "base": "relative"}))
+        self.assertEqual(kir_errors(f), [])
+
+    def test_refusals(self):
+        read = "    ld.shared.b32 %r40, [smem+16];"
+        # the read through the alloc's address register, redefined in between (scalar,
+        # vector, pair destinations): the alloc's slot is no longer where it points
+        reread = "    ld.shared.b32 %r40, [%r10+16];"
+        moved = "    add.s32 %r13, %r10, 64;\n"
+        cases = {
+            # no barrier between the allocation and the read
+            self.READ.replace("    bar.sync 0;\n", ""): "R1: tcgen05.ld: data value from ld.shared.b32",
+            # the role writes shared memory in between (an mbarrier object too)
+            self.READ.replace(read, "    st.shared.u32 [smem+32], %r1;\n" + read):
+                "R1: tcgen05.ld: data value from ld.shared.b32",
+            self.READ.replace(read, "    @%p12 mbarrier.arrive.shared::cta.b64 _, [%r10];\n" + read):
+                "R1: tcgen05.ld: data value from ld.shared.b32",
+            self.READ.replace(read, "    add.s32 %r10, %r10, 64;\n" + reread):
+                "R1: tcgen05.ld: data value from ld.shared.b32",
+            self.READ.replace(read, moved + "    cvt.u64.u32 %rd7, %r13;\n    mov.b64 {%r10, %r11}, %rd7;\n" + reread):
+                "R1: tcgen05.ld: data value from ld.shared.b32",
+            self.READ.replace(read, moved + "    shfl.sync.idx.b32 %r10|%p5, %r13, 0, 31, -1;\n" + reread):
+                "R1: tcgen05.ld: data value from ld.shared.b32",
+            # another slot, or more than the slot's 4 bytes
+            self.READ.replace("[smem+16]", "[smem+20]"): "R1: tcgen05.ld: data value from ld.shared.b32",
+            self.READ.replace(read, "    ld.shared.u64 %rd40, [smem+16];\n    cvt.u32.u64 %r40, %rd40;"):
+                "R1: tcgen05.ld: data value from ld.shared.u64",
+            # no offset from the allocation's address
+            self.READ.replace("add.s32 %r41, %r40, 64;", "sub.s32 %r41, 64, %r40;"):
+                "R1: tcgen05.ld: an address that is no offset from the TMEM allocation's",
+            # an absolute address too
+            self.READ + "\n    mov.b32 %r25, 0;\n    tcgen05.ld.sync.aligned.32x32b.x1.b32 {%r30}, [%r25];":
+                "R3: absolute and allocation-relative TMEM addresses mixed",
+        }  # fmt: skip
+        for body, want in cases.items():
+            with self.subTest(body=body):
+                f = p1(body, alloc=self.ALLOC128, threads=128, family="ttgir")
+                self.assertIn(want, refusal(f))
+        # the reads through the alloc's own address register, not redefined: the slot
+        self.check(
+            p1(
+                self.READ.replace(read, reread),
+                alloc=self.ALLOC128,
+                threads=128,
+                family="ttgir",
+            )
+        )
+        # the allocation in a block of its own (skipped where n == 0): not before the read
+        # in the read's block
+        skip = (
+            "    setp.eq.s32 %p13, %r2, 0;\n    @%p13 bra SKIP;\n"
+            + self.ALLOC128
+            + "SKIP:\n"
+        )
+        f = p1(self.READ, alloc=skip, threads=128, family="ttgir")
+        self.assertIn("R1: tcgen05.ld: data value from ld.shared.b32", refusal(f))
 
 
 class NamedBarriers(unittest.TestCase):

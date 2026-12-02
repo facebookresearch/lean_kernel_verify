@@ -10,9 +10,9 @@ description:
   coverage exactly once, P0-4 mbarrier protocol (parity, expect_tx bytes),
   P0-5 mask elision on host-selected fast paths and P0-6 named barriers
   convergent, P0-7 global waits reached (opt-in, CTAs that synchronize through
-  global memory), plus, reported apart, P1-1 TMEM reuse ordering (CuTe) and P1-2
-  async store sources reuse ordering (TLX/Triton: a TMA store source or
-  tensormap rewritten too early). For
+  global memory), plus, reported apart, P1-1 TMEM reuse ordering and P1-2
+  async store sources reuse ordering (a TMA store source or tensormap rewritten
+  too early). For
   checking a kernel revision or a fix for hangs, out-of-bounds or wrapped
   addresses, missing or duplicate writes, barrier bugs and reuse races on the
   shapes callers use (partial tiles, multi-wave grids), or writing a case file for a
@@ -32,9 +32,9 @@ spec, with the trust of `native_decide`).
 **Use it** to formally check a Blackwell kernel, or a fix against its base, for
 hangs, out-of-bounds or wrapped addresses, missing or duplicate output writes,
 mbarrier parity or expect_tx bugs, named barriers not all their warps reach alike
-(P0-6), (CuTe) unordered TMEM reuse across warps (P1-1, e.g. a scale-factor copy
-into a TMEM region that another warp is still loading) and (TLX/Triton) shared
-memory or a tensormap rewritten while a TMA store may still read it (P1-2),
+(P0-6), unordered TMEM reuse across warps (P1-1, e.g. a scale-factor copy
+into a TMEM region that another warp is still loading) and shared memory or a
+tensormap rewritten while a TMA store may still read it (P1-2),
 especially on partial and multi-wave shapes, including 2-CTA (cluster) kernels
 for the P0 specs (CuTe; TLX/Triton in the PTX translation, also with cluster
 launch control); or to add a case for a new kernel.
@@ -63,10 +63,10 @@ KIR JSON per compiled flag set: roles, structured control flow, exact-width inte
   |   writes the P0-6 KIR <spec>.nb.json / <kernel>__<digest>.nb.json from its PTX
   |   TLX/Triton, a launch with a preferred cluster: also <spec>@cluster<dims> KIRs, every
   |   cluster of the preferred size (P0-6; P0 and P1-2 in the PTX translation)
-  |   CuTe: a second pass with the P1 slice writes <kernel>__<digest>.p1.json (+ TMEM,
-  |   tcgen05.wait and named-barrier events); the P0 KIR does not change
-  |   TLX/Triton, PTX translation: a second pass writes <spec>.p1.json (+ bulk store,
-  |   group, shared-memory and tensormap write and named-barrier events; P1-2)
+  |   PTX translation, either family: a second pass writes the P1 KIR <spec>.p1.json /
+  |   <kernel>__<digest>.p1.json for P1-1 (+ TMEM and tcgen05.wait events) and P1-2
+  |   (+ bulk store, group, shared-memory and tensormap write events), with named
+  |   barriers; the P0 KIR does not change (legacy CuTe translation: P1-1 only)
   v
 Layer 2: lean/KV evaluates every role of every CTA per input -> event traces
   |   #lkv_check kernel input <specs>: one evaluation per input, then per spec the theorem
@@ -199,16 +199,21 @@ wrapper rule out, and opt-in modes nobody uses.
 | 6   | Named barriers convergent    | (decided on the P0-6 KIR, `.nb.json`, made from every variant's PTX whatever the translation; `references/specs.md` "P0-6") a named barrier (`bar.sync`/`bar.arrive`/`bar.red`) reached under a condition its participants may not share: thread-index values that differ (F1), a loop whose exit differs, e.g. a spin loop on a strong load (F2); a count no warps meet, ids or counts that differ between the warps that meet, a sync that waits forever in the pairing (F3); UNDECIDED where uniformity or the pairing is not decided (arrive-based pairings rest on the warp-ahead reading) | none                                                                                                                                 |
 | 7   | Global waits reached         | (opt-in, case `gsync`: kernels whose CTAs synchronize through global memory; `references/specs.md` "P0-7") a take of a tagged word that waits forever (no store of the launch carries its tag, or the stores are never reached), or a take of another CTA's store in a grid over the co-resident capacity; UNDECIDED without a capacity | none |
 
-### P1-1 TMEM reuse ordered (CuTe only; `references/specs.md`, "P1-1")
+### P1-1 TMEM reuse ordered (`references/specs.md`, "P1-1")
 
 | P1  | Spec                                                                                                                                                                                                                                                                                                                                                                                                                                                                         | FAIL / undecided                                                                                                                                                                                                                                                                     | NOTE                                                                                                                          |
 | --- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------- |
 | 1   | TMEM reuse ordered: every pair of tcgen05 ld/st/cp/mma accesses of different roles that touch a common TMEM cell (lane x 32-bit column), one writing, is ordered: one completes (ld/st at the role's next `tcgen05.wait::ld/st`, cp/mma at a landed later commit of the same warp) before the other is issued, under sound mbarrier and named-barrier happens-before between roles (trust item 6, with partial credit of a multi-warp role's arrivals; no lockstep contents) | F1 a conflicting cross-role pair unordered even under the most generous lockstep reading; F2 an access outside the allocation; F3 an ld/st outside its warp's lane quarter; undecided (U1): a pair ordered only under the ledger's lockstep contents, with no certain counterexample | N1 same-role hazards that are not PTX pipelined pairs; N2 intra-role cross-warp pairs no `bar.sync` orders; N3 a blocked wait |
 
 Decided on the P1 KIR, reported in its own report section and `report.json`
-`variants_p1`; a refused P1 translation (R1-R9, `frontend_cute.md`; R10 in the PTX
-translation, `frontend_ptx.md`) is UNDECIDED on every input of its variant (a failed
-one an ERROR), and P1-1 of TTGIR variants is "not checked". A PASS rests on sound
+`variants_p1`. In the PTX translation (the default) both frontends make one P1 KIR per
+variant for P1-1 and P1-2 (`frontend_ptx.md`, "P1 pass"): TMEM addresses are absolute
+(CuTe's, from column 0 of a 512-column allocation) or relative to the allocation (read
+back from `tcgen05.alloc`'s shared-memory slot, as Triton does). A refused P1-1
+translation (R1-R10, `frontend_ptx.md`; R1-R9 in the legacy CuTe translation,
+`frontend_cute.md`) is UNDECIDED on every input of its variant (a failed one an ERROR)
+and leaves P1-2 to be decided without it; the legacy TTGIR translation has no P1-1 pass
+("not checked"). A PASS rests on sound
 happens-before between roles (trust item 6): a wait that returned for phase k
 needs, of each arriving role, k x count minus the other roles' arrivals that may
 precede its return (P1 ledger, `SlotLedger.needsWith`), and those show every warp
@@ -223,15 +228,15 @@ such event of a role is issued by all its warps.
 | --- | ---- | ---------------- | ---- |
 | 2   | Async store sources reuse ordered: every write of shared memory overlapping the source of a bulk async store (`cp.async.bulk.tensor` / `cp.reduce.async.bulk.tensor` / `cp{.reduce}.async.bulk` global <- shared::cta, bulk_group), and every write of the tensormap of an in-kernel descriptor it reads (`tensormap.cp_fenceproxy`), is ordered: issued after a `cp.async.bulk.wait_group{.read}` of the store's issuing thread completed its group (`.read` covers the tensormap read: PTX ISA, `wait_group`) and that wait happens before it (mbarrier and exact named-barrier happens-before, the issuer's program order), or happens before the store is issued | F1 a shared-memory write, F2 a tensormap write (also one by another cluster), unordered even in the lockstep reading; undecided: U1 ordered only in the lockstep reading, U2 by an issuer program order the KIR does not pin down (for another lane of a fixed-lane issuer's warp: with a `bar.warp.sync`, which the KIR drops), U3 a load's landing issued before the store that its mbarrier's bytes do not show landed before the store is issued (trust item 8), U4 a store or write after a wait the ledger finds blocked | N1 a store its issuer never waits for; N2 a blocked wait |
 
-Decided on the P1 KIR `<spec>.p1.json` the TTGIR frontend writes in the PTX
-translation (the default) for a specialization with a bulk store, and
-for a launch with a preferred cluster also `<spec>@cluster<dims>.p1.json` (all
-clusters preferred) (`frontend_ptx.md`, "P1-2 pass"; top-level `p1: ["P1-2"]`),
-reported in a section of its own after P1-1's (FAIL and UNDECIDED count only with
-`--p1-strict`). A refused P1-2 translation is UNDECIDED on every input of its
-specialization, with its reason (a failed one an ERROR); a specialization without a
-bulk store is "not applicable", and the legacy TTGIR translation and the CuTe frontend
-do not check P1-2 ("not checked").
+Decided on the P1 KIR either frontend writes in the PTX translation (the default) for
+a variant with a bulk store, the one P1-1 is decided on (`<spec>.p1.json` TTGIR, for a
+launch with a preferred cluster also `<spec>@cluster<dims>.p1.json`, all clusters
+preferred; `<kernel>__<digest>.p1.json` CuTe; `frontend_ptx.md`, "P1-2 pass"; top-level
+`p1` names it), reported in a section of its own after P1-1's (FAIL and UNDECIDED count
+only with `--p1-strict`). A refused P1-2 translation is UNDECIDED on every input of its
+variant, with its reason (a failed one an ERROR), and leaves P1-1 to be decided without
+it; a variant without a bulk store is "not applicable", and the legacy translations do
+not check P1-2 ("not checked").
 
 **How a verdict is decided.** Each host flag set compiles to its own KIR
 variant, paired with the inputs that select it. For each (variant, input, spec),
@@ -278,7 +283,10 @@ A verdict depends on exactly these items (`design.md`, "Trust base"):
    footprints of the CuTe DSL's TMEM SF layouts, cp/mma issued by one elected lane,
    checked in the DSL's PTX, and their commit by the same lane, which the kernel's
    `elect_one` or a whole-warp commit gives: not checked) and the PTX completion rules
-   it encodes.
+   it encodes; for addresses relative to the allocation, that the load of
+   `tcgen05.alloc`'s slot (in its basic block, after a barrier, no shared-memory write
+   between: checked) reads the allocation's address, i.e. that no other role writes the
+   slot (not checked).
 6. **P1-1 only:** the P1 ledger (the ledger of item 4 with per-wait needs from
    the arrivals that may precede a wait's return, argued sound in Ledger.lean,
    not proved), named-barrier semantics, and the reading of a role of several
@@ -318,7 +326,10 @@ A verdict depends on exactly these items (`design.md`, "Trust base"):
    disjoint from every store source, and every global write of a buffer that holds a
    store's tensormap a `tmap_write` or refused, `frontend_ptx.md` "P1-2 pass"); and the
    participants of a named barrier being its roles' threads, all of the CTA's for a
-   barrier whose count is the CTA's (idle warps included). A load's landing issued
+   barrier whose count is the CTA's (idle warps included). A bulk store several lanes
+   of a warp execute (a CuTe TMA store, which ptxas issues in a waterfall loop) is one
+   store per lane, each lane's commit and wait groups its own (a sound over-reading of
+   the waterfall's fewer stores). A load's landing issued
    before the store is ordered only through its mbarrier's bytes (a phase completes
    only with its expected bytes landed, an `expect_tx` applies to the phase current at
    its issue: `StoreReuse.landed`), else undecided (U3).
@@ -402,9 +413,9 @@ legacy CuTe translation: a loop-carried value changing structure (e.g. a pointer
 another tensor; the PTX translation: a loop-carried or merged address that changes its
 base) and a value that reaches an event through register memory.
 Not covered: completion/wait
-work-item correspondence, P1 bug classes other than P1-1 and P1-2 (P1-1 on TTGIR/TLX,
-P1-2 on CuTe and on the legacy TTGIR translation, the source of a DSMEM copy into
-another CTA,
+work-item correspondence, P1 bug classes other than P1-1 and P1-2 (P1-1 and P1-2 in
+the legacy TTGIR translation, P1-2 in the legacy CuTe one, the source of a DSMEM copy
+into another CTA,
 TMEM lifetime, tcgen05 fences, a warp of one role running ahead so that its
 arrivals stand in for another's), inputs and variants no case selects. CuTe
 supports sm_100 with DSL 4.4.2 and 4.6.1. Details and the spec-model limits:

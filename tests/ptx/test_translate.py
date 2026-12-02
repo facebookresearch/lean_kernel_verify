@@ -20,9 +20,15 @@ the role's start, then the anchored load's index), and an anchored load counting
 where its predicate holds. A switch is a compare chain (a module the caller parsed stays
 as parsed: the chain goes into a copy of the entry function). param_table names a struct's pointer field only by the tensor
 its address starts in every record that has a non-null pointer. Captures: forwarded
-(also bytewise), unknown where the store may not happen (a predicate or a branch on a
-uniform runtime condition), runs in only some of the default's threads, differs between
-threads or follows the first fork barrier, refused where overwritten after a read. A
+(also bytewise, its bytes put back together in the KIR), unknown where the store may not
+happen (a predicate or a branch on a uniform runtime condition), runs in only some of the
+default's threads, differs between threads or follows the first fork barrier, refused where
+overwritten after a read; in a P1-1 pass the TMEM allocation's address forwarded whole.
+translate_p1: one KIR deciding both P1 specs, a refusal of one spec's rules (R1, P1-2's)
+dropping only that spec, a refusal of no spec's rules (a branch on data, of what both specs
+read or of an event one adds; R7) retried with each spec alone, both specs translating
+alone but not together, neither applicable (also with tcgen05 instructions but no
+allocation), and the translations each takes. A
 dispatch that may run no round (cfg.py, item rounds): each worker's region a KIR `if` on
 the default's decision (a parameter, a metadata load), captures of the round side
 forwarded under it, refused where the decision is data or differs between the default's
@@ -34,6 +40,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import ModuleType
+from unittest import mock
 
 if __package__ in (None, ""):
     sys.dont_write_bytecode = True
@@ -42,7 +49,7 @@ if __package__ in (None, ""):
     sys.modules["lkv_root"] = _root
     __package__ = "lkv_root.tests.ptx"  # noqa: A001
 
-from ...frontend.ptx import parse, translate as T  # noqa: E402
+from ...frontend.ptx import p1specs, parse, translate as T  # noqa: E402
 from .fixtures.kernels import (  # noqa: E402
     evaluate,
     events,
@@ -568,6 +575,11 @@ class Captures(unittest.TestCase):
         self.assertEqual(f.refusals, [])
         self.assertEqual([self.parity(f, n) for n in (0, 1, 2)], [1, 0, 1])
         self.assertEqual(kir_errors(f), [])
+        # its bytes put back together, as before (only the TMEM allocation's address is
+        # forwarded whole, interp._whole): (b0 + (b1 << 8) + ...) & 1
+        (w,) = events(f, "wait", "partition0")
+        bytes_ = w["parity"].get("a", {})
+        self.assertEqual((w["parity"].get("o"), bytes_.get("o")), ("and", "add"))
         # bytewise: two b8 stores, two b8 loads put back together
         st = "    st.shared.b8 [smem+32], %r40;\n    shr.u32 %r42, %r40, 8;\n" \
              "    st.shared.b8 [smem+33], %r42;\n"  # fmt: skip
@@ -624,6 +636,180 @@ class Captures(unittest.TestCase):
             CAP.replace(CAP_LOAD, CAP_LOAD + "    st.shared.b32 [smem+32], 0;\n")
         )
         self.assertIn("may overwrite a warp-specialize capture", f.refusals[0]["msg"])
+
+    def test_tmem_address_forwarded_whole(self):
+        # the default reads tcgen05.alloc's slot back (Triton: alloc, barrier, load,
+        # barrier) and captures the address of column 64; partition0 (warp 6: lanes
+        # 64-95) loads from there. Its bytes put back together are that address, so the
+        # load is relative to the allocation (tmem.py)
+        alloc = (
+            "    setp.lt.u32 %p10, %r1, 32;\n"
+            "    @%p10 tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%r30+48], 128;\n"
+            "    bar.sync 0, 128;\n    ld.shared.b32 %r50, [smem+48];\n    bar.sync 0, 128;\n"
+            "    add.s32 %r51, %r50, 64;\n    st.shared.b32 [smem+32], %r51;\n"
+        )
+        use = (
+            "    add.s32 %r52, %r41, 4194304;\n"
+            "    tcgen05.ld.sync.aligned.32x32b.x1.b32 {%r53}, [%r52];\n"
+            "    tcgen05.wait::ld.sync.aligned;\n"
+        )
+        text = WS.replace("    st.shared.b32 [smem+24], 33554689;\n",
+                          "    st.shared.b32 [smem+24], 33554689;\n" + alloc).replace(
+            "$P0:\n    barrier.sync 1;\n", "$P0:\n" + CAP_LOAD + "    barrier.sync 1;\n" + use)  # fmt: skip
+        f = ws_facts(text, p1=True)
+        self.assertEqual((f.refusals, f.tmem), ([], {"cols": 128, "base": "relative"}))
+        (ev,) = events(f, "tmem")
+        (r,) = ev["rects"]
+        self.assertEqual((ev["warp"]["v"], r["lane"]["v"], r["col"]["v"]), (6, 64, 64))
+        self.assertEqual(kir_errors(f), [])
+        self.assertEqual(ws_facts(text).refusals, [])  # the P0 pass: no TMEM events
+
+
+# translate_p1 on one warp: P1-1 by a load of TMEM column 0 (TMEM), P1-2 by a store of
+# smem [256, 2304) after a write into it (STORE)
+P1_PRE = """
+    mov.u32 %r1, %tid.x;
+    mov.u32 %r10, smem;
+    ld.param.u64 %rd1, [k_param_0];
+    setp.eq.s32 %p12, %r1, 0;
+    @%p12 mbarrier.init.shared::cta.b64 [%r10], 1;
+"""
+TMEM = """
+    tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%r10+16], 512;
+    mov.b32 %r25, 0;
+    tcgen05.ld.sync.aligned.32x32b.x1.b32 {%r30}, [%r25];
+    tcgen05.wait::ld.sync.aligned;
+"""
+STORE = """
+    st.shared.u32 [%r10+256], %r1;
+    fence.proxy.async.shared::cta;
+    bar.sync 0;
+    @%p12 cp.async.bulk.global.shared::cta.bulk_group [%rd1], [%r10+256], 2048;
+    @%p12 cp.async.bulk.commit_group;
+    @%p12 cp.async.bulk.wait_group.read 0;
+"""
+
+
+def p1_results(body, specs=p1specs.SPECS):
+    params = [{"ptx": "k_param_0", "kind": "ptr", "name": "x", "size": 8, "fields": {}},
+              {"ptx": "k_param_1", "kind": "scalar", "name": "n", "size": 4, "fields": {}}]  # fmt: skip
+    policy = T.policy(
+        "cute", src_root=SRC, params=params, tensors={"x": {"elem_bytes": 4}}
+    )
+    text = kernel(P1_PRE + body + "\n    ret;\n", threads=32)
+    return T.translate_p1(text, "k", [{"block": [32, 1, 1]}], policy, specs=specs)
+
+
+def p1_counted(body) -> tuple:
+    """p1_results(body) and the number of translations it took."""
+    with mock.patch.object(T, "translate", wraps=T.translate) as tr:
+        f, res = p1_results(body)
+    return f, res, tr.call_count
+
+
+# a branch on data (one value in each warp) around ARM: inert, unless ARM emits
+DATA_BRANCH = ("    ld.shared.u32 %r40, [%r10+4096];\n    setp.eq.s32 %p21, %r40, 0;\n"
+               "    vote.sync.any.pred %p20, %p21, -1;\n    @%p20 bra SKIP;\nARM\nSKIP:\n")  # fmt: skip
+
+
+class TranslateP1(unittest.TestCase):
+    def test_one_kir_for_both(self):
+        f, res, n = p1_counted(TMEM + STORE)
+        self.assertEqual(res, {"P1-1": ("kir", ""), "P1-2": ("kir", "")})
+        self.assertEqual(n, 1)
+        self.assertEqual(
+            (f.p1, f.tmem), (["P1-1", "P1-2"], {"cols": 512, "base": "zero"})
+        )
+        self.assertEqual(T.p1_top(f), {"tmem": f.tmem, "p1": ["P1-1", "P1-2"],
+                                       "cta_threads": f.cta_threads})  # fmt: skip
+        self.assertEqual(kir_errors(f), [])
+
+    def test_one_specs_refusal(self):
+        # R1 (a TMEM address from data): P1-1 only, P1-2 translated again without it
+        f, res, n = p1_counted(
+            TMEM.replace("mov.b32 %r25, 0;", "ld.shared.u32 %r25, [%r10+4096];") + STORE
+        )
+        self.assertEqual(res["P1-1"][0], "gap")
+        self.assertIn("R1: tcgen05.ld: data value", res["P1-1"][1])
+        self.assertEqual(res["P1-2"], ("kir", ""))
+        self.assertEqual((f.p1, f.tmem, T.p1_top(f)["p1"]), (["P1-2"], None, ["P1-2"]))
+        self.assertEqual(n, 2)
+        # a P1-2 refusal (a write under a data predicate inside the source): P1-1 alone
+        pred = ("    ld.shared.u32 %r40, [%r10+4096];\n    setp.eq.s32 %p21, %r40, 0;\n"
+                "    @%p21 st.shared.u32 [%r10+512], %r1;\n")  # fmt: skip
+        f, res, n = p1_counted(TMEM + pred + STORE)
+        self.assertEqual(res["P1-1"], ("kir", ""))
+        self.assertEqual(res["P1-2"][0], "gap")
+        self.assertIn("P1-2: a shared-memory write under a predicate that depends on data",
+                      res["P1-2"][1])  # fmt: skip
+        self.assertEqual((f.p1, n), (["P1-1"], 2))
+
+    def test_shared_refusal_retried_alone(self):
+        # the TMEM load under a branch on data one value in each warp: a branch whose arms
+        # set registers only in P0 and P1-2, but whose arm emits in P1-1. Refused by no
+        # spec's rules, so each spec runs alone: P1-2 passes
+        vote = ("    ld.shared.u32 %r40, [%r10+4096];\n    setp.eq.s32 %p21, %r40, 0;\n"
+                "    vote.sync.any.pred %p20, %p21, -1;\n    @%p20 bra SKIP;\n")  # fmt: skip
+        body = TMEM.replace("    mov.b32 %r25, 0;\n", vote + "    mov.b32 %r25, 0;\n").replace(
+            "    tcgen05.wait::ld.sync.aligned;\n", "    tcgen05.wait::ld.sync.aligned;\nSKIP:\n")  # fmt: skip
+        f, res, n = p1_counted(body + STORE)
+        self.assertEqual(res["P1-1"][0], "gap")
+        self.assertIn("reaches a branch condition", res["P1-1"][1])
+        self.assertEqual(res["P1-2"], ("kir", ""))
+        self.assertEqual((f.p1, f.tmem, n), (["P1-2"], None, 3))
+        p0 = run(P1_PRE + body + STORE + "\n    ret;\n", family="cute", threads=32)
+        self.assertEqual(p0.refusals, [])
+
+    def test_refusal_of_an_event_one_spec_adds(self):
+        # a bulk wait (P1-2's event; no event of P0 and P1-1) under a branch on data:
+        # refused by no spec's rules, so each spec runs alone: P1-1 passes
+        body = TMEM + DATA_BRANCH.replace("ARM", "    cp.async.bulk.wait_group.read 0;")
+        f, res, n = p1_counted(body + STORE)
+        self.assertEqual(res["P1-1"], ("kir", ""))
+        self.assertEqual(res["P1-2"][0], "gap")
+        self.assertIn("reaches a branch condition", res["P1-2"][1])
+        self.assertEqual(
+            (f.p1, f.tmem, n), (["P1-1"], {"cols": 512, "base": "zero"}, 3)
+        )
+        p0 = run(P1_PRE + body + STORE + "\n    ret;\n", family="cute", threads=32)
+        self.assertEqual(p0.refusals, [])
+
+    def test_refusal_of_both_specs(self):
+        # R7 (a named barrier part of the role reaches) is both specs': each alone is
+        # refused too
+        part = "    setp.lt.u32 %p22, %r1, 16;\n    @%p22 bar.sync 1, 32;\n"
+        f, res, n = p1_counted(TMEM + part + STORE)
+        self.assertIsNone(f)
+        self.assertEqual([k for k, _t in res.values()], ["gap", "gap"])
+        self.assertIn("R7: bar.sync reached by only part of the role", res["P1-1"][1])
+        self.assertEqual((res["P1-1"], n), (res["P1-2"], 3))
+
+    def test_both_alone_not_together(self):
+        # each spec translates alone, the two together do not (a refusal of no spec's
+        # rules): the first gives the Facts, the second is refused with that refusal
+        real = T.translate
+
+        def translate(text, entry, recs, pol, module=None):
+            if len(pol["p1"]) == 1:
+                return real(text, entry, recs, pol, module)
+            return T.Facts("k", refusals=[{"kind": "gap", "msg": "x at k.py:1: a gap"}])
+
+        with mock.patch.object(T, "translate", translate):
+            f, res = p1_results(TMEM + STORE)
+        self.assertEqual(res, {"P1-1": ("kir", ""), "P1-2": (
+            "gap", "x at k.py:1: a gap (translated in one P1 KIR with P1-1)")})  # fmt: skip
+        self.assertEqual((f.p1, f.tmem), (["P1-1"], {"cols": 512, "base": "zero"}))
+
+    def test_neither_applies(self):
+        f, res = p1_results("    bar.sync 0;")
+        self.assertIsNone(f)
+        self.assertEqual(res, {s: ("none", p1specs.NONE[s]) for s in p1specs.SPECS})
+        f, res = p1_results(STORE, specs=["P1-2"])
+        self.assertEqual((f.p1, list(res)), (["P1-2"], ["P1-2"]))
+        # tcgen05 instructions, but no allocation or access: P1-1 has nothing to check
+        f, res = p1_results("    tcgen05.fence::before_thread_sync;")
+        self.assertIsNone(f)
+        self.assertEqual(res, {s: ("none", p1specs.NONE[s]) for s in p1specs.SPECS})
 
 
 # WS whose default may run no round (cfg.py, item rounds): with n < 1 it stores the exit

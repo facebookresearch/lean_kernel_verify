@@ -18,11 +18,17 @@ For every kernel variant (distinct initial MLIR) the host compiled and launched:
      recorded launches;
   5. validate with frontend/kir.py and, only if valid, write
      <out>/kir/<Kernel>__<digest>.json;
-  6. P1 pass (P1-1 TMEM reuse ordered, ops_tmem.py): translate the variant again with
-     the P1 slice and op table into <out>/kir/<Kernel>__<digest>.p1.json (the P0 events
-     plus tmem, tmem_wait and named_bar events and the top-level `tmem`). A refusal there
-     (or a failure: status "error") is recorded as the variant's "p1" entry in
-     report.json; the P0 KIR is not affected (`--no-p1` skips the pass);
+  6. P1 pass: translate the variant again for the P1 specs into
+     <out>/kir/<Kernel>__<digest>.p1.json, the P0 events plus the P1 events of the specs
+     it decides (in the PTX translation both P1 specs, translate_p1_ptx: P1-1's tmem,
+     tmem_wait and named_bar events with the top-level `tmem`, and P1-2's bulk store
+     events with the top-level `p1` and `cta_threads`; in the legacy one P1-1 with the
+     P1 slice and op table of ops_tmem.py). The variant's "p1" entries in report.json
+     give the P1 KIR and the specs it decides, and why each other spec has none (refused,
+     "error", not applicable; one spec's refusal leaves the other's verdicts), also where
+     the P0 KIR is invalid (where the variant's inputs are refused, the specs the P1 KIR
+     decides are refused with them); the P0 KIR is not affected (`--no-p1` skips the
+     pass);
   7. P0-6 pass (named barriers convergent, frontend/ptx/nbar.py): every launched
      variant's PTX, whatever the translation and also where it refused the variant, into
      <out>/kir/<Kernel>__<digest>.nb.json (translate_nb), recorded as the variant's "nb"
@@ -48,7 +54,7 @@ variant's PTX instead of steps 1-4 (translate_ptx: the PTX core's Facts,
 frontend/ptx/translate.py, assembled by PtxVariant with Variant's tensors, inputs, checks
 and report: parameters named by the LaunchRecords' jit_params, TMA descriptors as KIR
 desc tensors, LLVM's unrolled blocks rerolled into `for`s; KIR `ir` "ptx"; step 6
-translates the PTX again with the P1 pass, frontend/ptx/tmem.py, translate_p1_ptx);
+translates the PTX again with the P1 pass of both P1 specs, translate_p1_ptx);
 "legacy" is the translation above. Under DSL 4.4.2 only the PTX's line numbers are trusted
 (PTX_LOCS), so a translated variant's report.json entry has "loc_quality": "line_only"
 (lkv.py marks the report's lines best effort).
@@ -930,13 +936,11 @@ def _ptx(module: str):
     )
 
 
-def translate_ptx(
-    case: dict, dump: dict, recs: list, launches: list, las: list, p1: bool = False
-):
-    """(PtxVariant, KIR) of the variant compiled by `recs` (one initial-MLIR digest) from
-    its PTX and the LaunchRecords of its launches `las` (named in `launches`). With `p1`
-    the P1 pass (policy p1): the KIR also has the P1-1 events and, unless the kernel
-    allocates and accesses no TMEM, the top-level `tmem`."""
+def _ptx_pass(case: dict, dump: dict, recs: list, launches: list, las: list) -> tuple:
+    """(PtxVariant, PTX text, entry function, LaunchRecords, param table, parsed module,
+    the core's policy) for a translation of the variant compiled by `recs` (one
+    initial-MLIR digest) from its PTX and the LaunchRecords of its launches `las` (named in
+    `launches`): translate_ptx's and translate_p1_ptx's."""
     T, anchors = _ptx("translate"), _ptx("anchors")
     locs = PTX_LOCS.get(dump["dsl"]["version"])
     if locs is None:
@@ -954,17 +958,22 @@ def translate_ptx(
     per = T.per_fields(notes)
     pol = T.policy("cute", src_root=dump["source"]["src"], params=table, **locs, ptxas=_ptxas(recs[0]),
                    tensors={n: {"elem_bytes": t["elem_bytes"], **t["first"]} for n, t in v.k.tensors.items()},
-                   max_iters=int(case.get("max_iters", 4096)), p1=p1,
+                   max_iters=int(case.get("max_iters", 4096)),
                    work={"fields": list(work), "mode": "each", "per": per, "sites": sites})  # fmt: skip
-    facts = T.translate(text, fn.name, records, pol, module)
+    return v, text, fn, records, table, module, pol
+
+
+def translate_ptx(case: dict, dump: dict, recs: list, launches: list, las: list):
+    """(PtxVariant, KIR) of the variant compiled by `recs` from its PTX (_ptx_pass)."""
+    v, text, fn, records, table, module, pol = _ptx_pass(
+        case, dump, recs, launches, las
+    )
+    facts = _ptx("translate").translate(text, fn.name, records, pol, module)
     if facts.refusals:
         where = Path(recs[0]["ptx"]["file"]).name
         refusal = facts.refusals[0]
         raise Unsupported("PTX", where, refusal["msg"], kind=refusal["kind"])
-    obj = v.assemble(facts, table, launches, records)
-    if facts.tmem is not None:
-        obj["tmem"] = facts.tmem
-    return v, obj
+    return v, v.assemble(facts, table, launches, records)
 
 
 def _ptxas(rec: dict) -> str | None:
@@ -999,14 +1008,27 @@ def ptx_writer(case: dict, dump: dict, recs: list, launches: list, las: list):
 
 def translate_p1_ptx(
     case: dict, dump: dict, recs: list, launches: list, las: list
-) -> dict | None:
-    """The P1 KIR of a variant translate_ptx translated (to_kir step 6): its PTX
-    translated again by the P1 pass (frontend/ptx/tmem.py); None if the kernel allocates
-    and accesses no TMEM (a PTX without tcgen05 is not translated again)."""
-    if "tcgen05." not in Path(recs[0]["ptx"]["file"]).read_text():
-        return None
-    _v, obj = translate_ptx(case, dump, recs, launches, las, p1=True)
-    return obj if "tmem" in obj else None
+) -> tuple:
+    """(P1 KIR or None, {spec: (kind, text)}) of a variant (to_kir step 6): its PTX
+    translated again by the P1 pass of both P1 specs (frontend/ptx/translate.py
+    translate_p1: kind "kir", "none", "gap" or "error" per spec, a refusal's text prefixed
+    `PTX at <file>.ptx: `); the KIR, with the top-level fields of the specs it decides
+    (translate.p1_top), is None if it decides none. A PTX without tcgen05 instructions and
+    bulk stores is not translated again."""
+    T, specs = _ptx("translate"), _ptx("p1specs")
+    text = Path(recs[0]["ptx"]["file"]).read_text()
+    if "tcgen05." not in text and not T._BULK_STORE.search(text):
+        return None, {s: ("none", specs.NONE[s]) for s in specs.SPECS}
+    v, text, fn, records, table, module, pol = _ptx_pass(
+        case, dump, recs, launches, las
+    )
+    facts, results = T.translate_p1(text, fn.name, records, pol, module)
+    where = Path(recs[0]["ptx"]["file"]).name
+    results = {s: (k, f"PTX at {where}: {t}" if k in ("gap", "error") else t)
+               for s, (k, t) in results.items()}  # fmt: skip
+    if facts is None:
+        return None, results
+    return v.assemble(facts, table, launches, records) | T.p1_top(facts), results
 
 
 def translate_nb(case: dict, dump: dict, recs: list, launches: list, las: list,
@@ -1824,28 +1846,13 @@ def run(case_path: Path, out: Path, p1: bool = True, jobs: int = 1) -> list:
     for digest, (_variant, kir, entry) in results.items():
         path = kir_dir / f"{entry['kernel']}__{digest}.json"
         p1e = entry.pop("p1", None)
-        if "error" not in entry and _write(path, kir, entry):
+        # (_check_provenance's refusal: the inputs of the P1 KIR too)
+        refused = (entry["kind"], entry["error"]) if "error" in entry else None
+        if refused is None and _write(path, kir, entry):
             written.append(str(path))
-        if p1e is not None and "error" not in entry:
-            entry["p1"] = p1e
-            if p1e["status"] == "translated":
-                p1path = kir_dir / f"{entry['kernel']}__{digest}.p1.json"
-                errors, text, roles = p1e.pop("obj")
-                if errors:
-                    entry["p1"] = {
-                        "status": "error",
-                        "error": "invalid P1 KIR (frontend/kir.py): "
-                        + "; ".join(errors[:20]),
-                    }
-                else:
-                    p1path.write_text(text)
-                    entry["p1"] = {
-                        "status": "checked",
-                        "kir": str(p1path),
-                        "bytes": p1path.stat().st_size,
-                        "roles": roles,
-                    }
-                    written.append(str(p1path))
+        if p1e is not None:  # listed whatever the P0 KIR is (an invalid one is P0's)
+            p1path = kir_dir / f"{entry['kernel']}__{digest}.p1.json"
+            entry["p1"] = _p1_entries(p1path, p1e, written, refused)
     (kir_dir / "report.json").write_text(json.dumps(report, indent=1))
     return written + [str(kir_dir / "report.json")]
 
@@ -1979,28 +1986,68 @@ def _p0(case: dict, dump: dict, ptx: bool, recs: list, launches: list, las: list
     )
 
 
+# The P1-2 result of a variant of the legacy translation (the P1 specs, why one has nothing
+# to check and report.json's statuses: frontend/ptx/p1specs.py, which imports nothing of the
+# PTX core).
+LEGACY_P1_2 = ("not_checked", "P1-2 not checked: the legacy CuTe DSL MLIR translation has no "
+               "P1-2 pass")  # fmt: skip
+
+
+def _failed_p1(ptx: bool, result: tuple) -> dict:
+    """The results of a P1 pass that failed with `result` (kind, text): every P1 spec's in
+    the PTX translation; the legacy translation's P1-1 (it checks no P1-2)."""
+    return (
+        dict.fromkeys(_ptx("p1specs").SPECS, result)
+        if ptx
+        else {"P1-1": result, "P1-2": LEGACY_P1_2}
+    )
+
+
 def _p1(
     case: dict, dump: dict, ptx: bool, recs: list, launches: list, las: list
 ) -> dict:
-    """The P1 entry of a variant (to_kir step 6): its P1 KIR _prepared ("obj", status
-    "translated"), or why it has none."""
+    """The P1 result of a variant (to_kir step 6): {"obj": its P1 KIR _prepared, or None
+    if it decides no spec; "results": {spec: (kind, text)}} (translate_p1_ptx's; the legacy
+    translation checks P1-1 only)."""
     try:
-        obj1 = (
-            translate_p1_ptx(case, dump, recs, launches, las)
-            if ptx
-            else translate_p1(case, dump, recs[0], launches)
-        )
+        if ptx:
+            obj1, results = translate_p1_ptx(case, dump, recs, launches, las)
+        else:
+            obj1 = translate_p1(case, dump, recs[0], launches)
+            none = ("none", _ptx("p1specs").NONE["P1-1"])
+            p1_1 = ("kir", "") if obj1 is not None else none
+            results = {"P1-1": p1_1, "P1-2": LEGACY_P1_2}
     except Unsupported as e:
-        return {"status": "error" if e.kind == "error" else "refused", "error": str(e)}
+        kind = "error" if e.kind == "error" else "gap"
+        return {"obj": None, "results": _failed_p1(ptx, (kind, str(e)))}
     except Exception as e:  # noqa: BLE001 - the P1 pass must never stop the P0 KIR
-        return {
-            "status": "error",
-            "error": f"P1 pass internal error: {type(e).__name__}: {e}",
-        }
-    if obj1 is None:
-        return {"status": "not_applicable",
-                "error": "the kernel allocates and accesses no tensor memory"}  # fmt: skip
-    return {"status": "translated", "obj": _prepared(obj1)}
+        why = f"P1 pass internal error: {type(e).__name__}: {e}"
+        return {"obj": None, "results": _failed_p1(ptx, ("error", why))}
+    return {"obj": _prepared(obj1) if obj1 is not None else None, "results": results}
+
+
+def _p1_entries(path: Path, p1e: dict, written: list, refused=None) -> list:
+    """report.json's "p1" entries of a variant's P1 result (_p1; p1specs.entries): its P1
+    KIR, written to `path` (appended to `written`) if frontend/kir.py accepts it, with the
+    specs it decides, then one entry per (status, why) of the other specs. `refused`: the
+    (kind, why) of the variant's inputs (_check_provenance), which the specs the P1 KIR
+    decides get instead (nothing is written)."""
+    results, checked = dict(p1e["results"]), None
+    decided = [s for s, (k, _t) in results.items() if k == "kir"]
+    if p1e["obj"] is not None:
+        errors, text, roles = p1e["obj"]
+        if refused is not None:
+            results.update(dict.fromkeys(decided, refused))
+        elif errors:
+            why = "invalid P1 KIR (frontend/kir.py): " + "; ".join(errors[:20])
+            results.update(dict.fromkeys(decided, ("error", why)))
+        else:
+            path.write_text(text)
+            checked = {"status": "checked", "kir": str(path), "bytes": path.stat().st_size,
+                       "roles": roles, "specs": decided}  # fmt: skip
+            written.append(str(path))
+    others = [(s, k, t) for s, (k, t) in results.items() if k != "kir"]
+    return _ptx("p1specs").entries(checked, others)
 
 
 def _view(variant):

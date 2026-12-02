@@ -33,8 +33,12 @@ Events (kir.md change 15). A bulk store is a `bulk_store` of its issuing thread:
 `sym` + `src`, `bytes` (a TMA store: the hardware box times the element bytes, the box
 dense in shared memory; a bulk store: its size) and, through an in-kernel descriptor, the
 tensormap it reads (`tmap`: the global buffer, Triton's scratch, and the byte offset of the
-128-byte tensormap). One event per issuing thread; a store several lanes of a warp may
-execute (ptxas issues it per distinct operands) is refused. cp.async.bulk.commit_group and
+128-byte tensormap). One event per issuing thread. A store several lanes of a warp
+execute (a CuTe DSL kernel's TMA store of a whole warp) is one event per executing lane:
+ptxas issues it once per distinct operands, by one of the lanes that hold them (tma.py's
+waterfall), so the event of that lane stands for the store the hardware issues and the
+others add stores of the same bytes, each completing at its own lane's waits (more
+stores to order, never fewer). cp.async.bulk.commit_group and
 cp.async.bulk.wait_group{.read} N are `bulk_commit` / `bulk_wait` events of the role; the
 P1-2 model applies them to every bulk store issuer of the role, so each must be executed by
 every issuing thread of the role's bulk stores (checked in finish; a wait with
@@ -210,28 +214,145 @@ def _shared_offset(tr, i, a, what: str):
     return tr._region(p[0][2][3:]), E.resize(p[1], 32, False)
 
 
+# ------------------------------------------------------------------ swizzles
+
+
+def unswizzle(tr, v):
+    """base + (off ^ g(off)) for v = (base + off) ^ g(base + off), a shared-memory address
+    (window, %s:) whose symbol is aligned to 2^k and g a function of the address's bits
+    below k whose value has no bit at k or above, through shifts by constants, and / or /
+    xor and constants (CuTe's swizzled shared-memory layouts, Swizzle<B, M, S>: the address
+    x ^ ((x >> S) & mask)), else None. Exact: base is a multiple of 2^k, so base + off and
+    off have the same bits below k, and the xor changes only those (Translator.write, P1-2
+    passes; elsewhere such an address is data)."""
+    if v[0] != "bin" or v[2] != "xor":
+        return None
+    for a, g in ((v[3], v[4]), (v[4], v[3])):
+        p = _peel(a)
+        if p is None or p[0][2][:3] != "%s:":
+            continue
+        low = _low(g, a, p[1], (1 << cluster._align_bits(tr, p[0][2][3:])) - 1)
+        if low is not None:
+            return E.bin("add", p[0], E.bin("xor", p[1], low))
+    return None
+
+
+def _low(g, a, off, mask: int):
+    """g with the subexpression `a` replaced by `off` if g reads only the bits of `a` in
+    `mask` and its value has no bit outside `mask` (shifts by constants, and / or / xor,
+    constants), else None."""
+    w = E.width(g)
+    full = (1 << w) - 1
+
+    def go(e):
+        """(e with `off` for `a`, per result bit the bits of `a` it reads, the bits that
+        may be one), or None."""
+        if e is a:
+            return off, [1 << k for k in range(w)], full
+        if E.is_const(e):
+            return e, [0] * w, E._unsigned(e[2], w)
+        if (
+            e[0] != "bin"
+            or E.width(e) != w
+            or e[2] not in ("shl", "lshr", "and", "or", "xor")
+        ):
+            return None
+        op, x, y = e[2], e[3], e[4]
+        rx = go(x)
+        if op in ("shl", "lshr"):
+            if rx is None or not E.is_const(y):
+                return None
+            s = min(E._unsigned(y[2], w), w)
+            deps = rx[1][s:] + [0] * s if op == "lshr" else [0] * s + rx[1][: w - s]
+            ones = rx[2] >> s if op == "lshr" else (rx[2] << s) & full
+            return E.bin(op, rx[0], y), deps, ones
+        ry = go(y)
+        if rx is None or ry is None:
+            return None
+        ones = rx[2] & ry[2] if op == "and" else rx[2] | ry[2]
+        deps = [rx[1][k] | ry[1][k] if ones >> k & 1 else 0 for k in range(w)]
+        return E.bin(op, rx[0], ry[0]), deps, ones
+
+    r = go(g)
+    if r is None:
+        return None
+    reads = 0
+    for k in range(w):
+        reads |= r[1][k]
+    return r[0] if not (r[2] | reads) & ~mask else None
+
+
 # ------------------------------------------------------------------ intervals
 
 
 def _iv(e):
     """Signed bounds of e, or None: expr.interval, else expr's rules over the operands'
     _iv (expr._interval), plus srem by a positive constant (a ring index `i % N` of a
-    loop-carried i); for pruning and the disjointness checks only (the P0 translation
-    keeps expr.interval; the captures' finer interp.bounds, with masks and LLVM's
-    remainders, would prune writes the P1 KIRs keep). As in expr.interval, None where
-    the bounds of e or of a subexpression leave its signed width (the value may wrap)."""
+    loop-carried i), LLVM's x srem 2^j (_srem_range) and x ^ y for x >= 0 (unswizzle: only
+    the bits of M, the bits up to y's highest one, change); for pruning and the
+    disjointness checks only (the P0 translation keeps expr.interval; the captures' finer
+    interp.bounds, with masks and LLVM's remainders, would prune writes the P1 KIRs keep).
+    As in expr.interval, None where the bounds of e or of a subexpression leave its signed
+    width (the value may wrap; x ^ y too where M holds the sign bit, e.g. ~x)."""
     r = E.interval(e)
     if r is not None:
         return r
-    if e[0] == "bin" and e[2] == "srem" and E.is_const(e[4]) and e[4][2] > 0:
+    ia = _iv(e[3]) if e[0] == "bin" and e[2] == "xor" else None
+    if ia is not None and ia[0] >= 0:
+        m = (1 << E._ones(e[4]).bit_length()) - 1
+        r = ia[0] & ~m, ia[1] | m
+    elif e[0] == "bin" and e[2] == "srem" and E.is_const(e[4]) and e[4][2] > 0:
         ia, k = _iv(e[3]), e[4][2] - 1
         r = (0, k) if ia is not None and ia[0] >= 0 else (-k, k)
+    elif (s := _srem_range(e, E.width(e))) is not None:
+        r = s
     else:
         r = E._interval(e, _iv)
     w = E.width(e)
     if r is not None and w > 1 and not -(1 << (w - 1)) <= r[0] <= r[1] < 1 << (w - 1):
         return None
     return r
+
+
+def _srem_range(e, bits: int):
+    """Signed bounds of e's low `bits` bits (as a bits-wide two's complement value), if e is
+    LLVM's x srem 2^j there (_srem_pow2), shifted left by constants: (v << s) mod 2^bits is
+    (v mod 2^(bits - s)) << s. Else None."""
+    if e[0] == "bin" and e[2] == "shl" and E.is_const(e[4]):
+        s = E._unsigned(e[4][2], E.width(e))
+        r = _srem_range(e[3], bits - s) if 0 < s < bits else None
+        return None if r is None else (r[0] << s, r[1] << s)
+    j = _srem_pow2(e, bits)
+    return None if j is None or j >= bits - 1 else (-(1 << j) + 1, (1 << j) - 1)
+
+
+def _srem_pow2(e, bits: int) -> int | None:
+    """j if e's low `bits` bits are those of LLVM's x srem 2^j, x - ((x + bias) & M) with M
+    equal to -2^j in its low `bits` bits (a demanded-bits narrowing may clear M's high ones)
+    and bias (x >>u (w - 1)) for j = 1, else ((x >>s (w - 1)) >>u (w - j)) (x + bias rounds
+    a negative x toward zero), else None."""
+    if e[0] != "bin" or e[2] != "sub" or e[4][0] != "bin" or e[4][2] != "and":
+        return None
+    x, w, s, c = e[3], e[4][1], e[4][3], e[4][4]
+    if not E.is_const(c) or s[0] != "bin" or s[2] != "add" or s[3] is not x or bits > w:
+        return None
+    low = (1 << bits) - 1
+    j = next((k for k in range(1, bits) if (c[2] - (-1 << k)) & low == 0), None)
+    if j is None:
+        return None
+    return j if _srem_bias(s[4], x, w, j) else None
+
+
+def _srem_bias(t, x, w: int, j: int) -> bool:
+    """t is the bias LLVM's x srem 2^j adds to x (x + bias rounds a negative x toward
+    zero): x >>u (w - 1) for j = 1, else (x >>s (w - 1)) >>u (w - j)."""
+    if j == 1:
+        return (
+            t[0] == "bin" and t[2] == "lshr" and t[3] is x and E.is_const(t[4], w - 1)
+        )
+    u = t[3] if t[0] == "bin" and t[2] == "lshr" and E.is_const(t[4], w - j) else None
+    return (u is not None and u[0] == "bin" and u[2] == "ashr" and u[3] is x
+            and E.is_const(u[4], w - 1))  # fmt: skip
 
 
 def _range(tr, a, nbytes: int):
@@ -393,9 +514,6 @@ def store(st: State, tr, i, kind: str, src_op, nbytes: int, tmap_addr=None) -> N
     act, elect = _threads(tr, "a bulk store", [off])
     if not act:
         return
-    if len({t // 32 for t in act}) != len(act):
-        tr.fail(i, "P1-2: a bulk store several lanes of a warp may execute (its issuing threads "
-                   "depend on run-time operand values)")  # fmt: skip
     tm = None
     if tmap_addr is not None:
         tm = _tensormap(tr, i, tmap_addr, "a bulk store through a tensormap")

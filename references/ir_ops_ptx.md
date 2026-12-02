@@ -240,8 +240,8 @@ reached). A packed TLX host or in-kernel descriptor is refused. A byte format tr
 at a dim-0 coordinate off its 16-byte grid (measured); that is not asserted: such a copy
 is modeled as performed.
 
-P1-2 (TLX/Triton, `frontend_ptx.md`, "P1-2 pass"): the same instructions, and the
-writes of shared memory, also give these events in the P1 KIR:
+P1-2 (`frontend_ptx.md`, "P1-2 pass"): the same instructions, and the writes of
+shared memory, also give these events in the P1 KIR:
 
 | Instruction | P1-2 event |
 |---|---|
@@ -323,8 +323,9 @@ m) `[a]` is a `commit_arrive(bar(a))` per issuing thread (it arrives once the is
 thread's prior async tcgen05 operations complete), with `cta_mask` m when multicast.
 `tcgen05.fence::*` is a drop.
 
-P1 (CuTe only; `frontend_ptx.md`, "P1 pass"): the same instructions also give these
-events.
+P1-1 (`frontend_ptx.md`, "P1-1 pass"): the same instructions also give these events;
+a TMEM address is absolute or the allocation's address (an `ld.shared.b32` of
+`tcgen05.alloc`'s slot) plus an offset.
 
 | Instruction | P1 event | Issuing |
 |---|---|---|

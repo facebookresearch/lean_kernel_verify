@@ -19,7 +19,7 @@ vote.ballot.sync and make_warp_uniform under a partial warp are rejected; to_kir
 metadata-write, provenance (metadata and host reads against skipped launches),
 DSL-version (Python package and native libraries), validate-before-write and per-role
 addr-marking rules; a launch with a preferred cluster other than its cluster refused
-(gap).
+(gap); the P1 results and report.json entries of to_kir._p1 and _p1_entries.
 """
 
 import json
@@ -30,6 +30,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
+from unittest import mock
 
 if __package__ in (None, ""):
     # Run as a script: the project root becomes the package `lkv_root`, so the relative
@@ -682,6 +683,74 @@ _STORE_VIEW = """      %c = "cute.make_coord"(%0) : (i32) -> !cute.coord<"?"> lo
       %x = "arith.constant"() <{value = 0.000000e+00 : f32}> : () -> f32 loc(#loc1)
       "cute.memref.store"(%v, %c, %x) : (MT, !cute.coord<"?">, f32) -> () loc(#loc3)
 """
+
+
+class P1ResultsTest(unittest.TestCase):
+    """to_kir._p1 when the P1 pass fails: the PTX translation's failure is every P1 spec's;
+    the legacy translation's is P1-1's, P1-2 stays not checked (report.json `p1`), also where
+    it passes; _p1_entries: the P1 KIR and the specs it decides, the specs an invalid P1 KIR
+    decides failed, the ones of a variant whose inputs are refused refused too."""
+
+    def results(self, ptx: bool, exc: Exception) -> dict:
+        def fail(*_a, **_k):
+            raise exc
+
+        name = "translate_p1_ptx" if ptx else "translate_p1"
+        saved = getattr(to_kir, name)
+        setattr(to_kir, name, fail)
+        try:
+            p1e = to_kir._p1({}, {}, ptx, [None], [], [])
+        finally:
+            setattr(to_kir, name, saved)
+        self.assertIsNone(p1e["obj"])
+        return {s: k for s, (k, _t) in p1e["results"].items()}
+
+    def test_failed_pass(self):
+        refused = to_kir.Unsupported("tcgen05.mma", "k.py:1", "R2: not modeled")
+        self.assertEqual(self.results(True, refused), {"P1-1": "gap", "P1-2": "gap"})
+        self.assertEqual(
+            self.results(False, refused), {"P1-1": "gap", "P1-2": "not_checked"}
+        )
+        broken = KeyError("x")
+        self.assertEqual(self.results(True, broken), {"P1-1": "error", "P1-2": "error"})
+        self.assertEqual(
+            self.results(False, broken), {"P1-1": "error", "P1-2": "not_checked"}
+        )
+        entries = to_kir._p1_entries(Path("/nonexistent"), {"obj": None, "results": {
+            "P1-1": ("gap", "R2"), "P1-2": to_kir.LEGACY_P1_2}}, [])  # fmt: skip
+        self.assertEqual([(e["status"], e["specs"]) for e in entries],
+                         [("refused", ["P1-1"]), ("not_checked", ["P1-2"])])  # fmt: skip
+
+    def test_legacy_pass(self):
+        # P1-1 checked or with nothing to check: P1-2 not checked either way
+        for obj, p1_1 in (({"kernel": "k"}, "kir"), (None, "none")):
+            with mock.patch.object(to_kir, "translate_p1", return_value=obj):
+                p1e = to_kir._p1({}, {}, False, [None], [], [])
+            self.assertEqual(
+                (p1e["results"]["P1-1"][0], p1e["results"]["P1-2"]),
+                (p1_1, to_kir.LEGACY_P1_2),
+            )
+
+    def test_entries(self):
+        results = {"P1-1": ("kir", ""), "P1-2": ("none", "no bulk store")}
+        none = {"status": "not_applicable", "error": "no bulk store", "specs": ["P1-2"]}
+        valid = {"obj": ([], "{}", [["w", 1, 1]]), "results": results}
+        with tempfile.TemporaryDirectory() as d:
+            path, written = Path(d) / "k.p1.json", []
+            self.assertEqual(to_kir._p1_entries(path, valid, written), [
+                {"status": "checked", "kir": str(path), "bytes": 2, "roles": [["w", 1, 1]],
+                 "specs": ["P1-1"]}, none])  # fmt: skip
+            self.assertEqual(written, [str(path)])
+            path.unlink()
+            written.clear()
+            invalid = {"obj": (["e1", "e2"], None, None), "results": results}
+            self.assertEqual(to_kir._p1_entries(path, invalid, written), [
+                {"status": "error", "error": "invalid P1 KIR (frontend/kir.py): e1; e2",
+                 "specs": ["P1-1"]}, none])  # fmt: skip
+            got = to_kir._p1_entries(path, valid, written, ("gap", "stale metadata"))
+            self.assertEqual(got, [{"status": "refused", "error": "stale metadata",
+                                    "specs": ["P1-1"]}, none])  # fmt: skip
+            self.assertEqual((written, path.exists()), ([], False))
 
 
 class ViewSpaceTest(unittest.TestCase):

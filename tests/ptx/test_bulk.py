@@ -15,8 +15,15 @@ when it cannot meet a store source, a TMA store through an in-kernel descriptor 
 the role split by a thread-0 arrive (parts named <partition>_w<a>_<b>); a load's landing
 naming its mbarrier (`bar`, `idx`), its tma_load next; a shared::cluster bulk copy or
 reduce into the peer CTA (an `async` smem_write with `cta`); the `let`s nothing
-reads dropped (a split part's per-lane loads would make their tensors metadata). Refusals: a group
-the issuer does not execute, a store several lanes of a warp issue, a write under a data
+reads dropped (a split part's per-lane loads would make their tensors metadata); a store
+several lanes of a warp execute, one event per lane; a swizzled address (CuTe's
+x ^ ((x >> 3) & 0x70)) taken apart where its symbol's alignment covers the bits the swizzle
+reads and sets (each alone short of it refused, bits through a wider value data), in P1-2
+passes only; the bounds of LLVM's x srem 2 shifted left (also with a mask a demanded-bits
+narrowing cleared the high bits of), of x srem 2^j only with its own bias, and of x ^ y
+(none where its mask holds the sign bit: ~x, and the srem of it), a write kept or pruned
+by them. Refusals: a group the issuer does not
+execute (also a lane of such a store), a write under a data
 predicate that may overlap a source, an mbarrier object or tcgen05.alloc's slot inside a
 source, an mbarrier wait by part of a warp, a wait or write under a negated elect.sync or
 under elect.sync and a lane condition, a global store into a buffer holding the tensormaps
@@ -25,6 +32,7 @@ left empty and bounds a truncated offset as truncated; a landing whose load bind
 slot index after it names no slot. The P0 pass unchanged.
 """
 
+import operator
 import sys
 import unittest
 from pathlib import Path
@@ -37,8 +45,8 @@ if __package__ in (None, ""):
     sys.modules["lkv_root"] = _root
     __package__ = "lkv_root.tests.ptx"  # noqa: A001
 
-from ...frontend.ptx import bulk, translate as T  # noqa: E402
-from .fixtures.kernels import events, kir_errors, run  # noqa: E402
+from ...frontend.ptx import bulk, expr as E, translate as T  # noqa: E402
+from .fixtures.kernels import events, kir_errors, run, statements  # noqa: E402
 
 P12 = {"p1": ["P1-2"]}
 # thread id, the shared array, warp, warp 0, the pointer x, 16 bytes per thread at smem
@@ -173,6 +181,232 @@ LOOP:
         self.assertEqual(kir_errors(f), [])
 
 
+def value(e: dict, env: dict) -> int:
+    """A KIR Expr's value (the nodes the offsets below use), unsigned at its width."""
+    k, w = e["e"], e["w"]
+    if k == "const":
+        return e["v"] % (1 << w)
+    if k == "var":
+        return env[e["name"]]
+    a, b = value(e["a"], env), value(e["b"], env)
+    ops = {"add": operator.add, "mul": operator.mul, "and": operator.and_,
+           "or": operator.or_, "xor": operator.xor, "shl": operator.lshift,
+           "lshr": operator.rshift, "udiv": operator.floordiv, "urem": operator.mod}  # fmt: skip
+    return ops[e["o"]](a, b) % (1 << w)
+
+
+class Swizzle(unittest.TestCase):
+    # each thread writes 16 bytes at sbuf + (16 tid) ^ ((16 tid >> 3) & 0x70), CuTe's
+    # Swizzle<3, 4, 3> (bits 4-6 xor bits 7-9), then the store of sbuf [0, 2048)
+    BODY = """
+    mov.u32 %r60, sbuf;
+    shl.b32 %r61, %r1, 4;
+    add.s32 %r62, %r60, %r61;
+    shr.u32 %r63, %r62, 3;
+    and.b32 %r64, %r63, 112;
+    xor.b32 %r65, %r62, %r64;
+    st.shared.v4.b32 [%r65], {%r1, %r1, %r1, %r1};
+    fence.proxy.async.shared::cta;
+    bar.sync 1, 128;
+    @%p3 cp.async.bulk.global.shared::cta.bulk_group [%rd1], [%r60], 2048;
+    @%p3 cp.async.bulk.commit_group;
+    @%p3 cp.async.bulk.wait_group.read 0;
+"""
+    SBUF = ".shared .align 1024 .b8 sbuf[8192];"
+    G = "    shr.u32 %r63, %r62, 3;\n    and.b32 %r64, %r63, 112;\n"  # g(x)
+
+    def offsets(self, f) -> list:
+        """The write's offset in sbuf of each thread (KIR values)."""
+        (lp,) = [s for s in statements(f.roles[0]["body"]) if s["op"] == "for"]
+        (x,) = events(f, "smem_write")
+        got = []
+        for t in range(128):
+            env = {lp["var"]: t}
+            env.update(
+                {
+                    s["var"]: value(s["expr"], env)
+                    for s in lp["body"]
+                    if s["op"] == "let"
+                }
+            )
+            got.append(value(x["offsets"]["a"], env))
+        return got
+
+    def test_unswizzled_offsets(self) -> None:
+        f = p12(self.BODY, family="cute", extra=self.SBUF)
+        self.assertEqual((f.refusals, f.p1), ([], ["P1-2"]))
+        self.assertEqual(
+            self.offsets(f), [16 * t ^ (16 * t >> 3 & 0x70) for t in range(128)]
+        )
+        self.assertEqual(kir_errors(f), [])
+
+    def test_alignment_short_of_the_swizzle(self) -> None:
+        # a 16-byte aligned symbol: bits 7-9 of the address are not the offset's
+        f = p12(self.BODY, family="cute", extra=self.SBUF.replace("1024", "16"))
+        self.assertIn("P1-2: st.shared at an address that is no shared-memory symbol plus "
+                      "an offset", refusal(f))  # fmt: skip
+
+    def test_bits_of_the_swizzle(self) -> None:
+        # g(x) may set (value) and read only bits of x below the symbol's alignment:
+        # g = (x & 0x70) << 4 sets bit 10, (x >> 7) & 7 reads bits 7-9, and an xor's bits
+        # are either operand's (((x >> 3) & 0x70) ^ 0x470 sets bit 10)
+        cases = [
+            ("    and.b32 %r63, %r62, 112;\n    shl.b32 %r64, %r63, 4;\n", (1024, 2048),
+             lambda x: (x & 0x70) << 4),
+            ("    shr.u32 %r63, %r62, 7;\n    and.b32 %r64, %r63, 7;\n", (16, 1024),
+             lambda x: (x >> 7) & 7),
+            (self.G + "    xor.b32 %r64, %r64, 1136;\n", (1024, 2048),
+             lambda x: (x >> 3) & 0x70 ^ 0x470),
+        ]  # fmt: skip
+        for g, (short, enough), want in cases:
+            with self.subTest(g=g):
+                body = self.BODY.replace(self.G, g)
+                f = p12(
+                    body, family="cute", extra=self.SBUF.replace("1024", str(short))
+                )
+                self.assertIn("P1-2: st.shared at an address that is no shared-memory "
+                              "symbol plus an offset", refusal(f))  # fmt: skip
+                f = p12(
+                    body, family="cute", extra=self.SBUF.replace("1024", str(enough))
+                )
+                self.assertEqual(f.refusals, [])
+                self.assertEqual(
+                    self.offsets(f), [16 * t ^ want(16 * t) for t in range(128)]
+                )
+
+    def test_bits_through_a_wider_value(self) -> None:
+        # x >> 3 computed on the address zero-extended to 64 bits and truncated back: bits
+        # of another width than the operation's (and.b32) are data, the address too
+        g = ("    cvt.u64.u32 %rd7, %r62;\n    shr.u64 %rd8, %rd7, 3;\n"
+             "    cvt.u32.u64 %r63, %rd8;\n    and.b32 %r64, %r63, 112;\n")  # fmt: skip
+        f = p12(self.BODY.replace(self.G, g), family="cute", extra=self.SBUF)
+        self.assertEqual(f.refusals[0]["kind"], "gap")
+        self.assertIn("P1-2: st.shared at an address that is no shared-memory symbol plus "
+                      "an offset", refusal(f))  # fmt: skip
+
+    def test_p1_2_passes_only(self) -> None:
+        # the swizzled address (thread 0's, an mbarrier's) is exact in a P1-2 pass only: in
+        # the P0 pass and a P1-1 pass alone it is data, as before (both have something to
+        # check: a TMEM allocation, a bulk store)
+        body = self.BODY.replace(
+            "    st.shared.v4.b32 [%r65], {%r1, %r1, %r1, %r1};\n",
+            "    setp.eq.s32 %p12, %r1, 0;\n    @%p12 mbarrier.init.shared::cta.b64 [%r65], 1;\n",
+        ).replace("[%r60], 2048", "[%r60+4096], 2048")
+        alloc = "    @%p11 tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%r10+16], 512;\n"
+        data = "data value from an address transformed by shr.u32"
+        for specs, want in (([], data), (["P1-1"], data), (["P1-2"], "varies across the threads"),
+                            (["P1-1", "P1-2"], "varies across the threads")):  # fmt: skip
+            with self.subTest(specs=specs):
+                f = run(PRE + alloc + body + "\n    ret;\n", family="cute", threads=128,
+                        extra=self.SBUF, p1=specs)  # fmt: skip
+                self.assertIn(want, refusal(f))
+
+
+class RingIndexBounds(unittest.TestCase):
+    # a store from smem + 16384 + ((n + 1) srem 2) << 14, as LLVM writes it (the mask
+    # narrowed to 20 bits: only the low 18 bits of the remainder reach the address), so
+    # smem [0, 34816); the mbarrier object at smem + AT
+    BODY = """
+    @%p3 mbarrier.init.shared::cta.b64 [%r10+AT], 1;
+    ld.param.u32 %r30, [k_param_1];
+    add.s32 %r31, %r30, 1;
+    shr.u32 %r32, %r31, 31;
+    add.s32 %r33, %r31, %r32;
+    and.b32 %r34, %r33, 1048574;
+    sub.s32 %r35, %r31, %r34;
+    shl.b32 %r36, %r35, 12;
+    shl.b32 %r37, %r36, 2;
+    add.s32 %r38, %r37, 16384;
+    add.s32 %r39, %r10, %r38;
+    @%p3 cp.async.bulk.global.shared::cta.bulk_group [%rd1], [%r39], 2048;
+    @%p3 cp.async.bulk.commit_group;
+    @%p3 cp.async.bulk.wait_group.read 0;
+"""
+
+    def test_bounded(self) -> None:
+        f = p12(self.BODY.replace("AT", "40960"))
+        self.assertEqual((f.refusals, f.p1), ([], ["P1-2"]))
+        self.assertEqual(kir_errors(f), [])
+        f = p12(self.BODY.replace("AT", "8"))
+        self.assertIn("P1-2: an mbarrier object may overlap a bulk store's shared-memory "
+                      "source", refusal(f))  # fmt: skip
+
+    def test_not_a_remainder(self) -> None:
+        # -4 is the mask of x srem 4, whose bias is not x >>u 31: no bound
+        f = p12(self.BODY.replace("AT", "40960").replace("1048574", "1048572"))
+        self.assertIn("P1-2: an mbarrier object may overlap a bulk store's shared-memory "
+                      "source", refusal(f))  # fmt: skip
+
+    def test_bias_forms(self) -> None:
+        # x - ((x + bias) & -2^j) is x srem 2^j, in [-(2^j - 1), 2^j - 1], only with the
+        # bias x >>u 31 (j = 1) or (x >>s 31) >>u (32 - j): any other bias (another
+        # value's sign, other shifts) is no remainder, unbounded
+        x, y = E.var("x", 32), E.var("y", 32)
+
+        def srem(j: int, bias):
+            m = E.const(-(1 << j), 32)
+            return E.bin("sub", x, E.bin("and", E.bin("add", x, bias), m))
+
+        def sh(op: str, a, s: int):
+            return E.bin(op, a, E.const(s, 32))
+
+        self.assertEqual(bulk._iv(srem(1, sh("lshr", x, 31))), (-1, 1))
+        self.assertEqual(bulk._iv(srem(3, sh("lshr", sh("ashr", x, 31), 29))), (-7, 7))
+        for bias in (sh("lshr", y, 31), sh("lshr", x, 30)):
+            self.assertIsNone(bulk._iv(srem(1, bias)))
+        for bias in (sh("lshr", sh("ashr", y, 31), 29), sh("lshr", sh("ashr", x, 31), 28),
+                     sh("lshr", sh("ashr", x, 30), 29), sh("lshr", x, 31)):  # fmt: skip
+            self.assertIsNone(bulk._iv(srem(3, bias)))
+
+
+class XorBounds(unittest.TestCase):
+    # x ^ y for x in [lo, hi], lo >= 0: in [lo & ~M, hi | M], M the bits up to y's highest
+    # one; no bound where that leaves the signed width (M holds the sign bit: ~x is
+    # negative)
+    def test_bounds(self) -> None:
+        x = E.bin("and", E.var("n", 32), E.const(31, 32))  # [0, 31]
+        y = E.bin("add", E.bin("and", E.var("n", 32), E.const(1, 32)), E.const(1, 32))
+
+        def xor(a, m: int):
+            return E.bin("xor", a, E.const(m, 32))
+
+        self.assertEqual(bulk._iv(xor(x, 0x40)), (0, 127))
+        self.assertEqual(bulk._iv(xor(y, 2)), (0, 3))  # y in [1, 2]: 3 and 0
+        for m in (-1, 0x80000000, 0x80000010):
+            self.assertIsNone(bulk._iv(xor(x, m)))
+        # (~x) srem 8 is in [-7, 0] (-2 for x = 1): not the remainder of a value >= 0
+        self.assertEqual(bulk._iv(E.bin("srem", xor(x, -1), E.const(8, 32))), (-7, 7))
+
+    # the elected lane writes smem + AT + 16 ((n & 31) OP) before the wait for the store's
+    # reads of smem [896, 1024)
+    BODY = """
+    ld.param.u32 %r30, [k_param_1];
+    and.b32 %r31, %r30, 31;
+    OP
+    shl.b32 %r34, %r33, 4;
+    add.s32 %r35, %r10, %r34;
+    @%p3 cp.async.bulk.global.shared::cta.bulk_group [%rd1], [%r10+896], 128;
+    @%p3 cp.async.bulk.commit_group;
+    @%p3 st.shared.u32 [%r35+AT], %r1;
+    @%p3 cp.async.bulk.wait_group.read 0;
+"""
+
+    def test_pruning(self) -> None:
+        # (~(n & 31)) srem 8 in [-7, 0]: the write is in [912, 1028), in the source (992
+        # for n = 1), kept
+        for inv in ("xor.b32 %r32, %r31, -1;", "not.b32 %r32, %r31;"):
+            with self.subTest(inv=inv):
+                op = f"{inv}\n    rem.s32 %r33, %r32, 8;"
+                f = p12(self.BODY.replace("OP", op).replace("AT", "1024"))
+                self.assertEqual((f.refusals, len(events(f, "smem_write"))), ([], 1))
+                self.assertEqual(kir_errors(f), [])
+        # (n & 31) ^ 1 in [0, 31]: the write is in [2048, 2548), pruned
+        f = p12(self.BODY.replace("OP", "xor.b32 %r33, %r31, 1;").replace("AT", "2048"))
+        self.assertEqual(
+            (f.refusals, f.p1, events(f, "smem_write")), ([], ["P1-2"], [])
+        )
+
+
 class Stmatrix(unittest.TestCase):
     def test_rows(self) -> None:
         body = STEP.replace("    st.shared.v4.b32 [%r6], {%r1, %r1, %r1, %r1};",
@@ -239,8 +473,21 @@ class Refusals(unittest.TestCase):
         self.assertEqual(p12(body).refusals, [])
 
     def test_store_by_several_lanes(self) -> None:
+        # a store every lane of warp 0 executes (a CuTe TMA store of a whole warp): one
+        # bulk_store per executing lane, each a thread of its own whose commit and wait
+        # groups every lane executes; a wait only lane 0 executes leaves the others' stores
+        # unordered by it: refused
         body = STEP.replace("@%p3 cp.async.bulk.global", "@%p11 cp.async.bulk.global")
-        self.assertIn("several lanes of a warp", refusal(p12(body)))
+        f = p12(
+            body, ptxas="13.0.88"
+        )  # a PTX compiler whose issuing was measured (tma.py)
+        self.assertEqual((f.refusals, f.p1), ([], ["P1-2"]))
+        (s,) = events(f, "bulk_store")  # in a loop over the issuing threads
+        self.assertIn("lane", s)
+        self.assertEqual(kir_errors(f), [])
+        one = body.replace("    cp.async.bulk.wait_group.read 0;",
+                           "    setp.eq.s32 %p13, %r1, 0;\n    @%p13 cp.async.bulk.wait_group.read 0;")  # fmt: skip
+        self.assertIn("does not execute", refusal(p12(one, ptxas="13.0.88")))
 
     def test_elected_lane_unknown(self) -> None:
         # which lane elect.sync elects is unspecified (H1): the lanes of warp 0 but the

@@ -6,6 +6,9 @@
 """PTX core translator: one kernel's PTX + its LaunchRecords -> Facts.
 
     translate(ptx_text, entry, launch_records, policy) -> Facts
+    translate_p1(ptx_text, entry, launch_records, policy) -> (Facts | None, {spec: result})
+                                                   the P1 pass of both P1 specs, one
+                                                   spec's refusal kept from the other's
     policy(family, **overrides) -> dict            the adapter conventions below
     param_table(records, family, fn, leaves) -> [param]
                                                    Memory's view of LaunchRecords
@@ -82,13 +85,14 @@ Policy (a dict; `policy()` fills the family defaults):
     protocols       [{"tensor", "start"?}]: protocol regions on the tensors' words, cut out
                     before the CFG shape check and read per CTA from `__proto<k>`
                     (proto.py; frontend_ptx.md "Protocol regions"); no sync tensors
-    p1              True or ["P1-1"]: the P1 pass of P1-1 (CuTe only, tmem.py): the roles
-                    also carry the tmem, tmem_wait and named_bar events of P1-1, a role
-                    whose warps issue an mbarrier wait, arrive or commit only in part is
-                    split, and Facts.tmem is set (refusals tagged R1-R10); ["P1-2"] (any
-                    family, bulk.py): the bulk store, group, write and named_bar events of
-                    P1-2, roles split alike (a split TTGIR partition's parts are named
-                    <partition>_w<first>_<last>), Facts.p1 set; both: both
+    p1              the P1 specs of the P1 pass (True: ["P1-1"]), any family: "P1-1"
+                    (tmem.py) adds the tmem and tmem_wait events of P1-1 and sets
+                    Facts.tmem (refusals tagged R1-R6, R10), "P1-2" (bulk.py) the bulk store,
+                    group and write events of P1-2 (refusals tagged "P1-2:"); either adds
+                    the named_bar events and splits a role whose warps issue an mbarrier
+                    wait, arrive or commit only in part (a split TTGIR partition's parts are
+                    named <partition>_w<first>_<last>; refusals tagged R7); Facts.p1 names
+                    the specs the Facts decide (translate_p1 runs it)
     work            {"fields": [name, ...], "mode": "gate" (TTGIR) | "each" (CuTe),
                     "per": [fields naming tensor segments], "sites": anchor sites}: a
                     site is anchors.Site or a dict {field, kind: "load" | "assign" |
@@ -122,12 +126,13 @@ Facts (refusals non-empty: the variant is refused, everything else empty):
     clc        the bodies use CLC (sync.py): the assembly declares __clc_response,
                __clc_schedule and __clc_launched and makes the per-schedule inputs, as
                frontend/ttgir/to_kir.py build does for its Translator's uses_clc
-    tmem       the P1 pass: the P1 KIR's top-level `tmem` {"cols", "base"}, None if the
-               kernel allocates and accesses no TMEM (P1-1 has nothing to check)
-    p1         the P1 pass of P1-2: the P1 KIR's top-level `p1` (kir.md change 15), [] if
-               the kernel has no bulk store (P1-2 has nothing to check) or P1-2 was not
-               asked for; then also cta_threads, the block's threads (KIR `cta_threads`: a
-               named barrier of that count has every thread of the CTA, idle warps included)
+    tmem       the P1 pass of P1-1: the P1 KIR's top-level `tmem` {"cols", "base"}, None if
+               the kernel allocates and accesses no TMEM (P1-1 has nothing to check)
+    p1         the P1 pass: the P1 specs the Facts decide ([] outside it, or if neither has
+               anything to check): "P1-1" iff `tmem` is set, "P1-2" iff the kernel has a
+               bulk store, and with it cta_threads, the block's threads (KIR `cta_threads`:
+               a named barrier of that count has every thread of the CTA, idle warps
+               included); the KIR's top-level `p1` (kir.md change 15) where it names P1-2
     refusals   [{"kind": "gap" | "error", "msg"}]; an exception of the core is an "error"
                refusal (at the instruction being translated, if any), never raised
 
@@ -159,6 +164,7 @@ from . import (  # noqa: E402
     interp,
     mem as M,
     ops,
+    p1specs,
     parse,
     proto,
     regions as R,
@@ -252,6 +258,96 @@ def translate(ptx_text: str, entry: str, launch_records: list, pol: dict,
         facts.roles, facts.barriers, facts.tensors, facts.params = [], [], {}, {}
         facts.descs, facts.values, facts.tmem, facts.p1 = {}, [], None, []
     return facts
+
+
+# The tag of a refusal that one P1 spec's rules make: tmem.py's R1-R6 and R10 (P1-1),
+# bulk.py's "P1-2:" (P1-2). R7 (named barriers, a role split by issuing warps) and the P0
+# rules the pass runs again are both specs'.
+_P1_TAG = re.compile(r"(?:^|: )(R(?:10|[12356])|P1-2): ")
+
+
+def p1_spec_of(msg: str) -> str | None:
+    """The P1 spec whose rules made a refusal (its tag), None if both specs need what it
+    refuses."""
+    m = _P1_TAG.search(msg)
+    if m is None:
+        return None
+    return "P1-2" if m.group(1) == "P1-2" else "P1-1"
+
+
+def translate_p1(ptx_text: str, entry: str, launch_records: list, pol: dict,
+                 module=None, specs=p1specs.SPECS) -> tuple:  # fmt: skip
+    """The P1 pass of one kernel for `specs` (both by default, every family): (Facts or
+    None, {spec: (kind, text)} in `specs` order), kind "kir" for a spec the Facts decide
+    (facts.p1, with facts.tmem for P1-1 and facts.cta_threads for P1-2), "none" for one
+    with nothing to check in the kernel (no TMEM allocated or accessed, no bulk store:
+    p1specs.NONE), "gap" or "error" for a refused one with the refusal's message. The Facts are
+    None if they decide no spec. One spec's refusal never takes another's verdicts: a
+    refusal one spec's rules make (p1_spec_of) leaves that spec refused and translates the
+    kernel again for the others; any other refusal (of what both specs read, or of an
+    event one of them adds, e.g. a shared-memory write of P1-2 under a branch on data)
+    translates the kernel again for each spec alone, and each alone gets its own result
+    (the first spec that translates alone gives the Facts; another one that does too is
+    refused with the refusal of the two together)."""
+    module = module or parse.parse(ptx_text)
+    has = p1_present(module.function(entry).instructions())
+    results = {s: ("none", p1specs.NONE[s]) for s in specs if not has[s]}
+    todo, facts = [s for s in specs if has[s]], None
+    while todo:
+        f = translate(ptx_text, entry, launch_records, {**pol, "p1": todo}, module)
+        if not f.refusals:
+            facts = f
+            for s in todo:
+                results[s] = ("kir", "") if s in f.p1 else ("none", p1specs.NONE[s])
+            break
+        r = f.refusals[0]
+        s = p1_spec_of(r["msg"])
+        if len(todo) == 1 or s in todo:
+            results[s if s in todo else todo[0]] = (r["kind"], r["msg"])
+            todo = [t for t in todo if t != s] if len(todo) > 1 else []
+            continue
+        facts = _p1_each_alone(ptx_text, entry, launch_records, pol, module, todo, r,
+                               results)  # fmt: skip
+        break
+    return (facts if facts is not None and facts.p1 else None), {
+        s: results[s] for s in specs
+    }
+
+
+def p1_present(instrs) -> dict:
+    """{spec: whether the kernel has anything it checks}: a tcgen05 instruction for P1-1
+    (TMEM), a bulk store for P1-2."""
+    return {"P1-1": any(i.opcode.startswith("tcgen05.") for i in instrs),
+            "P1-2": any(_BULK_STORE.match(i.opcode) for i in instrs)}  # fmt: skip
+
+
+def _p1_each_alone(
+    ptx_text, entry, launch_records, pol, module, todo, refusal, results
+):
+    """translate_p1's translation of each spec of `todo` alone, after `refusal` of them
+    together that no one spec's rules made: puts each spec's result in `results` and
+    returns the Facts of the first spec that translates alone (None if none does); another
+    one that does too gets `refusal`, since the two do not translate together."""
+    facts = None
+    for t in todo:
+        alone, got = translate_p1(ptx_text, entry, launch_records, pol, module, (t,))
+        if alone is not None and facts is not None:
+            got = {t: (refusal["kind"], f"{refusal['msg']} (translated in one P1 KIR with "
+                                        f"{', '.join(facts.p1)})")}  # fmt: skip
+        elif alone is not None:
+            facts = alone
+        results.update(got)
+    return facts
+
+
+def p1_top(facts) -> dict:
+    """The top-level P1 fields of the P1 KIR of a P1 pass's Facts: `tmem` where they decide
+    P1-1, `p1` and `cta_threads` where they decide P1-2 (kir.md changes 10 and 15: a KIR
+    with `tmem` and no `p1` decides P1-1)."""
+    out = {"tmem": facts.tmem} if facts.tmem is not None else {}
+    if "P1-2" in facts.p1:
+        out |= {"p1": list(facts.p1), "cta_threads": facts.cta_threads}
+    return out
 
 
 def guarded(facts, run) -> bool:
@@ -355,8 +451,6 @@ def _translate(
     tcgen05 = any(i.opcode.startswith("tcgen05.") for i in fn.instructions())
     stores = any(_BULK_STORE.match(i.opcode) for i in fn.instructions())
     specs = [s for s in specs if (tcgen05 if s == "P1-1" else stores)]
-    if "P1-1" in specs and pol["family"] != "cute":
-        raise interp.Unsupported("P1", fn.name, "no P1-1 pass for Triton kernels")
     extern = {v.name for v in module.vars + fn.vars if v.space == "shared" and v.extern}
     p1 = tmem.P1(specs) if specs else None  # interp.Kernel.p1
     switches = C.lower_switches(fn)
@@ -447,8 +541,11 @@ def _translate(
         (r, k.protocol_records[r.k]) for r in regions if r.k in k.protocol_records
     ]
     facts.tmem = p1.top(translators) if p1 is not None else None
-    if p1 is not None and p1.bulk is not None and bulk.finish(p1.bulk, translators):
-        facts.p1 = ["P1-1", "P1-2"] if facts.tmem is not None else ["P1-2"]
+    stores = (
+        p1 is not None and p1.bulk is not None and bulk.finish(p1.bulk, translators)
+    )
+    facts.p1 = ["P1-1"] * (facts.tmem is not None) + ["P1-2"] * stores
+    if stores:
         facts.cta_threads = facts.block[0] * facts.block[1] * facts.block[2]
     parts = {}  # partition -> its translators (a P1 pass splits a partition by warps)
     for tr in translators:
@@ -553,8 +650,8 @@ def _role(k, tree, name, w0, nw, pol, gate=None) -> list:
             return False
         return True
 
-    return split_role(lambda a, n: interp.Translator(k, tree, a, n, name), tree, w0, nw,
-                      gate, finish)  # fmt: skip
+    return split_role(lambda a, n: interp.Translator(k, tree, a, n, name, (w0, nw)), tree,
+                      w0, nw, gate, finish)  # fmt: skip
 
 
 def _novalue(k, tr) -> None:

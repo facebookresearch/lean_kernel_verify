@@ -53,8 +53,8 @@ error, a case annotation error, a target or location mismatch: an ERROR). Whatev
 translation, `to_kir` also writes each specialization's P0-6 KIR `<spec>.nb.json` from
 its PTX (`frontend_ptx.md`, "The P0-6 barrier pass") or logs
 `[to_kir] <spec>: P0-6 FAILED (<kind>): ...` (P0-6 UNDECIDED or ERROR); like the PTX
-translation's P1-2 KIRs ("PTX translation") it never changes the exit status. Every KIR
-it writes has passed `frontend/kir.py`. The P0, P0-6 and P1-2 translations of each
+translation's P1 KIRs ("PTX translation") it never changes the exit status. Every KIR
+it writes has passed `frontend/kir.py`. The P0, P0-6 and P1 translations of each
 specialization and geometry are independent tasks (`translate_all`): up to `--jobs` run
 at a time, each in a process forked for it, which sends back only its log line's
 contents (a KIR's summary, a failure's kind and message); the lines come in task order
@@ -63,10 +63,11 @@ tasks before it ended. The lines are for humans: `lkv.py` reads `report.json`, w
 `to_kir` writes next to dump.json, one entry per variant (`<spec>`, `<spec>@cluster<dims>`,
 `<spec>@cluster`; in spec order, each specialization's regular variant first) as in the
 CuTe frontend's `kir/report.json`: the inputs with a launch of its specialization, its P0
-KIR (`kir`) or why it has none (`error`, `kind`), and its P0-6 and P1-2 results (`nb`,
-`p1`: `{status, kir | error}`, `p1` with its `specs`; status `checked`, `refused`,
-`error`, `not_applicable` or, in the legacy translation, which has no P1 pass,
-`not_checked`). It is written before the first task, with every result still to come an
+KIR (`kir`) or why it has none (`error`, `kind`), its P0-6 result (`nb`: `{status, kir
+| error}`) and its P1 results (`p1`: a list of `{status, kir | error, specs}`, each P1
+spec in one entry, the KIR's first; status `checked`, `refused`, `error`,
+`not_applicable` or, in the legacy translation, which has no P1 pass, `not_checked`).
+It is written before the first task, with every result still to come an
 `error` (to_kir stopped before it), and again as each line is logged: a `to_kir` that
 stops leaves the results it logged, and one that wrote no `report.json` fails the run (a
 pipeline error).
@@ -487,13 +488,13 @@ By default (`LKV_FRONTEND` unset, empty or `ptx`; `lkv.py run --frontend ptx`) `
 translates the PTX `dump` writes next to each TTGIR (`<spec>.ptx`) instead of the TTGIR,
 with the shared PTX translation of both frontends and its op table: `frontend_ptx.md` and
 `ir_ops_ptx.md` (TMA and bulk copies, clusters, CLC, refusals). The KIR has `ir` `"ptx"`
-and, for launches in clusters, `cluster` (`kir.md` change 11). It also writes the P1-2
-KIRs (`<spec>.p1.json`, `frontend_ptx.md`, "P1-2 pass"; `LKV_P1=0` skips them:
-`lkv.py run --no-p1` sets it, and `LKV_P1=1` otherwise). A
+and, for launches in clusters, `cluster` (`kir.md` change 11). It also writes the P1
+KIRs, one per specialization for P1-1 and P1-2 (`<spec>.p1.json`, `frontend_ptx.md`, "P1
+pass"; `LKV_P1=0` skips them: `lkv.py run --no-p1` sets it, and `LKV_P1=1` otherwise). A
 specialization whose launches prefer other cluster dims (`attrs.preferred_cluster`) is
 also checked in the all-preferred geometry, `<spec>@cluster<dims>`, on every input
 (refused where the launches break a rule CUDA states for the preferred dims): a P0 KIR
-(whether or not the regular one translates) and a P1-2 KIR, both refused with CLC, and,
+(whether or not the regular one translates) and a P1 KIR, both refused with CLC, and,
 whatever the translation, a P0-6 KIR, the same geometries for each (`geometries`;
 `frontend_ptx.md`, "Clusters, tcgen05, CLC", also for its limits). The case file, the
 dump, the variant, tensor and param names, the inputs, the host-side checks ("Soundness
@@ -501,7 +502,7 @@ checks") and the `[to_kir] ... FAILED` lines stay; barrier and variable names ar
 translation's (`frontend_ptx.md`, "Family conventions"). `--frontend legacy`
 (`LKV_FRONTEND=legacy`) selects the TTGIR translation above: it decides some constructs
 the PTX translation refuses, refuses 2-CTA kernels and launches with a preferred cluster,
-and checks no P1-2 (P0-6, whose KIR comes from the PTX, is checked under both).
+and checks neither P1 spec (P0-6, whose KIR comes from the PTX, is checked under both).
 
 ## Limitations
 

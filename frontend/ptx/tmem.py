@@ -3,17 +3,19 @@
 # This source code is licensed under the MIT license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""P1 pass of the PTX frontend: for the CuTe family the P1-1
-"TMEM reuse ordered" events of frontend/cute/ops_tmem.py read off the PTX instructions,
-so that the P1 KIR is the P0 KIR plus `tmem`, `tmem_wait` and `named_bar` events and the
-top-level `tmem` (references/kir.md change 10); for TLX/Triton (specs ["P1-2"]) the P1-2
-events of bulk.py and `named_bar` (change 15).
+"""P1 pass of the PTX frontend, either family: for P1-1 "TMEM reuse ordered" the events
+of frontend/cute/ops_tmem.py read off the PTX instructions, so that the P1 KIR is the P0
+KIR plus `tmem`, `tmem_wait` and `named_bar` events and the top-level `tmem`
+(references/kir.md change 10); for P1-2 the events of bulk.py and `named_bar` (change
+15); one pass and KIR for the specs the policy names (translate.translate_p1).
 
     P1(specs)                       per-kernel state (the P1 specs); translate.py hands it
                                     to interp.Kernel.p1 when the policy asks for P1 ("p1")
       .execute(tr, i, mn)           before the P0 rule of an instruction (interp.py): adds
                                     its P1 event, if any; the P0 rule still runs
       .issued(tr, ev, var, act)     an mbarrier event about to be issued (interp._issue)
+      .base_load(tr, i) -> bool     an ld.shared of tcgen05.alloc's slot: its destination
+                                    is the allocation's address (interp.py)
       .top(translators) -> dict | None
                                     the KIR `tmem` after every role; None: the kernel
                                     allocates and accesses no TMEM (nothing to check)
@@ -57,9 +59,18 @@ Events (the CuTe P1 pass's rules, ops_tmem.py, on PTX):
   warp's.
 
 TMEM addresses are absolute (the CuTe DSL's fake-zero-base idiom: constants and the
-integer arithmetic on them), KIR `tmem.base` "zero" with a 512-column allocation; an
-address from the allocation's result (relative, TLX: read back from shared memory, R1)
-is refused. An address
+integer arithmetic on them), KIR `tmem.base` "zero" with a 512-column allocation, or
+relative to the allocation, `tmem.base` "relative" (Triton's): an ld.shared.b32 of the slot
+of a tcgen05.alloc earlier in its basic block, an unguarded barrier sync between them that
+every thread running the block must reach (no thread count, or one of at least the role's
+threads before a P1 split) and nothing there that may write shared memory or the alloc's
+address register (_after_alloc), reads
+the allocation's address TMEM_BASE (mem.py's base %T:), and an address is TMEM_BASE plus
+an offset (peeled as any address; forwarded whole through captures, interp._whole).
+That the slot holds the address is trust: no other role writes it. In a P1-1 pass a
+shuffle broadcasting one source lane gives that lane's value, an expression of the warp
+(interp._shfl), so a TMEM address of each warp's lane quarter carried by a loop stays a
+uniform slot plus its warp part. An address
 built after a loop from a register the loop rematerializes (`mov r, %tid.x` in the body,
 r read after the loop only) is warp-uniform only if r keeps that value there: in the P1
 pass interp.Translator.run_loop gives such a register the one loop-invariant value every
@@ -68,10 +79,11 @@ per-thread family). The P0 pass keeps its slots, so the P0 KIR does not change.
 
 Refusals (Unsupported, the P1 KIR is not checked; P0 is unaffected), tagged as the CuTe
 pass's (references/frontend_cute.md R1-R9; R4 and R8 are gone with the MLIR):
-R1 a TMEM address that is data (e.g. read back from shared memory) or a memory address;
-R2 not exactly one allocation, one in a loop or under a runtime lane condition, or of a
-non-constant or unsupported column count; R3 absolute addresses with an allocation under
-512 columns; R5 shapes and kinds outside the above, an unknown or unsupported M/N, a
+R1 a TMEM address that is data (e.g. read back from shared memory other than as above),
+a memory address, or no offset from the allocation's; R2 not exactly one allocation, one
+in a loop or under a runtime lane condition, or of a non-constant or unsupported column
+count; R3 absolute addresses with an allocation under 512 columns, or absolute and
+relative ones mixed; R5 shapes and kinds outside the above, an unknown or unsupported M/N, a
 block-scaled N over 256, cta_group::2 without a cluster; R6 an ld/st with part of a warp
 active, a lane-varying address or under a runtime lane condition, a cp/mma in a role of
 several warps, issued by several threads or with a lane-varying operand; R7 a named
@@ -87,7 +99,7 @@ import re
 import weakref
 from dataclasses import dataclass, field
 
-from . import bulk, cluster, expr as E, interp
+from . import bulk, cluster, expr as E, interp, ops
 
 _SYNC_EVENTS = ("arrive", "wait", "commit_arrive")  # order TMEM accesses in P1-1
 _NAMED_BARS = ("bar.sync", "bar.arrive", "barrier.sync", "barrier.arrive",
@@ -95,6 +107,10 @@ _NAMED_BARS = ("bar.sync", "bar.arrive", "barrier.sync", "barrier.arrive",
 _CP_COLS = {"128x256b": 8, "128x128b": 4, "64x128b": 4, "32x128b": 4}
 _BLOCK_SCALED = ("mxf8f6f4", "mxf4", "mxf4nvf4")
 _ALLOC_COLS = (32, 64, 128, 256, 512)
+# The address of the CTA's TMEM allocation (mem.py's base %T:), read back from the slot
+# tcgen05.alloc writes (P1.base_load); a TMEM address is this plus an offset (relative).
+TMEM_BASE = "%T:tmem"
+_BASE_LOAD = re.compile(r"ld\.shared(::cta)?\.[bsu]32")
 
 
 @dataclass
@@ -108,6 +124,7 @@ class _Role:
     accessed: bool = False  # a tcgen05 ld/st/cp/shift/mma
     issuers: dict = field(default_factory=dict)  # cp/mma/commit issuer -> loc
     async_ops: bool = False  # a cp, shift or mma
+    bases: set = field(default_factory=set)  # TMEM address kinds: "zero", "relative"
 
 
 class P1:
@@ -117,6 +134,7 @@ class P1:
         self._index: dict = {}  # id(instr) -> its index in fn.instructions() (site)
         # P1-2 (bulk.py): bulk stores, groups and writes of shared memory and tensormaps
         self.bulk = bulk.State() if "P1-2" in self.specs else None
+        self._blocks: dict | None = None  # id(instr) -> its basic block's instructions
 
     def _role(self, tr: interp.Translator) -> _Role:
         r = self._roles.get(tr)
@@ -147,6 +165,52 @@ class P1:
             self._mma(tr, i, mn)
         elif mn.startswith("tcgen05.alloc."):
             self._alloc(tr, i)
+
+    def base_load(self, tr: interp.Translator, i) -> bool:
+        """An ld.shared.{b,u,s}32 of the slot of a tcgen05.alloc earlier in its basic block,
+        with a barrier sync between them (_after_alloc): its destination is the
+        allocation's address, TMEM_BASE (interp.py's ld.shared rule; top() checks that
+        the kernel allocates once)."""
+        if "P1-1" not in self.specs:
+            return False
+        dst = i.operands[0]
+        op = next((x for x in i.operands if x[0] == "mem"), None)
+        if not _BASE_LOAD.fullmatch(i.opcode) or dst[0] != "reg" or op is None:
+            return False
+        slot = _slot(tr, op)
+        if slot is None or not self._after_alloc(tr, i, slot):
+            return False
+        tr.write(dst[1], E.var(TMEM_BASE, 32))
+        return True
+
+    def _after_alloc(self, tr: interp.Translator, i, slot) -> bool:
+        """A tcgen05.alloc of `slot` precedes i in i's basic block, a barrier sync that
+        orders the allocating warp with every thread of the role lies between them
+        (_orders) and nothing else there may write shared memory or the alloc's address
+        register (as any destination, a vector's or pair's too), whichever threads
+        execute it: so every thread that reaches i reads what the allocation wrote (a part
+        of a role a P1 split leaves without the allocating warp too; Triton: alloc,
+        barrier, the load, barrier)."""
+        if self._blocks is None:
+            blocks = tr.k.mem.cfg.blocks.values()
+            self._blocks = {id(x): b.instrs for b in blocks for x in b.instrs}
+        instrs = self._blocks.get(id(i), [])
+        k = next((n for n, x in enumerate(instrs) if x is i), 0)
+        synced, dests = False, set()
+        for x in reversed(instrs[:k]):
+            mn = ops.mnemonic(x.opcode)
+            if mn.startswith("tcgen05.alloc."):
+                base = x.operands[0][1]
+                return (synced and _slot(tr, x.operands[0]) == slot
+                        and not (base[0] == "reg" and base[1] in dests))  # fmt: skip
+            if (mn in _NAMED_BARS and ".sync" in mn) or mn.startswith(
+                ("bar.red.", "barrier.red.")
+            ):
+                synced = synced or _orders(tr, x, mn, dests)
+            elif interp.shared_write(mn) is not None:
+                return False
+            dests.update(interp.R.dests(x))
+        return False
 
     def issued(self, tr: interp.Translator, ev: str, var, act) -> None:
         """An mbarrier event under the thread-varying mask `var`, issued by the threads
@@ -195,15 +259,15 @@ class P1:
         cols, loc = allocs[0]
         if cols not in _ALLOC_COLS:
             raise interp.Unsupported("tcgen05.alloc", loc, f"R2: {cols} columns")
-        if any(r.accessed for r in roles) and cols != 512:
+        bases = {b for r in roles for b in r.bases}
+        if len(bases) > 1:
+            raise interp.Unsupported("tcgen05.alloc", loc, "R3: absolute and allocation-relative "
+                                     "TMEM addresses mixed")  # fmt: skip
+        if bases == {"zero"} and cols != 512:
             raise interp.Unsupported("tcgen05.alloc", loc, f"R3: absolute TMEM addresses with a {cols}-column "
                                      "allocation (the allocation's address is not known)")  # fmt: skip
-        for tr, r in zip(translators, roles):
-            if r.async_ops and len(r.issuers) > 1:
-                raise interp.Unsupported("tcgen05.commit", ", ".join(sorted(set(r.issuers.values()))),
-                                         f"R10: role warps{tr.w0}_{tr.w0 + tr.nw - 1} issues its cp/mma and "
-                                         "commits by different threads (elected lane, fixed lane)")  # fmt: skip
-        return {"cols": cols, "base": "zero"}
+        _r10(translators, roles)
+        return {"cols": cols, "base": "relative" if bases == {"relative"} else "zero"}
 
     # ------------------------------------------------------------- accesses
     def _ld_st(self, tr: interp.Translator, i, mn: str) -> None:
@@ -303,9 +367,21 @@ class P1:
                 i,
                 f"R1: {what}: data value from {origin} used as a TMEM address (slice soundness)",
             )
-        if E.reserved(a):
+        kind = "zero"
+        if TMEM_BASE in E.free_vars(a):  # relative to the allocation: its offset
+            from .mem import peel  # (it imports this module)
+
+            p = peel(a)
+            if p is None or p[0][2] != TMEM_BASE or E.reserved(p[1]):
+                tr.fail(
+                    i,
+                    f"R1: {what}: an address that is no offset from the TMEM allocation's",
+                )
+            a, kind = p[1], "relative"
+        elif E.reserved(a):
             tr.fail(i, f"R1: {what}: a memory address used as a TMEM address")
         self._role(tr).accessed = True
+        self._role(tr).bases.add(kind)
         a = E.resize(a, 32, False)
         if sf:
             a = E.bin("and", a, E.const(0x3FFFFFFF, 32))
@@ -356,8 +432,51 @@ class P1:
 # ------------------------------------------------------------------ helpers
 
 
+def _r10(translators: list, roles: list) -> None:
+    """R10: each role issues its cp/mma and its commits by one kind of thread (the elected
+    lane, a fixed lane)."""
+    for tr, r in zip(translators, roles):
+        if r.async_ops and len(r.issuers) > 1:
+            raise interp.Unsupported("tcgen05.commit", ", ".join(sorted(set(r.issuers.values()))),
+                                     f"R10: role warps{tr.w0}_{tr.w0 + tr.nw - 1} issues its cp/mma and "
+                                     "commits by different threads (elected lane, fixed lane)")  # fmt: skip
+
+
 def _mem(i):
     return next(op for op in i.operands if op[0] == "mem")
+
+
+def _slot(tr: interp.Translator, op):
+    """(region, byte offset) of the shared address operand op if it is a shared symbol plus
+    an offset that is one constant in every thread of the role, else None."""
+    from .mem import peel  # (it imports this module)
+
+    a = tr.k.mem.address(tr, op)
+    p = None if isinstance(a, interp.Data) else peel(a)
+    if p is None or not p[0][2].startswith("%s:"):
+        return None
+    u = tr.uniform(p[1])
+    return (tr._region(p[0][2][3:]), u[2]) if u is not None and E.is_const(u) else None
+
+
+def _orders(tr: interp.Translator, x, mn: str, written: set) -> bool:
+    """Barrier sync x (bar/barrier.sync or .red, _named_bar's operands) returns only once
+    every thread that runs its block arrived, the allocating warp too: it is unguarded,
+    with no thread count (every thread of the CTA) or a constant one of at least the
+    threads of tr's role before a P1 split (every thread that may run the block).
+    `written`: the registers written after x in its block (a count read from one of them
+    is unknown here)."""
+    if x.guard is not None:
+        return False
+    red = ".red." in mn
+    k = 2 if red else 1  # the count; barrier.red's last operand is its predicate
+    if k >= len(x.operands) - (1 if red else 0):
+        return True
+    if x.operands[k][0] == "reg" and x.operands[k][1] in written:
+        return False
+    n = tr.operand(x, k, 32)
+    u = None if isinstance(n, interp.Data) else tr.uniform(n)
+    return u is not None and E.is_const(u) and u[2] >= 32 * tr.onw
 
 
 def _rect(use, write, lane, nlanes, col, ncols, j) -> dict:

@@ -647,9 +647,9 @@ class Unit(unittest.TestCase):
     def test_frontend_reports(self):
         # Both frontends' report.json, one entry per variant, are read alike: the KIRs, a
         # P0 failure with the inputs of its variant, the P0-6 and P1 results without a
-        # KIR (to_kir writes a result it did not reach as an error); P1-1 is not checked
-        # on the TTGIR variants with a P0 KIR, before the P1-2 entries; a frontend that
-        # wrote no report.json failed (a pipeline error).
+        # KIR (to_kir writes a result it did not reach as an error), each P1 result with
+        # the P1 specs it concerns (a P1 KIR deciding one spec, the other refused); a
+        # frontend that wrote no report.json failed (a pipeline error).
         def stub(entries):
             def buck_run(target, args, log_path):
                 Path(log_path).write_text("[to_kir] ...\n")
@@ -660,23 +660,25 @@ class Unit(unittest.TestCase):
 
             return buck_run
 
-        def p1(status, why):
-            return {"status": status, "error": why, "specs": ["P1-2"]}
+        def p1(status, why, specs=("P1-1", "P1-2")):
+            return {"status": status, "error": why, "specs": list(specs)}
 
         stopped = "to_kir stopped before the P0-6 pass of this variant ended"
         ttgir = [
             {"variant": "s", "kernel": "k", "inputs": ["a", "b"], "kir": "s.kir.json",
              "nb": {"status": "checked", "kir": "s.nb.json"},
-             "p1": {"status": "checked", "kir": "s.p1.json", "specs": ["P1-2"]}},
+             "p1": [{"status": "checked", "kir": "s.p1.json", "specs": ["P1-2"]},
+                    p1("refused", "R1: a data TMEM address", ["P1-1"])]},
             {"variant": "s@cluster4x1x1", "kernel": "k", "inputs": ["a", "b"],
              "kir": "s@cluster4x1x1.kir.json", "nb": {"status": "error", "error": stopped},
-             "p1": p1("refused", "a gap")},
+             "p1": [p1("refused", "a gap")]},
             {"variant": "t", "kernel": "k", "inputs": ["c"], "error": "x", "kind": "error",
              "nb": {"status": "refused", "error": "y"},
-             "p1": p1("not_applicable", "the kernel has no bulk async store")},
+             "p1": [p1("not_applicable", "no TMEM", ["P1-1"]),
+                    p1("not_applicable", "no bulk store", ["P1-2"])]},
             {"variant": "t@cluster", "kernel": "k", "inputs": ["c"], "kind": "gap",
              "error": "launches differ", "nb": {"status": "refused", "error": "launches differ"},
-             "p1": p1("refused", "launches differ")},
+             "p1": [p1("refused", "launches differ")]},
         ]  # fmt: skip
         with tempfile.TemporaryDirectory() as d, \
                 mock.patch.object(lkv_py, "buck_run", stub(ttgir)), \
@@ -701,20 +703,21 @@ class Unit(unittest.TestCase):
             ],
             ["ERROR", "UNDECIDED", "UNDECIDED"],
         )
+        both = ["P1-1", "P1-2"]
         self.assertEqual(
             [(x["variant"], x["status"], x["specs"], x.get("inputs")) for x in nc],
-            [("s", "not_checked", ["P1-1"], None),
-             ("s@cluster4x1x1", "not_checked", ["P1-1"], None),
-             ("s@cluster4x1x1", "refused", ["P1-2"], ["a", "b"]),
+            [("s", "refused", ["P1-1"], ["a", "b"]),
+             ("s@cluster4x1x1", "refused", both, ["a", "b"]),
+             ("t", "not_applicable", ["P1-1"], ["c"]),
              ("t", "not_applicable", ["P1-2"], ["c"]),
-             ("t@cluster", "refused", ["P1-2"], ["c"])],
+             ("t@cluster", "refused", both, ["c"])],
         )  # fmt: skip
         # The CuTe frontend's names its variants by kernel and digest; a `(host)` entry
-        # is a rejected input (dump.json has those); its P1 entries name no specs.
+        # is a rejected input (dump.json has those).
         cute = [
             {"kernel": "K", "digest": "d1", "inputs": ["a"], "kir": "K__d1.json",
              "loc_quality": "line_only", "nb": {"status": "checked", "kir": "K__d1.nb.json"},
-             "p1": {"status": "refused", "error": "R4"}},
+             "p1": [p1("refused", "R5", ["P1-1"]), p1("not_applicable", "no bulk store", ["P1-2"])]},
             {"kernel": "K", "digest": "d2", "inputs": ["b"], "error": "z", "kind": "gap",
              "nb": {"status": "error", "error": "w"}},
             {"kernel": "(host)", "digest": "-", "inputs": ["r"], "error": "rejected"},
@@ -731,7 +734,10 @@ class Unit(unittest.TestCase):
         self.assertEqual(nb, [{"variant": "K__d2.nb", "kernel": "K", "inputs": ["b"],
                                "kind": "error", "error": "w"}])  # fmt: skip
         self.assertEqual(nc, [{"variant": "K__d1", "kernel": "K", "inputs": ["a"],
-                               "status": "refused", "error": "R4"}])  # fmt: skip
+                               "status": "refused", "error": "R5", "specs": ["P1-1"]},
+                              {"variant": "K__d1", "kernel": "K", "inputs": ["a"],
+                               "status": "not_applicable", "error": "no bulk store",
+                               "specs": ["P1-2"]}])  # fmt: skip
         self.assertEqual(quality, {"K__d1": "line_only"})
         # No report.json: to_kir stopped before it wrote one (a stale one is gone).
         with tempfile.TemporaryDirectory() as d, \
@@ -926,8 +932,8 @@ class Unit(unittest.TestCase):
         self.assertEqual(lkv_py.exit_status(report), 0)  # P1-1 is not part of it
         md = markdown(report)
         self.assertIn(
-            "## P1-1 TMEM reuse ordered (P1; CuTe only; its FAIL and UNDECIDED are not "
-            "part of the outcome, its ERRORs are)",
+            "## P1-1 TMEM reuse ordered (P1; PTX translation; legacy translations: CuTe "
+            "only; its FAIL and UNDECIDED are not part of the outcome, its ERRORs are)",
             md,
         )
         self.assertIn("`x.py:15`: 1 run(s)", md)
@@ -1317,10 +1323,13 @@ class EndToEnd(unittest.TestCase):
                 "n200": r"^ValueError: probe takes at most 128 elements at lkv_e2e_probe_cute\.py:\d+$"
             },
         )
-        # The probe has no tensor memory: P1-1 does not apply, and nothing else changes.
+        # The probe has no tensor memory and no bulk store: neither P1 spec applies (the
+        # legacy translation does not check P1-2), and nothing else changes.
         self.assertEqual(report["variants_p1"], [])
+        p12 = "not_checked" if report["translation"] == "legacy" else "not_applicable"
         self.assertEqual(
-            {x["status"] for x in report["p1_not_checked"]}, {"not_applicable"}
+            sorted((x["status"], tuple(x["specs"])) for x in report["p1_not_checked"]),
+            [("not_applicable", ("P1-1",)), (p12, ("P1-2",))],
         )
         return report
 

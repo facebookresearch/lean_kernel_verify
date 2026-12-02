@@ -19,7 +19,8 @@ KIR JSON         validated with frontend/kir.py, written only if valid, one file
   | P1 pass  the same translation again with the P1 slice (ops_tmem.py): TMEM, tcgen05.wait
   |          and named-barrier events
   v
-P1 KIR JSON      <Kernel>__<digest>.p1.json (P1-1 TMEM reuse ordered); the P0 KIR is unchanged
+P1 KIR JSON      <Kernel>__<digest>.p1.json (P1-1 TMEM reuse ordered; P1-2 too in the PTX
+                 translation); the P0 KIR is unchanged
 
 the dump's PTX of every launched variant (ptx/NN_<digest>.ptx), whatever the translation
   | P0-6     the PTX frontend's barrier pass (frontend/ptx/nbar.py), also for a variant the
@@ -59,9 +60,12 @@ construct or KIR contract violation that stopped it with its `"kind"`: `gap`, a 
 the frontend refuses by design (UNDECIDED, not an error), or `error`, a failure the case,
 the DSL install or LKV must fix (an ERROR: invalid KIR, a DSL version mismatch, an
 unaccepted verifier failure, `elision_flags` that are not flags of the variant, no
-analyzed stage); and `"p1"`: `checked` with the P1 KIR, `refused` with the refusal,
-`error` for a failed P1 translation (an internal error of the P1 pass, invalid P1 KIR),
-or `not_applicable` for a kernel without TMEM; and, for every launched variant, `"nb"`:
+analyzed stage); and `"p1"`: a list of entries, each naming its P1 `specs` (every P1
+spec in one entry, the KIR's first): `checked` with the P1 KIR, `refused` with the
+refusal, `error` for a failed P1 translation (an internal error of the P1 pass, invalid
+P1 KIR), `not_applicable` (P1-1: a kernel without TMEM; P1-2: without a bulk store) or
+`not_checked` (P1-2 in the legacy translation), with the reason; and, for every launched
+variant, `"nb"`:
 `checked` with the P0-6 KIR, or `refused` (P0-6 UNDECIDED) or `error` (a failure of the
 barrier pass, invalid P0-6 KIR: ERROR) with the message).
 `to_kir --no-p1` (and `lkv_cute run/to_kir --no-p1`) skips the P1 pass. `lkv_cute to_kir
@@ -495,9 +499,11 @@ By default (`LKV_FRONTEND` unset, empty or `ptx`; `lkv.py run --frontend ptx`) `
 translates the PTX the dump records for each variant (`ptx/NN_<digest>.ptx`) instead of
 the analyzed stage, with the shared PTX translation of both frontends and its op table:
 `frontend_ptx.md` and `ir_ops_ptx.md` (TMA and bulk copies, clusters and 2-CTA kernels,
-packed sub-byte TMA, the P1 pass, refusals; with DSL 4.4.2, source lines are best
-effort). The case files, the dump, the variant names and `kir/report.json` stay;
-`legacy` (`lkv.py run --frontend legacy`) is the translation above.
+packed sub-byte TMA, the P1 pass: one P1 KIR for P1-1 and P1-2, refusals; with DSL 4.4.2,
+source lines are best effort). The case files, the dump, the variant names and
+`kir/report.json` stay (its `p1`: a list of entries, one per P1 outcome, `frontend_ptx.md`
+"P1 pass"); `legacy` (`lkv.py run --frontend legacy`) is the translation above, whose P1
+pass checks P1-1 only.
 
 ## Limitations
 

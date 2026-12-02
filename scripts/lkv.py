@@ -46,19 +46,20 @@ export write fbsource PATHs at REV under OUT_DIR with read-only `sl files`/`sl c
        itself by its full path).
        OUT_DIR/LKV_EXPORT.json records the revision; `run --src OUT_DIR` reports it.
 
-P1 specs: P1-1 (TMEM reuse ordered, CuTe only) and P1-2 (async store sources reuse
-ordered, the PTX translation of TLX/Triton kernels). The CuTe frontend also writes a P1
-KIR per variant (`<kernel>__<digest>.p1.json`, P1-1), the TTGIR frontend under
-LKV_FRONTEND=ptx one per specialization with a bulk store (`<spec>.p1.json`, P1-2, and
-for a preferred cluster geometry `<spec>@cluster<dims>.p1.json`, as P0; its top-level "p1"
-names the specs it decides); run checks it like a P0 KIR (unless --no-p1, with which the
-frontends skip their P1 pass: run sets LKV_P1=0 for the TTGIR to_kir and passes --no-p1
-to the CuTe to_kir, and sets LKV_P1=1 otherwise, whatever the shell's value)
-and reports its verdicts in a section of their own and in report.json "variants_p1" /
-"totals_p1" / "p1_not_checked" (refused, failed or not applicable P1 translations, each
-with the P1 specs it concerns; P1-1 of TTGIR variants is "not checked", and so is P1-2
-of the legacy TTGIR translation). The P1 specs' FAIL and UNDECIDED verdicts count toward
-the outcome only with --p1-strict; their ERRORs always do (they are failures of LKV).
+P1 specs: P1-1 (TMEM reuse ordered) and P1-2 (async store sources reuse ordered), both
+for both families in the PTX translation (the legacy translations: P1-1 of CuTe kernels
+only). Both frontends also write a P1 KIR per variant that allocates TMEM or has a bulk
+async store (CuTe `<kernel>__<digest>.p1.json`, TTGIR `<spec>.p1.json` and for a
+preferred cluster geometry `<spec>@cluster<dims>.p1.json`, as P0), deciding the P1 specs
+that translate (its top-level "p1", or P1-1 alone for one with a "tmem" and no "p1"); run
+checks it like a P0 KIR (unless --no-p1, with which the frontends skip their P1 pass: run
+sets LKV_P1=0 for the TTGIR to_kir and passes --no-p1 to the CuTe to_kir, and sets
+LKV_P1=1 otherwise, whatever the shell's value) and reports its verdicts in a section of
+their own and in report.json "variants_p1" / "totals_p1" / "p1_not_checked" (each P1 spec
+a variant's P1 KIR does not decide: refused, failed, not applicable or, in the legacy
+translations, not checked, with the specs it concerns). The P1 specs' FAIL and UNDECIDED
+verdicts count toward the outcome only with --p1-strict; their ERRORs always do (they are
+failures of LKV).
 
 P0-6 (named barriers convergent, both families): to_kir also writes a P0-6 KIR per variant
 from its PTX, whatever the translation and also where the P0 translation refuses the
@@ -393,9 +394,10 @@ def frontend_report(report, log, what, failed=False):
     entry per variant (the TTGIR to_kir's names it, `variant`; the CuTe frontend's
     kir/report.json by `kernel` and `digest`, plus a `(host)` entry per rejected input,
     which dump.json gives) with the inputs that launched it, its P0 KIR (`kir`) or why it
-    has none (`error`, `kind`), and its P0-6 and P1 results (`nb`, `p1`: {status, kir |
-    error}; a P1 one may name its specs). Fills NB_NOT_CHECKED, P1_NOT_CHECKED and
-    LOC_QUALITY. RuntimeError if the frontend `failed` or wrote no report.json."""
+    has none (`error`, `kind`), and its P0-6 and P1 results (`nb`: {status, kir | error};
+    `p1`: [{status, kir | error, specs}], each P1 spec in one entry). Fills NB_NOT_CHECKED,
+    P1_NOT_CHECKED and LOC_QUALITY. RuntimeError if the frontend `failed` or wrote no
+    report.json."""
     if failed or not report.exists():
         raise RuntimeError(f"{what} failed:\n{tail(log)}")
     kirs, failures = [], []
@@ -417,13 +419,12 @@ def frontend_report(report, log, what, failed=False):
             kind = "error" if nb["status"] == "error" else "gap"
             NB_NOT_CHECKED.append({**base, "variant": f"{name}.nb", "kind": kind,
                                    "error": nb.get("error", "")})  # fmt: skip
-        p1 = e.get("p1")
-        if p1 and p1["status"] == "checked":
-            kirs.append(Path(p1["kir"]))
-        elif p1:
-            specs = {"specs": p1["specs"]} if "specs" in p1 else {}
-            P1_NOT_CHECKED.append({**base, "status": p1["status"],
-                                   "error": p1.get("error", ""), **specs})  # fmt: skip
+        for p1 in e.get("p1") or []:
+            if p1["status"] == "checked":
+                kirs.append(Path(p1["kir"]))
+            else:
+                P1_NOT_CHECKED.append({**base, "status": p1["status"],
+                                       "error": p1.get("error", ""), "specs": p1["specs"]})  # fmt: skip
     return kirs, failures
 
 
@@ -442,8 +443,7 @@ LOC_QUALITY = {}
 
 def run_ttgir(case_path, root, fe, logs, sel, target, jobs=1):
     """The TTGIR frontend (dump, then to_kir): frontend_report of to_kir's report.json
-    (frontend/ttgir/to_kir.py `Report`), and P1-1 "not checked" for the variant of each
-    P0 KIR (this frontend has no TMEM events)."""
+    (frontend/ttgir/to_kir.py `Report`)."""
     status = buck_run(
         "frontend/ttgir:dump",
         ["--case", case_path, "--src", root, "--out", fe, "--target", target, *sel],
@@ -460,20 +460,7 @@ def run_ttgir(case_path, root, fe, logs, sel, target, jobs=1):
         ["--dump", fe / "dump.json", "--case", case_path, "--jobs", jobs],
         logs / "to_kir.log",
     )
-    kirs, failures = frontend_report(
-        fe / "report.json", logs / "to_kir.log", "TTGIR to_kir"
-    )
-    P1_NOT_CHECKED[:0] = [  # in label order, before the P1-2 entries
-        {
-            "variant": variant_name(k),
-            "status": "not_checked",
-            "error": "P1-1 not checked: the TTGIR frontend has no TMEM events",
-            "specs": ["P1-1"],
-        }
-        for k in kirs
-        if k.name.endswith(".kir.json")
-    ]
-    return kirs, failures
+    return frontend_report(fe / "report.json", logs / "to_kir.log", "TTGIR to_kir")
 
 
 # ------------------------------------------------------------------- Layer 2
@@ -811,7 +798,7 @@ def parts():
 
 def p1_specs(x):
     """The P1 specs a P1 variant (`p1_specs`, its KIR's) or a `p1_not_checked` entry
-    (`specs`) concerns: P1-1 if it names none (the CuTe frontend's entries)."""
+    (`specs`) concerns: P1-1 if it names none."""
     return x.get("p1_specs") or x.get("specs") or ["P1-1"]
 
 
@@ -1374,7 +1361,7 @@ def md_env(report):
 
 P1_TEXT = {
     "P1-1": (
-        "CuTe only",
+        "PTX translation; legacy translations: CuTe only",
         [
             "Decided on the P1 KIR (`.p1.json`) of each variant: every pair of TMEM accesses of",
             "different roles that touch a common cell, one of them writing, must be ordered (one",
@@ -1751,8 +1738,8 @@ def main():
                 dest="p1",
                 action="store_true",
                 default=True,
-                help="also check the P1 KIRs (default; CuTe: P1-1, TLX/Triton in the PTX "
-                "translation: P1-2)",
+                help="also check the P1 KIRs (default; P1-1 and P1-2, in the legacy "
+                "translations P1-1 of CuTe kernels only)",
             )
             p.add_argument(
                 "--no-p1",

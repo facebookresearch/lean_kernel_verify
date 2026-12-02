@@ -348,9 +348,8 @@ class _Nb(interp.Translator):
     """interp.Translator with the P0-6 slice: control flow and named barriers only."""
 
     def __init__(self, k, tree, w0: int, nw: int, name: str, ctx: dict, orig=None):
-        super().__init__(k, tree, w0, nw, name)
+        super().__init__(k, tree, w0, nw, name, orig)  # ow0, onw: before warp splitting
         self.ctx = ctx
-        self.ow0, self.onw = orig or (w0, nw)  # the role before warp splitting
         self._ou: dict = {}
         self.nb: list = []  # open loops: {"mode": "exact" | "class", ...}
         self.div: list = []  # enclosing divergent regions: (kind, certain, why, by data)

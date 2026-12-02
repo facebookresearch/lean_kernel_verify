@@ -1045,13 +1045,34 @@ class Tma:
 # ------------------------------------------------------------------- helpers
 
 
+# Shared-memory bytes per packed global byte of a packed sub-byte format's box: 16U4_ALIGN16B
+# and 16U6_ALIGN16B put each 8 / 12 packed bytes at the start of 16 shared bytes, 16U4_ALIGN8B
+# packs them densely (tests/ptx/test_gpu_tma_subbyte.py, "load footprint").
+_PACKED_SMEM = {
+    "16U4_ALIGN8B": (1, 1),
+    "16U4_ALIGN16B": (2, 1),
+    "16U6_ALIGN16B": (4, 3),
+}
+# Packed bytes of 16 elements of a packed sub-byte format.
+_PACKED_GROUP = {"16U4_ALIGN8B": 8, "16U4_ALIGN16B": 8, "16U6_ALIGN16B": 12}
+
+
 def _hw_bytes(tr: Translator, i, d: Desc) -> int:
-    """Shared-memory bytes one TMA instruction through d moves: its hardware box (dense
-    in shared memory: element stride 1, no interleave) times the element bytes (P1-2)."""
+    """Shared-memory bytes one TMA instruction through d moves (P1-2): its hardware box
+    (dense in shared memory: element stride 1, no interleave) times the element bytes, for a
+    packed sub-byte format the shared image of its packed bytes (_PACKED_SMEM; the padding
+    of each 16 counts as written)."""
+    box = d.msg if d.msg is not None else d.box
+    n = math.prod(box) * d.elem_bytes
     if d.packed:
-        tr.fail(i, f"P1-2: TMA through {d.name}, a packed sub-byte descriptor (its shared-"
-                   "memory footprint is not modeled)")  # fmt: skip
-    return math.prod(d.msg if d.msg is not None else d.box) * d.elem_bytes
+        num, den = _PACKED_SMEM[d.packed]
+        if (
+            box[-1] * d.elem_bytes % _PACKED_GROUP[d.packed]
+        ):  # its rows (packed bytes, KIR order)
+            tr.fail(i, f"P1-2: TMA through {d.name}, a packed sub-byte descriptor whose box "
+                       "is no whole number of 16-element groups")  # fmt: skip
+        n = n * num // den
+    return n
 
 
 def _peel(e):

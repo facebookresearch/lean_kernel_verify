@@ -29,8 +29,8 @@ through cvta.shared unless of static bytes outside it, stmatrix, cp.async, mbarr
 bulk reduce into this or the peer CTA's shared memory; every shared-memory writer of the
 op table),
 and the refusals, a replace under a branch on data among them); the write set through
-descriptors; clusters, multicast and generic access to a descriptor refused; desc_base
-and segment_dims.
+descriptors; clusters, multicast and generic access to a descriptor refused; desc_base,
+segment_dims and the shared-memory bytes of a packed format's box (P1-2).
 """
 
 import math
@@ -1314,6 +1314,31 @@ class Refusals(unittest.TestCase):
 
 
 class Helpers(unittest.TestCase):
+    def test_shared_bytes_of_packed_formats(self):
+        # P1-2's shared-memory footprint of one TMA: 16 rows of 128 elements, 64 packed
+        # bytes (4-bit) or 96 (6-bit) a row; 16U4_ALIGN16B and 16U6_ALIGN16B put each 8 / 12
+        # packed bytes at the start of 16 shared bytes
+        class Tr:
+            def fail(self, i, msg):
+                raise ValueError(msg)
+
+        def nbytes(packed, box):
+            return tma._hw_bytes(
+                Tr(), None, tma.Desc("d", "host", "q", 1, box, packed=packed)
+            )
+
+        self.assertEqual(nbytes(None, [16, 64]), 1024)
+        self.assertEqual(nbytes("16U4_ALIGN8B", [16, 64]), 1024)
+        self.assertEqual(nbytes("16U4_ALIGN16B", [16, 64]), 2048)
+        self.assertEqual(nbytes("16U6_ALIGN16B", [16, 96]), 2048)
+        # rows of 8 4-bit or 4 6-bit elements: half or a third of a 16-element group
+        for packed, box in (("16U6_ALIGN16B", [1, 1]), ("16U4_ALIGN16B", [16, 4]),
+                            ("16U4_ALIGN8B", [16, 4]), ("16U6_ALIGN16B", [2, 3])):  # fmt: skip
+            with self.assertRaisesRegex(
+                ValueError, "no whole number of 16-element groups"
+            ):
+                nbytes(packed, box)
+
     def test_desc_base(self):
         def rec(*cands):
             return {"params": [{"tensormap": {"base": [{"tensor": t, "storage": s, "elem_off": 0, "match": m}

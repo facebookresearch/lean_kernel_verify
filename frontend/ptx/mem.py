@@ -39,6 +39,8 @@ cvta makes (_cvta: cvta.shared(::cluster) %s: -> %S:, cvta.to.shared(::cluster) 
 %s:, cvta.local %l: -> %L:, cvta.to.local %L: -> %l:, the offset kept; of anything else
 Data), so a generic address is never taken for a window one (a shared-memory rule wants
 %s:). A generic ld/st/atom/red whose address is %S: (or %s:) accesses shared memory: Data.
+`%T:tmem` is the address of the CTA's tensor-memory allocation, which a P1-1 pass reads
+back from tcgen05.alloc's shared-memory slot (tmem.py); only tcgen05 instructions take it.
 
 Global accesses (ld/st.global, generic ld/st whose address peels to a tensor, atom/red,
 cp.async) are events of the issuing threads on the tensor (interp.Translator.mem_event):
@@ -881,13 +883,13 @@ class Memory:
 # ------------------------------------------------------------------ addresses
 
 
-_BASES = ("%g:", "%s:", "%S:", "%l:", "%L:", "%d:", "%x:", "%p:")  # (_is_base)
+_BASES = ("%g:", "%s:", "%S:", "%l:", "%L:", "%d:", "%x:", "%p:", "%T:")  # (_is_base)
 
 
 def _is_base(x) -> bool:
     """A tensor (%g:), shared symbol (%s:; generic: %S:), local variable (%l:; generic:
-    %L:), descriptor parameter (%d:, tma.py), scratch (%x:, tma.py) or other parameter
-    (%p:, only ld.param reads it) address."""
+    %L:), descriptor parameter (%d:, tma.py), scratch (%x:, tma.py), other parameter (%p:,
+    only ld.param reads it) or tensor-memory allocation (%T:, tmem.py) address."""
     return x[0] == "var" and x[2][:3] in _BASES
 
 

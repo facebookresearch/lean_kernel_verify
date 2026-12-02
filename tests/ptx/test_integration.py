@@ -14,15 +14,19 @@ frontend/cute/to_kir.py run produce KIR that frontend/kir.py accepts, with `ir` 
 legacy names (roles, barriers, tensors, params, inputs), every launch's params and grid,
 and the families' locations. Also the PTX write set the CuTe stale-data checks use for a
 refused variant (translate.writes; a call or a loaded pointer leaves it unknown), the
-P1 pass of the CuTe assembly (to_kir step 6, translate_p1_ptx: checked, refused, skipped
-by --no-p1) and the switch's values. CuTe assembly (frontend/cute/to_kir.py): reroll
+P1 pass of the CuTe assembly (to_kir step 6, translate_p1_ptx: one KIR for P1-1 and P1-2,
+checked, refused, skipped by --no-p1, run on a PTX with tcgen05 instructions or a bulk
+store only; report.json's `p1` entries, also of a variant whose P0 KIR is invalid or whose
+inputs are refused) and the switch's values. CuTe assembly (frontend/cute/to_kir.py): reroll
 (LLVM's unrolled blocks back into a `for`, the same trace; runs it must
 keep), the jit_params naming of pointers and descriptor bases, and the KIR desc tensors
 of Facts.descs (a segmented base's segments on the walking dim; a bulk descriptor's
 extent). TTGIR assembly (frontend/ttgir/to_kir.py build_ptx): host descriptor blocks
 (equal in every launch), the KIR desc tensors of Facts.descs (annotations, role) and the
 CLC tables; translate_nb in forked processes (the sequential results) and its
-all-preferred `<spec>@cluster<dims>` P0-6 KIR, translate_p1's P1 KIR per geometry, and
+all-preferred `<spec>@cluster<dims>` P0-6 KIR, translate_p1's P1 KIR per geometry (each P1
+spec's result; a kernel with tcgen05 instructions or a bulk store translated, its KIR with
+the top-level fields of the specs it decides), and
 to_kir's report.json (the variants, their inputs and results; what a to_kir that stops
 leaves; the legacy translation's).
 """
@@ -30,6 +34,7 @@ leaves; the legacy translation's).
 import contextlib
 import io
 import json
+import math
 import os
 import shutil
 import sys
@@ -48,7 +53,7 @@ if __package__ in (None, ""):
 
 from ...frontend import kir  # noqa: E402
 from ...frontend.cute import to_kir as cute_to_kir  # noqa: E402
-from ...frontend.ptx import nbar, parse, translate as T  # noqa: E402
+from ...frontend.ptx import nbar, p1specs, parse, translate as T  # noqa: E402
 from ...frontend.ttgir import to_kir as ttgir_to_kir  # noqa: E402
 from ...frontend.ttgir.slicing import SliceError  # noqa: E402
 from .fixtures.kernels import evaluate, kernel, run  # noqa: E402
@@ -467,18 +472,24 @@ class TtgirProbe(unittest.TestCase):
                 "6614c8dcb51d.kir.json",
                 "P0-6",
                 "P0-6",
-                "P1",
-                "P1",
+                "P1-1",
+                "P1-2",
+                "P1-1",
+                "P1-2",
             ],
         )
         self.assertTrue(
             lines[-1].endswith(
-                ": P1 not_applicable: the kernel has no bulk async store"
+                ": P1-2 not_applicable: the kernel has no bulk async store"
             )
         )
         self.assertEqual(len(files), 5)  # the P0 and P0-6 KIRs, report.json
-        not_applicable = {"status": "not_applicable", "specs": ["P1-2"],
-                          "error": "the kernel has no bulk async store"}  # fmt: skip
+        not_applicable = [
+            {"status": "not_applicable", "specs": ["P1-1"],
+             "error": "the kernel allocates and accesses no tensor memory"},
+            {"status": "not_applicable", "specs": ["P1-2"],
+             "error": "the kernel has no bulk async store"},
+        ]  # fmt: skip
         self.assertEqual(
             json.loads(files["report.json"]),
             [{"variant": k, "kernel": "probe", "inputs": inputs,
@@ -491,9 +502,9 @@ class TtgirProbe(unittest.TestCase):
         )  # fmt: skip
 
     def test_p1_without_a_bulk_store_before_any_translation(self):
-        """A kernel without a bulk store has no P1 KIR, decided on its parsed PTX before
-        it is translated, so also where the translation would fail (that used to be
-        P1-2 refused or error instead of not applicable)."""
+        """A kernel without tcgen05 instructions and bulk stores has no P1 KIR, decided
+        on its parsed PTX before it is translated, so also where the translation would
+        fail (that used to be P1-2 refused or error instead of not applicable)."""
 
         def translate(*args, **kw):
             raise AssertionError("translated")
@@ -501,6 +512,40 @@ class TtgirProbe(unittest.TestCase):
         with mock.patch.object(T, "translate", translate):
             got = ttgir_to_kir.translate_p1(self.dump, self.case)
         self.assertEqual(got, {"1691f771b8a0": None, "6614c8dcb51d": None})
+
+    def test_p1_of_either_spec(self):
+        """A kernel with a tcgen05 instruction or a bulk store (either P1 spec's subject)
+        goes through the P1 pass; its P1 KIR has the top-level fields of the specs the
+        Facts decide (translate.p1_top: `tmem` for P1-1, `p1` and `cta_threads` with
+        P1-2). A stand-in P1 pass decides both on the Facts of a P1 pass of the probe."""
+        ptx = self.tmp / "probe_tlx.ptx"
+        text, real = ptx.read_text(), T.translate
+        at = "\tmov.b32 \t%r14, global_smem;\n"  # in the default's code
+        fence = "\ttcgen05.fence::before_thread_sync;\n"
+        tmem = {"cols": 128, "base": "relative"}
+
+        def translate_p1(_text, entry, records, pol, module=None):
+            f = real(
+                text.replace(at, at + fence), entry, records, {**pol, "p1": ["P1-1"]}
+            )
+            f.tmem, f.p1, f.cta_threads = tmem, ["P1-1", "P1-2"], math.prod(f.block)
+            return f, {"P1-1": ("kir", ""), "P1-2": ("kir", "")}
+
+        store = "\tcp.async.bulk.global.shared::cta.bulk_group [%rd1], [%r14], 16;\n"
+        for extra in (fence, store):
+            ptx.write_text(text.replace(at, at + extra))
+            with (
+                self.subTest(extra=extra),
+                mock.patch.dict(os.environ, PTX_MODE),
+                mock.patch.object(T, "translate_p1", translate_p1),
+            ):
+                got = ttgir_to_kir.translate_p1(self.dump, self.case)
+                self.assertEqual(list(got), ["1691f771b8a0", "6614c8dcb51d"])
+                for k in got.values():
+                    self.assertIsInstance(k, dict)
+                    self.assertEqual(kir.validate(k), [])
+                    self.assertEqual((k["tmem"], k["p1"], k["cta_threads"]),
+                                     (tmem, ["P1-1", "P1-2"], 256))  # fmt: skip
 
     def test_ptx_parsed_once_per_task(self):
         """Each P0 and P0-6 KIR parses its PTX once: the core translates the parsed module
@@ -634,6 +679,11 @@ class TtgirP1Geometry(unittest.TestCase):
 
     # what to_kir's summary of a KIR reads, for a stand-in build_ptx's KIR
     BARE = {"roles": [], "tensors": [], "barriers": [], "case": {"inputs": []}}
+    # a stand-in build_ptx's P1 results: P1-2 decided, P1-1 with nothing to check
+    RESULTS = {
+        "P1-1": ("none", "the kernel allocates and accesses no tensor memory"),
+        "P1-2": ("kir", ""),
+    }
 
     def test_p1_kir_per_geometry(self):
         tmp = Path(tempfile.mkdtemp())
@@ -647,7 +697,7 @@ class TtgirP1Geometry(unittest.TestCase):
 
         def build(where, d, key, case, geometry=None, p1=False):
             calls.append((key, geometry, p1))
-            return {"p1": ["P1-2"], "geometry": geometry, **self.BARE}
+            return {"p1": ["P1-2"], "geometry": geometry, **self.BARE}, self.RESULTS
 
         with (
             mock.patch.object(ttgir_to_kir, "build_ptx", build),
@@ -674,7 +724,7 @@ class TtgirP1Geometry(unittest.TestCase):
 
         def build(where, d, key, case, geometry=None, p1=False):
             calls.append((key, geometry, p1))
-            return {"p1": ["P1-2"], "geometry": geometry, **self.BARE}
+            return {"p1": ["P1-2"], "geometry": geometry, **self.BARE}, self.RESULTS
 
         with (
             mock.patch.object(ttgir_to_kir, "build_ptx", build),
@@ -752,9 +802,17 @@ class TtgirReport(unittest.TestCase):
         stops. report.json."""
 
         def kir(where, dump, key, case, geometry=None, p1=False):
-            if p1 and key == "t":
-                return None
-            return dict(TtgirP1Geometry.BARE, **({"p1": ["P1-2"]} if p1 else {}))
+            if not p1:
+                return dict(TtgirP1Geometry.BARE)
+            if key == "t":
+                return None, {
+                    "P1-1": (
+                        "none",
+                        "the kernel allocates and accesses no tensor memory",
+                    ),
+                    "P1-2": ("none", "the kernel has no bulk async store"),
+                }
+            return dict(TtgirP1Geometry.BARE, p1=["P1-2"]), TtgirP1Geometry.RESULTS
 
         def nb(where, dump, key, case, geometry=None):
             if geometry:
@@ -798,17 +856,22 @@ class TtgirReport(unittest.TestCase):
     def test_ptx(self):
         got = self.to_kir({"LKV_FRONTEND": "ptx", "LKV_P1": "1"})
         p1 = {"status": "checked", "kir": self.kir("s", ".p1.json"), "specs": ["P1-2"]}
+        no_tmem = {
+            "status": "not_applicable",
+            "error": "the kernel allocates and accesses no tensor memory",
+            "specs": ["P1-1"],
+        }
         self.assertEqual(got, [
             {"variant": "t", "kernel": "k", "inputs": ["a"], "kir": self.kir("t"),
              "nb": {"status": "checked", "kir": self.kir("t", ".nb.json")},
-             "p1": {"status": "not_applicable", "error": "the kernel has no bulk async store",
-                    "specs": ["P1-2"]}},
+             "p1": [no_tmem, {"status": "not_applicable", "error": "the kernel has no bulk async store",
+                              "specs": ["P1-2"]}]},
             {"variant": "s", "kernel": "k", "inputs": ["a", "b"], "kir": self.kir("s"),
-             "nb": {"status": "checked", "kir": self.kir("s", ".nb.json")}, "p1": p1},
+             "nb": {"status": "checked", "kir": self.kir("s", ".nb.json")}, "p1": [p1, no_tmem]},
             {"variant": "s@cluster4x1x1", "kernel": "k", "inputs": ["a", "b"],
              "kir": self.kir("s@cluster4x1x1"),
              "nb": {"status": "refused", "error": "a refusal"},
-             "p1": {**p1, "kir": self.kir("s@cluster4x1x1", ".p1.json")}},
+             "p1": [{**p1, "kir": self.kir("s@cluster4x1x1", ".p1.json")}, no_tmem]},
         ])  # fmt: skip
         # LKV_P1=0: no P1 results
         got = self.to_kir({"LKV_FRONTEND": "ptx", "LKV_P1": "0"})
@@ -822,15 +885,19 @@ class TtgirReport(unittest.TestCase):
                          [self.kir("t"), self.kir("s"), self.kir("s@cluster4x1x1")])  # fmt: skip
         for e in got:
             for pas, what in (("nb", "P0-6 pass"), ("p1", "P1 pass")):
-                self.assertEqual(e[pas]["status"], "error")
-                self.assertEqual(e[pas]["error"],
+                r = e[pas][0] if pas == "p1" else e[pas]
+                self.assertEqual(r["status"], "error")
+                self.assertEqual(r["error"],
                                  f"to_kir stopped before the {what} of this variant ended")  # fmt: skip
+            self.assertEqual([r["specs"] for r in e["p1"]], [["P1-1", "P1-2"]])
 
     def test_legacy(self):
-        # one geometry per P0 variant, P1-2 not checked on them; the P0-6 pass checks both
+        # one geometry per P0 variant, the P1 specs not checked on them; the P0-6 pass
+        # checks both
         got = self.to_kir({"LKV_FRONTEND": "legacy", "LKV_P1": "1"})
-        not_checked = {"status": "not_checked", "specs": ["P1-2"],
-                       "error": "P1-2 not checked: the legacy TTGIR translation has no P1 pass"}  # fmt: skip
+        not_checked = [{"status": "not_checked", "specs": ["P1-1", "P1-2"],
+                        "error": "P1-1 and P1-2 not checked: the legacy TTGIR translation "
+                                 "has no P1 pass"}]  # fmt: skip
         self.assertEqual(
             [(e["variant"], e.get("kir"), e["nb"]["status"], e.get("p1")) for e in got],
             [("t", self.kir("t"), "checked", not_checked),
@@ -861,7 +928,10 @@ class CuteProbe(unittest.TestCase):
             (variant["kernel"], variant["inputs"]), ("host", ["n128", "n100", "n0"])
         )
         self.assertEqual(variant["roles"], [["warps0_3", 4, 1]])
-        self.assertEqual(variant["p1"]["status"], "not_applicable")
+        self.assertEqual(variant["p1"], [
+            {"status": "not_applicable", "error": "the kernel allocates and accesses no tensor memory", "specs": ["P1-1"]},
+            {"status": "not_applicable", "error": "the kernel has no bulk async store", "specs": ["P1-2"]},
+        ])  # fmt: skip
         self.assertEqual((host["kernel"], host["inputs"]), ("(host)", ["n200"]))
         k = json.loads(Path(variant["kir"]).read_text())
         self.assertEqual(kir.validate(k), [])
@@ -966,8 +1036,11 @@ class CuteP1(unittest.TestCase):
     def test_checked(self):
         self.with_tmem("32x32b")
         variant = self.run_kir()[0]
-        p1 = variant["p1"]
-        self.assertEqual((p1["status"], p1["roles"]), ("checked", [["warps0_3", 4, 1]]))
+        p1, other = variant["p1"]
+        self.assertEqual((p1["status"], p1["roles"], p1["specs"]),
+                         ("checked", [["warps0_3", 4, 1]], ["P1-1"]))  # fmt: skip
+        self.assertEqual(other, {"status": "not_applicable", "error": "the kernel has no bulk async store",
+                                 "specs": ["P1-2"]})  # fmt: skip
         k1 = json.loads(Path(p1["kir"]).read_text())
         self.assertEqual(kir.validate(k1), [])
         self.assertEqual(k1["tmem"], {"cols": 512, "base": "zero"})
@@ -1008,8 +1081,12 @@ class CuteP1(unittest.TestCase):
     def test_refused(self):
         self.with_tmem("16x64b")  # not translated by the P1 pass (R5)
         variant = self.run_kir()[0]
-        self.assertEqual(variant["p1"]["status"], "refused")
-        self.assertIn("R5", variant["p1"]["error"])
+        refused, other = variant["p1"]
+        self.assertEqual((refused["status"], refused["specs"]), ("refused", ["P1-1"]))
+        self.assertIn("R5", refused["error"])
+        self.assertEqual(
+            (other["status"], other["specs"]), ("not_applicable", ["P1-2"])
+        )
         self.assertTrue(Path(variant["kir"]).exists())
         self.assertEqual(list((self.tmp / "kir").glob("*.p1.json")), [])
 
@@ -1022,6 +1099,62 @@ class CuteP1(unittest.TestCase):
         variant = json.loads((self.tmp / "kir/report.json").read_text())[0]
         self.assertNotIn("p1", variant)
         self.assertTrue(Path(variant["kir"]).exists())
+
+    def test_p0_kir_failed(self):
+        # a variant whose P0 KIR fails keeps its P1 entries: after an invalid P0 KIR its
+        # P1 KIR is checked on its own; where its inputs are refused (_check_provenance:
+        # data of a skipped launch), the specs its P1 KIR decides are refused with them
+        self.with_tmem("32x32b")
+        no_store = {"status": "not_applicable", "error": "the kernel has no bulk async store",
+                    "specs": ["P1-2"]}  # fmt: skip
+
+        def invalid(path, kir, entry):
+            entry["error"], entry["kind"] = "invalid KIR (frontend/kir.py): x", "error"
+            return False
+
+        with mock.patch.object(cute_to_kir, "_write", invalid):
+            variant = self.run_kir()[0]
+        self.assertEqual((variant["error"], "kir" in variant),
+                         ("invalid KIR (frontend/kir.py): x", False))  # fmt: skip
+        p1, other = variant["p1"]
+        self.assertEqual(
+            (p1["status"], p1["specs"], other), ("checked", ["P1-1"], no_store)
+        )
+        self.assertTrue(Path(p1["kir"]).exists())
+        stale = "metadata tensor m of input n128 may hold data that k writes"
+
+        def refuse(dump, by_digest, results, writers=None):
+            for _v, _kir, entry in results.values():
+                entry["error"], entry["kind"] = stale, "gap"
+
+        with mock.patch.object(cute_to_kir, "_check_provenance", refuse):
+            variant = self.run_kir()[0]
+        self.assertEqual(variant["p1"], [
+            {"status": "refused", "error": stale, "specs": ["P1-1"]}, no_store])  # fmt: skip
+        self.assertEqual(list((self.tmp / "kir").glob("*.p1.json")), [])
+
+    def test_translated_with_either_specs_subject(self):
+        # translate_p1_ptx translates a PTX again only if it has tcgen05 instructions or a
+        # bulk store (P1-1's or P1-2's subject); the others' specs have nothing to check
+        ptx = self.tmp / "probe_cute.ptx"
+        text, recs = ptx.read_text(), [{"ptx": {"file": str(ptx)}}]
+
+        class Translated(Exception):
+            pass
+
+        for extra in ("", "tcgen05.fence::before_thread_sync;",
+                      "cp.async.bulk.global.shared::cta.bulk_group [%rd1], [%r1], 16;"):  # fmt: skip
+            ptx.write_text(text.replace("\tret;", f"\t{extra}\n\tret;"))
+            with (
+                self.subTest(extra=extra),
+                mock.patch.object(cute_to_kir, "_ptx_pass", side_effect=Translated),
+            ):
+                if extra:
+                    with self.assertRaises(Translated):
+                        cute_to_kir.translate_p1_ptx({}, {}, recs, [], [])
+                else:
+                    self.assertEqual(cute_to_kir.translate_p1_ptx({}, {}, recs, [], []), (
+                        None, {s: ("none", p1specs.NONE[s]) for s in p1specs.SPECS}))  # fmt: skip
 
 
 def c(v, w=32):

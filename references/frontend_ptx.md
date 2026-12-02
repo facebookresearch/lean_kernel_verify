@@ -332,7 +332,7 @@ A variant the second translation refuses too keeps the first refusal, with the s
 reason. Whether the value was handed off is decided per input in Lean (kir.md change 17):
 the get reads the putter's value at the arrive its last wait pairs with, and a run where
 that pairing, or the putter's next put following the get, is not shown is a limit of the
-model. In the P1-2 pass a partition split by warps names its parts' group (KIR `group`),
+model. In the P1 pass a partition split by warps names its parts' group (KIR `group`),
 whose arrivals Lean takes in lockstep, as the P0 ledger takes the threads of one role.
 
 ## Family conventions
@@ -354,7 +354,7 @@ contract:
 | locations | `fbcode/<path>:line` | `<path>:line` (DSL 4.4.2: best effort) |
 | `while` budget | 65536 | the case's `max_iters` |
 | work events | gated (below) | at every anchor |
-| also | CLC (with clusters too), clusters, the all-preferred cluster geometry, the P1-2 pass | clusters, the P1-1 pass |
+| also | CLC (with clusters too), clusters, the all-preferred cluster geometry | clusters |
 
 ## Memory
 
@@ -555,61 +555,83 @@ there, as TTGIR's blocks. CuTe emits one at every anchor; fields are role variab
 set, and under a lane condition that depends on runtime values only the part of the
 condition that is uniform per warp sets them (the work item is the role's).
 
-## P1 pass (CuTe)
+## P1 pass (both families)
 
-The CuTe frontend translates every variant's PTX a second time with the P1 rules
-(`frontend/ptx/tmem.py`, `ir_ops_ptx.md`, "tcgen05") into the P1 KIR
-`<Kernel>__<digest>.p1.json`: the P0 events plus `tmem`, `tmem_wait` and `named_bar`
-events and the top-level `tmem` (`kir.md` change 10). A role whose warps issue an
-mbarrier wait, arrive or commit only in part (a thread-0 arrive or wait) is split into
-runs of issuing and non-issuing warps, because P1-1 takes a role's event as every
-warp's; the P0 KIR keeps its roles and does not change. TMEM addresses are absolute (the
-DSL's fake-zero-base idiom: constants and integer arithmetic on them), `tmem.base`
-`zero` with a 512-column allocation. A kernel without tcgen05 instructions is
-`not_applicable`. A refusal leaves the variant's P1-1 "not checked" (`kir/report.json`
-`p1`: `refused`, or `error` for an internal failure); P0 is unaffected. The tags are the
-legacy CuTe P1 pass's where the reason is the same (`frontend_cute.md`); R10 is new:
+In the PTX translation (LKV_FRONTEND=ptx, the default) both frontends translate every
+variant's PTX a second time with the P1 rules into one P1 KIR for P1-1 and P1-2: CuTe
+`kir/<Kernel>__<digest>.p1.json`, TTGIR `<spec>.p1.json` (with a preferred cluster
+geometry also `<spec>@cluster<dims>.p1.json`, all clusters preferred: "Clusters,
+tcgen05, CLC"). It holds the P0 events, `named_bar` events and the events of the specs it
+decides: for P1-1 `tmem` and `tmem_wait` events and the top-level `tmem` (`kir.md`
+change 10; `frontend/ptx/tmem.py`, `ir_ops_ptx.md`, "tcgen05"), for P1-2 the bulk store,
+group and write events below and the top-level `p1` and `cta_threads`, the block's
+threads (`kir.md` change 15; `frontend/ptx/bulk.py`, `ir_ops_ptx.md`, "P1-2"). The
+top-level `p1` names the specs the KIR decides; a KIR with `tmem` and no `p1` decides
+P1-1 alone (so a CuTe P1 KIR without a bulk store is the one the CuTe pass always made).
+
+One pass decides both specs (`translate.translate_p1`), and one spec's refusal never
+takes the other's verdict: a refusal tagged by one spec's rules (R1-R3, R5, R6 and R10
+below for P1-1, `P1-2: ...` for P1-2) leaves that spec refused and the pass runs again
+for the other; one that neither spec's rules make (R7, a branch on data, the P0 rules)
+runs each spec alone. A variant without tcgen05 instructions has no P1-1, one without a
+bulk store no P1-2 (`not_applicable`), both seen in its parsed PTX before anything is
+translated (also where the translation would be refused). The frontend's report.json
+`p1` lists one entry per outcome, each naming its `specs`: the KIR (`checked`) first,
+then the specs refused (`refused`), failed (`error`, an internal failure) or not
+applicable, with their reasons (logged as `<spec> refused|error|not_applicable: <why>`);
+a refused or failed spec is "not checked" in the report. The P0 KIR and its verdicts
+never change (`LKV_P1=0` skips the pass: `lkv.py run --no-p1` sets it, and `LKV_P1=1`
+otherwise).
+
+Roles. A role whose warps issue an mbarrier wait, arrive or commit only in part (a
+thread-0 arrive or wait) is split into runs of issuing and non-issuing warps (a TTGIR
+partition's parts are named `<partition>_w<first>_<last>`), because the P1 specs take a
+role's mbarrier event as every warp's; the P0 KIR keeps its roles. The `let`s nothing
+reads are dropped from the P1 KIR: a part of one warp binds per-lane values of its
+lane-only loads (the thread model's tables) that only data reads, and those loads would
+make their tensors metadata, whose contents the dump records only where P0 needs them;
+the P1 specs read only events, so a dead `let` matters only where it fails on its own
+(P0-1).
+
+### P1-1 pass
+
+TMEM addresses are absolute or relative to the allocation. Absolute: the CuTe DSL's
+fake-zero-base idiom (constants and integer arithmetic on them), `tmem.base` `zero` with
+a 512-column allocation. Relative (`tmem.base` `relative`, any column count): an
+`ld.shared.b32` of the slot of a `tcgen05.alloc` earlier in its basic block, with a
+barrier sync between them and nothing there that may write shared memory or the alloc's
+address register, whichever threads execute it (Triton: alloc, barrier, the load,
+barrier), reads the allocation's address, the base `%T:tmem` (`mem.py`); a TMEM address
+is that base plus an offset, carried through loop-carried slots like any address and
+forwarded whole through warp-specialize captures. That the slot holds the address is
+trust (no other role writes it; `SKILL.md` trust item 5). In a P1-1 pass a shuffle that
+broadcasts one source lane gives that lane's value, an expression of the warp (a TMEM
+address of each warp's lane quarter stays a uniform loop slot plus its warp part), where
+the P0 pass keeps a lane table. The tags are the legacy CuTe P1 pass's where the reason
+is the same (`frontend_cute.md`); R10 is new:
 
 | # | Refused |
 |---|---|
-| R1 | a TMEM address that is data (e.g. read back from shared memory, where `tcgen05.alloc` writes it: an address relative to the allocation), or a memory address |
+| R1 | a TMEM address that is data (e.g. read back from shared memory other than as above), a memory address, or an address that is no offset from the allocation's |
 | R2 | not exactly one allocation, one in a loop or under a runtime lane condition, or with a non-constant or unsupported column count |
-| R3 | absolute addresses with an allocation under 512 columns |
+| R3 | absolute addresses with an allocation under 512 columns; absolute and relative addresses mixed |
 | R5 | shapes and kinds outside `ir_ops_ptx.md`, an unknown M or N, a block-scaled N over 256, cta_group::2 without a cluster |
 | R6 | an ld/st with part of a warp active, a lane-varying address or under a runtime lane condition; a cp/mma in a role of several warps, issued by several threads or with a lane-varying operand |
 | R7 | a named barrier or `tcgen05.wait` reached by part of the role, a named-barrier id or count that is not constant (one uniform per warp splits the role), a count that is not a positive multiple of 32; an mbarrier wait, arrive or commit under a runtime lane condition in a role of several warps |
 | R10 | a role whose cp/mma and commits are not all issued alike (an elected lane, or one fixed thread): P1-1 takes a commit to cover the same thread's earlier cp/mma |
 
-TLX/Triton kernels have no P1-1 pass: report.json lists their variants' P1-1 as
-`not_checked`.
-
-## P1-2 pass (TLX/Triton)
-
-In the PTX translation (LKV_FRONTEND=ptx, the default) the TTGIR frontend
-translates every specialization's PTX a second time with policy `p1` `["P1-2"]`
-(`frontend/ptx/bulk.py`, `ir_ops_ptx.md`, "P1-2") into the P1 KIR `<spec>.p1.json`: the P0
-events plus the P1-2 events and `named_bar` (`kir.md` change 15: top-level
-`p1: ["P1-2"]` and `cta_threads`, the block's threads); with a preferred cluster
-geometry also `<spec>@cluster<dims>.p1.json`, all clusters preferred ("Clusters, tcgen05,
-CLC").
-A specialization without a bulk store is `not_applicable`, seen in its parsed PTX
-before anything is translated (also where the translation would be refused); a refusal
-or failure is logged as `P1 refused|error: <why>` and leaves its P1-2 "not checked"; the
-P0 KIR and its verdicts never change (`LKV_P1=0` skips the pass: `lkv.py run --no-p1`
-sets it, and `LKV_P1=1` otherwise). The roles are split as the CuTe
-pass splits them (a role whose warps issue an mbarrier wait, arrive or commit only in
-part; a TTGIR partition's parts are named `<partition>_w<first>_<last>`), since the P1
-ledger takes a role's mbarrier event as every warp's. The `let`s nothing reads are
-dropped from the P1 KIR: a part of one warp binds per-lane values of its lane-only loads
-(the thread model's tables) that only data reads, and those loads would make their
-tensors metadata, whose contents the dump records only where P0 needs them; the P1
-specs read only events, so a dead `let` matters only where it fails on its own (P0-1).
+### P1-2 pass
 
 Events. A bulk store (TMA or non-tensor, store or reduce) is a `bulk_store` per
 issuing thread: its warp, its lane (absent for the elected lane of a full-warp
 `elect.sync`), the shared source (symbol, byte offset, bytes: a TMA store's hardware box
-times the element bytes, a bulk store's size) and, through an in-kernel descriptor, the
-128-byte tensormap it reads (`tmap`: Triton's scratch and the slot's byte offset).
+times the element bytes, for a packed sub-byte format its shared image, as below; a bulk
+store's size) and, through an in-kernel descriptor, the 128-byte tensormap it reads
+(`tmap`: Triton's scratch and the slot's byte offset). A store several lanes of a warp
+execute (a CuTe TMA store by a whole warp, which ptxas issues in a waterfall loop, one
+copy per distinct operands) is a `bulk_store` per executing lane with that lane's
+operands: as many stores as ptxas may issue, or more, and each lane must execute its
+commit and wait groups.
 `cp.async.bulk.commit_group` and `cp.async.bulk.wait_group{.read} N` are `bulk_commit`
 and `bulk_wait` events of the role. Writes of shared memory (the rows of
 interp.SHARED_WRITERS, as for the captures, "Threads and roles") are `smem_write` events per
@@ -634,8 +656,16 @@ the first one.
 
 Pruning and disjointness. The byte interval each write, store and fixed object covers
 is bounded statically over its executing threads (`expr.interval`, plus urem and srem
-by a positive constant, the ring index of a loop-carried counter, with no bound where a
-value may wrap its width, as in `expr.interval`; P0 keeps `expr.interval`). A
+by a positive constant, the ring index of a loop-carried counter, LLVM's x srem 2^j
+(also shifted left, its mask cut to the bits that reach the result), and x ^ m inside
+[lo & ~M, hi | M] for M the bits m may set, with no bound where a value may wrap its
+width, as in `expr.interval`; P0 keeps `expr.interval`). A shared-memory address
+swizzled as the CuTe DSL's layouts are, (base + off) ^ g(base + off) with g reading and
+setting only bits below the symbol's alignment, is base + (off ^ g(off))
+(`bulk.unswizzle`, P1-2 passes only: elsewhere such an address is data). A TMA through a
+packed sub-byte descriptor covers its shared image: 16U4_ALIGN16B and 16U6_ALIGN16B put
+each 8 / 12 packed bytes at the start of 16 shared bytes, 16U4_ALIGN8B packs them
+(measured: `tests/ptx/test_gpu_tma_subbyte.py`). A
 `smem_write` that cannot meet any store source of its symbol is dropped, and so are the
 loops and ifs it leaves empty (a loop left with `let`s stays: they may carry values out
 of it). Shared bytes written outside the events must not meet a store source: the
@@ -650,15 +680,14 @@ Refusals (`P1-2: ...`; P0 is unaffected): a store, write or group under a lane c
 that depends on runtime values, or that depends on which lane `elect.sync` elects (as
 every event: a lane condition beside `elect.sync`, an operand that differs between the
 lanes of a warp) or runs under a negated `elect.sync`; a commit or wait under a
-predicate that depends on data; a store several lanes of a warp may execute (its issuers
-are run-time values); a global store or atomic into a buffer that holds the tensormaps
+predicate that depends on data; a global store or atomic into a buffer that holds the tensormaps
 of bulk stores (only `tensormap.cp_fenceproxy` is a tensormap write); a commit or wait
 that a bulk store issuer of its role does not execute (warp 0 alone executing one covers
 its elected lane, as Triton emits around a descriptor copy);
 `wait_group.sync_restrict::proxy::async`; an mbarrier wait executed by part of a warp;
 an address that is no shared symbol plus an offset, a tensormap address of unknown
-provenance; a bulk copy whose size is no positive constant; a packed sub-byte
-descriptor; a multicast TMA load; stmatrix shapes other than m8n8; the fixed objects and
+provenance; a bulk copy whose size is no positive constant; a packed sub-byte box that
+is no whole number of 16-element groups; a multicast TMA load; stmatrix shapes other than m8n8; the fixed objects and
 data-predicated writes above meeting a store source; `mbarrier.inval` (as P1-1's pass).
 Tagged `R7:` as in the P1-1 pass (the `named_bar` events, the role split): a named
 barrier reached by part of the role, a named-barrier id or count that is not constant
@@ -930,8 +959,8 @@ the all-preferred geometry.
   CUDA states for the preferred dims (no regular cluster, a preferred x or y that is no
   multiple of the regular one or another z, dims that do not divide the grid) are
   refused (gap): what the device runs then is not modeled.
-* Refused by design: CuTe CLC, P1-1 on TLX, TMEM addresses relative
-  to the allocation, multicast bulk copies, multicast or cta_group::2 TMA loads and
+* Refused by design: CuTe CLC, TMEM addresses relative to the allocation other than
+  its address read back from `tcgen05.alloc`'s slot (P1-1), multicast bulk copies, multicast or cta_group::2 TMA loads and
   shared::cluster bulk copies and reduces that several lanes of a warp may execute (issuing not
   measured, `ir_ops_ptx.md`), im2col TMA, packed sub-byte TLX descriptors, descriptors
   edited in global memory, `mbarrier.inval` outside
