@@ -7,10 +7,13 @@ Frontends emit it as JSON; `frontend/kir.py` checks it against this contract
 to one (same names, same field order: table fields, then `w`, then `addr`, then
 `loc`; except a TExpr's `shape` before its `w`, `tmem`'s `cta_mask` before
 `site`, `nb_rep`'s `begin` as `isBegin`, `smem_write`'s `bar`, `idx` and `leader`
-as one `slot` triple, `bulk_store`'s `tmap` object as a pair, the top-level
+as one `slot` triple, `bulk_store`'s `tmap` object as a pair, `gsig`'s `data_lo` as
+`data`, `gwait`'s `target` as `tag` and its `var` and `w` as one optional pair, a
+tensor's `sync` object as its width, `case.elision_flags` as a field of every input,
+an input's `capacity` as a pair and `sync_groups` as `syncGroups`, the top-level
 `tmem.base` as `zeroBase`, and the fields no spec reads, which IR.lean omits:
 `nb_open`'s `kind`, `id`, `count` and `sync`, `nb_rep`'s `why` (for audit),
-`bulk_wait`'s `read` and `smem_write`'s `mask`, always null).
+`bulk_wait`'s `read`, `gwait`'s `timeout` and `smem_write`'s `mask`, always null).
 
 ## Changes
 
@@ -70,13 +73,15 @@ follow items 1 to 3, 6 and 8.
     plus a top-level `tmem` and the `tmem`,
     `tmem_wait` and `named_bar` events below. A P0 KIR contains none of them, so
     P0 KIRs and verdicts do not change. `emit_lean.py` emits
-    `tmem := some {...}`, `#eval KV.runP1` and the P1-1 theorems
-    (`KV.Holds .tmemReuse`) for a P1 KIR, and the P0 output for a P0 KIR byte
-    for byte. In a P1 KIR every `wait`, `arrive` and `commit_arrive` of a role
-    of several warps is issued by all its warps (P1-1 takes such an event as
-    every warp's and credits arrivals per warp; the P1 pass splits a role
-    whose warps issue one only in part); `frontend/kir.py` checks that an
-    `arrive` of such a role gives at least `warps` arrivals.
+    `tmem := some {...}` and per input `#lkv_check_p1 kernel <input> tmemReuse`
+    (the `KV.runP1` report and the theorem `KV.Holds .tmemReuse` or its negation;
+    with `--legacy-theorems` `#eval KV.runP1` and a `native_decide` theorem) for a
+    P1 KIR, and the P0 output for a P0 KIR byte for byte. In a P1 KIR every
+    `wait`, `arrive` and `commit_arrive` of a role of several warps is issued by
+    all its warps (P1-1 takes such an event as every warp's and credits arrivals
+    per warp; the P1 pass splits a role whose warps issue one only in part);
+    `frontend/kir.py` checks that an `arrive` of such a role gives at least
+    `warps` arrivals.
 11. **Thread-block clusters.** An optional top-level `cluster` (default
     `[1, 1, 1]`) and optional fields naming another CTA of the cluster on the
     barrier events: `cta` (the CTA's rank in the cluster) on `arrive`,
@@ -108,8 +113,10 @@ follow items 1 to 3, 6 and 8.
     buffers the conditions read with `load`; their contents per input), and only the
     `named_bar`, `nb_open` and `nb_rep` events below (`named_bar` without `tmem`). A
     KIR without `nbar` has no `nb_open` or `nb_rep`, so P0 and P1 KIRs and verdicts
-    do not change. `emit_lean.py` emits `#eval KV.runNb` and the P0-6 theorems
-    (`KV.Holds .namedBarriers`); `frontend/kir.py` rejects a P0-6 KIR with a
+    do not change. `emit_lean.py` emits per input `#lkv_check_nb kernel <input>
+    namedBarriers` (the `KV.runNb` report and the theorem `KV.Holds .namedBarriers`
+    or its negation; with `--legacy-theorems` `#eval KV.runNb` and a `native_decide`
+    theorem); `frontend/kir.py` rejects a P0-6 KIR with a
     barrier, a tensor that is not a 1-D metadata tensor or any other event (memory
     events such as `gload`, `gstore`, `gatomic` and TMA included), and checks that
     `nb_rep` events nest in each statement list. Every event of a P0-6 KIR is
@@ -127,8 +134,8 @@ follow items 1 to 3, 6 and 8.
     `bulk_store`, `bulk_commit`, `bulk_wait`, `smem_write` and `tmap_write`
     (below) and an optional top-level `cta_threads`, the CTA's thread count (idle
     warps without a role included; a named barrier of that count has every
-    thread of the CTA). Change 10's rule holds for a P1-2 KIR too (every `wait`,
-    `arrive` and `commit_arrive` of a role of several warps is issued by all its
+    thread of the CTA). Change 10's rule holds for a P1 KIR deciding P1-2 too (every
+    `wait`, `arrive` and `commit_arrive` of a role of several warps is issued by all its
     warps; the PTX translation splits roles so, a split TTGIR partition's parts
     named `<partition>_w<first>_<last>`). `emit_lean.py` emits
     `cta_threads := some n` and the theorems of the named specs
@@ -140,15 +147,15 @@ follow items 1 to 3, 6 and 8.
     frontend writes one, and Layer 2 reads none: IR.lean's `smem_write` has no mask).
 16. **`assume` (a model assumption).** A new statement `assume` {`cond`, `msg`}: a
     condition the frontend relies on but could not prove statically (e.g. that a
-    write misses the bytes of a warp-specialize capture, frontend_ptx.md). Where it
-    is false on an input, that is not a certain violation of the kernel: the role
-    stops there as at an out-of-bounds metadata load (change 7), its later events
-    unknown, so every spec, P0-1 included, is undecided on that input and only the
-    findings that are certain anyway are listed: none of the stopped trace's cluster
-    (CTA without clusters), whose other roles may have used a value the broken
-    assumption made wrong (P0-1, P0-3 and P0-5 on the other clusters' events, P0-2/P0-4
-    on complete clusters); the `not decided` lines and the summary name the assumption
-    (`a model assumption that does not hold (msg)`).
+    write misses the bytes of a warp-specialize capture or of a handoff channel,
+    frontend_ptx.md). Where it is false on an input, that is not a certain violation
+    of the kernel: the role stops there as at an out-of-bounds metadata load (change
+    7), its later events unknown, so every spec, P0-1 included, is undecided on that
+    input and only the findings that are certain anyway are listed: none of the
+    stopped trace's cluster (CTA without clusters), whose other roles may have used a
+    value the broken assumption made wrong (P0-1, P0-3 and P0-5 on the other clusters'
+    events, P0-2/P0-4 and P1-1/P1-2 on complete clusters); the `not decided` lines and
+    the summary name the assumption (`a model assumption that does not hold (msg)`).
     It records no event and changes nothing where it holds; IR.lean's `Stmt` gained
     the constructor `assume`. A device `assert` (a certain error where false: every
     spec FAILs) is unchanged.
@@ -185,6 +192,19 @@ follow items 1 to 3, 6 and 8.
     `capacity` and `sync_groups`, the top level `representative`. Decided by P0-7
     (specs.md); IR.lean's `Event` gained the five events, `Tensor` the field `sync`,
     `Input` the fields `capacity` and `syncGroups`.
+19. **Store sources without static bounds (P1-2).** A `bulk_store` may carry `misses`, a
+    non-empty list of byte runs {`lo`, `hi`, `what`} of its `sym`, integers with
+    `lo < hi` and a string naming the writes: bytes written outside the P1-2 events that
+    the store's source must not meet (the PTX translation lists them on a store whose
+    source has no static bounds, frontend_ptx.md "P1-2 pass"). Only P1-2 reads it, on
+    each input: where the bytes the store reads, `[src, src + bytes)` with `src` read
+    signed, meet a run, P1-2 is undecided (U5, specs.md "P1-2": the order of those writes
+    with the store's read is not modeled); the role's trace goes on, so nothing else
+    changes. `frontend/kir.py` rejects a `misses` that is no non-empty list, a run with a
+    missing or unknown field, bounds that are no integers or with `lo >= hi`, and a
+    `what` that is no string. IR.lean's `bulk_store` gained the field (a list of
+    `ByteRun`), which `emit_lean.py` emits empty for a store without it: old KIR stays
+    valid and is decided as before.
 
 ## Top level
 
@@ -206,7 +226,7 @@ follow items 1 to 3, 6 and 8.
 }
 ```
 
-- `source`: the kernel's source file, informational (the TTGIR frontend copies
+- `source`: the kernel's source file, informational (the TLX/Triton frontend copies
   the case's `source`, the CuTe frontend names the jit class's module; a
   hand-written `tests/lean` fixture names its own file).
 - `target` (optional): the GPU architecture the IR was compiled for (TTGIR
@@ -262,13 +282,15 @@ follow items 1 to 3, 6 and 8.
   `{"cols": 32 | 64 | 128 | 256 | 512, "base": "zero" | "relative"}`, the CTA's
   TMEM allocation. `zero`: addresses are absolute (the fake-zero-base idiom,
   `cute.inttoptr(0)`), allowed only with 512 columns; `relative`: relative to
-  the allocation (`retrieve_tmem_ptr`). Present iff some `tmem`, `tmem_wait` or
-  `named_bar` event exists (in a KIR without `p1` or `nbar`; with `p1`, iff it
-  names P1-1; never in a P0-6 KIR, whose `named_bar` events need none).
+  the allocation (the PTX translation: its address read back from `tcgen05.alloc`'s
+  slot, frontend_ptx.md "P1-1 pass"; the legacy CuTe one: `retrieve_tmem_ptr`).
+  Present iff some `tmem`, `tmem_wait` or `named_bar` event exists (in a KIR without
+  `p1` or `nbar`; with `p1`, iff it names P1-1; never in a P0-6 KIR, whose `named_bar`
+  events need none, nor for the `named_bar` events of a KIR with sync tensors, change 18).
 - `p1` (P1 KIR only, change 15): the P1 specs the KIR is decided for, a
   non-empty list of distinct labels `"P1-1"`, `"P1-2"`; absent: `["P1-1"]`.
-- `cta_threads` (P1-2 KIR only, change 15): the CTA's thread count, a positive
-  multiple of 32 at least the roles' threads (warps no role has, such as the
+- `cta_threads` (a P1 KIR deciding P1-2 only, change 15): the CTA's thread count, a
+  positive multiple of 32 at least the roles' threads (warps no role has, such as the
   idle warps of a Triton warp-specialized kernel, included).
 - `nbar` (P0-6 KIR only, change 14): an object, the barrier pass's record for
   audit, which Layer 2 ignores and `emit_lean` does not emit: `block` (the CTA's
@@ -377,15 +399,15 @@ Tagged by `"ev"`; all carry `loc`.
 | `named_bar` (P1, P0-6)         | `id`, `count` (const Exprs; count a positive multiple of 32), `sync` bool: `bar.sync` or `bar.red` (true) or `bar.arrive` (false) of every thread of the role, each warp arriving with its 32 threads, on named barrier `id` (CuTe `nvvm.barrier`: id 0, count = the block's threads); `all` (optional bool, P0-6 KIR only, true only with `sync`): the instruction names no thread count, so threads that exit release it (PTX ISA `exit`) |
 | `nb_open` (P0-6)               | `kind` (`lane`, `cond`, `loop`, `operand`, `dispatch`), `certain` bool, `why` string, `id`, `count` (const Exprs or null), `sync` bool: a named barrier instruction the barrier pass cannot count (references/specs.md "P0-6"): reached by the role under a condition its participants may not share (`lane`, `cond`, `loop`), with an id or count that is not a constant or that no set of warps meets (`operand`), or barrier 1 of a warp-specialize dispatch used otherwise (`dispatch`); reached and certain: a certain P0-6 violation, else P0-6 is undecided |
 | `nb_rep` (P0-6)                | `begin` bool, `why` string, `key` (optional string, default empty): the begin (true) or end of a region that runs a number of times the model does not fix, the same in every warp of the role; begins and ends nest within one statement list; a non-empty key names the region of the role before warp splitting whose condition is uniform over that whole role (its split roles repeat it alike); Lean reads the key of a begin only (the P0-6 pass leaves an end's key without the `#<n>` its begin may get) |
-| `bulk_store` (P1-2)            | `kind` (`tensor`, `tensor_reduce`, `bulk`, `bulk_reduce`), `warp` (w=32 Expr) and optional `lane` (w=32 Expr; absent: the elected lane of an `elect.sync` of the full warp): the issuing thread; `sym` (shared symbol) and `src` (Expr: byte offset in it) with `bytes` (positive int): the shared-memory bytes the store reads; optional `tmap` {`base` (global buffer), `addr` (Expr: byte offset)}: the 128-byte tensormap of an in-kernel descriptor it reads. Joins the issuing thread's open bulk async-group |
+| `bulk_store` (P1-2)            | `kind` (`tensor`, `tensor_reduce`, `bulk`, `bulk_reduce`), `warp` (w=32 Expr) and optional `lane` (w=32 Expr; absent: the elected lane of an `elect.sync` of the full warp): the issuing thread; `sym` (shared symbol) and `src` (Expr: byte offset in it) with `bytes` (positive int): the shared-memory bytes the store reads; optional `tmap` {`base` (global buffer), `addr` (Expr: byte offset)}: the 128-byte tensormap of an in-kernel descriptor it reads; optional `misses` (change 19): a non-empty list of runs {`lo`, `hi` (ints, `lo < hi`), `what` (string)} of bytes of `sym` written outside the P1-2 events that the source must not meet (P1-2 is undecided, U5, on an input where `[src, src + bytes)` meets one). Joins the issuing thread's open bulk async-group |
 | `bulk_commit` (P1-2)           | (no field) `cp.async.bulk.commit_group` of the role (every issuing thread of the role's bulk stores executes it)                                                                                                                                                                                                                                                                                                                                                                   |
 | `bulk_wait` (P1-2)             | `n` (non-negative int), `read` bool: `cp.async.bulk.wait_group{.read} n` of the role: completes the groups of all but the `n` most recent commits                                                                                                                                                                                                                                                                                                                                 |
-| `smem_write` (P1-2)            | `sym`, `offsets` TExpr (byte offsets), `mask` null (change 15), `bytes` (positive int: bytes at each offset), `warp`, optional `lane` (as `bulk_store`'s), optional `sync` bool (a warp-synchronizing write of every lane of `warp`, no `lane`), optional `async` bool (the landing of an asynchronous copy issued here), optional `cta` (w=32 Expr: another CTA of the cluster), optional `bar` and `idx` (both or neither, only with `async` and without `cta`: the mbarrier slot the copy completes its bytes on, in the issuing CTA or, with the optional bool `leader`, in its pair leader's (a cta_group::2 load, as `tma_load`'s `leader`); its load is the role's next transaction event on that slot, only `gload`s between)                                                                                              |
+| `smem_write` (P1-2)            | `sym`, `offsets` TExpr (byte offsets), `mask` null (change 15), `bytes` (positive int: bytes at each offset), `warp`, optional `lane` (as `bulk_store`'s), optional `sync` bool (a warp-synchronizing write of every lane of `warp`, no `lane`), optional `async` bool (the landing of an asynchronous copy issued here), optional `cta` (w=32 Expr: the rank of the CTA whose shared memory it writes, absent: the issuing CTA; a write into another CTA, or each landing of a multicast TMA load, the issuing CTA's included), optional `bar` and `idx` (both or neither, only with `async` and without `cta`: the mbarrier slot the copy completes its bytes on, in the issuing CTA or, with the optional bool `leader`, in its pair leader's (a cta_group::2 load, as `tma_load`'s `leader`); its load is the role's next transaction event on that slot, only `gload`s between)                                                                                              |
 | `tmap_write` (P1-2)            | `base` (global buffer), `addr` (Expr: byte offset), `warp` (w=32 Expr): the 128-byte tensormap written by every lane of `warp` in one warp-synchronizing instruction (`tensormap.cp_fenceproxy`)                                                                                                                                                                                                                                                                                 |
 | `handoff_put`                  | `chan` (string), `value` (w=32 Expr): the role's new value of handoff channel `chan` (change 17) |
 | `handoff_get`                  | `chan` (string), `var` (string, bound at w=32): the value of `chan` at the putter's arrive that this role's last wait pairs with (change 17) |
 | `gsig`                         | `tensor` (a sync tensor), `index` (w=32/64 Expr: element offset), `value` (the word's width), `data_lo` (optional bool, 64-bit words): a store of `value` to the word (change 18) |
-| `gwait`                        | `tensor` (a 64-bit sync tensor), `index`, `target` (w=32), optional `var` and `w` (32) together: a take, which returns once the word's tag is `target` and binds `var` to the value half of that tag's store (change 18) |
+| `gwait`                        | `tensor` (a 64-bit sync tensor), `index`, `target` (w=32), optional `var` and `w` (32) together, optional `timeout` bool (the spin has a trap-on-timeout exit, taken to be never taken; for audit, IR.lean omits it): a take, which returns once the word's tag is `target` and binds `var` to the value half of that tag's store (change 18) |
 | `gclaim`                       | `tensor`, `index`, `value` (the add), `var` and `w` (the word's width): a claim, `var` its old value (change 18) |
 | `rput`                         | `chan` (string), `ord` (w=32/64 Expr: the slot), `field` (int >= 0), `value` (Expr): the role writes field `field` of slot `ord` of relay channel `chan` (change 18) |
 | `rget`                         | `chan`, `ord`, `field`, `var`, `w` (1, 32 or 64): `var` := that field of the slot, written by an earlier role of the CTA or earlier in this role (change 18) |

@@ -1,11 +1,11 @@
-# TTGIR frontend (TLX / Triton): Layer 1
+# TLX/Triton frontend (`frontend/ttgir/`): Layer 1
 
 The frontend turns a TLX/Triton kernel plus a case file into KIR (`kir.md`) with no
 hand-written model of the kernel. The real host code runs on CPU, the real compiler
 produces TTGIR for the target GPU (sm_100 by default, or sm_103) and its PTX, and
 `to_kir` translates the PTX by default (the PTX translation, "PTX translation" below) or,
-with `--frontend legacy`, the TTGIR with a fixed op table (`ir_ops.md`), as this page
-describes.
+with `LKV_FRONTEND=legacy` (`lkv.py run --frontend legacy`), the TTGIR with a fixed op
+table (`ir_ops.md`), as most of this page describes.
 Code: `frontend/ttgir/`. Tests: `tests/ttgir/`; a minimal case: `tests/e2e/cases/probe_tlx.json`.
 
 ```
@@ -14,7 +14,7 @@ dump            pin the environment (host_env), host code on CPU, launch capture
                 -> <spec>.ttgir, <spec>.ptx, dump.json
 to_kir          LKV_FRONTEND=legacy: TTGIR -> parse (mlir_text) -> slice (slicing) -> KIR
                 (op_table) -> <spec>.kir.json; ptx (the default): the PTX translation
-                -> <spec>.kir.json, <spec>.p1.json (P1-2); both: the PTX's barrier pass
+                -> <spec>.kir.json, <spec>.p1.json (P1-1, P1-2); both: the PTX's barrier pass
                 (frontend/ptx/nbar.py) -> <spec>.nb.json (P0-6); every KIR made from the
                 PTX also as <spec>@cluster<dims> for a preferred cluster geometry
 ```
@@ -30,9 +30,9 @@ library shared with the CuTe frontend.
 #   host run + capture + compile; writes dump.json and one <spec>.ttgir and <spec>.ptx per
 #   specialization
 # to_kir (frontend/ttgir/to_kir.py --dump DIR/dump.json --case CASE [--jobs N]): per
-#   compiled specialization its KIR, its P0-6 KIR and (PTX translation) its P1-2 KIR,
-#   and report.json, next to dump.json; --jobs: processes for these translations (one
-#   KIR each)
+#   compiled specialization (and cluster geometry) its KIR, its P0-6 KIR and (PTX
+#   translation, a kernel with tcgen05 or bulk stores) its P1 KIR (P1-1 and P1-2), and
+#   report.json, next to dump.json; --jobs: processes for these translations (one KIR each)
 python3 -I scripts/lkv.py run CASE.json --src DIR [--inputs a,b] [--target sm_100|sm_103]
 # tests (CPU): tests/ttgir/test_translate.py (translation of handwritten TTGIR),
 # tests/ttgir/test_ttgir.py (dump + to_kir on small TLX kernels, LKV_FRONTEND=legacy pinned;
@@ -43,7 +43,8 @@ python3 -I scripts/lkv.py run CASE.json --src DIR [--inputs a,b] [--target sm_10
 
 `scripts/lkv.py run <case>` runs both steps, then the Lean checks, and writes the
 report. `--src` analyzes another export with the same case file; `--target` is passed to
-`dump`, `--jobs` to `to_kir`. `to_kir` exits non-zero if any specialization fails; the
+`dump`, `--jobs` to `to_kir`. `to_kir` exits non-zero if the P0 translation of any
+variant fails (`<spec>`, `<spec>@cluster<dims>` or a refused `<spec>@cluster`); the
 message (`[to_kir] <spec>: FAILED (<kind>): ...`) names the op (PTX translation: the
 instruction), its source `file:line` and its TTGIR line (PTX line), and its kind: `gap`
 for a construct the frontend refuses by design (slice and op-table refusals and the other
@@ -55,18 +56,22 @@ its PTX (`frontend_ptx.md`, "The P0-6 barrier pass") or logs
 `[to_kir] <spec>: P0-6 FAILED (<kind>): ...` (P0-6 UNDECIDED or ERROR); like the PTX
 translation's P1 KIRs ("PTX translation") it never changes the exit status. Every KIR
 it writes has passed `frontend/kir.py`. The P0, P0-6 and P1 translations of each
-specialization and geometry are independent tasks (`translate_all`): up to `--jobs` run
-at a time, each in a process forked for it, which sends back only its log line's
-contents (a KIR's summary, a failure's kind and message); the lines come in task order
-(the P0 lines, then the P0-6 and the P1 ones, each in spec order), each as soon as the
-tasks before it ended. The lines are for humans: `lkv.py` reads `report.json`, which
-`to_kir` writes next to dump.json, one entry per variant (`<spec>`, `<spec>@cluster<dims>`,
-`<spec>@cluster`; in spec order, each specialization's regular variant first) as in the
-CuTe frontend's `kir/report.json`: the inputs with a launch of its specialization, its P0
-KIR (`kir`) or why it has none (`error`, `kind`), its P0-6 result (`nb`: `{status, kir
-| error}`) and its P1 results (`p1`: a list of `{status, kir | error, specs}`, each P1
+specialization and geometry are independent tasks (`translate_all`): with `--jobs` N > 1
+up to N (at most the task and CPU counts) run at a time, each in a process forked for
+it, which sends back only its log line's contents (a KIR's summary, a failure's kind and
+message); with 1, the default, they run one after another in to_kir's process. The lines
+come in task order (the P0 lines, then the P0-6 and the P1 ones, each in spec order),
+each as soon as the tasks before it ended. The lines are for humans: `lkv.py` reads
+`report.json`, which `to_kir` writes next to dump.json, one entry per variant (`<spec>`,
+`<spec>@cluster<dims>`, `<spec>@cluster`; in spec order, each specialization's regular
+variant first) as in the CuTe frontend's `kir/report.json`: the inputs with a launch of
+its specialization, its P0 KIR (`kir`) or why it has none (`error`, `kind`; neither on a
+legacy `<spec>@cluster...` entry: that translation checks one geometry), its P0-6 result
+(`nb`: `{status, kir | error}`) and its P1 results (`p1`, absent with `LKV_P1=0` and on
+a legacy `<spec>@cluster...` entry: a list of `{status, kir | error, specs}`, each P1
 spec in one entry, the KIR's first; status `checked`, `refused`, `error`,
-`not_applicable` or, in the legacy translation, which has no P1 pass, `not_checked`).
+`not_applicable` or, in the legacy translation, which has no P1 pass, `not_checked` for
+both specs).
 It is written before the first task, with every result still to come an
 `error` (to_kir stopped before it), and again as each line is logged: a `to_kir` that
 stops leaves the results it logged, and one that wrote no `report.json` fails the run (a
@@ -152,9 +157,9 @@ translation only; `frontend_ptx.md`, "Global synchronization"; kir.md change 18,
 * `metadata_contents: {tensor: [int]}` (case or input) gives the contents of a metadata
   tensor that an earlier launch of the run writes (the dump's CPU run skips that launch, so
   its recorded contents are stale; trusted).
-* A launch with sync tensors whose shared memory fits one CTA per SM gets
-  the input `capacity` `{"ctas": num_sms}`; otherwise none (P0-7 leaves a cross-CTA take
-  undecided).
+* A launch with sync tensors whose shared memory leaves room for only one CTA per SM
+  (`max_shared_mem // shared_bytes` = 1) gets the input `capacity` `{"ctas": num_sms}`;
+  otherwise none (P0-7 leaves a cross-CTA take undecided).
 
 ## Environment
 
@@ -316,6 +321,13 @@ kernel mixing the two fails the dump).
 
 ## KIR produced
 
+This section is the TTGIR translation's (`LKV_FRONTEND=legacy`). The PTX translation
+keeps the KIR per specialization, `case.inputs`, `target`, `compiler`, `grid`, `flags`,
+`case.elision_flags`, the tensor and param names, the roles `default` / `partitionN`
+with `threads_per_issue` 1 and the `loc` form; its statements, variables and barrier
+names come from the PTX ("PTX translation" below; `frontend_ptx.md`, "Family
+conventions").
+
 * One KIR per specialization; `case.inputs` are the launches that compiled to it. The
   KIR `target` is the dump's (`sm_100` / `sm_103`), `compiler` its Triton version.
   Integer specialization attrs (divisibility by 16) split specializations, so inputs
@@ -389,9 +401,10 @@ CTA starts) and `__clc_schedule[cta, k]` (the k-th query result, -1 = no more wo
 * `greedy`: CTA 0 steals every pending CTA.
 
 Every role body is `let __clc_k = 0; if __clc_launched[pid.x] != 0 { ... }`, and the
-k-th `clc_query_cancel` of a role reads `__clc_schedule[pid.x, k]`. That every role reads
-the same response at its k-th query relies on the response barrier protocol, which P0-4
-checks on the same trace.
+k-th CLC query of a role (`ttng.clc_query_cancel`, PTX
+`clusterlaunchcontrol.query_cancel`) reads `__clc_schedule[pid.x, k]`. That every role
+reads the same response at its k-th query relies on the response barrier protocol, which
+P0-4 checks on the same trace.
 
 With clusters of c CTAs (the PTX translation, `frontend_ptx.md`; 1-D grids, cluster
 `(c, 1, 1)`) the unit is the cluster: `max(1, resident // c)` clusters start, a
@@ -403,7 +416,7 @@ cluster to cluster 0), and both tables stay per CTA, equal within a cluster: a C
 launches iff its cluster does, and its k-th entry is the first CTA of the k-th cluster
 its cluster steals (`to_kir._with_clc`).
 
-### Encodings
+### Encodings (the TTGIR translation; the PTX one's: `frontend_ptx.md`, "TMA descriptors")
 
 * TExpr `ext` / `trunc` where `tt.addptr` sign-extends an i32 tensor offset that is added
   to another offset term (an i64 scalar base, or a second tensor addptr): the hardware
@@ -489,9 +502,10 @@ translates the PTX `dump` writes next to each TTGIR (`<spec>.ptx`) instead of th
 with the shared PTX translation of both frontends and its op table: `frontend_ptx.md` and
 `ir_ops_ptx.md` (TMA and bulk copies, clusters, CLC, refusals). The KIR has `ir` `"ptx"`
 and, for launches in clusters, `cluster` (`kir.md` change 11). It also writes the P1
-KIRs, one per specialization for P1-1 and P1-2 (`<spec>.p1.json`, `frontend_ptx.md`, "P1
-pass"; `LKV_P1=0` skips them: `lkv.py run --no-p1` sets it, and `LKV_P1=1` otherwise). A
-specialization whose launches prefer other cluster dims (`attrs.preferred_cluster`) is
+KIR for P1-1 and P1-2, one per specialization with tcgen05 instructions or a bulk store
+(`<spec>.p1.json`, `frontend_ptx.md`, "P1 pass"; `LKV_P1=0` skips the pass:
+`lkv.py run --no-p1` sets it, and `LKV_P1=1` otherwise). A specialization whose
+launches prefer other cluster dims (`attrs.preferred_cluster`) is
 also checked in the all-preferred geometry, `<spec>@cluster<dims>`, on every input
 (refused where the launches break a rule CUDA states for the preferred dims): a P0 KIR
 (whether or not the regular one translates) and a P1 KIR, both refused with CLC, and,

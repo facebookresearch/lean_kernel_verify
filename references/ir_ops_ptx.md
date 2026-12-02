@@ -245,23 +245,23 @@ shared memory, also give these events in the P1 KIR:
 
 | Instruction | P1-2 event |
 |---|---|
-| `cp.async.bulk.tensor...global.shared.bulk_group`, `cp.reduce.async.bulk.tensor...` | `bulk_store` (`tensor`, `tensor_reduce`) of the hardware box from `[src]`; `tmap` through an in-kernel descriptor |
+| `cp.async.bulk.tensor...global.shared.bulk_group`, `cp.reduce.async.bulk.tensor...` | `bulk_store` (`tensor`, `tensor_reduce`) of the hardware box from `[src]` (a packed sub-byte format: its shared image); `tmap` through an in-kernel descriptor |
 | `cp.async.bulk.global.shared.bulk_group`, `cp.reduce.async.bulk.global.shared.bulk_group.<op>` | `bulk_store` (`bulk`, `bulk_reduce`) of n bytes from `[src]` |
 | `cp.async.bulk.commit_group` | `bulk_commit` |
 | `cp.async.bulk.wait_group{.read} N` | `bulk_wait` (n, read); `.sync_restrict::proxy::async` refused |
 | `st.shared`, generic `st`/`atom`/`red` on a shared address, `atom.shared`, `red.shared` | `smem_write` per thread |
 | `stmatrix.sync.aligned.m8n8.x{1,2,4}{.trans}.shared.b16` | `smem_write` (`sync`) of 16 bytes per address-providing lane |
-| TMA load, bulk g2s, `cp.async.{ca,cg}` | `smem_write` (`async`) of the landing |
+| TMA load, bulk g2s, `cp.async.{ca,cg}` | `smem_write` (`async`) of the landing (a TMA load's hardware box, a packed format's shared image; `bar`, `idx` and `leader` of its `tma_load`'s slot where it has one); a multicast TMA load: one per CTA of its constant mask (`cta`), no slot |
 | `tensormap.cp_fenceproxy` | `tmap_write` per executing warp |
 | `st.async`, `red.async`, `cp{.reduce}.async.bulk.shared::cluster.shared` into another CTA | `smem_write` (`async`, `cta`: the destination's rank) |
-| `mbarrier.*`, `tensormap.replace.*.shared`, `tcgen05.alloc`, `clusterlaunchcontrol.try_cancel` | no event: their bytes must be disjoint from every store source |
+| `mbarrier.*` (but `mbarrier.inval`, which the P1 pass refuses), `tensormap.replace.*.shared`, `tcgen05.alloc`, `clusterlaunchcontrol.try_cancel` | no event: their bytes must miss every store source: checked statically against a source with static bounds, per input by P1-2 against one without (the store's `misses`, kir.md change 19: undecided, U5, where they meet) |
 | a global store or atomic (`gstore`, `gatomic`: `st`, `atom`, `red`, a non-tensor bulk store or reduce) into a buffer that holds a bulk store's tensormap | refused |
 
 ## Thread barriers and clusters
 
 | Instruction | P0 | P1 |
 |---|---|---|
-| `bar.sync`, `bar.arrive`, `barrier.sync{.aligned}`, `barrier.arrive{.aligned}` `id{, count}` | no event; the aligned forms need a mask uniform per warp | `named_bar` of the whole role: id and count constants (one uniform per warp but not per role splits the role), count a positive multiple of 32, absent: the block's threads |
+| `bar.sync`, `bar.arrive`, `barrier.sync{.aligned}`, `barrier.arrive{.aligned}` `id{, count}` | no event (with policy `gsync` and a sync tensor: the P1 column's `named_bar`, for P0-7); the aligned forms need a mask uniform per warp | `named_bar` of the whole role: id and count constants (one uniform per warp but not per role splits the role), count a positive multiple of 32, absent: the block's threads |
 | `barrier.red.{and,or,popc}{.aligned}`, `bar.red.*` `d, id{, count}, p` | as `bar.sync`; d: "Values" | as `bar.sync` |
 | `bar.warp.sync` | drop | drop (P1-2: a pair it may order, of a fixed-lane store issuer and another lane of its warp, is undecided, U2) |
 | `barrier.cluster.arrive{.relaxed}{.aligned}` / `.wait{.aligned}` | `arrive` of every thread of the role / `wait` on `cluster_barrier` | as P0 |
@@ -324,8 +324,8 @@ thread's prior async tcgen05 operations complete), with `cta_mask` m when multic
 `tcgen05.fence::*` is a drop.
 
 P1-1 (`frontend_ptx.md`, "P1-1 pass"): the same instructions also give these events;
-a TMEM address is absolute or the allocation's address (an `ld.shared.b32` of
-`tcgen05.alloc`'s slot) plus an offset.
+a TMEM address is absolute or the allocation's address (an `ld.shared.{b,u,s}32` of
+`tcgen05.alloc`'s slot in its basic block after a role-wide barrier) plus an offset.
 
 | Instruction | P1 event | Issuing |
 |---|---|---|

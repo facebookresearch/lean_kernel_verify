@@ -23,7 +23,7 @@ for them: `<spec>@cluster` refused, the regular KIR kept); "legacy" is the TTGIR
 translation above, which refuses such a specialization (check_preferred_cluster: it
 checks one geometry).
 
-Geometries (geometries, one rule for the P0 translation of the PTX, P0-6 and P1-2): a
+Geometries (geometries, one rule for the P0 translation of the PTX, P0-6 and P1): a
 specialization's regular cluster dims, `<spec>`, and where its launches prefer other
 cluster dims the all-preferred geometry `<spec>@cluster<dims>` or the refused
 `<spec>@cluster`, decided before anything is translated; a launch whose function's
@@ -1871,8 +1871,9 @@ def build_nb(
 
 
 # The passes of to_kir (translate_all), in the order of their log lines: the P0
-# translation, the P0-6 barrier pass (whatever the translation) and the P1 pass (P1-2,
-# LKV_FRONTEND=ptx only); per pass the suffix of its KIR files and its name in a message.
+# translation, the P0-6 barrier pass (whatever the translation) and the P1 pass (P1-1 and
+# P1-2, LKV_FRONTEND=ptx only); per pass the suffix of its KIR files and its name in a
+# message.
 PASSES = ("p0", "nb", "p1")
 KIR_SUFFIX = {"p0": ".kir.json", "nb": ".nb.json", "p1": ".p1.json"}
 PASS_NAME = {"p0": "P0 translation", "nb": "P0-6 pass", "p1": "P1 pass"}
@@ -1896,7 +1897,7 @@ class Done(NamedTuple):
 
 def geometries(dump: dict, key: str) -> list:
     """The variants of a specialization, (name, geometry, refusal), that the PTX passes
-    check, the same in each (the P0 translation of the PTX, P0-6, P1-2): its regular
+    check, the same in each (the P0 translation of the PTX, P0-6, P1): its regular
     cluster dims (`key`, geometry None) and, where its launches prefer other cluster dims,
     the all-preferred geometry `<key>@cluster<dims>` (preferred_geometry: a CTA of such a
     launch runs as in one of the two geometries), or `<key>@cluster` refused with
@@ -2070,7 +2071,7 @@ class Report:
                 f"to_kir stopped before the {PASS_NAME[pas]} of this variant ended"
             )
             self.results.setdefault(name, {})[pas] = Done("error", stopped)
-        if frontend() == "legacy":  # no P1 pass: P1-2 is not checked on its P0 variants
+        if frontend() == "legacy":  # no P1 pass: no P1 spec checked on its P0 variants
             for passes in self.results.values():
                 if "p0" in passes:
                     passes.setdefault("p1", LEGACY_P1)

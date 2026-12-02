@@ -4,9 +4,10 @@ Layer 2 (`lean/KV`, core Lean + Std) evaluates a KIR program
 (`references/kir.md`) on the concrete inputs of its case file and decides five
 P0 specs per input, on the P0-6 KIR of every variant (both families) the sixth P0
 spec P0-6 "named barriers convergent" (section "P0-6" below), and on a P1 KIR the
-P1 specs it names: P1-1 "TMEM reuse ordered" (CuTe; section "P1-1" below) and P1-2
-"async store sources reuse ordered" (the PTX translation of TLX/Triton kernels;
-section "P1-2" below). On a P0 KIR with sync tensors (kir.md change 18) it also decides
+P1 specs it names: P1-1 "TMEM reuse ordered" (section "P1-1" below) and P1-2
+"async store sources reuse ordered" (section "P1-2" below), both for both families in
+the PTX translation (the default; the legacy translations: P1-1 of CuTe kernels only).
+On a P0 KIR with sync tensors (kir.md change 18) it also decides
 P0-7 "global waits reached, co-residency" (section "P0-7" below). This file is the
 reference for what each verdict means. The Lean definitions are the authority; each section names them.
 
@@ -40,8 +41,9 @@ reference for what each verdict means. The Lean definitions are the authority; e
   only `nb_open`s not marked certain or a pairing it cannot decide (one that
   depends on timing, or on repeated regions; P0-6), P1-1 with only U1 pairs or
   F1 pairs that a named barrier used with two counts, or another round of a
-  ledger that does not converge, might order, and P1-2 with only U1-U4 pairs or
-  F pairs such a named barrier or ledger might order. `lkv.py` reports such a spec as
+  ledger that does not converge, might order, and P1-2 with only U1-U4 pairs, U5 stores
+  (a source that meets shared bytes written outside its events) or F pairs such a named
+  barrier or ledger might order. `lkv.py` reports such a spec as
   ERROR after an `unexpected` evaluation error (the case or LKV must be fixed),
   else as UNDECIDED (a known limit, not an error); it also reports an
   `INCONSISTENT` verdict as an ERROR, and every spec of each input of a variant
@@ -92,7 +94,7 @@ reference for what each verdict means. The Lean definitions are the authority; e
 | lockstep contents                         | over the waited complete phases (the first min(R*, K)): each arriving role contributes the same number of arrivals s_r to every one of them, ending exactly at one of its arrive events after each, and the s_r sum to the count (`KV.lockstepShares`); or, if no such shares exist, an initialization arrival forms phase 1 by itself and shares cover the phases after it (`KV.lockstepContents`). A role with arrivals takes s_r = 0 only if its first arrival surely follows the last waited phase. An initialization arrival is the first `count` arrivals of one role, reached at one of its arrive events, such that nothing else lands in phase 1: every other role's first arrival on the slot surely follows phase 1's completion, or the initialization arrivals contain no commit and surely precede every other role's first arrive event (a commit lands after its event). E.g. FA4's dQ ring: warp 4 pre-arrives once at init, the store warp makes every later release; the releases may be commits. Evidence for a zero share or an initialization arrival uses happens-before credit only from slots whose contents need none, never from the slot itself. Several share assignments can fit (count 8 as 2+2+4 or 1+1+6): the representative one has the most participating roles; the fitting ones are those whose zero shares are evidenced |
 | bytes of a phase                          | an `expect_tx` belongs to the phase its role's next arrival falls in under a fitting share assignment; a `tma_load` to the phase of its role's latest `expect_tx` on the slot. A role of another CTA whose only events on the slot are transaction landings (`tma_load`, `complete_tx`; a lander: the other CTA of a cta_group::2 pair, a multicast destination, a DSMEM copy) is attributed by its issue order: a landing belongs to phase f + 1 (at most K + 1), f the highest phase of the slot that surely completed before it is issued (sound happens-before with the precise needs of P1-1, whose cuts here also use the bytes a phase needs: P0-4, `Ledger.lean` "Bytes carry order"; `TxRec.floor`), its first possible phase; the bytes per phase need not be equal, but none is negative (a negative `expect_tx` or `complete_tx` count is an evaluation error). Phase K + 1 is the last one: it never completes, so bytes issued after phase K land in it (with K = 0 every byte belongs to phase 1). Bytes of a role with share 0 cannot be attributed. The bytes are attributed under the representative assignment and, if that breaks a transaction clause of P0-4, under the other fitting ones (distinct on the roles with transaction events, at most 64 in all, `KV.maxShareVectors`) until one keeps them all; if none does, P0-4 shows the first attribution that breaks them only through a lander's lower bounds as not decided (P0-4), else the representative one |
 | optimistic progress                       | every role runs as far as its waits allow when every arrival takes effect as soon as its event is reached and transaction bytes are ignored; a wait passes once the arrivals on its slot reach its phase lower bound x count, presumed skips counted at c+2 (`KV.deadlocks`, `assumedPhase`). A wait still blocked when nothing can move never returns in the lockstep model (or a presumed skip it depends on is stale)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
-| static waiter                             | a role whose code (any branch or loop body) waits on the barrier array. It is expected to observe every slot of the array on which it has no wait, arrival or transaction event (a `bar_init` does not count: TTGIR emits every one in the `default` role); a role with an arrival or transaction bytes on a slot is one of the slot's producers (one array can hold several logical barriers: the CuTe frontend emits each pipeline's full and empty barriers as one array)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| static waiter                             | a role whose code (any branch or loop body) waits on the barrier array. It is expected to observe every slot of the array on which it has no wait, arrival or transaction event (a `bar_init` does not count: TLX/Triton kernels initialize every barrier in the `default` role); a role with an arrival or transaction bytes on a slot is one of the slot's producers (one array can hold several logical barriers: the CuTe frontend emits each pipeline's full and empty barriers as one array)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
 | complete trace                            | a role's event trace that ran to its end; a role whose metadata `load` index lies outside the tensor stops there (its later events depend on the value read), as does one whose `assume` does not hold. P0-2, P0-4, P1-1 and P1-2 use the clusters (CTAs without clusters) whose role traces are all complete; P0-6 pairs only such CTAs; after an `assume` stop, P0-1, P0-3 and P0-5 use only the clusters where no trace stopped at one                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 | elided input                              | an input that sets (`true` in its `flags`) one of the case's `elision_flags`: the host selected a mask-elided fast path, compiled as a variant of its own (`Input.elisions`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 | work item                                 | fields of the role's last executed `work` event (dynamic)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
@@ -556,10 +558,11 @@ row that may be a barrier or a branch is an ERROR (any other only computes data)
 ## P1-1 TMEM reuse ordered (`KV.TmemReuse.Holds`)
 
 Decided on a P1 KIR with a top-level `tmem` (`kir.md` change 10; written by either
-frontend's second translation pass in the PTX translation, `<spec>.p1.json` TTGIR and
-`<kernel>__<digest>.p1.json` CuTe, `frontend_ptx.md` "P1 pass"; in the legacy
-translations by the CuTe frontend only) per input, over the clusters (a CTA without
-clusters) whose role traces are all complete.
+frontend's second translation pass in the PTX translation, `<spec>.p1.json` TTGIR, also
+`<spec>@cluster<dims>.p1.json` for a preferred cluster geometry, and
+`<kernel>__<digest>.p1.json` CuTe, the KIR P1-2 is decided on, `frontend_ptx.md` "P1
+pass"; in the legacy translations by the CuTe frontend only) per input, over the clusters
+(a CTA without clusters) whose role traces are all complete.
 `#lkv_check_p1 kernel input tmemReuse` prints the report (`KV.runP1 kernel input
 [.tmemReuse]`); the theorem is `KV.Holds .tmemReuse kernel input`. P1-1 never changes a
 P0 verdict, is reported in its own section of report.md, and does not affect
@@ -568,20 +571,25 @@ P0 verdict, is reported in its own section of report.md, and does not affect
 ERRORs always count (a failed P1 translation: an internal error of the P1 pass
 or invalid P1 KIR; a Lean error; an INCONSISTENT verdict). Variants of the legacy
 TTGIR translation are "not checked" (no TMEM events); a refused P1-1 translation is
-UNDECIDED with the reason (`frontend_ptx.md`, refusals R1-R10; legacy CuTe:
-frontend_cute.md, R1-R9), counted in `totals_p1`.
+UNDECIDED with the reason (`frontend_ptx.md` "P1-1 pass", refusals R1-R3, R5-R7 and
+R10; legacy CuTe: frontend_cute.md, R1-R9), counted in `totals_p1`.
 
-**Model.** A cell is (lane, 32-bit column), lane in [0, 128), column in [0,
-cols) of the CTA's single allocation (KIR `tmem.cols`; with `base = zero` the
-fake-zero-base idiom, addresses are absolute and the allocation must be all 512
-columns). Every tcgen05.ld/st/cp/mma is one access with exact rectangles, each
-read or written (`ir_ops_cute.md`, "P1 slice"): ld/st 32x32b.xN: lanes [L, L+32)
-x [C, C+N) of the issuing warp; cp 32x128b.warpx4: lanes [L, L+128) x [C, C+4)
-(write); mma (M = 128, f32; cta_group::2: in each CTA of the pair, M = 256 or, with
-N / 2 columns, M = 128): D lanes [0, 128) x [C, C+N) (always a write), A
-from TMEM [C, C + K x bits/32) (read), and the scale factors (read, all 128
-lanes, from the floored SF column): SFA 4 columns, SFB 4 columns per 128 rows of
-N (8 for N = 192 or 256), the CuTe DSL's TMEM SF layouts (`ir_ops_cute.md`).
+**Model.** A cell is (CTA, lane, 32-bit column), lane in [0, 128), column in [0,
+cols) of the CTA's single allocation (KIR `tmem.cols`). Addresses are absolute
+(`tmem.base` `zero`, the CuTe DSL's fake-zero-base idiom: the allocation must be all
+512 columns) or relative to the allocation (`tmem.base` `relative`, TLX/Triton: the
+base read back from `tcgen05.alloc`'s shared-memory slot plus an offset; any column
+count). Every tcgen05.ld/st/cp/mma is one access with exact rectangles, each read or
+written (PTX translation: `ir_ops_ptx.md`, "tcgen05"; legacy CuTe: `ir_ops_cute.md`,
+"P1 slice"): ld/st 32x32b.xN: lanes [L, L+32) x [C, C+N) of the issuing warp; cp
+(write) 128x256b: lanes [0, 128) x [C, C+8), 128x128b, 64x128b.warpx2, 32x128b.warpx4:
+lanes [0, 128) x [C, C+4) (legacy CuTe: 32x128b.warpx4 only); shift: a cp writing lanes
+[0, 128) x [C, C+8); mma (M and N from the instruction descriptor, legacy CuTe: f32
+only; cta_group::2: in each CTA of the pair, M = 256 or, with N / 2 columns, M = 128):
+D lanes [0, 128) x [C, C+N) (always a write), A from TMEM [C, C+8) (read; K x bits =
+256 per instruction), and the scale factors (read, all 128 lanes, from the floored SF
+column): SFA 4 columns, SFB 4 columns per 128 rows of N (8 for N = 192 or 256), the
+CuTe DSL's TMEM SF layouts.
 
 **Completion** (PTX ISA, tcgen05 memory consistency). An ld/st completes at its
 role's next `tcgen05.wait::ld/st` of the matching kind (never if none follows; a
@@ -598,8 +606,9 @@ item: the commit is issued by the lane the cp/mma lowering elects).
 **Happens-before** uses the P1 ledger (`Run.ledgersP1`: Ledger.lean's `ledger`
 with `precise`; P0-2 and P0-4 keep the default) and named barriers, over role
 traces. Every mbarrier wait, arrive and commit of a role of several warps is
-issued by every warp of the role. The CuTe P1 pass makes that so
-(`interp.Translator._p1_split_by_issuers`): a role whose warps issue such an
+issued by every warp of the role. The P1 pass makes that so (the PTX translation
+for both families, frontend/ptx `SplitWarps`; the legacy CuTe translation,
+`interp.Translator._p1_split_by_issuers`): a role whose warps issue such an
 event only in part (a thread-0 arrive or wait) is split into runs of issuing and
 non-issuing warps, each translated again as a role of its own, and one issued
 under a runtime lane condition is refused (R7). Any lane issues for its warp
@@ -659,9 +668,10 @@ P1 KIR with `cta_threads` above its roles' threads (a TLX/Triton kernel's idle
 padding warps, which join a CTA-wide barrier) uses P1-2's rule: a named barrier
 whose participants all use bar.sync with one count, their threads summing to it
 or the count `cta_threads`, completes phase k with exactly the k-th bar.sync of
-every participant (`NamedSlot.exact`: for a CuTe KIR, which has no
-`cta_threads`, the same credit as the count above); another one orders only
-under `lock`. A named barrier id used with two counts orders nothing.
+every participant (`NamedSlot.exact`; a P1 KIR of either family has `cta_threads`
+only where it also decides P1-2: without it, the same credit as the count above);
+another one orders only under `lock`. A named barrier id used with two counts orders
+nothing.
 
 **Decision.** Two accesses of different roles conflict when some pair of their
 rectangles overlaps in lanes and columns and one of them writes. A conflicting
@@ -677,15 +687,17 @@ cross-role pair is ordered under `sound`.
 | FAIL F2   | a rectangle outside lanes [0, 128) or columns [0, cols)                                                                                                                                                                                                                                                                                                                                                                                              |
 | FAIL F3   | an ld/st outside lanes [32 (w mod 4), +32) of its warp w                                                                                                                                                                                                                                                                                                                                                                                             |
 | undecided | a role trace stopped (an out-of-bounds metadata load, an assumption that does not hold); F1 pairs while a named barrier id is used with two counts, or in a cluster whose ledger does not converge; or (U1) cross-role pairs ordered under `lock` but not under `sound` when no certain counterexample (F1 with consistent named barriers, F2, F3) exists. First line `not decided on this input`; U1 pairs are listed as counterexamples (`ordered only under the lockstep contents of the ledger`) also when the input FAILs anyway |
-| NOTE N1   | a same-role pair involving a cp/mma that conflicts, is not a PTX pipelined pair (mma A/SF read -> mma D or cp; mma D -> mma D at the same address; cp -> mma A/SF read at the same address; ld/st -> ld/st) and is not separated by a completion of the first                                                                                                                                                                                        |
+| NOTE N1   | a same-role pair involving a cp/mma that conflicts, is not a PTX pipelined pair (mma A/SF read -> mma D or cp; mma D -> mma D at the same address and shape; cp -> mma A/SF read at the same address; ld/st -> ld/st) and is not separated by a completion of the first                                                                                                                                                                              |
 | NOTE N2   | an intra-role cross-warp ld/st pair with no bar.sync of the role between the first one's completion and the second (only the lockstep reading of a role orders it)                                                                                                                                                                                                                                                                                   |
 | NOTE N3   | the P1 ledger finds a blocked wait: happens-before after it is vacuous                                                                                                                                                                                                                                                                                                                                                                               |
 
 Lines are located at the non-MMA access that writes (else the other), with the
 partner, both rectangles and why neither direction is ordered; one line per
 (line, partner line) and cluster (a CTA without clusters) with a count of the other
-pairs there. MMA accesses are located in the DSL helper (`blackwell_helpers.py:869`);
-their `site` is the closest kernel line before them.
+pairs there. An MMA access is located where its line info puts it (in a CuTe DSL
+kernel, the DSL helper that emits it); its `site` is the closest preceding location in
+another file, the kernel line that reached the helper (none under DSL 4.4.2, whose PTX
+names one file).
 
 **What a PASS means**: every pair of TMEM accesses of different roles in the
 extracted model that touch a common cell, one writing, is ordered under mbarrier
@@ -693,22 +705,32 @@ and named-barrier happens-before over the role traces, with the P1 ledger's
 sound phase lower bounds and needs (never its lockstep contents). Each mbarrier
 wait, arrive and commit of a role is issued by all its warps (the P1 pass splits
 roles so, above), and an arrive counts as every warp's only when the phase needs
-more of its arrivals than all warps but one give (partial credit, above). What
+more of its arrivals than all warps but one give (partial credit, above).
+`TmemReuse.Holds` is stated over the window search (`TmemReuse.pairs`): that it misses
+no pair is argued in its docstring and tested against the all-pairs reference
+(`KV.SelfCheck.tmemPairsRef`) on every input of the fixtures that decide P1-1 but
+`p1/s2t_drain_scale` (the self-check, `design.md` "Layer 2"), not proved. What
 stays assumed is that no warp of a role runs so far ahead that its own later
 arrivals on a slot stand in for another warp's earlier ones (a phase completes
-on a count, whoever arrives); it is not checked. Intra-role cross-warp TMEM
-pairs are notes (N2). It does not check tcgen05 fences (the kernels checked so far have none;
-the ISA's canonical cross-thread pattern needs `fence::before_thread_sync` /
-`after_thread_sync`), TMEM allocation lifetime (access before the alloc or after
-the dealloc), same-role hazards (notes), or shared-memory reuse. Write "P1-1
-holds for case C, inputs I, at REV".
+on a count, whoever arrives); it is not checked. Also assumed, not checked: for
+addresses relative to the allocation, that `tcgen05.alloc`'s slot holds the
+allocation's address when it is read back (no other role writes it), and, in a P1
+KIR without `cta_threads`, that every thread arriving on a named barrier is a KIR
+role's. Intra-role cross-warp TMEM pairs are notes (N2). It does not check tcgen05
+fences (the kernels checked so far have none; the ISA's canonical cross-thread pattern
+needs `fence::before_thread_sync` / `after_thread_sync`), TMEM allocation lifetime
+(access before the alloc or after the dealloc), same-role hazards (notes), or
+shared-memory reuse. Write "P1-1 holds for case C, inputs I, at REV".
 
 **Evidence.** The fixtures in `tests/lean/p1` model the pattern P1-1 was written for, a
 block-scaled attention backward in which the MMA warp's scale-factor copy into a TMEM
 region races the compute warps' load of that region: `s2t_race` (no barrier orders
 them: FAIL from the second m-block on), `s2t_drain` (a drain barrier orders them:
-PASS), and the persistent-handoff and split-role variants around them
-(`tests/lean/p1/expected.txt`).
+PASS), the persistent-handoff and split-role variants around them, and `ranges_relative`
+(addresses relative to a 256-column allocation) (`tests/lean/p1/expected.txt`). The
+end-to-end TLX case `tests/e2e/cases/tmem_reuse_tlx.json` (an MMA warp overwriting a
+TMEM accumulator the default partition still loads, with and without the drain
+barrier) runs the race through the real frontend.
 
 ## P1-2 async store sources reuse ordered (`KV.StoreReuse.Holds`)
 
@@ -732,7 +754,10 @@ before it completes is undefined behavior. A bulk store S is a
 `cp.async.bulk.tensor.Nd.global.shared::cta.bulk_group` or
 `cp.reduce.async.bulk.tensor` (TMA store or reduce) or a non-tensor
 `cp{.reduce}.async.bulk.global.shared::cta.bulk_group`, issued by one thread t
-(`bulk_store`: t's warp and lane, or the elected lane of an `elect.sync`). S
+(`bulk_store`: t's warp and lane, or the elected lane of an `elect.sync`; a store
+several lanes of a warp execute, e.g. a CuTe DSL TMA store by a whole warp, which ptxas
+issues once per distinct operands, is one `bulk_store` per executing lane with its
+operands, each completing at its own lane's waits: more stores to order, never fewer). S
 joins t's open bulk async-group, which t's next `cp.async.bulk.commit_group`
 closes (groups are per thread and complete in commit order). t's
 `cp.async.bulk.wait_group{.read} N` returns once all but the N most recent of t's
@@ -810,37 +835,51 @@ A landing issued before the store in the lock reading is undecided (U3), not a
 FAIL: it may complete before the store reads.
 
 **Decision.** P1-2 holds (the theorem) iff every conflicting pair is ordered in
-the sound reading and no tensormap a store of one cluster reads is written by
-another cluster.
+the sound reading, no store's bytes meet a run of its KIR `misses` (U5 below) and no
+tensormap a store of one cluster reads is written by another cluster.
 
 | Kind      | Condition |
 | --------- | --------- |
 | FAIL F1   | a shared-memory write overlapping a store's source, unordered even in the lock reading and not undecided by U2-U4 below (no same-thread order the KIR cannot pin down might order it, it is no landing issued before the store in the lock reading, and neither event follows a blocked wait) |
 | FAIL F2   | the same for a write of the tensormap a store reads; also a tensormap that a store of one cluster reads and another cluster writes (no happens-before across clusters), unless the store or the write follows a blocked wait (U4) |
-| undecided | U1 a pair ordered only in the lock reading; U2 a pair the issuing thread's own program order might order, which the KIR cannot pin down (a fixed lane of the issuer's warp and the elected issuer, a warp-synchronizing write of its warp after the completing wait, or another fixed lane of a fixed-lane issuer's warp, which a `bar.warp.sync` the KIR drops may order); U3 a load's landing issued before the store (in the sound or the lock reading) that its mbarrier's bytes do not show complete before the store is issued; U4 a pair unordered even in the lock reading (a tensormap pair of two clusters too) whose store or write follows a wait the P1 ledger finds blocked in its role (in the lockstep model it never runs: the pair may never run; P0-2 reports the hang); F pairs while a named barrier id is used with two counts or in a cluster whose ledger does not converge; a stopped role trace. First line `not decided on this input` |
+| undecided | U1 a pair ordered only in the lock reading; U2 a pair the issuing thread's own program order might order, which the KIR cannot pin down (a fixed lane of the issuer's warp and the elected issuer, a warp-synchronizing write of its warp after the completing wait, or another fixed lane of a fixed-lane issuer's warp, which a `bar.warp.sync` the KIR drops may order); U3 a load's landing issued before the store (in the sound or the lock reading) that its mbarrier's bytes do not show complete before the store is issued; U4 a pair unordered even in the lock reading (a tensormap pair of two clusters too) whose store or write follows a wait the P1 ledger finds blocked in its role (in the lockstep model it never runs: the pair may never run; P0-2 reports the hang); U5 a store whose bytes, `[src, src + bytes)` with `src` read signed, meet on the input a run of its KIR `misses` (kir.md change 19: shared bytes written outside the P1-2 events, e.g. an mbarrier object or a write under a data predicate, that the frontend could not keep off a source without static bounds): their order with the store's read is not modeled (the role's trace goes on, so this decides nothing else); F pairs while a named barrier id is used with two counts or in a cluster whose ledger does not converge; a stopped role trace. First line `not decided on this input` |
 | NOTE N1   | a bulk store no wait of its issuing thread completes before its role ends |
 | NOTE N2   | the P1 ledger finds a blocked wait: happens-before after it is vacuous |
 
 Lines are located at the write, with the store, its source bytes (and
 tensormap), the issuing thread and why neither direction is ordered; one line
 per (write line, store line) and cluster (a CTA without clusters) with a count of
-the other pairs there.
+the other pairs there. A U5 line is located at the store, one per (store line, run) and
+cluster with a count of the other stores there: `not decided on this input: the <store>
+meets <sym> [lo, hi), bytes written outside the P1-2 events (<what>): their order with
+the store's read is not modeled`. With nothing certain, the `not decided on this input`
+head line counts the undecided pairs, the U5 stores (`N bulk store(s) read shared bytes
+written outside the P1-2 events, in an order with those writes the KIR does not give`)
+or both, and ends with what a proof needs (`P1-2 is proved only if sound happens-before
+orders every pair and no store's source meets such bytes`, each part where it applies).
+The summary's P1-2 part (`P1-2: N bulk store(s), ...`) adds `(M meeting shared bytes
+written outside the events)` to the stores where M > 0.
 
 **What a PASS means**: in the extracted model every write of shared memory that
 overlaps the source of a bulk store, and every write of the tensormap it reads, is
 issued after a `cp.async.bulk.wait_group{.read}` of the store's issuing thread
 completed its group and that wait happens before the write (mbarrier and exact
 named-barrier happens-before, the issuing thread's program order), or happens before
-the store is issued. Trust items: the `.read` reading above (a reading of the ISA
-text, `wait_group` section: if a `.read` wait did not cover the tensormap read, a
-fix that waits with `.read` before a descriptor rebuild would PASS wrongly);
-`elect.sync` electing the same lane for the same membermask (ISA `elect.sync`); the
-frontend's write set (`frontend_ptx.md`, "P1-2 pass": every instruction that writes
-shared memory is an event, refused, provably disjoint from every store source, or
-disjoint from the sources without static bounds by an `assume` the inputs evaluate (an
-input where it is false: undecided), and every global write of a buffer that holds a
-store's tensormap is a
-`tensormap.cp_fenceproxy` or refused); the named-barrier participants being the KIR
+the store is issued, and no store's source meets the shared bytes written outside the
+events that its KIR `misses` lists. `StoreReuse.Holds` is stated over the cursor search
+(`StoreReuse.pairs`): that it misses no pair is argued in its docstring and tested
+against the all-pairs reference (`KV.SelfCheck.storePairsRef`) on every input of the
+fixtures that decide P1-2 (the self-check, `design.md` "Layer 2"), not proved. Trust
+items: the `.read` reading above (a reading of the ISA text, `wait_group` section: if a
+`.read` wait did not cover the tensormap read, a fix that waits with `.read` before a
+descriptor rebuild would PASS wrongly); `elect.sync` electing the same lane for the same
+membermask (ISA `elect.sync`); the frontend's write set (`frontend_ptx.md`, "P1-2 pass":
+every instruction that writes shared memory is an event, refused, or disjoint from every
+store source: provably from one with static bounds, on each input from one without (the
+bytes its store's `misses` lists, U5 where they meet); and every global write of a buffer
+that holds a store's tensormap is a `tensormap.cp_fenceproxy` or refused); the shared image
+of a TMA through a packed sub-byte descriptor (measured on hardware,
+`tests/ptx/test_gpu_tma_subbyte.py`); the named-barrier participants being the KIR
 roles' threads, idle warps only in a CTA-wide barrier. Not checked: the source of a
 `cp{.reduce}.async.bulk.shared::cluster.shared` copy or reduce into another CTA
 (completed through the destination's mbarrier, not a bulk group), the tensormap a
@@ -866,10 +905,14 @@ pair leader's mbarrier: PASS with the `leader` slot, undecided without a slot, F
 F1 for a store before the last wait), `blocked` (a write after a wait nothing
 arrives on: undecided, U4; `blocked_cross`: a tensormap write in another CTA after
 such a wait, likewise), `cluster_remote` (an st.async into the other CTA's store
-source: FAIL F1) and `assume_stop` (an `assume` that does not hold: undecided)
-(`tests/lean/p1_2/expected.txt`). The end-to-end TLX cases
-`tests/e2e/cases/store_reuse_{staging,rebuild}_tlx.json` run the same races through
-the real frontend.
+source: FAIL F1), `assume_stop` (an `assume` that does not hold: undecided) and `misses`
+(a source without static bounds next to, one byte into and, at a negative offset, over a
+run of its `misses`: PASS next to one, else undecided, U5; with a racy write FAIL F1,
+beside the U5 line where it meets a run) (`tests/lean/p1_2/expected.txt`; `p1/misses_p1`:
+P1-1, decided on the same P1 KIR, stays decided where its store meets a run). The
+end-to-end cases `tests/e2e/cases/store_reuse_{staging,rebuild}_tlx.json` (TLX) and
+`store_reuse_staging_cute.json` (the staging race in the CuTe DSL) run the same races
+through the real frontends.
 
 ## P0-7 global waits reached, co-residency (`KV.Global.Holds`, kir.md change 18)
 
@@ -949,7 +992,8 @@ Other CTAs and roles are evaluated as usual (roles share no values).
 
 A KIR `assume` (kir.md change 16) is a condition a frontend relies on but could not
 prove statically (the PTX translation: a write whose offsets have no static bounds
-misses a warp-specialize capture). Where it is false on an input, that is no
+misses a warp-specialize capture or a handoff channel; a P1-2 store source without
+static bounds gets none (P1-2 checks it, U5). Where it is false on an input, that is no
 certain violation of the kernel, only of LKV's model: the role stops there as at an
 out-of-bounds metadata load, without a P0-1 finding. Every spec, P0-1 included, is
 then refuted on that input, reports a `not decided on this input` line at the
@@ -1080,12 +1124,13 @@ the other keys say why.
 | `variants`, `variants_p1` | the P0 and the P1 KIRs Lean checked or tried to (below) |
 | `variants_nb` | the P0-6 KIRs Lean checked or tried to (the frontends' variant names end in `.nb`); each also has `nb_sites`, the barrier pass's classification of every site (`{role, op, id, count, loc, ptx_line, status (counted, open), kind, certain, rep, why}`, the KIR's `nbar.sites`), for audit, and `nb_held`, the most arrivals the warp-ahead reading holds or may hold on one input (an `arrive` after which its role uses the barrier again while the others could complete the instance without it; 0: the verdicts do not rest on it; report.md lists the others in "P0-6 under the warp-ahead reading") |
 | `nb_not_checked` | `[{variant, kernel, inputs, kind, error}]` (`inputs` as in `frontend_failures`): the variants without a P0-6 KIR; `kind` is `gap` (the barrier pass refuses the variant by design: UNDECIDED) or `error` (ERROR; also a TTGIR variant whose barrier pass to_kir did not reach because it stopped) |
-| `p1_not_checked` | `[{variant, status, error, specs}]` (CuTe and P1-2 add `kernel`, `inputs`, as in `frontend_failures`; `specs`: the P1 specs it concerns, `["P1-1"]` if absent): the variants without a P1 KIR; `status` is `refused` (UNDECIDED; the outcome counts it only with `--p1-strict`), `error` (ERROR), `not_applicable` (no TMEM; for P1-2 no bulk store) or `not_checked` (TTGIR for P1-1; the legacy TTGIR translation for P1-2) |
-| `totals`, `totals_p1` | per spec label, counts over (variant, input) runs (below); `totals` has `P0-6` (from `variants_nb` and `nb_not_checked`) |
+| `p1_not_checked` | `[{variant, kernel, inputs, status, error, specs}]` (`inputs` as in `frontend_failures`; `specs`: the P1 specs it concerns): the P1 specs a variant's P1 KIR (if any) does not decide; `status` is `refused` (UNDECIDED; the outcome counts it only with `--p1-strict`), `error` (ERROR), `not_applicable` (no TMEM; for P1-2 no bulk store) or `not_checked` (the legacy translations: TTGIR for both specs, CuTe for P1-2) |
+| `totals`, `totals_p1` | per spec label, counts over (variant, input) runs (below); `totals` has `P0-6` (from `variants_nb` and `nb_not_checked`) and, when a checked KIR has sync tensors, `P0-7` |
 
 A variant is `{variant, kir, kernel, flags, p1, nb, input_names, status, ...}` (`p1`,
-`nb`: a P1 or a P0-6 KIR, which puts it in `variants_p1` or `variants_nb`; a P1 variant
-also has `p1_specs`, the KIR's `p1`, else `["P1-1"]`): `variant` is the KIR file name
+`nb`: a P1 or a P0-6 KIR, which puts it in `variants_p1` or `variants_nb`; `global`:
+true for a P0 KIR with sync tensors; a P1 variant also has `p1_specs`, the KIR's `p1`,
+else `["P1-1"]`): `variant` is the KIR file name
 without `.json` (TTGIR: `.kir.json`; the frontends' P1 KIRs end in `.p1`, their P0-6
 KIRs in `.nb`, and an all-preferred cluster geometry of a TTGIR variant adds
 `@cluster<x>x<y>x<z>` to the spec), `flags` the variant's flag values,
@@ -1095,8 +1140,9 @@ failed or timed out, or its output does not agree with itself); the last two car
 `error`, and every spec of each of `input_names` is an ERROR. An entry of `inputs` is
 `{name, eval_error, eval_kind, specs}`: `eval_error` is null or the error that stopped
 the input's evaluation, `eval_kind` its kind (`kernel`, `limit` or `unexpected`;
-"Evaluation errors"). `specs` maps each label (`P0-1`..`P0-5`; `P0-6` in `variants_nb`;
-in `variants_p1` the labels of the KIR's `p1_specs`, `P1-1` and/or `P1-2`)
+"Evaluation errors"). `specs` maps each label (`P0-1`..`P0-5`, and `P0-7` in a run
+with sync tensors; `P0-6` in `variants_nb`; in `variants_p1` the labels of the KIR's
+`p1_specs`, `P1-1` and/or `P1-2`)
 to:
 
 - `verdict`: `PASS` or `FAIL` as the theorem or its negation is proved, or `INCONSISTENT` if
@@ -1151,13 +1197,13 @@ with at least one note, whatever their outcome (a PASS can have notes).
 - **Preferred cluster geometry (TLX/Triton).** A launch with a preferred cluster
   (`preferred_ctas_per_cga`) is checked in two geometries: all clusters regular (the
   variant's KIRs) and all preferred (`<spec>@cluster<x>x<y>x<z>` KIRs, every input;
-  frontend_ptx.md "Clusters, tcgen05, CLC"): P0-6 in every translation, P0 and P1-2 in
-  the PTX translation (the legacy TTGIR translation, which checks one geometry, refuses
-  the P0 KIR). A launch that
+  frontend_ptx.md "Clusters, tcgen05, CLC"): P0-6 in every translation, P0, P1-1 and
+  P1-2 in the PTX translation (the legacy TTGIR translation, which checks one geometry,
+  refuses the P0 KIR). A launch that
   mixes them is covered where both hold, except P0-3 (it holds for a mix only if
   both geometries write the same elements per preferred-size group of CTAs, which is
   not checked) and P1-2's tensormap check across clusters (only between clusters of
-  one geometry). Refused (gap): the all-preferred P0 and P1-2 KIRs of a launch with
+  one geometry). Refused (gap): the all-preferred P0 and P1 KIRs of a launch with
   CLC, the all-preferred KIRs of launches that disagree on the preferred dims or break
   a rule CUDA states for them (no regular cluster, i.e. cluster dims 1 x 1 x 1 without
   REQUIRED_CLUSTER; a preferred x or y that is no multiple of the regular one, or
@@ -1170,8 +1216,11 @@ with at least one note, whatever their outcome (a PASS can have notes).
   the descriptor's slot, and that its role does not rewrite it while a load through it
   is in flight, is assumed, not checked (P1-2 checks it for bulk stores;
   `frontend_ptx.md`, "TMA descriptors").
-- **Values that pass through register memory are refused** (CuTe): e.g. an
-  epilogue's store predicate kept in register-memory fragments (slice error).
+- **Values that pass through register memory are refused** where they decide an
+  address, a mask, a barrier operand or control: in the legacy CuTe translation every
+  such value (e.g. an epilogue's store predicate kept in register-memory fragments,
+  slice error); in the PTX translation (both families) a local-memory load other than
+  one of bytes the same thread stored at a constant offset earlier in its basic block.
   Also refused by the legacy TTGIR translation (`--frontend legacy`): a per-CTA
   tile count that warp-specialized partitions capture from an `scf.if` result
   (`no value rule for scf.if`) and `ttng.vote_ballot_sync`.
@@ -1227,7 +1276,7 @@ with at least one note, whatever their outcome (a PASS can have notes).
   lockstep contents) unless some uniform assignment also fits, in which case
   their phases are judged under it. Early completion by a role that runs ahead
   of another inside a phase is not detected. P1-1 has every warp of a role issue
-  its mbarrier events (the CuTe P1 pass splits roles so) and credits a role's
+  its mbarrier events (the P1 pass splits roles so, in either family) and credits a role's
   arrivals per warp (partial credit), but does not detect a warp of a role
   running so far ahead of another that its arrivals on a slot stand in for the
   other's (section "P1-1", "What a PASS means"). Bytes are attributed under
@@ -1294,6 +1343,7 @@ with at least one note, whatever their outcome (a PASS can have notes).
   655k tensor-expression lanes, about 1 s to decide P0-3 over 1.3M intended
   elements); the phase ledger dominates on large role counts. A block-scaled
   attention backward kernel (2 CTAs x 11 roles, 27.7k events) takes about 105 s for the
-  report and 515 s with the five theorems, each of which re-evaluates the kernel
-  (and P0-2/P0-4 their ledgers). Emitted files with 20k AST nodes elaborate in
-  about 6 s.
+  report; its theorems add no evaluation (`#lkv_check`: one evaluation per input), while
+  the earlier form with one `native_decide` theorem per spec (`--legacy-theorems`), each
+  re-evaluating the kernel (and P0-2/P0-4 their ledgers), took 515 s. Emitted files with
+  20k AST nodes elaborate in about 6 s.

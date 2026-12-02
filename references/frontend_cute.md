@@ -2,21 +2,27 @@
 
 `frontend/cute/` turns a CuTe DSL kernel plus a case file into KIR (`kir.md`) with no
 hand-written model of the kernel: the real host code runs on a CPU-only machine, the
-real CuTe compiler produces the IR, and a fixed op table (`ir_ops_cute.md`) translates it.
+real CuTe compiler produces the IR and its PTX, and `to_kir` translates the PTX by
+default (the PTX translation, `frontend_ptx.md`; "PTX translation" below) or, with
+`LKV_FRONTEND=legacy` (`lkv.py run --frontend legacy`), the analyzed MLIR stage with a
+fixed op table (`ir_ops_cute.md`), as most of this page describes.
 Tests: `tests/cute/`; a minimal case: `tests/e2e/cases/probe_cute.json`.
 
 ```
 exported sources + case file
   | dump     pinned environment, host code on CPU (host patches below); every compile: initial MLIR +
-  |          the DSL's own pass pipeline; every launch: tensor dtype/shape/stride/storage,
-  |          integer tensor contents, scalars
+  |          the DSL's own pass pipeline, its PTX and cubin; every launch: tensor dtype/shape/stride/
+  |          storage, integer tensor contents, scalars, its LaunchRecords
   v
-analyzed stage   prefix of the DSL's cute-to-nvvm pipeline (stage.py), generic MLIR text
-  | to_kir   slice (slicer.py) + translation per role (interp.py, ops.py, ops_mem.py)
+PTX (default)    ptx/NN_<digest>.ptx; legacy (LKV_FRONTEND=legacy): the analyzed stage, a prefix
+                 of the DSL's cute-to-nvvm pipeline (stage.py), generic MLIR text
+  | to_kir   PTX: the PTX translation (frontend/ptx/, frontend_ptx.md); legacy: slice
+  |          (slicer.py) + translation per role (interp.py, ops.py, ops_mem.py)
   v
 KIR JSON         validated with frontend/kir.py, written only if valid, one file per
                  compiled kernel variant
-  | P1 pass  the same translation again with the P1 slice (ops_tmem.py): TMEM, tcgen05.wait
+  | P1 pass  the same translation again: PTX, the P1 rules of both P1 specs (frontend/ptx
+  |          tmem.py, bulk.py); legacy, the P1 slice (ops_tmem.py): TMEM, tcgen05.wait
   |          and named-barrier events
   v
 P1 KIR JSON      <Kernel>__<digest>.p1.json (P1-1 TMEM reuse ordered; P1-2 too in the PTX
@@ -37,7 +43,8 @@ python3 -I scripts/lkv.py run CASE.json --src DIR [--inputs a,b]
 # translation only (pure Python, no DSL): re-translate an existing dump
 python3 -I frontend/cute/to_kir.py CASE.json [--out DIR]
 # tests: tests/cute/test_core.py (pure Python: python3 -I tests/cute/test_core.py),
-# tests/cute/test_frontend.py (tiny CuTe kernels through dump + to_kir; needs the DSL, and
+# tests/cute/test_frontend.py (tiny CuTe kernels through dump + the legacy to_kir,
+# LKV_FRONTEND=legacy; the PTX translation: tests/ptx, tests/e2e; needs the DSL, and
 # runs once per supported release: tests/cute:test_frontend, :test_frontend_461) and
 # tests/cute/test_ptx_capture.py (the dump's PTX and LaunchRecords; needs the DSL)
 ```
@@ -48,24 +55,34 @@ checks and writes the report; `main.py run` does both frontend steps in one proc
 
 `--src` analyzes another exported revision with the same case file (the case's
 `source.src` is the default). Outputs: `dump.json` (with `"dsl"`: the DSL version, the
-Python package and native MLIR library the process loaded, the installed DSL and quack
-distributions, the Python version; also printed; `"env"`: the pinned environment, below;
-per input `"host_reads"`; per launch `"hinted"`, the storages its integer arguments point
-into, and `"sources"` on every tensor argument); `ir/NN_<digest>.mlir` (initial DSL
-MLIR of compile NN), `ir/<digest>.stage.mlir`, `ir/<digest>.host.mlir` (analyzed
-stages); `kir/<Kernel>__<digest>.json`; `kir/<Kernel>__<digest>.p1.json` (the P1 KIR);
+Python package and native MLIR library the process loaded, the installed DSL, quack and
+cuda-bindings distributions, the Python version; also printed; `"env"`: the pinned
+environment, below; per input `"host_reads"`; per launch `"hinted"`, the storages its
+integer arguments point into, `"sources"` on every tensor argument and
+`"launch_records"`, the LaunchRecords of its kernel launches, `frontend_ptx.md`, "Launch
+records"); `ir/NN_<digest>.mlir` (initial DSL MLIR of compile NN), `ir/<digest>.stage.mlir`,
+`ir/<digest>.host.mlir` (analyzed stages, legacy); `ptx/NN_<digest>.ptx` and `.cubin`
+(compile NN's PTX and cubin: what the PTX translation and P0-6 read);
+`kir/<Kernel>__<digest>.json`; `kir/<Kernel>__<digest>.p1.json` (the P1 KIR);
 `kir/<Kernel>__<digest>.nb.json` (the P0-6 KIR, from the variant's `ptx/NN_<digest>.ptx`);
 `kir/report.json` (per variant: the inputs that launched it, KIR size and roles, or the
 construct or KIR contract violation that stopped it with its `"kind"`: `gap`, a construct
 the frontend refuses by design (UNDECIDED, not an error), or `error`, a failure the case,
-the DSL install or LKV must fix (an ERROR: invalid KIR, a DSL version mismatch, an
-unaccepted verifier failure, `elision_flags` that are not flags of the variant, no
-analyzed stage); and `"p1"`: a list of entries, each naming its P1 `specs` (every P1
-spec in one entry, the KIR's first): `checked` with the P1 KIR, `refused` with the
-refusal, `error` for a failed P1 translation (an internal error of the P1 pass, invalid
-P1 KIR), `not_applicable` (P1-1: a kernel without TMEM; P1-2: without a bulk store) or
-`not_checked` (P1-2 in the legacy translation), with the reason; and, for every launched
-variant, `"nb"`:
+the DSL install or LKV must fix (an ERROR: invalid KIR, a DSL version mismatch,
+`elision_flags` that are not flags of the variant; PTX: no single PTX for the variant, a
+launch without one LaunchRecord, unreadable PTX, a `work` anchor error; legacy: an
+unaccepted verifier failure, no analyzed stage); and, for a variant the P0 pass
+translated (unless `--no-p1`; also one whose P0 KIR is invalid: its P1 KIR is checked on
+its own), `"p1"`: a list of entries, each naming its P1 `specs` (every P1 spec in one
+entry, the KIR's first): `checked` with the P1 KIR, `refused` with the refusal, `error`
+for a failed P1 translation (an internal error of the P1 pass, invalid P1 KIR),
+`not_applicable` (P1-1: a kernel without TMEM; P1-2: without a bulk store) or
+`not_checked` (P1-2 in the legacy translation, also where its P1 pass refuses or
+fails: that pass checks P1-1 only), with the reason; where the variant's inputs are
+refused for reading data a skipped launch may write (as metadata or through a host read:
+"Checked, not assumed" below), the specs its P1 KIR would decide are `refused` with the
+same reason and no P1 KIR is written;
+and, for every launched variant, `"nb"`:
 `checked` with the P0-6 KIR, or `refused` (P0-6 UNDECIDED) or `error` (a failure of the
 barrier pass, invalid P0-6 KIR: ERROR) with the message).
 `to_kir --no-p1` (and `lkv_cute run/to_kir --no-p1`) skips the P1 pass. `lkv_cute to_kir
@@ -138,10 +155,10 @@ Lean: `python3 -I frontend/emit_lean.py KIR.json -o K.lean && scripts/run_lean_c
 
 ## What dump runs, and what it patches (trust base)
 
-Only device queries, device typing of tensors, and the compile/launch calls are
-replaced (`host_patches.py`, installed only during `dump`). Every host computation (tile
-tables, grids, flag and variant selection, descriptor construction, validation) is the
-real code at the analyzed revision.
+Only device queries, device typing of tensors, the CUDA runtime under the DSL's JIT host
+code and the compile/launch calls are replaced (`host_patches.py`, installed only during
+`dump`). Every host computation (tile tables, grids, flag and variant selection,
+descriptor construction, validation) is the real code at the analyzed revision.
 
 | # | Patch | Why it is faithful |
 |---|---|---|
@@ -149,12 +166,15 @@ real code at the analyzed revision.
 | P2 | `cutlass.utils.HardwareInfo`: `num_sms` SMs, `num_sms // cluster` clusters | persistent schedulers bake the SM count into the grid |
 | P3 | `torch.Tensor.is_cuda` is True | host validation demands CUDA tensors; the CPU tensors have the same shapes, strides, dtypes and integer contents |
 | P4 | DLPack capsules made by `cute.runtime.from_dlpack` report device kDLCUDA; each runtime tensor remembers the torch tensor it wraps | the DSL's C++ DLTensorWrapper derives the address space from the device: the tensors are typed as global memory exactly as CUDA tensors are |
-| P5 | `BaseDSL.compile_and_cache` records the initial MLIR it is handed and the pass pipeline it computes as the original does (`preprocess_pipeline(_get_pipeline(pipeline), arch)`), and stops | the DSL has verified the module; DSL 4.4.2's is kept in custom form (the text of its `CUTE_DSL_KEEP_IR` file), 4.6.1's in generic form (its custom form of `nvvm.barrier` with a location does not parse back); nothing is lowered, linked or loaded (unpatched, `cute.compile` runs the whole pipeline and then fails in `cuInit`) |
-| P6 | `cute.compile` returns a recorder; calling it records the launch arguments (DSL scalars unwrapped; a runtime tensor as the torch tensor it wraps, the same memory; one that wraps none fails the dump), the sources of each tensor argument's data and the storages its integer arguments point into (P7). Keyword arguments of the compile and of the launch are bound to the jit function's signature (defaults applied; cute.compile's own keywords such as `options` are left out) and recorded positionally; a call that does not fit the signature is a frontend error, not a host rejection. An explicit `cuda.CUstream` launch argument is dropped (the host function's stream argument takes no launch value) | that call is the launch; nothing runs |
-| P7 | a `HostReads` TorchFunctionMode, with a TorchDispatchMode for aten ops (`frontend/ttgir/host_reads.py`, shared with the TTGIR frontend), around each input's host call; one for the whole run | it calls every torch function unchanged and only tracks which data comes from launch arguments (below) |
+| P5 | `BaseDSL.compile_and_cache` records the initial MLIR it is handed and the pass pipeline it computes as the original does (`preprocess_pipeline(_get_pipeline(pipeline), arch)`), then lets the DSL compile the module with its own full pipeline (line info, PTX and cubin kept, no compile cache) and builds its JIT engine (P9) | the DSL has verified the module; DSL 4.4.2's is kept in custom form (the text of its `CUTE_DSL_KEEP_IR` file), 4.6.1's in generic form (its custom form of `nvvm.barrier` with a location does not parse back); the compile options are set on the compile, not through `CUTE_DSL_*` variables, so the recorded MLIR and pipeline are unchanged |
+| P6 | `cute.compile` returns a recorder; calling it records the launch arguments (DSL scalars unwrapped; a runtime tensor as the torch tensor it wraps, the same memory; one that wraps none fails the dump), the sources of each tensor argument's data and the storages its integer arguments point into (P7), then calls the compiled function. Keyword arguments of the compile and of the launch are bound to the jit function's signature (defaults applied; cute.compile's own keywords such as `options` are left out) and recorded positionally; a call that does not fit the signature is a frontend error, not a host rejection. An explicit `cuda.CUstream` launch argument is recorded as opaque and dropped by `to_kir` (the host function's stream argument takes no launch value) | that call is the launch: the DSL's JIT host code runs natively and its kernel launches reach P9, which records them instead of launching; a failure of that run is recorded (`capture_error`), the recorded arguments do not depend on it |
+| P7 | a `HostReads` TorchFunctionMode, with a TorchDispatchMode for aten ops (`frontend/ttgir/host_reads.py`, shared with the TLX/Triton frontend), around each input's host call; one for the whole run | it calls every torch function unchanged and only tracks which data comes from launch arguments (below) |
 | P8 | `torch.Tensor.pin_memory` returns a copy of the tensor (`is_pinned` is True) | page-locked memory changes how copies to the device run, not the data (a host builds a tile table on pinned memory before copying it to the device) |
+| P9 | the CUDA runtime under the JIT host code (`ExecutionEngine.raw_register_runtime` callbacks, `_HostRuntime`): libraries and kernels load as handles, device queries are P1's device, `_cudaLaunchKernelEx` records grid, block, cluster, dynamic shared memory, launch attributes and every parameter's bytes (sized by the PTX `.entry`) as a LaunchRecord instead of launching; any other call fails the launch | the launch configuration and parameters are those the DSL's own host code computes; nothing runs on a device |
+| P10 | TVM-FFI (`--enable-tvm-ffi`): the TVM-FFI tensors of runtime tensors and of torch tensors a TVM-FFI function gets are made from DLPack capsules marked kDLCUDA | P4 for TVM-FFI: the wrapper's device checks pass and it finds its environment stream |
+| P11 | while `cute.compile` traces the jit function, its block arguments are named by compile parameter and leaf; every LaunchRecord gets `"jit_params"` | observed, not changed: a parameter that passes a jit argument through is named by position, not by resolving its address |
 
-**Environment** (`frontend/ttgir/host_env.py`, shared with the TTGIR frontend; not a
+**Environment** (`frontend/ttgir/host_env.py`, shared with the TLX/Triton frontend; not a
 patch). Variant selection reads environment variables (scheduler, sparsity and
 architecture switches of the kernel package), and so does the DSL. Before the DSL and
 the kernel package are imported, dump unsets every variable the
@@ -212,7 +232,8 @@ Checked, not assumed:
   returned fails the dump (`HostAliasError`, naming both lines).
 * the case: `elision_flags` are flags of the variant.
 * the DSL: dump refuses a case whose `dsl` is not the binary's DSL; `to_kir` refuses a
-  dump made with a DSL outside `ops.DSL_NATIVE`, or whose native library
+  dump made with a DSL outside `ops.DSL_NATIVE` (PTX translation: outside `PTX_LOCS`,
+  the same releases), and the legacy translation one whose native library
   (`nvidia-cutlass-dsl-libs-base` for 4.4.2, `-libs-cu13` for 4.6.1) is another release.
 
 **DSL version.** The frontend supports two CuTe DSL releases, one binary each; a case
@@ -232,7 +253,7 @@ above), and its pipeline library's `PipelineAsync.producer_tail` waits on every 
 empty barrier and no longer arrives (4.4.2: it advances and acquires), which changes a
 load warp's events.
 
-## The analyzed stage (stage.py)
+## The analyzed stage (stage.py; the legacy translation)
 
 The DSL compiles a module with one pipeline, `cute-to-nvvm{...}`. Its expansion starts
 with `cute-remove-static-args, materialize-tma-multicast, software-pipeline,
@@ -260,7 +281,11 @@ control flow is still structured. Later passes are not registered as standalone 
   kernel raises in `cute.deref_arith_tuple_iter`); the custom op form does not round-trip
   (`nvvm.read.ptx.sreg.*` range attributes).
 
-## Translation
+## Translation (legacy)
+
+This is the legacy translation (`LKV_FRONTEND=legacy`) of the analyzed stage; the PTX
+translation (the default) is `frontend_ptx.md`, with the CuTe conventions of its "Family
+conventions" (roles `warps<a>_<b>`, `param<i>` scalars, `mbar_<offset>` arrays).
 
 **Slice** (`slicer.py`). Kept: the op table's events and every scf op containing one.
 Relevant: the operands each event names (addresses, coordinates, barrier pointers,
@@ -407,10 +432,11 @@ idiom is exact for every 32-bit n), any other use of them is an error.
 reaches a global offset, a TMA coordinate or a metadata load index through any chain of
 `let`s; Lean reports their wraps and lossy truncations (P0-1).
 
-**P1 pass (P1-1).** `to_kir` translates every variant a second time with a fresh
-translator in P1 mode: the slice is the P0 slice plus `ops_tmem.TMEM_EFFECTS` and the
-handlers are `ops_tmem.spec_p1` (`ir_ops_cute.md`, "P1 slice"), host function included
-(the tiled MMA atom is an argument of the kernel). The P1 pass may split roles
+**P1 pass (P1-1; legacy).** The legacy `to_kir` translates every variant a second time
+with a fresh translator in P1 mode: the slice is the P0 slice plus
+`ops_tmem.TMEM_EFFECTS` and the handlers are `ops_tmem.spec_p1` (`ir_ops_cute.md`, "P1
+slice"), host function included (the tiled MMA atom is an argument of the kernel). The P1
+pass may split roles
 differently (new kept branches), and splits a role of several warps whose warps do not
 all issue an mbarrier wait, arrive or commit (`Translator._p1_split_by_issuers`: e.g. a
 thread-0 arrive or wait makes runs of issuing and non-issuing warps roles of their own,
@@ -419,9 +445,10 @@ acquires, only the issuing warps' TMEM accesses; any lane issues for its warp). 
 own KIR, ledger and verdicts, and P0 verdicts come only from the P0 KIR (the P0 pass keeps
 its roles) and, for P0-6, from the P0-6 KIR. The P1 KIR's top-level `tmem` comes from the
 single `alloc_tmem` and the pointer bases (`zero` for the fake-zero-base idiom with 512
-columns, `relative` for `retrieve_tmem_ptr`). Refusals, recorded as `report.json`
-`p1.error` and reported as "P1-1 not checked" (the P0 entry is unaffected; so is any
-other error of the P1 pass):
+columns, `relative` for `retrieve_tmem_ptr`). Refusals, recorded as a `report.json` `p1`
+entry with status `refused` and the reason in `error` (P1-1; P1-2 stays `not_checked`),
+and reported as "P1-1 not checked" (the P0 entry is unaffected; so is any other error of
+the P1 pass):
 
 | # | Construct |
 |---|---|
@@ -447,8 +474,9 @@ instead.
 
 ## Validation of the extraction
 
-`tests/cute`: tiny CuTe kernels through dump + to_kir, and hand-written stages in
-`test_core`:
+`tests/cute`: tiny CuTe kernels through dump + the legacy to_kir (`LKV_FRONTEND=legacy`;
+the PTX translation's tests are in `tests/ptx` and `tests/e2e`), and hand-written stages
+in `test_core`:
 
 * The TMA producer/consumer passes P0-1 to P0-5 in Lean; the seeded bug (producer
   `arrive_expect_tx` on all 32 lanes) fails P0-2 and P0-4. A TMA load through a view
@@ -508,25 +536,27 @@ pass checks P1-1 only.
 ## Limitations
 
 * A verdict covers the case inputs, the analyzed variants and `max_iters`.
-* Below the analyzed stage nothing is checked (later lowering, PTX, SASS).
+* The legacy translation checks nothing below the analyzed stage (later lowering, PTX,
+  SASS), the PTX translation (the default) nothing below PTX (ptxas, SASS) except the
+  TMA issuing rules measured on hardware (`ir_ops_ptx.md`); P0-6 reads the PTX under both.
 * `cute.assume` divisibility facts are taken as given; the elected lane of `elect.sync`
   is unspecified (operands under it must not depend on it).
-* Shared memory, TMEM, MMA ordering, named barriers and fences are outside the P0 slice
-  (data); TMEM accesses, tcgen05.wait and named barriers are events of the P1 slice
-  (P1-1), named barriers also of the P0-6 KIR, made from the variant's PTX (P0-6,
-  `frontend_ptx.md`, "The P0-6 barrier pass"); fences and TMEM lifetime are not checked;
-  so are values that travel through register memory (`rmem` fragments): a predicate or
-  index read back from registers that decides an event is a slice error
-  (e.g. an epilogue's per-thread predicate fragments). A warp collective whose result
-  is only data (a float `shfl.sync` of a reduction) is dropped with it, so its lane mask
-  is not checked (the PTX translation checks every one).
-* Non-constant cluster dims, multicast bulk copies (non-tensor), im2col TMA,
-  result-returning `try_wait`, barrier inits at runtime addresses,
-  `wait`/`bar_init`/TMA loads under a runtime-dependent lane mask, `elect.sync`, an
-  integer `shfl.sync`, `vote.sync`, `make_warp_uniform` or a TMA load under a partial or
-  runtime-dependent lane mask, loops with thread-varying
-  bounds, a loop-carried value that changes structure, sub-element global accesses and
-  inline PTX other than data statements, one blocking wait loop, one bulk reduce, one
+* In the legacy translation, shared memory, TMEM, MMA ordering, named barriers and fences
+  are outside the P0 slice (data); TMEM accesses, tcgen05.wait and named barriers are
+  events of the P1 slice (P1-1), named barriers also of the P0-6 KIR, made from the
+  variant's PTX (P0-6, `frontend_ptx.md`, "The P0-6 barrier pass"); fences and TMEM
+  lifetime are not checked; so are values that travel through register memory (`rmem`
+  fragments): a predicate or index read back from registers that decides an event is a
+  slice error (e.g. an epilogue's per-thread predicate fragments). A warp collective
+  whose result is only data (a float `shfl.sync` of a reduction) is dropped with it, so
+  its lane mask is not checked (the PTX translation checks every one).
+* In the legacy translation, non-constant cluster dims, multicast bulk copies
+  (non-tensor), im2col TMA, result-returning `try_wait`, barrier inits at runtime
+  addresses, `wait`/`bar_init`/TMA loads under a runtime-dependent lane mask,
+  `elect.sync`, an integer `shfl.sync`, `vote.sync`, `make_warp_uniform` or a TMA load
+  under a partial or runtime-dependent lane mask, loops with thread-varying bounds, a
+  loop-carried value that changes structure, sub-element global accesses and inline PTX
+  other than data statements, one blocking wait loop, one bulk reduce, one
   shared::cluster bulk copy or one unguarded `st.global` (8 to 64 bits, or a vector of
   2 or 4) are hard errors.
 * Host reads are tracked through torch calls and aten ops only (`ctypes` on a data
@@ -535,10 +565,10 @@ pass checks P1-1 only.
   data before a launch, in its input or an earlier one, refuses the variant
   (conservative). A write to a tensor a move between host and device returned fails the
   dump even where the GPU would not have copied.
-* Barrier arrays are formed by adjacency, count, init line and enclosing op, then split
-  by the ranges of their dynamic uses; barriers of several logical arrays that one use
-  of unknown index range may address stay one array (P0-2's static-waiter rule then
-  spans them).
+* In the legacy translation, barrier arrays are formed by adjacency, count, init line and
+  enclosing op, then split by the ranges of their dynamic uses; barriers of several
+  logical arrays that one use of unknown index range may address stay one array (P0-2's
+  static-waiter rule then spans them).
 * Across the CTAs of a cluster only synchronization is checked: which CTA's data a copy
   carries is not (a copy sent to the wrong CTA keeps the byte counts).
 * The op table is checked against two DSL releases (`ops.DSL_NATIVE`: 4.4.2, and 4.6.1
@@ -546,5 +576,8 @@ pass checks P1-1 only.
   its TMA issuing rows on sm_100a hardware for the PTX compilers both embed (12.9.83,
   13.3.27; `ir_ops_cute.md`, "Issuing threads"); another release needs the
   issuing-thread checks redone before it is added to `ops.DSL_NATIVE`.
-* KIR size grows with warp-cooperative code: the non-broadcast varlen scheduler is
-  evaluated per lane (32 per-lane values per step) in every role that runs it.
+* In the legacy translation, KIR size grows with warp-cooperative code: the
+  non-broadcast varlen scheduler is evaluated per lane (32 per-lane values per step) in
+  every role that runs it.
+* The PTX translation's refusals and limits: `frontend_ptx.md`, "Refusals",
+  "Limitations".

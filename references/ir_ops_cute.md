@@ -1,9 +1,11 @@
 # CuTe DSL op table (trust base item 2)
 
 One meaning per op of the analyzed CuTe stage (`frontend_cute.md`), identical for every
-kernel. Executable form: `frontend/cute/ops.py` (integers, control flow, thread
-registers, warp collectives, CuTe tuples/layouts/pointers) and `frontend/cute/ops_mem.py`
-(global memory, TMA, mbarriers, inline PTX, host side); keep them in sync with this file.
+kernel: the table of the legacy CuTe DSL translation (`--frontend legacy`); both families
+default to the PTX translation, whose table is `ir_ops_ptx.md`. Executable form:
+`frontend/cute/ops.py` (integers, control flow, thread registers, warp collectives, CuTe
+tuples/layouts/pointers) and `frontend/cute/ops_mem.py` (global memory, TMA, mbarriers,
+inline PTX, host side); keep them in sync with this file.
 
 Sources: the op definitions and printed types of nvidia-cutlass-dsl 4.4.2 and 4.6.1
 (`cutlass/_mlir/dialects/_cute_ops_gen.py`, `_cute_nvgpu_ops_gen.py`; operand segments
@@ -222,11 +224,13 @@ CTA of rank `r` (thread-uniform): the event's `cta`.
 | `cuda.launch_ex @kernel(args)` | binds the kernel's block arguments; exactly one launch per host function |
 | `cuda.launch_cfg.programmatic_stream_serialization_allowed`, `.cooperative`, `cuda.cast`, `cuda.return_if_error` | no meaning |
 
-## P1 slice (P1-1; `frontend/cute/ops_tmem.py`)
+## P1 slice (P1-1, legacy; `frontend/cute/ops_tmem.py`)
 
-The CuTe frontend translates every variant a second time with this slice and these
-handlers (on top of everything above) into the P1 KIR (`kir.md` change 10). The P0 slice
-and KIR do not change: in it these ops stay data (below).
+The legacy CuTe translation translates every variant a second time with this slice and
+these handlers (on top of everything above) into the P1 KIR (`kir.md` change 10), which
+decides P1-1 only; the PTX translation's P1 pass (P1-1 and P1-2) is `frontend_ptx.md`,
+"P1 pass", with `ir_ops_ptx.md`, "tcgen05". The P0 slice and KIR do not change: in it
+these ops stay data (below).
 
 | Op | P1 event | Kept operands | Issue pattern and checks (refusal) |
 |---|---|---|---|
@@ -237,7 +241,7 @@ and KIR do not change: in it these ops stay data (below).
 | `nvvm.mbarrier.try_wait.parity`, `.arrive` (and the arrive half of `txn`), `nvvm.tcgen05.commit.arrive` | as in "Events" and "Issuing threads" (`wait`, `arrive`, `commit_arrive`) | as there | in a role of several warps, every warp must have an issuing lane (any lane issues for its warp): otherwise the role is split into runs of issuing and non-issuing warps (`interp.Translator._p1_split_by_issuers`), so a thread-0 arrive or wait becomes an event of a one-warp role; under a runtime lane condition: R7 |
 | `nvvm.barrier` (no operands) | `named_bar` id 0, count = the block's threads, sync | none | every thread of the role (R7) |
 | `nvvm.barrier.arrive %id, %count` (4.6.1) | `named_bar` id, count, arrive | [0], [1] | as inline `bar.arrive`: constant id and count, a positive multiple of 32 (R7) |
-| `nvvm.tcgen05.mma(.block_scale)` (4.6.1) | R4: DSL 4.6.1 lowers every CuTe tcgen05 MMA atom to these ops, whose TMEM footprint is not decoded, so P1 checks no 4.6.1 kernel that issues an MMA | none | |
+| `nvvm.tcgen05.mma(.block_scale)` (4.6.1) | R4: DSL 4.6.1 lowers every CuTe tcgen05 MMA atom to these ops, whose TMEM footprint is not decoded, so the legacy P1 pass checks no 4.6.1 kernel that issues an MMA (the PTX translation reads the MMA from the PTX) | none | |
 | `nvvm.barrier %id, %count` (4.6.1's named-barrier sync) | refused (R7, as any `nvvm.barrier` with operands) | | |
 | inline `bar.sync` / `bar.arrive` / `barrier.sync[.aligned]` / `barrier.arrive` `a[, b]` (only statement) | `named_bar` id a, count b (omitted: the block's threads) | the `$k` operands | constant id and count (uniform per warp but not per role, e.g. a barrier per warp pair: the role is split per run of warps), count a positive multiple of 32, every thread of the role (R7) |
 | inline `tcgen05.cp.cta_group::{1,2}.{128x256b, 128x128b, 32x128b.warpx4, 64x128b.warpx2::01_23/02_13} [a(+k)], desc` | `tmem` cp, `data` write, lanes [L, L+128) x [C+k, C+k+n) (n = 8 for 256b, else 4); `cta_mask` for cta_group::2 | the address's `$k` | the address `a` is `$k` or a register set from one (`mov.b32`), an absolute TMEM address (lane << 16 \| column: `cute.ptrtoint` of an absolute TMEM pointer, or a constant). Issued once: under an `elect.sync _\|P, -1` predicate of the asm with the whole warp active, else by the single active thread (R6) |

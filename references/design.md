@@ -36,7 +36,8 @@ division by zero, an out-of-bounds metadata load or a model assumption (KIR
 `assume`) that does not hold with nothing certain (for an assumption, outside its
 cluster), a barrier ledger that does not converge, another CTA's TMA bytes whose phases
 only lower bounds give, a named barrier P0-6 cannot count or pair for certain, a
-P1 pair only the lockstep reading orders (P1-2: also its other undecided pairs));
+P1 pair only the lockstep reading orders (P1-2: also its other undecided pairs and its
+stores whose source meets shared bytes written outside its events));
 then the FAIL, ERROR and UNDECIDED findings and the notes, grouped by spec and
 source line, the P0-6 sections (variants that rest on the warp-ahead reading, barrier
 sites not counted) and a section per P1 spec. `lkv.py export` exports sources at a
@@ -58,20 +59,23 @@ revision; `lkv.py check` runs Layer 2 on existing KIR. End-to-end tests:
   `default` and `partitionN` regions of `ttg.warp_specialize` and the
   `ttng.*_barrier` ops. Every op carries a `loc` that resolves to a Python source
   line.
-- **CuTe DSL**: the kernel package's real host code (the case's entry point)
-  runs on a CPU-only machine on real CPU tensors that the case's builder
-  makes. Only device queries, device typing and the compile/launch calls are
-  patched (`frontend/cute/host_patches.py`): the host sees one SM100 device with
-  the case's SM count, the DLPack capsules `cute.runtime.from_dlpack` makes
-  report a CUDA device (so the DSL types the tensors as global memory, as for
-  CUDA tensors), `cute.compile` records the initial MLIR (arch sm_100a) and
-  stops before lowering, and calling the compiled kernel
-  records the launch arguments instead of launching. The analyzed stage is the
-  prefix of the DSL's own `cute-to-nvvm` pipeline in which every Python
-  construct (`const_expr`, helper inlining, pipeline classes) is resolved,
-  layouts are folded into index arithmetic and copy atoms are expanded, while
-  `scf` loops are still structured. Roles are warp ranges, split where a
-  warp-uniform branch separates warps (`references/frontend_cute.md`).
+- **CuTe DSL**: the kernel package's real host code (the case's entry point) runs on
+  a CPU-only machine on real CPU tensors that the case's builder makes. Only
+  device-dependent calls are patched (`frontend/cute/host_patches.py` lists them:
+  device queries, device typing, pinned memory, the compile and the CUDA runtime
+  under the launches): the host sees one SM100 device with the case's SM count, the
+  DLPack capsules `cute.runtime.from_dlpack` makes report a CUDA device (so the DSL
+  types the tensors as global memory, as for CUDA tensors), `cute.compile` records
+  the initial MLIR (arch sm_100a) and its pass pipeline, then lets the DSL compile
+  it to PTX and a cubin, and calling the compiled kernel records the launch
+  arguments and runs the DSL's JIT host code, whose kernel launches are recorded
+  (LaunchRecords) instead of launched. The PTX translation (the default) reads that
+  PTX; the legacy one (`--frontend legacy`) analyzes the prefix of the DSL's own
+  `cute-to-nvvm` pipeline in which every Python construct (`const_expr`, helper
+  inlining, pipeline classes) is resolved, layouts are folded into index arithmetic
+  and copy atoms are expanded, while `scf` loops are still structured. Roles are
+  warp ranges, split where a warp-uniform branch separates warps
+  (`references/frontend_ptx.md`, `references/frontend_cute.md`).
 
 Kernel sources are loaded from a path given in the case file, so any revision
 can be analyzed: export it at the revision first. The frontend never
@@ -86,11 +90,13 @@ one to one as the constructors of `lean/KV/IR.lean`. In short:
   `compiler` and `cluster` (the thread-block cluster dims), `grid`, `params` (scalar
   kernel arguments), `tensors` (global tensors and TMA descriptors, with segments,
   role and metadata flag), `barriers`, `roles`, and `case` (the concrete inputs and
-  the `elision_flags`); a P1 KIR adds `tmem` (P1-1) or `p1` and `cta_threads`
-  (P1-2), a P0-6 KIR `nbar`.
-- `Role = {name, warps, threads_per_issue, body}`; statements are `let`, `for`,
-  `while` (with a `max_iters` budget), `if`, `assert`, `assume` (a model assumption:
-  false on an input, the role stops there and the input is undecided) and `event`.
+  the `elision_flags`); a P1 KIR adds `tmem` where it decides P1-1 and `p1` and
+  `cta_threads` where it decides P1-2, a P0-6 KIR `nbar`, a P0 KIR whose claims take
+  the representative schedule `representative` (change 18).
+- `Role = {name, warps, threads_per_issue, body}` (optional `group`: the role a part
+  belongs to, change 17); statements are `let`, `for`, `while` (with a `max_iters`
+  budget), `if`, `assert`, `assume` (a model assumption: false on an input, the role
+  stops there and the input is undecided) and `event`.
 - Expressions are integer and boolean ops of explicit width (1, 32 or 64 bits)
   with exact `BitVec` semantics, program ids, grid sizes and `load` of integer
   metadata (seqlens, tile tables); tensor-valued index expressions (`TExpr`) are
@@ -98,7 +104,9 @@ one to one as the constructors of `lean/KV/IR.lean`. In short:
 - Events: `bar_init`, `arrive`, `commit_arrive` (the asynchronous completion of
   the role's prior MMAs), `expect_tx`, `wait`, `tma_load`, `complete_tx` (transaction
   bytes completing on another CTA's slot), `tma_store` / `tma_reduce`, `gload` /
-  `gstore` / `gatomic`, and `work` (the work item a role is processing).
+  `gstore` / `gatomic`, `work` (the work item a role is processing), `handoff_put` /
+  `handoff_get` (a value handed off through shared memory, change 17) and, with sync
+  tensors, `gsig`, `gwait`, `gclaim`, `rput`, `rget` and `named_bar` (change 18).
 - Every statement and event keeps the IR `loc` for reporting.
 - A P1 KIR (`.p1.json`) comes from a second translation pass, so P0 KIRs do not
   change; in the PTX translation either frontend's decides P1-1 and P1-2 together.
@@ -124,7 +132,9 @@ guesses. Integer values loaded from memory become `Load` on concrete input
 tensors supplied by the case file.
 
 Unknown ops anywhere in the kernel (they could hide events) and unsupported
-constructs (e.g. lane-divergent barrier ops, indirect calls) are hard errors.
+constructs (e.g. lane-divergent barrier ops, indirect calls) are hard errors: the
+variant gets no KIR, never a guess (a construct refused by design is a gap, its specs
+UNDECIDED; an instruction without a row of the PTX op table is an error, ERROR).
 
 ## Layer 2: Lean evaluator and P0 specs
 
@@ -137,9 +147,9 @@ constructs (e.g. lane-divergent barrier ops, indirect calls) are hard errors.
   recorded as an event, and so is a metadata `load` outside its tensor, after
   which that role stops (later events depend on the unknown value; P0-1 fails,
   P0-2..P0-6, P1-1 and P1-2 are undecided and list only their certain
-  counterexamples); a false `assume` stops its role the same way, without a P0-1
-  finding, and leaves P0-1 undecided too, with no counterexample from its cluster
-  (its other roles may have used a value the assumption made wrong). A
+  counterexamples, P0-7 is undecided); a false `assume` stops its role the same way,
+  without a P0-1 finding, and leaves P0-1 undecided too, with no counterexample from
+  its cluster (its other roles may have used a value the assumption made wrong). A
   scalar `select` evaluates only the operand it chooses, so a masked scalar load
   reads nothing where its mask is false. With thread-block clusters (KIR
   `cluster`) a barrier slot belongs to one CTA, named by its rank in the
@@ -149,9 +159,10 @@ constructs (e.g. lane-divergent barrier ops, indirect calls) are hard errors.
   cluster (the roles of all its CTAs; transaction bytes another CTA lands are
   attributed by its issue order, each landing to the first phase it can
   complete, and P0-4 is undecided where only those lower bounds break it).
-- `Spec/*.lean`: the six P0 specs and the two P1 specs (`TmemReuse.lean`,
-  `StoreReuse.lean`) as `Prop`s over traces, each with a `Decidable` instance, plus a
-  counterexample extractor and a note extractor for reporting.
+- `Spec/*.lean`: the seven P0 specs (P0-7, `Global.lean`, only on a P0 KIR with sync
+  tensors, kir.md change 18) and the two P1 specs (`TmemReuse.lean`, `StoreReuse.lean`) as
+  `Prop`s over traces, each with a `Decidable` instance, plus a counterexample extractor
+  and a note extractor for reporting.
 - Evaluation cost. The evaluation computes exactly what the definitions say, with
   shortcuts that are proved or checked to give the same values: `BitVec` operations
   without the power `2 ^ w` per operation (`BV.lean`, each proved equal to the core one;
@@ -173,9 +184,13 @@ constructs (e.g. lane-divergent barrier ops, indirect calls) are hard errors.
   its CPUs divided by `--jobs`, at least 2). `lean/KV/SelfCheck.lean` (`emit_lean.py
   --selfcheck`, `tests/lean/run_all.sh` step 6) compares, on every fixture input, the
   evaluation with the sequential one that uses the reference loops (the same role order,
-  handoff records, relay slots, passes and checks), event by event, and
+  handoff records, relay slots, passes and checks), event by event,
   every spec's result in the report (verdict, every line) with the one computed from
-  scratch, as before the shared analyses; `lean/KV/Profile.lean`
+  scratch, as before the shared analyses, and the pairs of the P1 specs' searches (P1-1's
+  window search `TmemReuse.pairs`, P1-2's cursor search `StoreReuse.pairs`) with those of
+  the references that try every pair (`tmemPairsRef`, `storePairsRef`) on every cluster:
+  the same pairs in the same order (`p1/s2t_drain_scale`, sized for the window search's
+  cost, runs without self-checks: the references are quadratic); `lean/KV/Profile.lean`
   (debug only, `emit_lean.py --profile LOG[:N]`) times the phases of one evaluation, or
   dumps every issue and note of every spec. `frontend/emit_lean.py` writes an Expr or
   TExpr of the role bodies whose Lean text is longer than 256 characters once, as a
@@ -209,7 +224,8 @@ constructs (e.g. lane-divergent barrier ops, indirect calls) are hard errors.
   contents, named barriers used with two counts or another round of a ledger that does
   not converge might order, and P1-2 with only pairs it cannot decide (U1-U4, and F
   pairs in a cluster with a named barrier used with two counts or a ledger that does
-  not converge; `specs.md` "P1-2"). `lkv.py` reports it as UNDECIDED (a known limit),
+  not converge) or stores whose source meets shared bytes written outside its events
+  (U5; `specs.md` "P1-2"). `lkv.py` reports it as UNDECIDED (a known limit),
   or as an ERROR when the evaluation error is unexpected (`Eval.lean` `ErrKind`: the
   case or LKV needs a fix).
 
@@ -246,7 +262,10 @@ writing, has one completing before the other is issued under sound mbarrier and
 named-barrier happens-before between roles (the P1 ledger's phase lower bounds
 and per-wait needs from the arrivals that may precede the wait's return, partial
 credit of a multi-warp role's arrivals, plus commit landing; trust item 6), and
-every access is inside the allocation and its warp's lane quarter. FAIL (F1) on
+every access is inside the allocation and its warp's lane quarter; the Prop is stated
+over the window search (`TmemReuse.pairs`), which finds those pairs without trying
+every pair: that it misses none is argued in its docstring and tested against the
+all-pairs reference (the self-check above), not proved (trust item 6). FAIL (F1) on
 a pair unordered even under the most generous lockstep reading; undecided (U1)
 on a pair only that reading orders; notes for same-role hazards, intra-role
 cross-warp pairs and blocked waits (`specs.md`, "P1-1"). Reported apart; its
@@ -254,17 +273,21 @@ FAIL and UNDECIDED are part of the outcome and exit status only with
 `--p1-strict`, its ERRORs (a failed P1 translation, a Lean error) always.
 
 **P1-2 async store sources reuse ordered** (`lean/KV/Spec/StoreReuse.lean`, P1 KIR
-whose `p1` names it: the TTGIR frontend's PTX translation writes one per
-specialization, and all-preferred cluster geometry, with a bulk async store): holds
+whose `p1` names it: the PTX translation of either family writes one per variant with a
+bulk async store, and a TLX/Triton one also per all-preferred cluster geometry): holds
 iff every write of shared memory that overlaps the source of a TMA or bulk store, and
 every write of the tensormap the store reads, is ordered with it: issued after a
 `cp.async.bulk.wait_group{.read}` of the store's issuing thread completed the store's
 group and that wait happens before the write (the P1 ledger's sound happens-before,
 exact named barriers, the issuer's program order), or it happens before the store is
-issued. FAIL (F1 shared memory, F2 tensormap) on a write unordered even in the
-lockstep reading; undecided (U1-U4) where only that reading or an issuer order the KIR
-does not pin down orders it, for a load's landing its mbarrier's bytes do not order,
-and after a blocked wait; notes for a store its issuer never waits for and for blocked
+issued, and no store's source meets on the input the shared bytes written outside the
+P1-2 events that its KIR `misses` lists (a source without static bounds); the Prop is
+stated over the cursor search (`StoreReuse.pairs`), argued and tested as P1-1's window
+search, not proved (trust item 8). FAIL (F1 shared memory, F2 tensormap) on a write
+unordered even in the lockstep reading; undecided (U1-U4) where only that reading or an
+issuer order the KIR does not pin down orders it, for a load's landing its mbarrier's
+bytes do not order and after a blocked wait, and (U5) for a store whose source meets
+such bytes; notes for a store its issuer never waits for and for blocked
 waits (`specs.md`, "P1-2"). Reported apart, like P1-1.
 
 All specs are checked on every input of the case file. The case file picks the shapes
@@ -281,10 +304,15 @@ it names in `elision_flags` the flags that select a mask-elided fast path.
    frontend's host patches (`frontend_ttgir.md`, `frontend_cute.md`).
 2. The op table: one Lean-facing meaning per op, written from the PTX ISA and
    the TLX/CuTe docs (`references/ir_ops_ptx.md` for the PTX translation, else
-   `references/ir_ops.md`, `references/ir_ops_cute.md`), identical for every kernel. Its issuing-thread rows for CuTe TMA stores follow
-   the waterfall loop ptxas emits (measured on hardware for the compilers the DSLs
-   embed), and those for TMA loads and reduces the `elect.sync` the DSL emits
-   (`ir_ops_cute.md`, "Issuing threads"; `tests/cute` checks the PTX). A TMA load
+   `references/ir_ops.md`, `references/ir_ops_cute.md`), identical for every kernel. In
+   the PTX table a TMA or bulk copy that several lanes of a warp execute is issued as
+   ptxas lowers it, measured on hardware for every compiler in `tma.ISSUE_PTXAS` (other
+   compilers and targets are refused; `ir_ops_ptx.md`, "Issuing threads";
+   `tests/ptx/test_gpu_tma_issue.py`), and two rows are no ISA facts: the Triton
+   warp-specialize dispatch protocol and the cta_group::2 peer-bit address pattern. The
+   legacy CuTe table's rows for TMA stores follow the waterfall loop ptxas emits, and
+   those for TMA loads and reduces the `elect.sync` the DSL emits (`ir_ops_cute.md`,
+   "Issuing threads"; `tests/cute` checks the PTX). A TMA load
    through an in-kernel descriptor reads the descriptor its role's
    `tensormap.cp_fenceproxy` wrote: assumed, not checked, that no other role rewrites
    that slot and that its role does not while a load through it is in flight
@@ -309,16 +337,21 @@ it names in `elision_flags` the flags that select a mask-elided fast path.
    ledger's output, and the ledger's soundness against mbarrier semantics is
    argued informally in its module doc, not proved. A P0-2/P0-4 verdict therefore
    says the ledger found no violation.
-5. For P1-1 only: the P1 op-table rows (TMEM footprints, the SF footprints of
-   the CuTe DSL's TMEM SF layouts: SFA 4 columns, SFB 4 per 128 rows of N; the
-   issuing threads; the cp/mma are issued by one elected lane, checked in the DSL's
-   PTX, not SASS; the commits that complete them by the same lane: the DSL does not
-   elect a commit (checked), so this rests on the kernel's `elect_one` around it or on
-   a whole-warp commit, not checked) and the PTX completion rules it encodes (ld/st
-   complete at `tcgen05.wait`, cp/mma at a landed later commit of the same thread);
-   for addresses relative to the allocation, that the slot `tcgen05.alloc` wrote,
-   read back after a barrier with no shared-memory write between (checked), holds
-   the allocation's address: no other role writes it (not checked).
+5. For P1-1 only: the P1 op-table rows (TMEM footprints, the SF footprints of the CuTe
+   DSL's TMEM SF layouts: SFA 4 columns, SFB 4 per 128 rows of N; the issuing threads:
+   a cp/mma is issued by one thread of a one-warp role, read off the PTX, not SASS; the
+   commits that complete it by the same thread: checked in the PTX translation (R10: a
+   role's cp/mma and commits all by the elected lane of a full-warp `elect.sync`, which
+   elects the same lane each time, or all by one fixed thread); in the legacy CuTe
+   translation the DSL does not elect a commit (checked), so this rests on the kernel's
+   `elect_one` around it or on a whole-warp commit, not checked) and the PTX completion
+   rules it encodes (ld/st complete at `tcgen05.wait`, cp/mma at a landed later commit
+   of the same thread); for addresses relative to the allocation, that the slot
+   `tcgen05.alloc` wrote, read back in its basic block after a barrier sync that orders
+   the allocating warp with every thread of the role (unguarded, with no thread count or a
+   constant one of at least the role's threads before it is split by warps) with no
+   shared-memory write and no write of the alloc's address register between (checked),
+   holds the allocation's address: no other role writes it (not checked).
 6. For P1-1 only: the P1 ledger (`Run.ledgersP1`: item 4's ledger whose
    happens-before also uses per-wait needs, `k x count` minus the other roles'
    arrivals that may precede the wait's return, `SlotLedger.needsWith`; argued
@@ -335,7 +368,13 @@ it names in `elision_flags` the flags that select a mask-elided fast path.
    ahead of another that its arrivals stand in for the other's is not modeled.
    Intra-role cross-warp pairs are notes. A P1-1 PASS uses no lockstep contents;
    they only tell F1 from undecided. tcgen05 fences and TMEM lifetime are not
-   checked.
+   checked. The pair searches: `TmemReuse.Holds` is stated over the window search
+   (`TmemReuse.pairs`) and `StoreReuse.Holds` (item 8) over the cursor search
+   (`StoreReuse.pairs`), which find the conflicting pairs without trying every pair;
+   that the searches miss no pair is argued in their docstrings and tested against the
+   all-pairs references (`KV.SelfCheck.tmemPairsRef`, `storePairsRef`) on every P1
+   fixture input but those of `p1/s2t_drain_scale` (the self-check, "Layer 2"), not
+   proved.
 7. For P0-6 only: the barrier pass's uniformity rules (`frontend/ptx/nbar.py`,
    `specs.md` "P0-6": exact thread-index instances; shared-memory data at a
    uniform address assumed written before a synchronization every reader passed;
@@ -349,15 +388,17 @@ it names in `elision_flags` the flags that select a mask-elided fast path.
    FAIL that needs no arrive is a forced pairing (no `arrive` ran before it in the
    pairing, outside every repeated region), or a certain divergence the model admits
    (strong loads may differ between threads; spin loops end in different iterations).
-8. For P1-2 only (`specs.md`, "P1-2"): item 6's P1 ledger and role splitting; the
-   PTX ISA reading that `cp.async.bulk.wait_group.read` also waits for the reads
-   of the store's tensormap (its `.read` text lists them); `elect.sync` electing the
-   same lane for the same membermask; the write set of the P1-2 pass (every PTX
-   instruction that writes shared memory is a `smem_write`, refused, or statically
-   disjoint from every store source, and every global write of a buffer that holds a
-   store's tensormap a `tmap_write` or refused; `frontend_ptx.md`, "P1-2 pass"); the
-   participants of a named barrier being its roles' threads, every thread of the
-   CTA for a barrier whose count is the CTA's (`cta_threads`). A load's landing
+8. For P1-2 only (`specs.md`, "P1-2"): item 6's P1 ledger, role splitting and pair
+   search (the cursor search); the PTX ISA reading that `cp.async.bulk.wait_group.read`
+   also waits for the reads of the store's tensormap (its `.read` text lists them);
+   `elect.sync` electing the same lane for the same membermask; the write set of the
+   P1-2 pass (every PTX instruction that writes shared memory is a `smem_write`,
+   refused, or disjoint from every store source: statically from one with static
+   bounds, checked on each input against one without, whose `bulk_store` lists those
+   bytes in its KIR `misses`, U5 where they meet; and every global write of a buffer
+   that holds a store's tensormap a `tmap_write` or refused; `frontend_ptx.md`, "P1-2
+   pass"); the participants of a named barrier being its roles' threads, every thread
+   of the CTA for a barrier whose count is the CTA's (`cta_threads`). A load's landing
    issued before the store is ordered only through its mbarrier's bytes (a phase
    completes only with its expected bytes landed, an `expect_tx` applies to the phase
    current at its issue: `StoreReuse.landed`), else undecided (U3).

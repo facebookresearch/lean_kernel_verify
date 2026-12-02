@@ -9,23 +9,23 @@ description:
   P0-1 bounds and address wrap, P0-2 role trip counts (hangs), P0-3 output
   coverage exactly once, P0-4 mbarrier protocol (parity, expect_tx bytes),
   P0-5 mask elision on host-selected fast paths and P0-6 named barriers
-  convergent, P0-7 global waits reached (opt-in, CTAs that synchronize through
-  global memory), plus, reported apart, P1-1 TMEM reuse ordering and P1-2
-  async store sources reuse ordering (a TMA store source or tensormap rewritten
-  too early). For
+  convergent, P0-7 global waits reached (opt-in, TLX/Triton CTAs that
+  synchronize through global memory), plus, reported apart, P1-1 TMEM reuse
+  ordering and P1-2 async store sources reuse ordering (a TMA store source or
+  tensormap rewritten too early). For
   checking a kernel revision or a fix for hangs, out-of-bounds or wrapped
   addresses, missing or duplicate writes, barrier bugs and reuse races on the
   shapes callers use (partial tiles, multi-wave grids), or writing a case file for a
   new kernel; verdicts cover the case inputs only.'
 ---
 
-# lean-kernel-verify: compiler output to Lean verdicts for six P0 specs, P1-1 and P1-2
+# lean-kernel-verify: compiler output to Lean verdicts for seven P0 specs, P1-1 and P1-2
 
 The skill checks a TLX/Triton or CuTe DSL kernel at a given revision against
-six P0 safety specs (and, reported apart, two P1 specs), on the concrete inputs
-of a case file, with no model of the kernel: the real host code and compiler
-produce the PTX and IR on a CPU-only machine, a mechanical frontend turns one of
-them into KIR (the PTX by default, else the IR), and Lean proves or
+seven P0 safety specs (P0-7 opt-in; and, reported apart, two P1 specs), on the
+concrete inputs of a case file, with no model of the kernel: the real host code
+and compiler produce the PTX and IR on a CPU-only machine, a mechanical frontend
+turns one of them into KIR (the PTX by default, else the IR), and Lean proves or
 refutes each verdict as a theorem (one native evaluation per input decides every
 spec, with the trust of `native_decide`).
 
@@ -51,18 +51,18 @@ S=/path/to/lean_kernel_verify   # the directory of this file
 kernel sources exported at REV + case file (host entry point, config, small concrete inputs)
   | Layer 1: CPU only, real code (frontend/)
   |   the real host code runs on CPU tensors; device queries are patched; launch intercepted
-  |   TLX/Triton: triton.compile -> TTGIR (sm_100 or sm_103)        frontend/ttgir/dump.py
-  |   CuTe DSL:   cute.compile -> initial MLIR -> analyzed stage     frontend/cute/main.py
-  |   op table + program slicing (refuses on anything unknown)      to_kir
-  |   the PTX translation (frontend/ptx/) instead of the IR, the default;
-  |   --frontend legacy translates the TTGIR / CuTe DSL MLIR
+  |   TLX/Triton: triton.compile -> TTGIR and PTX (sm_100 or sm_103)  frontend/ttgir/dump.py
+  |   CuTe DSL:   cute.compile -> MLIR stages and PTX                 frontend/cute/main.py
+  |   to_kir: the PTX translation (frontend/ptx/, one core for both families), the
+  |   default: op table + program slicing (refuses on anything unknown);
+  |   --frontend legacy translates the TTGIR / CuTe DSL MLIR (analyzed stage) instead
   v
 KIR JSON per compiled flag set: roles, structured control flow, exact-width integer exprs,
   |   events, inputs; frontend/kir.py (contract check) -> frontend/emit_lean.py
   |   every variant, whatever the translation: the barrier pass (frontend/ptx/nbar.py)
   |   writes the P0-6 KIR <spec>.nb.json / <kernel>__<digest>.nb.json from its PTX
   |   TLX/Triton, a launch with a preferred cluster: also <spec>@cluster<dims> KIRs, every
-  |   cluster of the preferred size (P0-6; P0 and P1-2 in the PTX translation)
+  |   cluster of the preferred size (P0-6; P0 and P1 in the PTX translation)
   |   PTX translation, either family: a second pass writes the P1 KIR <spec>.p1.json /
   |   <kernel>__<digest>.p1.json for P1-1 (+ TMEM and tcgen05.wait events) and P1-2
   |   (+ bulk store, group, shared-memory and tensormap write events), with named
@@ -90,7 +90,7 @@ report.md / report.json: verdict per (variant, input, spec), findings at source 
   sets max(2, CPUs // `--jobs`)): the evaluator computes independent CTAs, cluster
   ledgers, P0-1's and P0-3's per-CTA checks and the P1 pair searches in parallel tasks.
 - **The frontends run the kernel's real host code**, so they need its Python stack:
-  a Triton with TLX and torch (TTGIR frontend, `frontend/ttgir/`), or
+  a Triton with TLX and torch (TLX/Triton frontend, `frontend/ttgir/`), or
   nvidia-cutlass-dsl 4.4.2 or 4.6.1 exactly (the releases the CuTe op table was
   checked against; a CuTe case names its release in `dsl`, default 4.4.2) and torch
   (CuTe frontend, `frontend/cute/`), plus whatever the kernel package imports. At
@@ -101,16 +101,17 @@ report.md / report.json: verdict per (variant, input, spec), findings at source 
 
 ```bash
 # 1. SRC: a directory holding the kernel sources at the revision to check, from which the
-#    case's `module` (TTGIR) or `source.package` (CuTe) imports.
+#    case's `module` (TLX/Triton) or `source.package` (CuTe) imports.
 # 2. Run: dump -> to_kir -> kir.py -> emit_lean -> Lean -> report.
 python3 -I $S/scripts/lkv.py run CASE.json --src SRC
 # 3. Read /tmp/lkv_runs/<case dir>/<case name>/report.md (or --out DIR).
 python3 -I $S/scripts/lkv.py check K.kir.json... --out DIR   # Layer 2 alone on KIR files (distinct names)
 ```
 
-- The frontend is CuTe if the case has a `builder`, else TTGIR. `run` options:
-  `--inputs a,b`, `--target sm_103` (TTGIR only), `--jobs N` (Lean files at a time and
-  each frontend's to_kir processes, one per P0, P0-6 or P1 KIR; default min(8, CPUs); each Lean file gets
+- The frontend is CuTe if the case has a `builder`, else TLX/Triton (`frontend/ttgir/`,
+  report.json `frontend` "ttgir"). `run` options: `--inputs a,b`, `--target sm_103`
+  (TLX/Triton only), `--jobs N` (Lean files at a time and each frontend's to_kir
+  processes, one per P0, P0-6 or P1 KIR; default min(8, CPUs); each Lean file gets
   `LKV_LEAN_THREADS` threads, default max(2, CPUs // N)),
   `--timeout S` (per Lean file, default 3600), `--src DIR` (default: the case's
   `src_root` / `source.src`), `--frontend ptx|legacy` (the Layer-1 translation: `ptx`
@@ -140,11 +141,14 @@ python3 -I $S/scripts/lkv.py check K.kir.json... --out DIR   # Layer 2 alone on 
   CTA's TMA bytes that balance only if a landing completes a later phase than its
   issue order shows (P0-4), a named barrier P0-6 cannot count or pair for certain
   (an `nb_open` not marked certain, a pairing that may depend on timing), P1-1
-  pairs only the lockstep contents order, P1-2's undecided pairs U1-U4). A variant
+  pairs only the lockstep contents or a named barrier used with two counts might
+  order, P1-2's undecided pairs U1-U4 and stores whose source meets shared bytes
+  written outside its events, U5). A variant
   without verdicts gives every spec of each of its inputs its outcome (UNDECIDED if
   refused by design, else ERROR).
-- Outcome and exit status of a run (P0-1..P0-6 and the P1 specs' ERRORs; the FAIL
-  and UNDECIDED of P1-1 and P1-2 only with `--p1-strict`; `--no-p1` skips both):
+- Outcome and exit status of a run (the P0 specs, P0-6 and P0-7 included, and the P1
+  specs' ERRORs; the FAIL and UNDECIDED of P1-1 and P1-2 only with `--p1-strict`;
+  `--no-p1` skips both):
   **1 FAIL** = some verdict FAILs, whatever else failed; **2 ERROR** = no FAIL, but
   something failed (also a pipeline error, no KIR at all, and any error of lkv.py
   itself, so 1 always means a certain violation); **0 UNDECIDED** = no FAIL and no
@@ -198,20 +202,21 @@ wrapper rule out, and opt-in modes nobody uses.
 | 4   | mbarrier protocol            | a parity other than 0/1; a stale repeated parity; a first wait that synchronizes with phase 0 on a TMA slot (parity 1 on the fresh barrier, unless a late join moves it); in a waited phase, expect_tx bytes != landing bytes; TMA bytes landing in a phase or on a slot nobody waits on; a load not covered by an earlier expect_tx of its role (in its phase, or at all); transaction bytes that cannot be attributed to a phase | laps; expect_tx bytes pending in a phase nobody waits for, or on a slot nobody waits on                                              |
 | 5   | Mask-elision soundness       | an elided input (it sets one of the case's `elision_flags`) violates P0-1 or P0-3 on the variant the host selected; those findings are reported under P0-5 instead                                                                                                                                                                                                                                                                 | the P0-1/P0-3 notes of an elided input                                                                                               |
 | 6   | Named barriers convergent    | (decided on the P0-6 KIR, `.nb.json`, made from every variant's PTX whatever the translation; `references/specs.md` "P0-6") a named barrier (`bar.sync`/`bar.arrive`/`bar.red`) reached under a condition its participants may not share: thread-index values that differ (F1), a loop whose exit differs, e.g. a spin loop on a strong load (F2); a count no warps meet, ids or counts that differ between the warps that meet, a sync that waits forever in the pairing (F3); UNDECIDED where uniformity or the pairing is not decided (arrive-based pairings rest on the warp-ahead reading) | none                                                                                                                                 |
-| 7   | Global waits reached         | (opt-in, case `gsync`: kernels whose CTAs synchronize through global memory; `references/specs.md` "P0-7") a take of a tagged word that waits forever (no store of the launch carries its tag, or the stores are never reached), or a take of another CTA's store in a grid over the co-resident capacity; UNDECIDED without a capacity | none |
+| 7   | Global waits reached         | (opt-in, TLX/Triton case `gsync`, PTX translation: kernels whose CTAs synchronize through global memory; `references/specs.md` "P0-7") a take of a tagged word that waits forever (no store of the launch carries its tag, or the stores are never reached), or a take of another CTA's store in a grid over the co-resident capacity; UNDECIDED without a capacity | none |
 
 ### P1-1 TMEM reuse ordered (`references/specs.md`, "P1-1")
 
 | P1  | Spec                                                                                                                                                                                                                                                                                                                                                                                                                                                                         | FAIL / undecided                                                                                                                                                                                                                                                                     | NOTE                                                                                                                          |
 | --- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------- |
-| 1   | TMEM reuse ordered: every pair of tcgen05 ld/st/cp/mma accesses of different roles that touch a common TMEM cell (lane x 32-bit column), one writing, is ordered: one completes (ld/st at the role's next `tcgen05.wait::ld/st`, cp/mma at a landed later commit of the same warp) before the other is issued, under sound mbarrier and named-barrier happens-before between roles (trust item 6, with partial credit of a multi-warp role's arrivals; no lockstep contents) | F1 a conflicting cross-role pair unordered even under the most generous lockstep reading; F2 an access outside the allocation; F3 an ld/st outside its warp's lane quarter; undecided (U1): a pair ordered only under the ledger's lockstep contents, with no certain counterexample | N1 same-role hazards that are not PTX pipelined pairs; N2 intra-role cross-warp pairs no `bar.sync` orders; N3 a blocked wait |
+| 1   | TMEM reuse ordered: every pair of tcgen05 ld/st/cp/mma accesses of different roles that touch a common TMEM cell (lane x 32-bit column), one writing, is ordered: one completes (ld/st at the role's next `tcgen05.wait::ld/st`, cp/mma at a landed later commit of the same warp) before the other is issued, under sound mbarrier and named-barrier happens-before between roles (trust item 6, with partial credit of a multi-warp role's arrivals; no lockstep contents) | F1 a conflicting cross-role pair unordered even under the most generous lockstep reading; F2 an access outside the allocation; F3 an ld/st outside its warp's lane quarter; undecided: (U1) a pair ordered only under the ledger's lockstep contents, with no certain counterexample; F1 pairs while a named barrier id is used with two counts or the cluster's ledger does not converge | N1 same-role hazards that are not PTX pipelined pairs; N2 intra-role cross-warp pairs no `bar.sync` orders; N3 a blocked wait |
 
 Decided on the P1 KIR, reported in its own report section and `report.json`
 `variants_p1`. In the PTX translation (the default) both frontends make one P1 KIR per
-variant for P1-1 and P1-2 (`frontend_ptx.md`, "P1 pass"): TMEM addresses are absolute
-(CuTe's, from column 0 of a 512-column allocation) or relative to the allocation (read
-back from `tcgen05.alloc`'s shared-memory slot, as Triton does). A refused P1-1
-translation (R1-R10, `frontend_ptx.md`; R1-R9 in the legacy CuTe translation,
+variant that uses TMEM or has a bulk async store, for P1-1 and P1-2 (`frontend_ptx.md`,
+"P1 pass"): TMEM addresses are absolute (CuTe's, from column 0 of a 512-column
+allocation) or relative to the allocation (read back from `tcgen05.alloc`'s
+shared-memory slot, as Triton does). A refused P1-1
+translation (R1-R3, R5-R7 and R10, `frontend_ptx.md`; R1-R9 in the legacy CuTe translation,
 `frontend_cute.md`) is UNDECIDED on every input of its variant (a failed one an ERROR)
 and leaves P1-2 to be decided without it; the legacy TTGIR translation has no P1-1 pass
 ("not checked"). A PASS rests on sound
@@ -227,10 +232,10 @@ such event of a role is issued by all its warps.
 
 | P1  | Spec | FAIL / undecided | NOTE |
 | --- | ---- | ---------------- | ---- |
-| 2   | Async store sources reuse ordered: every write of shared memory overlapping the source of a bulk async store (`cp.async.bulk.tensor` / `cp.reduce.async.bulk.tensor` / `cp{.reduce}.async.bulk` global <- shared::cta, bulk_group), and every write of the tensormap of an in-kernel descriptor it reads (`tensormap.cp_fenceproxy`), is ordered: issued after a `cp.async.bulk.wait_group{.read}` of the store's issuing thread completed its group (`.read` covers the tensormap read: PTX ISA, `wait_group`) and that wait happens before it (mbarrier and exact named-barrier happens-before, the issuer's program order), or happens before the store is issued | F1 a shared-memory write, F2 a tensormap write (also one by another cluster), unordered even in the lockstep reading; undecided: U1 ordered only in the lockstep reading, U2 by an issuer program order the KIR does not pin down (for another lane of a fixed-lane issuer's warp: with a `bar.warp.sync`, which the KIR drops), U3 a load's landing issued before the store that its mbarrier's bytes do not show landed before the store is issued (trust item 8), U4 a store or write after a wait the ledger finds blocked | N1 a store its issuer never waits for; N2 a blocked wait |
+| 2   | Async store sources reuse ordered: every write of shared memory overlapping the source of a bulk async store (`cp.async.bulk.tensor` / `cp.reduce.async.bulk.tensor` / `cp{.reduce}.async.bulk` global <- shared::cta, bulk_group), and every write of the tensormap of an in-kernel descriptor it reads (`tensormap.cp_fenceproxy`), is ordered: issued after a `cp.async.bulk.wait_group{.read}` of the store's issuing thread completed its group (`.read` covers the tensormap read: PTX ISA, `wait_group`) and that wait happens before it (mbarrier and exact named-barrier happens-before, the issuer's program order), or happens before the store is issued | F1 a shared-memory write, F2 a tensormap write (also one by another cluster), unordered even in the lockstep reading; undecided: U1 ordered only in the lockstep reading, U2 by an issuer program order the KIR does not pin down (for another lane of a fixed-lane issuer's warp: with a `bar.warp.sync`, which the KIR drops), U3 a load's landing issued before the store that its mbarrier's bytes do not show landed before the store is issued (trust item 8), U4 a store or write after a wait the ledger finds blocked; U5 a store whose source meets, on the input, shared bytes written outside the P1-2 events (mbarrier objects, `tcgen05.alloc`'s slot, tensormap staging buffers, CLC responses, writes under a data predicate) that the frontend lists for a source without static bounds (KIR `misses`); also F pairs while a named barrier id is used with two counts or the cluster's ledger does not converge | N1 a store its issuer never waits for; N2 a blocked wait |
 
 Decided on the P1 KIR either frontend writes in the PTX translation (the default) for
-a variant with a bulk store, the one P1-1 is decided on (`<spec>.p1.json` TTGIR, for a
+a variant with a bulk store, the one P1-1 is decided on (`<spec>.p1.json` TLX/Triton, for a
 launch with a preferred cluster also `<spec>@cluster<dims>.p1.json`, all clusters
 preferred; `<kernel>__<digest>.p1.json` CuTe; `frontend_ptx.md`, "P1-2 pass"; top-level
 `p1` names it), reported in a section of its own after P1-1's (FAIL and UNDECIDED count
@@ -285,10 +290,12 @@ A verdict depends on exactly these items (`design.md`, "Trust base"):
    checked in the DSL's PTX, and their commit by the same lane, which the kernel's
    `elect_one` or a whole-warp commit gives: not checked) and the PTX completion rules
    it encodes; for addresses relative to the allocation, that the load of
-   `tcgen05.alloc`'s slot (in its basic block, after a barrier, no shared-memory write
-   between: checked) reads the allocation's address, i.e. that no other role writes the
-   slot (not checked).
-6. **P1-1 only:** the P1 ledger (the ledger of item 4 with per-wait needs from
+   `tcgen05.alloc`'s slot (in its basic block, after an unguarded barrier sync without
+   a thread count or with a constant one of at least the role's threads before it is
+   split by warps, with no shared-memory write and no write of the alloc's address
+   register between: checked) reads the allocation's address, i.e. that no other role
+   writes the slot (not checked).
+6. **P1-1 (and P1-2, item 8):** the P1 ledger (the ledger of item 4 with per-wait needs from
    the arrivals that may precede a wait's return, argued sound in Ledger.lean,
    not proved), named-barrier semantics, and the reading of a role of several
    warps on which every PASS rests. The P1 pass makes every warp of a role issue
@@ -307,7 +314,10 @@ A verdict depends on exactly these items (`design.md`, "Trust base"):
    cross-warp pairs are notes. The ledger's lockstep contents never decide a
    PASS: they only separate F1 from undecided. tcgen05 fences and TMEM
    allocation lifetime are not checked (the kernels checked so far have no tcgen05
-   fences).
+   fences). `TmemReuse.Holds` and `StoreReuse.Holds` are stated over the pair
+   searches (the window search, the cursor search); that they miss no pair is argued
+   in their docstrings and tested against all-pairs references (the self-checks of
+   `tests/lean/run_all.sh`), not proved.
 7. **P0-6 only:** the barrier pass's uniformity rules (`specs.md` "P0-6": exact
    thread-index instances; weak shared-memory loads at a uniform address written
    before a synchronization every reader passed; the value a spin loop accepted, as
@@ -323,8 +333,9 @@ A verdict depends on exactly these items (`design.md`, "Trust base"):
    reading that `cp.async.bulk.wait_group.read` also covers the store's tensormap
    read; `elect.sync` electing the same lane for the same membermask (a store and a
    write of one elected lane are one thread's); the frontend's write set (every PTX
-   instruction that writes shared memory is a `smem_write`, refused, or provably
-   disjoint from every store source, and every global write of a buffer that holds a
+   instruction that writes shared memory is a `smem_write`, refused, or disjoint from
+   every store source, provably from one with static bounds and on each input from
+   one without, U5 where they meet; and every global write of a buffer that holds a
    store's tensormap a `tmap_write` or refused, `frontend_ptx.md` "P1-2 pass"); and the
    participants of a named barrier being its roles' threads, all of the CTA's for a
    barrier whose count is the CTA's (idle warps included). A bulk store several lanes
@@ -388,11 +399,12 @@ bulk copies, `st.async`/`red.async` into another CTA and the cluster barrier are
 checked with one barrier ledger per cluster, and P1-1 and P1-2 run per cluster (CuTe: a
 cta_group::2 MMA or copy accesses the TMEM of both CTAs of its pair); which CTA's data a
 copy carries is not checked. A TLX/Triton launch with a preferred cluster is checked in
-both geometries (all regular, all preferred: P0, P0-6 and P1-2 KIRs each; the legacy
+both geometries (all regular, all preferred: P0, P0-6 and P1 KIRs each; the legacy
 TTGIR translation refuses its P0 KIR, checking one geometry); not covered: P0-3 of a
 launch that mixes them and P1-2's tensormap check across clusters of the two
-geometries. Refused: the all-preferred P0 and P1-2 KIRs of a kernel with CLC, the
-all-preferred KIRs of launches whose preferred cluster breaks a rule CUDA states for it
+geometries. Refused: the all-preferred P0 and P1 KIRs of a kernel with CLC, the
+all-preferred KIRs of launches that disagree on their preferred cluster or whose preferred
+cluster breaks a rule CUDA states for it
 (no regular cluster, a preferred x or y that is no multiple of the regular one or another
 z, dims that do not divide the grid), a CuTe launch with a preferred cluster and a TLX
 launch whose function's required cluster differs from its cluster (both with their P0-6
@@ -432,13 +444,14 @@ table says when to read each):
   `tests/e2e/cases/`), with
   its fields per frontend in [frontend_ttgir.md](references/frontend_ttgir.md) "Case
   file" and [frontend_cute.md](references/frontend_cute.md) "Case files";
-- Layer 1, IR to KIR: [frontend_ttgir.md](references/frontend_ttgir.md) and
-  [frontend_cute.md](references/frontend_cute.md) (the dump, host patches, translation,
-  refusals), with the op tables [ir_ops.md](references/ir_ops.md) (TTGIR) and
-  [ir_ops_cute.md](references/ir_ops_cute.md) (CuTe): which IR op becomes which KIR event
-  or value; the shared PTX translation (the default of both frontends)
-  [frontend_ptx.md](references/frontend_ptx.md) and its op table
-  [ir_ops_ptx.md](references/ir_ops_ptx.md);
+- Layer 1, PTX (or IR) to KIR: the shared PTX translation (the default of both
+  frontends) [frontend_ptx.md](references/frontend_ptx.md) and its op table
+  [ir_ops_ptx.md](references/ir_ops_ptx.md); the host adapters (the dump, host patches)
+  and the legacy IR translations and their refusals in
+  [frontend_ttgir.md](references/frontend_ttgir.md) and
+  [frontend_cute.md](references/frontend_cute.md), with the legacy op tables
+  [ir_ops.md](references/ir_ops.md) (TTGIR) and [ir_ops_cute.md](references/ir_ops_cute.md)
+  (CuTe): which IR op becomes which KIR event or value;
 - KIR: [kir.md](references/kir.md), the JSON contract between the layers;
 - Layer 2 and the report: [specs.md](references/specs.md) (each spec's Prop, notes,
   outcomes, evaluation errors, Lean's report lines, report.json, limits);
@@ -450,9 +463,9 @@ table says when to read each):
 | [references/design.md](references/design.md)                                              | changing either layer, or explaining the architecture and trust base                                                          |
 | [references/specs.md](references/specs.md)                                                | interpreting a FAIL, a note or an undecided spec, reading report.json, or before reporting: exact Props, shared notions, evaluation errors, report.json keys, limits |
 | [references/kir.md](references/kir.md)                                                    | changing a frontend, writing a `tests/lean` fixture, or debugging `invalid_kir`                                               |
-| [references/frontend_ttgir.md](references/frontend_ttgir.md)                              | writing a TLX/Triton case, or the TTGIR frontend refuses (case format, environment pinning, host patches, CLC)                |
-| [references/frontend_cute.md](references/frontend_cute.md)                                | writing a CuTe case or builder, or the CuTe frontend refuses (work anchors, analyzed stage, DSL pin)                          |
-| [references/ir_ops.md](references/ir_ops.md), [ir_ops_cute.md](references/ir_ops_cute.md) | an op is unknown or refused, or you need the events an op produces and which threads issue them                               |
+| [references/frontend_ttgir.md](references/frontend_ttgir.md)                              | writing a TLX/Triton case, or its dump fails or the legacy TTGIR translation refuses (case format, environment pinning, host patches, CLC)                |
+| [references/frontend_cute.md](references/frontend_cute.md)                                | writing a CuTe case or builder, or its dump fails or the legacy CuTe DSL MLIR translation refuses (work anchors, analyzed stage, DSL pin)                          |
+| [references/ir_ops.md](references/ir_ops.md), [ir_ops_cute.md](references/ir_ops_cute.md) | in the legacy translations: an op is unknown or refused, or you need the events an op produces and which threads issue them                               |
 | [references/frontend_ptx.md](references/frontend_ptx.md)                                  | a run in the PTX translation (the default): how the PTX becomes roles and events, work anchors, how to read a refusal                     |
 | [references/ir_ops_ptx.md](references/ir_ops_ptx.md)                                      | in the PTX translation: an instruction is unknown or refused, its events and issuing threads (TMA, sub-byte)                  |
 | [references/cases.md](references/cases.md)                                                | choosing a case for a kernel, or writing a new case (fields, annotations, which inputs to choose)                             |
@@ -461,10 +474,10 @@ table says when to read each):
 ## Tests
 
 ```bash
-$S/tests/lean/run_all.sh                    # Layer 2: positive/negative controls per spec (tests/lean/p1: P1-1, p1_2: P1-2, nb: P0-6, gsync: P0-7), the evaluator's self-checks
+$S/tests/lean/run_all.sh                    # Layer 2: positive/negative controls per spec (tests/lean/p1: P1-1, p1_2: P1-2, nb: P0-6, gsync: P0-7), the evaluator's self-checks (also of the P1 pair searches)
 python3 -I $S/tests/e2e/test_e2e.py         # lkv.py end to end, ~2 min (frontends + Lean, no GPU)
-python3 -I $S/tests/cute/test_core.py       # CuTe translation, pure Python
-python3 -I $S/tests/ptx/test_translate.py   # PTX translation, pure Python (and tests/ptx/test_*.py)
+python3 -I $S/tests/cute/test_core.py       # legacy CuTe DSL MLIR translation and to_kir checks, pure Python
+python3 -I $S/tests/ptx/test_translate.py   # PTX translation, pure Python (and the other tests/ptx/test_*.py but test_gpu_*)
 # Frontend tests: tests/ttgir/test_translate.py, test_ttgir.py, test_ptx_capture.py (Triton)
 # and tests/cute/test_frontend.py (CuTe DSL, run once per supported DSL release),
 # test_ptx_capture.py; tests/ttgir/test_gpu_parity.py and

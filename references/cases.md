@@ -16,12 +16,12 @@ DSL `frontend_cute.md`, "Case files" (a CuTe case also needs a builder).
 
 1. **Source:** the `rev`, the export directory, the repo path, the module and the
    **public host entry point**, so that the real validation, tile tables, grids and flag
-   selection run. Name the kernel with `kernel` (TTGIR) or annotate each launched jit
+   selection run. Name the kernel with `kernel` (TLX/Triton) or annotate each launched jit
    class under `kernels` (CuTe). Set `num_sms` small (2) so that work items outnumber
-   SMs. Non-default variant switches go in `env` (or TTGIR `module_overrides`). A CuTe
+   SMs. Non-default variant switches go in `env` (or TLX/Triton `module_overrides`). A CuTe
    case names the DSL release its sources target in `dsl` (4.4.2, the default, or 4.6.1).
 2. **Inputs** (which ones: "Choose the inputs" below): only shapes, dtypes and integer
-   metadata matter; data tensors are zeros. TTGIR arguments are `{"dtype","shape"}`,
+   metadata matter; data tensors are zeros. TLX/Triton arguments are `{"dtype","shape"}`,
    `{"dtype","values"}` or `{"ref"}`, and `setup` steps call real host helpers. CuTe
    inputs are the fields the builder reads. Say what each input exercises (`why`, or the
    case `description`).
@@ -30,10 +30,14 @@ DSL `frontend_cute.md`, "Case files" (a CuTe case also needs a builder).
    `all`, `[[lo, hi], ...]` rows, or `unchecked` with a reason for reduce-only or padded
    outputs); an unnamed output fails P0-3. `tensors.<arg>.segments = {dim, offsets, per}`
    marks jagged tensors (P0-1 segments, P0-3 ownership). `work` maps batch/head/block
-   to a variable (TTGIR) or a `{"load", "where"}` anchor (CuTe). `elision_flags` (TTGIR:
-   top level; CuTe: per jit class) names the flags that select a mask-elided fast path;
-   they must be flags of the variant (checked), and P0-5 judges the inputs that set them.
-   Optional: `clc_schedules` (TTGIR, default all three).
+   to a variable (TLX/Triton) or a `{"load", "where"}` anchor (CuTe). `elision_flags`
+   (TLX/Triton: top level; CuTe: per jit class) names the flags that select a mask-elided
+   fast path; they must be flags of the variant (checked), and P0-5 judges the inputs
+   that set them.
+   Optional: `clc_schedules` (TLX/Triton, default all three); for P0-7 (TLX/Triton
+   kernels whose CTAs synchronize through global memory) `gsync` with `sync_tensors`,
+   `claims`, `relay_channels` and `protocols` (`frontend_ttgir.md`, "Global
+   synchronization").
 
 ## Choose the inputs
 
@@ -78,5 +82,5 @@ condition happens, ask the user. LKV's own tests (`tests/`) keep empty and out-o
 inputs: they check LKV, not a kernel.
 
 Give sibling copies of a kernel the same inputs. Try a new case on one input first
-(`--inputs`); a frontend refusal names the op, its IR line and its source `file:line`
-(`<out>/logs/`).
+(`--inputs`); a frontend refusal names the PTX instruction (the IR op in the legacy
+translation), its line and its source `file:line` (`<out>/logs/`).

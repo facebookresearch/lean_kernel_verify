@@ -87,17 +87,19 @@ and a CTA with no work included; `cases.md` says which inputs a case checks.
 | 4 | **mbarrier protocol**: wait parity matches the intended completion (stale repeats, a data consumer starting at parity 1), expect_tx bytes equal the bytes landing in each waited phase, no TMA bytes land in a phase nobody waits for, expect_tx issued before the loads it accounts for | E10 (issue counts), the PTX ISA's mbarrier rules | per-barrier phase ledger over the event sequences |
 | 5 | **Mask-elision soundness**: an input for which the host selects a mask-elided variant (a flag the case lists in `elision_flags`, e.g. FULL_TILES) satisfies P0-1 and P0-3 on that variant | E11 | the P0-1/P0-3 checks of those inputs, reported under P0-5 |
 | 6 | **Named barriers convergent**: every named barrier (`bar.sync`, `bar.arrive`, `bar.red`) is reached by its participant warps the same number of times with the same id and count, every branch and loop exit deciding that uniform over them: no barrier under a condition that differs between them (F1, e.g. a partition barrier the compiler puts before an async MMA inside a branch on the thread index that only one warp takes), none in a loop whose trip count may differ between them (F2, e.g. a partition barrier inside a spin loop that re-reads a strong load: warps leave it in different iterations and pair instances across iterations), no count other than 32 x the warps that meet (F3); checked from the PTX of every variant | the PTX ISA's barrier rules (an aligned barrier is executed by all threads of a warp; an instance completes at its thread count) | value classes over the PTX (uniform, per lane, per warp, per thread; strong loads and atomics nondet) and a lockstep pairing of barrier instances per CTA, `specs.md` "P0-6" |
+| 7 | **Global waits reached, co-residency** (opt-in, case `gsync`: kernels whose CTAs synchronize through global memory): every take of a tagged word returns (a store of the launch carrying its tag is reached), and a take of another CTA's store runs in a grid within the co-resident capacity (UNDECIDED without a capacity) | none | optimistic progress over the role instances of one launch (stores, mbarrier arrivals and named-barrier syncs take effect when reached), `specs.md` "P0-7" |
 
 ### P1
 
-* **Implemented: P1-1 TMEM reuse ordered** (CuTe, `specs.md` "P1-1"): cross-role TMEM
-  accesses to a common cell, one writing, must be ordered by sound mbarrier/named-barrier
-  happens-before with PTX completion (wait::ld/st, landed commits); pairs only the
-  ledger's lockstep contents order leave the input undecided. Basis: the PTX ISA's
-  tcgen05 completion rules (a load or store completes at the issuing warp's
-  `tcgen05.wait::ld`/`::st`, a copy or MMA at a landed `tcgen05.commit`).
-* **Implemented: P1-2 async store sources reuse ordered** (the PTX translation of
-  TLX/Triton kernels, `specs.md` "P1-2"): a write of the shared memory a bulk async store
+* **Implemented: P1-1 TMEM reuse ordered** (both families in the PTX translation, and
+  the legacy CuTe translation; `specs.md` "P1-1"): cross-role TMEM accesses to a common
+  cell, one writing, must be ordered by sound mbarrier/named-barrier happens-before with
+  PTX completion (wait::ld/st, landed commits); pairs only the ledger's lockstep contents
+  order leave the input undecided. Basis: the PTX ISA's tcgen05 completion rules (a load
+  or store completes at the issuing warp's `tcgen05.wait::ld`/`::st`, a copy or MMA at a
+  landed `tcgen05.commit`).
+* **Implemented: P1-2 async store sources reuse ordered** (both families in the PTX
+  translation, `specs.md` "P1-2"): a write of the shared memory a bulk async store
   (TMA or bulk, store or reduce) reads, or of the tensormap of an in-kernel descriptor it
   reads, must follow a `cp.async.bulk.wait_group{.read}` of the store's issuing thread that
   completed its group, by sound happens-before, or precede the store. It catches the classic
@@ -109,10 +111,10 @@ and a CTA with no work included; `cases.md` says which inputs a case checks.
   of the source and the tensormap).
 * Buffer reuse WAR/RAW across stages and persistent tiles in shared and global memory
   beyond bulk store sources (E12: e.g. a TMA load overwriting a tile other warps still
-  read; the data-ready side of loads), and TMEM in TTGIR/TLX kernels (needs
-  interleavings).
+  read; the data-ready side of loads).
 * Global deadlock freedom: wait cycles that depend on timing, minimum ring depth (cycles
-  certain in the lockstep model are P0-2).
+  certain in the lockstep model are P0-2; global waits that never return in the
+  optimistic progress model, and cross-CTA waits beyond the co-resident capacity, P0-7).
 * Completion/wait work-item correspondence: the k-th completion of a slot and a role's
   k-th wait on it belong to the same work item. It catches a mid-run extra completion
   that the waits absorb in order (e.g. an MMA commit for a zero-length tile the
@@ -125,10 +127,11 @@ and a CTA with no work included; `cases.md` says which inputs a case checks.
 * Cluster/2-CTA beyond the mbarrier protocol, TMEM reuse and store-source reuse (CuTe,
   and TLX/Triton in the PTX translation: remote arrives, multicast commits, cta_group::2
   and multicast loads, DSMEM bulk copies, `st.async` / `red.async` into another CTA and
-  the cluster barrier are P0 events; CuTe cta_group::2 MMAs and copies are P1-1 accesses
-  of both CTAs of the pair): cross-CTA data flow, TTGIR 2-CTA in the legacy translation;
+  the cluster barrier are P0 events; cta_group::2 MMAs and copies are P1-1 accesses of
+  both CTAs of the pair): cross-CTA data flow, TTGIR 2-CTA in the legacy translation;
   TMEM rules beyond ordering (allocation lifetime, relinquish, fences) and the allocator
-  protocol; cross-CTA flags and CLC schedulers.
+  protocol; cross-CTA flags beyond P0-7 (what they publish and its memory ordering) and
+  CLC schedulers.
 * TMA descriptor legality (box <= 256, swizzle span, 16 B alignment, box == smem tile).
 * Writer/reader index-map agreement (smem view stages, inter-kernel SF layouts).
 * Async completion (incl. thread affinity), proxy fences (both directions, tensormap proxy).
@@ -153,9 +156,12 @@ extraction IR, multi-GPU signalling.
 A P0 result depends on exactly these things:
 
 1. the compiler output for the analyzed config (nothing below it is checked): the kernel's
-   PTX in the PTX translation (the default), else its IR (`--frontend legacy`);
+   PTX in the PTX translation (the default), else its IR (`--frontend legacy`; P0-6 reads
+   the PTX in either);
 2. the Lean semantics of each op the frontend extracts (one table per dialect, PTX
-   included, written from the PTX ISA and TLX/CuTe docs, the same for every kernel);
+   included, written from the PTX ISA and TLX/CuTe docs, the same for every kernel; the
+   issue counts of TMA and bulk copies follow what ptxas emits, measured on hardware per
+   compiler version);
 3. the Lean compiler (`native_decide`, T1), which decides every verdict;
 4. for P0-2 and P0-4, the phase ledger algorithm (references/design.md, trust base),
    whose soundness against mbarrier semantics is argued informally;
@@ -165,7 +171,15 @@ A P0 result depends on exactly these things:
    kernel never writes), its node splitting, the recorded contents of metadata tensors
    and, for arrive-based protocols, the lockstep pairing of barrier instances with the
    warp-ahead reading (no role runs a whole instance ahead of the others; `specs.md`
-   "P0-6", design.md trust base item 7).
+   "P0-6", design.md trust base item 7);
+6. for a handoff through shared memory (kir.md change 17), the parts of one role arriving
+   in lockstep and the frontend's write set for the channel (every other write that may
+   touch its bytes refused, or assumed to miss them by a KIR `assume`);
+7. for P0-7, its optimistic progress, a tagged word's store of a tag being the one store
+   every take of that tag reads, relay slots written once per CTA, the representative
+   claim schedule (a PASS on it is reported UNDECIDED), the occupancy model behind
+   `capacity`, and for protocol regions the single-transaction warp accesses of the
+   protocol automata (`specs.md` "P0-7").
 
 Nothing in the chain is hand-modeled per kernel.
 

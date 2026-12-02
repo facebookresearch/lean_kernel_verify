@@ -77,7 +77,8 @@ source line, if a value it drops (floating-point data, shared or tensor memory c
 a data load) reaches one of them. A verdict rests on the PTX it translates (nothing below
 it is checked; the op table's TMA issuing rules are measured on Blackwell hardware for
 each `ptxas` version), the host adapter's patches, the op table, `native_decide`, for
-P0-2, P0-4, P1-1 and P1-2 a phase-ledger algorithm that is argued sound but not proved,
+P0-2, P0-4, P1-1 and P1-2 a phase-ledger algorithm that is argued sound but not proved
+(for P1-1 and P1-2 also pair searches argued to miss no pair, and tested),
 and for P0-6 the barrier pass's uniformity rules and, for arrive-based protocols, the
 warp-ahead reading. The translation is in
 [references/frontend_ptx.md](references/frontend_ptx.md), the architecture and the trust
@@ -85,7 +86,8 @@ base in [references/design.md](references/design.md).
 
 `lkv.py run --frontend legacy` translates the compiler IR (TTGIR for TLX/Triton, MLIR for
 the CuTe DSL) instead: an older translator, kept for constructs the PTX translator still
-refuses; it refuses others (e.g. TLX/Triton cluster kernels) and does not check P1-2.
+refuses; it refuses others (e.g. TLX/Triton cluster kernels) and does not check P1-2
+(for TLX/Triton, no P1 spec at all).
 
 ## Requirements
 
@@ -152,13 +154,14 @@ write one: [references/cases.md](references/cases.md).
 
 ```bash
 tests/lean/run_all.sh                    # Lean layer: verdicts, counterexamples and notes of every KIR fixture
-python3 -I tests/ptx/test_translate.py   # PTX translator, pure Python (also the other tests/ptx/test_*.py)
+python3 -I tests/ptx/test_translate.py   # PTX translator, pure Python (also the other tests/ptx/test_*.py but test_gpu_*)
 python3 -I tests/e2e/test_e2e.py Unit    # lkv.py's reading of Lean's output, its report and command line
 ```
 
 The host adapters' tests need the kernel's stack: `tests/ttgir/test_ptx_capture.py`
 (Triton with TLX) and `tests/cute/test_ptx_capture.py` (CuTe DSL) check the PTX and the
-launch records they capture, and `tests/e2e/test_e2e.py EndToEnd` runs `lkv.py run`. On a
+launch records they capture, and the probe tests of `tests/e2e/test_e2e.py EndToEnd` run
+`lkv.py run` (its `test_lean_fixtures` runs `lkv.py check` and needs only Lean). On a
 Blackwell GPU, `tests/ptx/test_gpu_*.py` check the TMA issuing rules, packed sub-byte TMA
 and the TMA descriptor decoder against the hardware, and `tests/ttgir/test_gpu_parity.py`
 and `tests/cute/test_gpu_parity.py` that the CPU-only run compiles what a real launch
