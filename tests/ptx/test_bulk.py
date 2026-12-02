@@ -90,11 +90,11 @@ def p12(body, threads=128, **kw):
     return run(PRE + body + "\n    ret;\n", threads=threads, **P12, **kw)
 
 
-def refusal(f) -> str:
+def refusal(f: "T.Facts") -> str:
     return f.refusals[0]["msg"] if f.refusals else ""
 
 
-def stored(f, n: int, role: int = 0) -> tuple:
+def stored(f: "T.Facts", n: int, role: int = 0) -> tuple:
     """The trace entry of the only bulk store of role `role` on input n (fixtures
     evaluate(): ("bulk_store", lo, hi, the runs of its `misses` that [lo, hi) meets))."""
     (t,) = [t for t in evaluate(f, {"x": 1, "n": n}, role=role) if t[0] == "bulk_store"]
@@ -235,7 +235,7 @@ class Swizzle(unittest.TestCase):
     SBUF = ".shared .align 1024 .b8 sbuf[8192];"
     G = "    shr.u32 %r63, %r62, 3;\n    and.b32 %r64, %r63, 112;\n"  # g(x)
 
-    def offsets(self, f) -> list:
+    def offsets(self, f: "T.Facts") -> list:
         """The write's offset in sbuf of each thread (KIR values)."""
         (lp,) = [s for s in statements(f.roles[0]["body"]) if s["op"] == "for"]
         (x,) = events(f, "smem_write")
@@ -520,11 +520,11 @@ DONE:
         # value's sign, other shifts) is no remainder, unbounded
         x, y = E.var("x", 32), E.var("y", 32)
 
-        def srem(j: int, bias):
+        def srem(j: int, bias: tuple) -> tuple:
             m = E.const(-(1 << j), 32)
             return E.bin("sub", x, E.bin("and", E.bin("add", x, bias), m))
 
-        def sh(op: str, a, s: int):
+        def sh(op: str, a: tuple, s: int) -> tuple:
             return E.bin(op, a, E.const(s, 32))
 
         self.assertEqual(bulk._iv(srem(1, sh("lshr", x, 31))), (-1, 1))
@@ -544,7 +544,7 @@ class XorBounds(unittest.TestCase):
         x = E.bin("and", E.var("n", 32), E.const(31, 32))  # [0, 31]
         y = E.bin("add", E.bin("and", E.var("n", 32), E.const(1, 32)), E.const(1, 32))
 
-        def xor(a, m: int):
+        def xor(a: tuple, m: int) -> tuple:
             return E.bin("xor", a, E.const(m, 32))
 
         self.assertEqual(bulk._iv(xor(x, 0x40)), (0, 127))
@@ -782,7 +782,7 @@ SKIP{k}:
 """
 
 
-def in_kernel(drain: str, kp=KP):
+def in_kernel(drain: str, kp: list = KP) -> "T.Facts":
     decl = ", ".join(_DECL[k].format(i=i) for i, (k, _n, _v) in enumerate(kp))
     body = STAGE + ITEM.format(k=0) + drain + ITEM.format(k=1)
     text = f"""
@@ -918,10 +918,10 @@ WAIT:
 
 class DeadLets(unittest.TestCase):
     def test_lets_nothing_reads_are_dropped(self):
-        def var(n):
+        def var(n: str) -> dict:
             return {"e": "var", "w": 32, "name": n}
 
-        def load(t):
+        def load(t: str) -> dict:
             return {
                 "e": "load",
                 "w": 32,
@@ -981,7 +981,7 @@ class ThreadsPerIssue(unittest.TestCase):
     {arrive}
 """
 
-    def tpi(self, arrive: str, **kw) -> tuple:
+    def tpi(self, arrive: str, **kw: object) -> tuple:
         f = p12(self.BODY.format(arrive=arrive), threads=32, family="cute", **kw)
         self.assertEqual((f.refusals, kir_errors(f)), ([], []))
         (a,) = events(f, "arrive")
@@ -1018,7 +1018,7 @@ class WarpSync(unittest.TestCase):
     @%p13 st.shared.u32 [%r10], %r1;
 """
 
-    def syncs(self, sync: str, **kw) -> list:
+    def syncs(self, sync: str, **kw: object) -> list:
         f = p12(self.BODY.format(sync=sync), threads=32, **kw)
         self.assertEqual((f.refusals, kir_errors(f)), ([], []))
         evs = ("bulk_wait", "warp_sync", "smem_write")
