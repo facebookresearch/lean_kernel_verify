@@ -30,3 +30,14 @@ blocked not decided on this input: the write at blocked.py:3 (role a, the electe
 blocked F1: the write at blocked.py:3 (role a, the elected lane of warp 0) writes smem [0, 16) while the bulk store at blocked.py:10 (role b, the elected lane of warp 1) reading smem[0, 1024) may still read it
 assume_stop F1: the write at assume_stop.py:6 (role w, lane 0 of warp 0) writes smem [0, 16) while the bulk store at assume_stop.py:2
 assume_stop assume_stop.py:5: cta (0,0,0) role w: not decided on this input: 1 role trace(s) stop at a model assumption that does not hold (the write misses the capture)
+misses misses.py:3: cta (0,0,0) role w: not decided on this input: the bulk store at misses.py:3 (role w, lane 0 of warp 0) reading smem[49, 65) meets smem [64, 72), bytes written outside the P1-2 events (an mbarrier object): their order with the store's read is not modeled
+misses reading smem[71, 87) meets smem [64, 72), bytes written outside the P1-2 events (an mbarrier object)
+misses reading smem[-8, 8) meets smem [0, 4), bytes written outside the P1-2 events (st.shared under a data predicate)
+misses reading smem[4090, 4106) meets smem [4096, 4100), bytes written outside the P1-2 events (tcgen05.alloc's address slot): their order with the store's read is not modeled (2 more store(s) at this line in this CTA)
+misses not decided on this input: 1 bulk store(s) read shared bytes written outside the P1-2 events, in an order with those writes the KIR does not give; P1-2 is proved only if no store's source meets such bytes
+misses not decided on this input: 3 bulk store(s) read shared bytes written outside the P1-2 events
+misses F1: the write at misses.py:5 (role w, lane 0 of warp 0) writes smem [0, 16) while the bulk store at misses.py:3 (role w, lane 0 of warp 0) reading smem[0, 16) may still read it: unordered, even under the lockstep reading
+misses reading smem[0, 16) meets smem [0, 4), bytes written outside the P1-2 events (st.shared under a data predicate)
+misses not decided on this input: 1 conflicting pair(s) of a bulk store and a write are ordered only under the lockstep reading or by a same-thread program order the KIR does not pin down; 1 bulk store(s) read shared bytes written outside the P1-2 events, in an order with those writes the KIR does not give; P1-2 is proved only if sound happens-before orders every pair and no store's source meets such bytes
+staging_lane0 F1: the write at staging_lane0.py:8 (role staging, lane 0 of warp 0) writes smem [0, 64) while the TMA store at staging_lane0.py:12 (role staging, lane 0 of warp 0) reading smem[0, 8192) may still read it: unordered, even under the lockstep reading
+staging_lane0 (383 more pair(s) at these two lines in this CTA)

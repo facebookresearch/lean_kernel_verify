@@ -23,7 +23,10 @@ source, completed through its mbarrier before the store or not (`landing`), also
 pair whose loads complete on the pair leader's mbarrier (`pair_chain`); a write after a
 wait that never returns in the lockstep model (`blocked`, U4; `blocked_cross`, a tensormap
 write in another CTA); an st.async into the other CTA's store source (`cluster_remote`);
-an `assume` that does not hold (`assume_stop`).
+an `assume` that does not hold (`assume_stop`); a store source without static bounds whose
+`misses` (KIR change 19) it meets on some inputs (`misses`, U5: at and one byte into a run, at a
+negative offset, beside a certain F1 or a U2 pair); the CuTe DSL staging buffer of
+tests/e2e/cases/store_reuse_staging_cute.json, stored by thread 0 (`staging_lane0`).
 """
 
 import sys
@@ -388,6 +391,74 @@ def assume_stop():
     return kernel("assume_stop", roles, inputs, ("MODE",))
 
 
+def misses():
+    """A 1-warp role: per tile i of T, lane 0 bulk-stores 16 bytes from smem + SRC (a parameter:
+    a source without static bounds), commits and waits for it. The store's `misses` (KIR change
+    19) name smem [0, 4) (a write under a data predicate), [64, 72) (an mbarrier object) and
+    [4096, 4100) (tcgen05.alloc's address slot): where the bytes it reads meet one, P1-2 is
+    undecided (U5) and the role goes on. SRC 48 ends at [64, 72) and 72 starts at its end
+    (PASS), 49 and 71 meet one byte of it (U5); -8 meets [0, 4) (offsets read signed; read
+    unsigned the source would miss it: a false PASS); 4090 over three tiles (one U5 line for
+    the three stores). MODE 1: lane 0 also writes the source after the store, before the wait
+    (F1: FAIL, beside the U5 line where the source meets a run); 2: lane 5 writes it after
+    the wait (U2, beside U5: one `not decided` head line names both)."""
+    f = "misses.py"
+    st = store(var("SRC"), 16, f"{f}:3", lane=0, kind="bulk")
+    st["misses"] = [{"lo": 0, "hi": 4, "what": "st.shared under a data predicate"},
+                    {"lo": 64, "hi": 72, "what": "an mbarrier object"},
+                    {"lo": 4096, "hi": 4100, "what": "tcgen05.alloc's address slot"}]  # fmt: skip
+    body = [
+        for_("i", c(0), var("T"), [
+            st,
+            commit(f"{f}:4"),
+            when(mode_is(1), [write1(var("SRC"), 16, f"{f}:5", c(0), c(0))], f"{f}:5"),
+            bwait(0, True, f"{f}:6"),
+            when(mode_is(2), [write1(var("SRC"), 16, f"{f}:7", c(0), c(5))], f"{f}:7"),
+        ], f"{f}:2"),
+    ]  # fmt: skip
+    inputs = [
+        inp("ends_at_run", MODE=0, SRC=48, T=1),
+        inp("one_byte_into_run", MODE=0, SRC=49, T=1),
+        inp("last_byte_of_run", MODE=0, SRC=71, T=1),
+        inp("starts_at_run_end", MODE=0, SRC=72, T=1),
+        inp("negative_offset", MODE=0, SRC=-8, T=1),
+        inp("three_tiles", MODE=0, SRC=4090, T=3),
+        inp("racy_write_meets", MODE=1, SRC=0, T=1),
+        inp("racy_write_misses", MODE=1, SRC=16, T=1),
+        inp("other_lane_meets", MODE=2, SRC=0, T=1),
+    ]
+    return kernel("misses", [role("w", 1, body)], inputs, ("MODE", "SRC", "T"))
+
+
+def staging_lane0():
+    """The staging buffer of the CuTe DSL race kernel (tests/e2e/cases/store_reuse_staging_cute.json,
+    tests/e2e/kernels/lkv_e2e_store_reuse_cute.py `Staging`): per tile of T, the 128 threads of
+    one 4-warp role write a 8192-byte buffer (64 bytes each), sync (`cute.arch.barrier()`,
+    bar.sync 0 of the CTA's 128 threads), and thread 0 (lane 0 of warp 0, no elect.sync)
+    TMA-stores it and commits; after the loop thread 0 waits `.read`. MODE 0 (drain): before
+    the writes thread 0 waits `.read` and the CTA syncs (PASS); 1 (race): neither (FAIL from
+    the second tile on: thread 0's write against its own store, the other threads' too)."""
+    f = "staging_lane0.py"
+    t = var("t")
+    body = [
+        when(mode_is(0), [bwait(0, True, f"{f}:4"), nbar(0, 128, f"{f}:5")], f"{f}:4"),
+        for_("t", c(0), c(128),
+             [write1(b("mul", t, c(64)), 64, f"{f}:8", b("udiv", t, c(32)), b("urem", t, c(32)))],
+             f"{f}:8"),
+        nbar(0, 128, f"{f}:10"),
+        store(c(0), 8192, f"{f}:12", lane=0),
+        commit(f"{f}:13"),
+    ]  # fmt: skip
+    roles = [role("staging", 4, [for_("i", c(0), var("T"), body, f"{f}:2"),
+                                 bwait(0, True, f"{f}:15")])]  # fmt: skip
+    inputs = [
+        inp("drain_three_tiles", MODE=0, T=3),
+        inp("race_one_tile", MODE=1, T=1),
+        inp("race_three_tiles", MODE=1, T=3),
+    ]
+    return kernel("staging_lane0", roles, inputs, ("MODE", "T"), cta_threads=128)
+
+
 # ------------------------------------------------------------------ landings
 
 
@@ -574,7 +645,8 @@ def cluster_remote():
 
 def fixtures():
     ks = (staging(), staging_wide(), tmap_rebuild(), handoff(), same_thread(), landing(),
-          pair_chain(), blocked(), blocked_cross(), cluster_remote(), assume_stop())  # fmt: skip
+          pair_chain(), blocked(), blocked_cross(), cluster_remote(), assume_stop(), misses(),
+          staging_lane0())  # fmt: skip
     return {k["kernel"]: k for k in ks}
 
 

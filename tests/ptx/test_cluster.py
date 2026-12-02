@@ -17,7 +17,8 @@ mask of a CTA pair's mbarrier (`leader` with .cta_group::2, LLVM's shrunken mask
 that clear a bit the offset may set or that the symbol's alignment does not cover,
 without .cta_group::2, outside a cluster of pairs); TLX's mapa of the pair leader's
 mbarrier (`leader` for rank & ~1 in clusters of 2 and 4, the own rank, refusals per
-rank; a P1-2 landing naming the leader's slot); multicast TMA loads (`cta_mask`,
+rank; a P1-2 landing naming the leader's slot); multicast TMA loads (`cta_mask`; P1-2:
+a landing in each CTA of a constant mask,
 outside a cluster, issued by several lanes, as cta_group::2 ones); a load into another
 CTA refused; multicast
 tcgen05.commit (`cta_mask`) and cta_group::2 tcgen05 ops; shared::cluster bulk copies
@@ -479,6 +480,31 @@ class TmaLoad(unittest.TestCase):
         f = run(PRE + TMA + load() + store, tmap=True, p1=["P1-2"])
         (x,) = [e for e in events(f, "smem_write") if e.get("async")]
         self.assertEqual((x["bar"], "leader" in x), ("mbar_0", False))
+
+    def test_multicast_landing_in_each_cta(self):
+        # P1-2: a multicast load (mask 3) lands at the same offset in both CTAs of the pair:
+        # an async smem_write into each (`cta`), naming no mbarrier slot
+        mc = ".multicast::cluster"
+        store = (
+            "    @%p4 cp.async.bulk.tensor.2d.global.shared::cta.bulk_group"
+            " [%rd2, {%r7, %r7}], [%r6];\n    @%p4 cp.async.bulk.commit_group;\n"
+        )
+        f = run(PRE + TMA + load("%r2", mc, ", %rs1") + store, tmap=True, p1=["P1-2"])
+        self.assertEqual(f.refusals, [])
+        xs = [e for e in events(f, "smem_write") if e.get("async")]
+        self.assertEqual([e["cta"]["v"] for e in xs], [0, 1])
+        self.assertEqual([("bar" in e, e["bytes"]) for e in xs], [(False, 4096)] * 2)
+        # a mask that is no constant (the rank plus one), one outside the cluster (4)
+        rank = "    cvt.u16.u32 %rs2, %r4;\n    add.u16 %rs2, %rs2, 1;\n"
+        f = run(
+            PRE + TMA + rank + load("%r2", mc, ", %rs2") + store, tmap=True, p1=["P1-2"]
+        )
+        self.assertIn(
+            "P1-2: a multicast TMA load whose CTA mask is not a constant", refusal(f)
+        )
+        f = run(PRE + TMA + "    mov.u16 %rs2, 4;\n" + load("%r2", mc, ", %rs2") + store,
+                tmap=True, p1=["P1-2"])  # fmt: skip
+        self.assertIn("into a CTA outside the cluster (mask 0x4)", refusal(f))
 
     def test_cta_group_2_on_the_own_mbarrier(self):
         f = run(PRE + TMA + load("%r2", ".cta_group::2"), tmap=True)

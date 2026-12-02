@@ -4,9 +4,10 @@ A case file names the kernel source at a revision, its public host entry point, 
 concrete inputs and the annotations the specs need. Verdicts cover only its inputs.
 Cases for public kernels go in `cases/`. `tests/e2e/cases/probe_tlx.json` (TLX/Triton)
 and `tests/e2e/cases/probe_cute.json` (CuTe DSL, builder in `tests/e2e/kernels/`) are
-minimal examples, and `tests/e2e/cases/store_reuse_staging_tlx.json` /
-`store_reuse_rebuild_tlx.json` are P1-2 examples (racy and drained inputs of two
-synthetic TLX kernels); each `description` says what its inputs trigger.
+minimal examples, and `tests/e2e/cases/store_reuse_staging_tlx.json`,
+`store_reuse_rebuild_tlx.json` and `store_reuse_staging_cute.json` (P1-2) and
+`tmem_reuse_tlx.json` (P1-1) are P1 examples (racy and drained inputs of synthetic TLX and
+CuTe DSL kernels); each `description` says what its inputs trigger.
 
 ## Write a new case
 

@@ -20,13 +20,16 @@ bulk store reads, read off the PTX instructions.
     store(st, tr, i, kind, src, nbytes, tmap)
                                      a bulk store (tma.py: cp{.reduce}.async.bulk{.tensor}
                                      .global.shared::cta.bulk_group)
-    landing(st, tr, i, dst, nbytes)  a TMA, bulk or cp.async copy into shared memory
-                                     (tma.py, mem.py): an asynchronous write
+    landing(st, tr, i, dst, nbytes, mask)
+                                     a TMA, bulk or cp.async copy into shared memory
+                                     (tma.py, mem.py): an asynchronous write (`mask`: a
+                                     multicast TMA load's CTA mask)
     tmap(st, tr, i, dst)             tensormap.cp_fenceproxy (tma.py): a tensormap write
     fixed(st, tr, a, nbytes, what)   shared bytes written outside the events (tensormap
                                      staging buffers, CLC responses): checked disjoint
-    finish(st, translators) -> bool  after every role: the checks below, pruning; whether
-                                     the kernel has bulk stores (P1-2 applies)
+    finish(st, translators) -> bool  after every role: the checks below, pruning, the
+                                     unbounded sources' `misses`; whether the kernel has
+                                     bulk stores (P1-2 applies)
 
 Events (kir.md change 15). A bulk store is a `bulk_store` of its issuing thread: `warp`,
 `lane` (absent: the elected lane of a full-warp elect.sync), the shared-memory source
@@ -54,19 +57,31 @@ order it before a later store through that mbarrier's bytes; otherwise the KIR o
 only by its issue: a store issued after it may read before it lands, which P1-2 leaves
 undecided). A write of another CTA's shared memory
 (st.async, red.async, a shared::cluster bulk copy or reduce through a mapa address) is such
-an `async` smem_write with `cta`, the destination's rank. tensormap.cp_fenceproxy is a
-`tmap_write` of every warp executing it (`.sync.aligned`).
+an `async` smem_write with `cta`, the destination's rank; so is each landing of a multicast
+TMA load, one per CTA its constant CTA mask names, at the same offset (no mbarrier slot:
+ordered only by its issue). tensormap.cp_fenceproxy is a `tmap_write` of every warp
+executing it (`.sync.aligned`).
 
 Checks, refusals (the P1-2 pass refuses; P0 is unaffected): every executing thread of a write
 must be statically known (no lane condition that depends on runtime values), and so must
 the issuers of stores and groups; none of them may depend on which lane elect.sync elects
 (interp._check_elected) or run under a negated elect.sync; an address that is no shared
-symbol plus an offset; a write under a predicate that depends on data that may overlap a
-store source; shared bytes written outside the events (mbarrier objects, tensormap staging
-buffers, tcgen05.alloc's address slot, CLC responses) that may overlap a store source
-(static intervals over the issuing threads); a global store or atomic into a buffer that
-holds the tensormaps of bulk stores (only tensormap.cp_fenceproxy is a tensormap write); a
-multicast copy.
+symbol plus an offset; a write under a predicate that depends on data, and shared bytes
+written outside the events (mbarrier objects, tensormap staging buffers, tcgen05.alloc's
+address slot, CLC responses), that may overlap a store source with static bounds or that
+have no static bounds themselves (static intervals over the issuing threads); a global
+store or atomic into a buffer that holds the tensormaps of bulk stores (only
+tensormap.cp_fenceproxy is a tensormap write); a multicast TMA load whose CTA mask is not a
+constant or names a CTA outside the cluster.
+
+Unbounded sources: a store source without static bounds (an offset from a loop-carried
+slot, a parameter) must still miss those bytes, which only P1-2 checks, per input: such a
+`bulk_store` lists them in `misses` (kir.md change 19), one run per stretch of adjacent
+bytes of its symbol, naming what writes them; on an input where the bytes the store reads
+(its source read signed, as every offset) meet a run, P1-2 is undecided (StoreReuse.lean,
+U5; never a pass). The role's trace goes on (no KIR `assume`), so P1-1, decided on the same
+P1 KIR, is unaffected. A write under a data predicate whose bytes only such sources could
+meet is in those runs and is no event.
 
 Pruning: a `smem_write` whose bytes are statically disjoint from every store source of its
 symbol is dropped (no pair can involve it); the static intervals are computed over the
@@ -450,13 +465,30 @@ def _stmatrix(st: State, tr, i, mn: str, maybe: bool) -> None:
         tr.mask = saved
 
 
-def landing(st: State, tr, i, dst_op, nbytes: int) -> None:
-    """An asynchronous copy into the issuing CTA's shared memory (a TMA or bulk load, a
-    cp.async): a smem_write with `async` per issuing thread; a load that then emits its
-    tma_load (tma.py: `landed_on`) gives it that event's mbarrier slot (`finish`)."""
-    st.holders[id(i)] = holder = {}
-    _write(st, tr, i, dst_op, nbytes, i.opcode.split(".")[0] + " landing", async_=True,
-           slot=holder)  # fmt: skip
+def landing(st: State, tr, i, dst_op, nbytes: int, mask=None) -> None:
+    """An asynchronous copy into shared memory (a TMA or bulk load, a cp.async): a
+    smem_write with `async` per issuing thread into the issuing CTA, or for a multicast
+    TMA load (`mask`: its CTA mask, a constant) one into each CTA of the mask at the same
+    offset (`cta`: the destination's rank); a load that then emits its tma_load (tma.py:
+    `landed_on`) gives its landing that event's mbarrier slot (`finish`; a multicast
+    landing names none)."""
+    what = i.opcode.split(".")[0] + " landing"
+    if mask is None:
+        st.holders[id(i)] = holder = {}
+        _write(st, tr, i, dst_op, nbytes, what, async_=True, slot=holder)
+        return
+    m = tr.uniform(mask)
+    if m is None or not E.is_const(m):
+        tr.fail(i, "P1-2: a multicast TMA load whose CTA mask is not a constant")
+    bits = E._unsigned(m[2], E.width(m))
+    if bits >> tr.k.ncta:
+        tr.fail(
+            i,
+            f"P1-2: a multicast TMA load into a CTA outside the cluster (mask {bits:#x})",
+        )
+    for r in range(tr.k.ncta):
+        if bits >> r & 1:
+            _write(st, tr, i, dst_op, nbytes, what, async_=True, cta=E.const(r, 32))
 
 
 def landed_on(st: State, i, use) -> None:
@@ -611,13 +643,68 @@ def _overlap(a, b) -> bool:
     return a is None or b is None or (a[0] < b[1] and b[0] < a[1])
 
 
+def _meets(iv, sources) -> bool:
+    """The bytes iv (None: no static bounds) may meet a store source among `sources` that
+    no per-input check keeps off them: any source if iv is unbounded, else one with static
+    bounds that overlaps it (an unbounded source checks them per input: its `misses`,
+    _misses)."""
+    if iv is None:
+        return bool(sources)
+    return any(x is not None and _overlap(iv, x) for x in sources)
+
+
+def _misses(unbounded: list, misses: dict) -> None:
+    """Each bulk store of `unbounded`, whose source has no static bounds: its `misses`
+    (kir.md change 19), the runs of the byte spans (lo, hi, what) of its symbol written
+    outside the events (`misses`, by symbol: the objects of _check_fixed, the writes under a
+    data predicate of every role), which P1-2 checks on every input against the bytes the
+    store reads (no field without such bytes)."""
+    for s in unbounded:
+        runs = _runs(misses.get(s["sym"], []))
+        if runs:
+            s["misses"] = [
+                {"lo": lo, "hi": hi, "what": ", ".join(whats)} for lo, hi, whats in runs
+            ]
+
+
+def _runs(spans: list) -> list:
+    """(lo, hi, whats) of the disjoint runs that the byte spans (lo, hi, what) cover."""
+    out: list = []
+    for lo, hi, what in sorted(spans):
+        if out and lo <= out[-1][1]:
+            out[-1][1] = max(out[-1][1], hi)
+            out[-1][2].add(what)
+        else:
+            out.append([lo, hi, {what}])
+    return [(lo, hi, sorted(whats)) for lo, hi, whats in out]
+
+
+def _check_fixed(st: State, translators: list, stores: dict, misses: dict) -> None:
+    """The shared bytes written outside the events (st.fixed and the mbarrier objects):
+    refused where they may meet a store source (`_meets`), else added to `misses` for the
+    sources without static bounds of their symbol."""
+    objects = {(tr._region(u.sym), u.init, u.loc) for tr in translators for u in tr.barriers
+               if u.init is not None}  # fmt: skip
+    for sym, off, loc in sorted(objects):  # mbarrier objects (8 bytes; mem.py's arrays)
+        st.fixed.append((sym, (off, off + 8), "an mbarrier object", loc))
+    for sym, iv, what, loc in st.fixed:
+        if _meets(iv, stores.get(sym, ())):
+            raise interp.Unsupported("shared memory", loc, f"P1-2: {what} may overlap a bulk "
+                                     "store's shared-memory source (not modeled)")  # fmt: skip
+        if None in stores.get(sym, ()):
+            misses.setdefault(sym, []).append((*iv, what))
+
+
 def finish(st: State, translators: list) -> bool:
     """After every role (module doc): the issuers of each role's bulk stores execute each
     of its commit/wait groups; no global store or atomic writes a buffer holding the
     tensormaps bulk stores read; the shared bytes written outside the events and the
-    writes under a data predicate are disjoint from every store source; the writes that
+    writes under a data predicate are disjoint from every store source with static bounds
+    and checked per input against the others (their `misses`, _misses); the writes that
     cannot meet a store source are pruned. Returns whether the kernel has bulk stores."""
     stores: dict = {}  # symbol -> [interval or None]
+    misses: dict = {}  # symbol -> [(lo, hi, what)]: bytes its unbounded sources must miss
+    unbounded: list = []  # the bulk_store events whose source has no static bounds
     bases: set = set()  # the global buffers of the tensormaps bulk stores read
     for tr in translators:
         r = st.role(tr)
@@ -630,7 +717,10 @@ def finish(st: State, translators: list) -> bool:
                         f"store issuer ({who} of warp {iss[0]}) does not execute")  # fmt: skip
         for s in _events(tr.stmts):
             if s["ev"] == "bulk_store":
-                stores.setdefault(s["_p1_2"][0], []).append(s["_p1_2"][1])
+                sym, iv = s["_p1_2"][:2]
+                stores.setdefault(sym, []).append(iv)
+                if iv is None:  # no static bounds: checked per input (_misses)
+                    unbounded.append(s)
                 if "tmap" in s:
                     bases.add(s["tmap"]["base"])
     for tr in translators:  # a tensormap write is a tmap_write (cp_fenceproxy) only
@@ -641,14 +731,7 @@ def finish(st: State, translators: list) -> bool:
                     "tensormaps of bulk stores (not modeled)"
                 )
                 raise interp.Unsupported(s["ev"], s["loc"], why)
-    objects = {(tr._region(u.sym), u.init, u.loc) for tr in translators for u in tr.barriers
-               if u.init is not None}  # fmt: skip
-    for sym, off, loc in sorted(objects):  # mbarrier objects (8 bytes; mem.py's arrays)
-        st.fixed.append((sym, (off, off + 8), "an mbarrier object", loc))
-    for sym, iv, what, loc in st.fixed:
-        if any(_overlap(iv, x) for x in stores.get(sym, ())):
-            raise interp.Unsupported("shared memory", loc, f"P1-2: {what} may overlap a bulk "
-                                     "store's shared-memory source (not modeled)")  # fmt: skip
+    _check_fixed(st, translators, stores, misses)
 
     def keep(s) -> bool:
         if "_slot" in s:
@@ -657,14 +740,20 @@ def finish(st: State, translators: list) -> bool:
         if info is None or s["ev"] != "smem_write":
             return True
         sym, iv, maybe, what = info
-        hit = any(_overlap(iv, x) for x in stores.get(sym, ()))
-        if hit and maybe:
+        xs = stores.get(sym, ())
+        if not maybe:
+            return any(_overlap(iv, x) for x in xs)
+        if _meets(iv, xs):
             raise interp.Unsupported(what, s["loc"], "P1-2: a shared-memory write under a "
                                      "predicate that depends on data may overlap a bulk store source")  # fmt: skip
-        return hit
+        if None in xs:
+            misses.setdefault(sym, []).append((*iv, f"{what} under a data predicate"))
+        return False
 
     for tr in translators:
         tr.stmts[:] = _prune(tr.stmts, keep)
+    _misses(unbounded, misses)  # (after every role's pruning: every role's writes)
+    for tr in translators:
         _unbound_slots(tr.stmts, set(tr.k.mem.used_params))
         while _drop_dead_lets(tr.stmts):  # and then the loops and ifs left empty
             tr.stmts[:] = _prune(tr.stmts, lambda s: True)

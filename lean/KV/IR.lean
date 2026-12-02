@@ -94,6 +94,15 @@ inductive BulkKind where
   | tensor | tensor_reduce | bulk | bulk_reduce
   deriving Repr, BEq, DecidableEq, Inhabited
 
+/-- A run `[lo, hi)` of bytes of a shared-memory symbol written outside the P1-2 events
+(`what` names the writes, e.g. an mbarrier object or a write under a data predicate), which
+a bulk store's source must not meet (`bulk_store`'s `misses`, KIR change 19). -/
+structure ByteRun where
+  lo : Int
+  hi : Int
+  what : String
+  deriving Repr, Inhabited, BEq
+
 /-- The tensor-memory allocation of a P1 KIR: `cols` columns; `zeroBase`: addresses are
 absolute (the fake-zero-base idiom, only with a 512-column allocation), else relative to
 the allocation. -/
@@ -153,9 +162,11 @@ inductive Event where
   `warp` (`lane = none`: the elected lane of a full-warp elect.sync), reading `bytes` bytes
   of shared memory symbol `sym` from byte offset `src`, and with `tmap = some (base, addr)`
   the 128-byte tensormap at byte offset `addr` of global buffer `base`. It joins its
-  thread's open bulk async-group. -/
+  thread's open bulk async-group. `misses` (KIR change 19; a source without static bounds):
+  the runs of bytes of `sym` written outside the P1-2 events that its source must not meet,
+  which P1-2 checks on each input (StoreReuse.lean, U5). -/
   | bulk_store (kind : BulkKind) (warp : Expr) (lane : Option Expr) (sym : String) (src : Expr)
-      (bytes : Nat) (tmap : Option (String × Expr)) (loc : Loc)
+      (bytes : Nat) (tmap : Option (String × Expr)) (misses : List ByteRun) (loc : Loc)
   /-- cp.async.bulk.commit_group of every thread of the role (P1-2). -/
   | bulk_commit (loc : Loc)
   /-- cp.async.bulk.wait_group{.read} `n` of every thread of the role (P1-2, which takes a

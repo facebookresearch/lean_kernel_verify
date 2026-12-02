@@ -175,8 +175,9 @@ python3 -I $S/scripts/lkv.py check K.kir.json... --out DIR   # Layer 2 alone on 
 A case file names the kernel source, its public host entry point, small concrete
 inputs and the annotations the specs need; its `description` says what the inputs
 trigger. Cases for public kernels go in `cases/`; `tests/e2e/cases/` has a small
-probe case per frontend and two TLX P1-2 cases (`store_reuse_staging_tlx`,
-`store_reuse_rebuild_tlx`). [references/cases.md](references/cases.md) says how to
+probe case per frontend and synthetic P1 cases with racy and fixed inputs
+(`store_reuse_staging_tlx`, `store_reuse_rebuild_tlx` and `store_reuse_staging_cute` for
+P1-2, `tmem_reuse_tlx` for P1-1). [references/cases.md](references/cases.md) says how to
 write a new case (source and public host entry point, inputs, annotations).
 **Choose common inputs**, because verdicts cover only the case inputs: the shapes and
 conditions the kernel's callers produce (partial last tiles, more work items than SMs

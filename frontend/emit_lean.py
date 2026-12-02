@@ -191,6 +191,15 @@ def opt_expr(e):
     return "none" if e is None else f"(some {expr(e)})"
 
 
+def byte_runs(runs):
+    """A bulk store's `misses` (KIR change 19) as a Lean list of KV.ByteRun."""
+    return llist(
+        f"({{ lo := {lint(m['lo'])}, hi := {lint(m['hi'])}, "
+        f"what := {lstr(m['what'])} }} : KV.ByteRun)"
+        for m in runs
+    )
+
+
 def event(s):
     ev, loc = s["ev"], lstr(s["loc"])
     if ev == "bar_init":
@@ -275,7 +284,8 @@ def event(s):
         t = s.get("tmap")
         tmap = "none" if t is None else f"(some ({lstr(t['base'])}, {expr(t['addr'])}))"
         return ctor(ev, "." + s["kind"], expr(s["warp"]), opt_expr(s.get("lane")),
-                    lstr(s["sym"]), expr(s["src"]), str(s["bytes"]), tmap, loc)  # fmt: skip
+                    lstr(s["sym"]), expr(s["src"]), str(s["bytes"]), tmap,
+                    byte_runs(s.get("misses", [])), loc)  # fmt: skip
     if ev == "bulk_commit":
         return ctor(ev, loc)
     if ev == "bulk_wait":  # P1-2 takes `read` and plain waits alike (IR.lean)

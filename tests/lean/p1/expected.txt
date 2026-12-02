@@ -80,3 +80,9 @@ cluster_pair           last_unwaited_one_block     PASS
 cluster_pair           leader_only_release         FAIL
 ledger_cycle           extra0                      UNDECIDED
 ledger_cycle           extra1                      UNDECIDED
+misses_p1              meets                       PASS
+misses_p1              misses                      PASS
+misses_p1              race_meets                  FAIL
+tmem_reuse_tlx         drain_three_tiles           PASS
+tmem_reuse_tlx         race_one_tile               PASS
+tmem_reuse_tlx         race_three_tiles            FAIL

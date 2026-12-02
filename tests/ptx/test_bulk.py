@@ -16,7 +16,12 @@ the role split by a thread-0 arrive (parts named <partition>_w<a>_<b>); a load's
 naming its mbarrier (`bar`, `idx`), its tma_load next; a shared::cluster bulk copy or
 reduce into the peer CTA (an `async` smem_write with `cta`); the `let`s nothing
 reads dropped (a split part's per-lane loads would make their tensors metadata); a store
-several lanes of a warp execute, one event per lane; a swizzled address (CuTe's
+several lanes of a warp execute, one event per lane; a store source with no static bounds
+listing in `misses` (KIR change 19) the runs of the objects written outside the events and of
+the writes under a data predicate (of every role), which the bytes it reads meet or miss per
+input (fixtures evaluate(); a negative offset, the runs' boundaries), with no KIR assume, while
+plain writes that may meet it stay events (unbounded objects or writes still refused, also
+against sources with static bounds only); a swizzled address (CuTe's
 x ^ ((x >> 3) & 0x70)) taken apart where its symbol's alignment covers the bits the swizzle
 reads and sets (each alone short of it refused, bits through a wider value data), in P1-2
 passes only; the bounds of LLVM's x srem 2 shifted left (also with a mask a demanded-bits
@@ -46,7 +51,13 @@ if __package__ in (None, ""):
     __package__ = "lkv_root.tests.ptx"  # noqa: A001
 
 from ...frontend.ptx import bulk, expr as E, translate as T  # noqa: E402
-from .fixtures.kernels import events, kir_errors, run, statements  # noqa: E402
+from .fixtures.kernels import (  # noqa: E402
+    evaluate,
+    events,
+    kir_errors,
+    run,
+    statements,
+)
 
 P12 = {"p1": ["P1-2"]}
 # thread id, the shared array, warp, warp 0, the pointer x, 16 bytes per thread at smem
@@ -80,6 +91,13 @@ def p12(body, threads=128, **kw):
 
 def refusal(f) -> str:
     return f.refusals[0]["msg"] if f.refusals else ""
+
+
+def stored(f, n: int, role: int = 0) -> tuple:
+    """The trace entry of the only bulk store of role `role` on input n (fixtures
+    evaluate(): ("bulk_store", lo, hi, the runs of its `misses` that [lo, hi) meets))."""
+    (t,) = [t for t in evaluate(f, {"x": 1, "n": n}, role=role) if t[0] == "bulk_store"]
+    return t
 
 
 class Events(unittest.TestCase):
@@ -326,16 +344,173 @@ class RingIndexBounds(unittest.TestCase):
     def test_bounded(self) -> None:
         f = p12(self.BODY.replace("AT", "40960"))
         self.assertEqual((f.refusals, f.p1), ([], ["P1-2"]))
+        (s,) = events(f, "bulk_store")
+        self.assertNotIn("misses", s)  # checked statically
         self.assertEqual(kir_errors(f), [])
         f = p12(self.BODY.replace("AT", "8"))
         self.assertIn("P1-2: an mbarrier object may overlap a bulk store's shared-memory "
                       "source", refusal(f))  # fmt: skip
 
     def test_not_a_remainder(self) -> None:
-        # -4 is the mask of x srem 4, whose bias is not x >>u 31: no bound
+        # -4 is the mask of x srem 4, whose bias is not x >>u 31: no static bound, so the
+        # source's distance from the mbarrier object is checked per input
         f = p12(self.BODY.replace("AT", "40960").replace("1048574", "1048572"))
-        self.assertIn("P1-2: an mbarrier object may overlap a bulk store's shared-memory "
-                      "source", refusal(f))  # fmt: skip
+        self.assertEqual(f.refusals, [])
+        (s,) = events(f, "bulk_store")
+        self.assertEqual(
+            s["misses"], [{"lo": 40960, "hi": 40968, "what": "an mbarrier object"}]
+        )
+
+
+class UnboundedSource(unittest.TestCase):
+    # a store from smem + 2048 n (n a parameter: no static bound) with an mbarrier object at
+    # smem+64 and tcgen05.alloc's slot at smem+72 (one run of shared bytes, [64, 76)), and a
+    # write of smem [4096, 4100) under a predicate that depends on data
+    STORE = """
+    ld.param.u32 %r30, [k_param_1];
+    shl.b32 %r31, %r30, 11;
+    add.s32 %r32, %r10, %r31;
+    @%p3 cp.async.bulk.global.shared::cta.bulk_group [%rd1], [%r32], 2048;
+    @%p3 cp.async.bulk.commit_group;
+"""
+    PRED = """
+    ld.shared.u32 %r20, [%r10+8192];
+    setp.eq.s32 %p14, %r20, 0;
+"""
+    OBJECTS = """
+    setp.eq.s32 %p12, %r1, 0;
+    @%p12 mbarrier.init.shared::cta.b64 [%r10+64], 1;
+    mov.b32 %r9, 512;
+    @%p11 tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%r10+72], %r9;
+"""
+    WAIT = "    @%p3 cp.async.bulk.wait_group.read 0;\n"
+    BODY = OBJECTS + PRED + "    @%p14 st.shared.u32 [%r10+4096], %r1;\n" + STORE + WAIT
+
+    def test_misses_per_input(self) -> None:
+        f = p12(self.BODY)
+        self.assertEqual((f.refusals, f.p1), ([], ["P1-2"]))
+        (s,) = events(f, "bulk_store")
+        self.assertEqual(s["misses"], [
+            {"lo": 64, "hi": 76, "what": "an mbarrier object, tcgen05.alloc's address slot"},
+            {"lo": 4096, "hi": 4100, "what": "st.shared under a data predicate"}])  # fmt: skip
+        # no KIR assume: the role's trace goes on whatever the source meets (P1-1 too)
+        self.assertNotIn("assume", [x["op"] for x in statements(f.roles[0]["body"])])
+        # n = 0: [0, 2048) meets [64, 76); n = 1, 3: [2048, 4096) and [6144, 8192) miss both;
+        # n = 2: [4096, 6144) meets the predicated write
+        self.assertEqual(
+            [stored(f, n)[3] for n in range(4)], [[(64, 76)], [], [(4096, 4100)], []]
+        )
+        # the predicated write: in the runs, no event
+        self.assertEqual(events(f, "smem_write"), [])
+        self.assertEqual(kir_errors(f), [])
+
+    def test_negative_offset(self) -> None:
+        # the source 8 bytes lower and the predicated write at smem [0, 4): on n = 0 the
+        # store reads [-8, 2040), its source read signed as Lean reads offsets, which meets
+        # the write's run (read unsigned, the source would miss it: a false PASS)
+        body = self.PRED + "    @%p14 st.shared.u32 [%r10], %r1;\n" + self.STORE.replace(
+            "add.s32 %r32, %r10, %r31;", "add.s32 %r32, %r10, %r31;\n    sub.s32 %r32, %r32, 8;"
+        )  # fmt: skip
+        f = p12(body)
+        self.assertEqual(f.refusals, [])
+        (s,) = events(f, "bulk_store")
+        self.assertEqual(
+            s["misses"],
+            [{"lo": 0, "hi": 4, "what": "st.shared under a data predicate"}],
+        )
+        self.assertEqual(
+            [stored(f, n)[1:] for n in range(2)],
+            [(-8, 2040, [(0, 4)]), (2040, 4088, [])],
+        )
+        self.assertEqual(kir_errors(f), [])
+
+    def test_boundaries(self) -> None:
+        # a 16-byte store from smem + n against the mbarrier object [64, 72): n = 48 ends at
+        # the run's start and n = 72 starts at its end (both miss it), n = 49 and n = 71 meet
+        # one byte of it
+        body = """
+    setp.eq.s32 %p12, %r1, 0;
+    @%p12 mbarrier.init.shared::cta.b64 [%r10+64], 1;
+    ld.param.u32 %r30, [k_param_1];
+    add.s32 %r32, %r10, %r30;
+    @%p3 cp.async.bulk.global.shared::cta.bulk_group [%rd1], [%r32], 16;
+    @%p3 cp.async.bulk.commit_group;
+    @%p3 cp.async.bulk.wait_group.read 0;
+"""
+        f = p12(body)
+        self.assertEqual(f.refusals, [])
+        (s,) = events(f, "bulk_store")
+        self.assertEqual(
+            s["misses"], [{"lo": 64, "hi": 72, "what": "an mbarrier object"}]
+        )
+        got = {n: stored(f, n)[3] for n in (48, 49, 71, 72)}
+        self.assertEqual(got, {48: [], 49: [(64, 72)], 71: [(64, 72)], 72: []})
+
+    def test_plain_write_stays_an_event(self) -> None:
+        # every thread writes smem [16 tid, +16) after the store, before its wait: on n = 0
+        # the writes meet the source (F1), so they stay events, whatever its static bounds
+        write = "    st.shared.v4.b32 [%r6], {%r1, %r1, %r1, %r1};\n"
+        f = p12(self.STORE + write + self.WAIT)
+        self.assertEqual((f.refusals, f.p1), ([], ["P1-2"]))
+        # (one event, in a loop over the threads)
+        self.assertEqual(len(events(f, "smem_write")), 1)
+        (s,) = events(f, "bulk_store")
+        self.assertNotIn("misses", s)  # nothing written outside the events
+        self.assertEqual(kir_errors(f), [])
+
+    def test_unbounded_writes_still_refused(self) -> None:
+        # a predicated write at smem + 4 n: no static bound either
+        body = self.BODY.replace("    @%p14 st.shared.u32 [%r10+4096], %r1;\n", "")
+        body += "    shl.b32 %r33, %r30, 2;\n    add.s32 %r34, %r10, %r33;\n" \
+                "    @%p14 st.shared.u32 [%r34], %r1;\n"  # fmt: skip
+        self.assertIn("predicate that depends on data may overlap", refusal(p12(body)))
+        # a store with static bounds over the mbarrier object stays refused
+        fixed = self.BODY.replace("shl.b32 %r31, %r30, 11;", "mov.b32 %r31, 0;")
+        self.assertIn(
+            "may overlap a bulk store's shared-memory source", refusal(p12(fixed))
+        )
+
+    def test_unbounded_bytes_against_bounded_sources_refused(self) -> None:
+        # bytes without static bounds of their own meet every source, also when each source
+        # has static bounds (smem [0, 2048)): tcgen05.alloc's slot at smem + 4 n, a
+        # predicated write there
+        at = "    ld.param.u32 %r30, [k_param_1];\n    shl.b32 %r33, %r30, 2;\n" \
+             "    add.s32 %r34, %r10, %r33;\n"  # fmt: skip
+        store = self.STORE.replace("shl.b32 %r31, %r30, 11;", "mov.b32 %r31, 0;")
+        alloc = at + ("    mov.b32 %r9, 512;\n    @%p11 tcgen05.alloc.cta_group::1.sync.aligned"
+                      ".shared::cta.b32 [%r34], %r9;\n")  # fmt: skip
+        self.assertIn("tcgen05.alloc's address slot may overlap a bulk store's shared-memory "
+                      "source", refusal(p12(alloc + store)))  # fmt: skip
+        pred = at + self.PRED + "    @%p14 st.shared.u32 [%r34], %r1;\n"
+        self.assertIn(
+            "predicate that depends on data may overlap", refusal(p12(pred + store))
+        )
+
+
+class TwoRoles(unittest.TestCase):
+    def test_predicated_write_of_another_role(self) -> None:
+        # a CuTe DSL kernel's warp-specialized roles (warps0_0, warps1_3): warp 0's elected
+        # lane stores from smem + 2048 n, warps 1-3 write smem [12288, 12292) under a data
+        # predicate; the store's misses name that write too (every role is pruned before any
+        # store gets its runs)
+        body = UnboundedSource.PRED + """
+    setp.ne.s32 %p15, %r3, 0;
+    @%p15 bra OTHER;
+""" + UnboundedSource.STORE + UnboundedSource.WAIT + """    bra.uni DONE;
+OTHER:
+    @%p14 st.shared.u32 [%r10+12288], %r1;
+DONE:
+"""  # fmt: skip
+        f = p12(body, family="cute")
+        self.assertEqual((f.refusals, f.p1), ([], ["P1-2"]))
+        self.assertEqual([r["name"] for r in f.roles], ["warps0_0", "warps1_3"])
+        (s,) = events(f, "bulk_store", role="warps0_0")
+        self.assertEqual(
+            s["misses"],
+            [{"lo": 12288, "hi": 12292, "what": "st.shared under a data predicate"}],
+        )
+        self.assertEqual(stored(f, 6)[3], [(12288, 12292)])  # [12288, 14336) on n = 6
+        self.assertEqual(kir_errors(f), [])
 
     def test_bias_forms(self) -> None:
         # x - ((x + bias) & -2^j) is x srem 2^j, in [-(2^j - 1), 2^j - 1], only with the

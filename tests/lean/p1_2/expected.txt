@@ -3,9 +3,10 @@
 # lines KV.runP1 prints and with the native_decide theorems. An undecided input (a pair
 # ordered only under the lockstep reading, or only by a same-thread program order the KIR
 # does not pin down, a landing not shown to complete before the store, a pair after a
-# blocked wait, an unordered pair under an inconsistent named barrier, a stopped role
-# trace) is a refuted theorem without a certain counterexample: UNDECIDED here (Lean prints
-# `UNDECIDED <input> P1-2`); expected_messages.txt checks its `not decided` line.
+# blocked wait, a store whose bytes meet shared bytes written outside the events (its
+# `misses`, KIR change 19), an unordered pair under an inconsistent named barrier, a stopped
+# role trace) is a refuted theorem without a certain counterexample: UNDECIDED here (Lean
+# prints `UNDECIDED <input> P1-2`); expected_messages.txt checks its `not decided` line.
 # fixture       input                      P1-2
 staging         read_bar_1                 PASS
 staging         read_bar_3                 PASS
@@ -64,3 +65,15 @@ cluster_remote  elsewhere                  PASS
 assume_stop     holds                      FAIL
 assume_stop     fails                      UNDECIDED
 assume_stop     pair_before                UNDECIDED
+misses          ends_at_run                PASS
+misses          one_byte_into_run          UNDECIDED
+misses          last_byte_of_run           UNDECIDED
+misses          starts_at_run_end          PASS
+misses          negative_offset            UNDECIDED
+misses          three_tiles                UNDECIDED
+misses          racy_write_meets           FAIL
+misses          racy_write_misses          FAIL
+misses          other_lane_meets           UNDECIDED
+staging_lane0   drain_three_tiles          PASS
+staging_lane0   race_one_tile              PASS
+staging_lane0   race_three_tiles           FAIL

@@ -836,15 +836,18 @@ text, `wait_group` section: if a `.read` wait did not cover the tensormap read, 
 fix that waits with `.read` before a descriptor rebuild would PASS wrongly);
 `elect.sync` electing the same lane for the same membermask (ISA `elect.sync`); the
 frontend's write set (`frontend_ptx.md`, "P1-2 pass": every instruction that writes
-shared memory is an event, refused, or provably disjoint from every store source,
-and every global write of a buffer that holds a store's tensormap is a
+shared memory is an event, refused, provably disjoint from every store source, or
+disjoint from the sources without static bounds by an `assume` the inputs evaluate (an
+input where it is false: undecided), and every global write of a buffer that holds a
+store's tensormap is a
 `tensormap.cp_fenceproxy` or refused); the named-barrier participants being the KIR
 roles' threads, idle warps only in a CTA-wide barrier. Not checked: the source of a
 `cp{.reduce}.async.bulk.shared::cluster.shared` copy or reduce into another CTA
 (completed through the destination's mbarrier, not a bulk group), the tensormap a
 TMA load through an in-kernel descriptor reads (a load completes through its
-mbarrier, not a bulk group), multicast loads into a store source (refused), the
-data-ready (RAW) side of an asynchronous write. Write "P1-2 holds for case C, inputs
+mbarrier, not a bulk group), the data-ready (RAW) side of an asynchronous write. A
+multicast TMA load lands in every CTA of its constant mask, each landing ordered only by
+its issue (as a landing that names no mbarrier slot). Write "P1-2 holds for case C, inputs
 I, at REV".
 
 **Evidence.** The fixtures in `tests/lean/p1_2` model the patterns P1-2 was written

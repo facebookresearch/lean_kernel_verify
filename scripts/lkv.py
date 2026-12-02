@@ -102,8 +102,9 @@ A verdict is per (KIR variant, input, spec), and it has one of four outcomes:
              P1-2 pairs that only the lockstep reading or an issuing thread's program
              order the KIR does not pin down might order, that involve a load's landing
              not known to complete before the store is issued, or that follow a wait
-             that never returns in the lockstep model), or the variant is a construct
-             the frontend refuses by design (every spec of its inputs).
+             that never returns in the lockstep model, and P1-2 stores whose bytes meet
+             shared bytes written outside its events (KIR `misses`)), or the variant is
+             a construct the frontend refuses by design (every spec of its inputs).
 Notes are findings that are not certain violations (references/specs.md); they are listed
 per spec and source line and never change a verdict. Verdicts cover only the case's
 inputs.

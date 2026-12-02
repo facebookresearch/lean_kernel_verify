@@ -31,3 +31,12 @@ partial_named !NOTES
 assume_p1 stop at a model assumption that does not hold (the copy misses the capture), so P1-1 is not decided
 cluster_pair grid (2,1,1) in clusters (2,1,1): 2 CTA(s) x 2 role(s), 35 events; P1: 9 TMEM accesses, 0 conflicting pair(s) classified
 cluster_pair !NOTES
+misses_p1 VERDICT meets P1-2 FAIL
+misses_p1 UNDECIDED meets P1-2
+misses_p1 VERDICT misses P1-2 PASS
+misses_p1 UNDECIDED race_meets P1-2
+misses_p1 reading smem[64, 80) meets smem [64, 72), bytes written outside the P1-2 events (an mbarrier object)
+misses_p1 !role trace(s) stop
+misses_p1 !UNDECIDED meets P1-1
+tmem_reuse_tlx 15 TMEM accesses, 12 conflicting pair(s) classified (0 ordered only under the lockstep contents)
+tmem_reuse_tlx !NOTES

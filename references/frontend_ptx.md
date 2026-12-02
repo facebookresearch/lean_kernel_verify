@@ -641,7 +641,9 @@ executing thread (in a thread loop): st.shared and generic st to a shared addres
 warp-synchronizing instruction), and with `async` the landings of TMA loads (the
 hardware box), bulk g2s copies (their size) and cp.async (its copy size), and of
 writes into another CTA (st.async, red.async, shared::cluster bulk copies and reduces
-through a mapa address: `async` with `cta`, the destination's rank). The landing of a
+through a mapa address: `async` with `cta`, the destination's rank; a multicast TMA load
+lands in each CTA its constant CTA mask names, at the same offset: one such event per
+CTA). The landing of a
 TMA or bulk load names its load's mbarrier (`bar`, `idx`: the slot of the one
 `tma_load` the translation emits for it, right after it in the role's trace with only
 its footprint `gload` between), which lets P1-2 order the landing before a later store
@@ -672,9 +674,14 @@ of it). Shared bytes written outside the events must not meet a store source: th
 mbarrier objects (8 bytes per initialized slot), tensormap staging buffers
 (`tensormap.replace`, 128 bytes), tcgen05.alloc's address slot (4 bytes) and CLC
 responses (16 bytes); a write under a predicate that depends on data must not meet one
-either. (The pruning compares offsets across CTAs: every CTA has the same shared-memory
-layout.) An
-interval that cannot be bounded counts as meeting everything.
+either (it is no event). Against a store source with static bounds that is checked
+statically; one without static bounds (an offset from a loop-carried slot or a
+parameter, as in the CuTe NVFP4 backward's epilogue) gets, right before the store, a
+KIR `assume` (`kir.md` change 16) per run of adjacent such bytes that its source misses
+them (source + bytes <= the run's start, or source >= its end): an input on which it is
+false stops the role, P1-2 undecided there. Such bytes without static bounds of their
+own meet every store source. (The pruning compares offsets across CTAs: every CTA has the
+same shared-memory layout.)
 
 Refusals (`P1-2: ...`; P0 is unaffected): a store, write or group under a lane condition
 that depends on runtime values, or that depends on which lane `elect.sync` elects (as
@@ -687,8 +694,10 @@ its elected lane, as Triton emits around a descriptor copy);
 `wait_group.sync_restrict::proxy::async`; an mbarrier wait executed by part of a warp;
 an address that is no shared symbol plus an offset, a tensormap address of unknown
 provenance; a bulk copy whose size is no positive constant; a packed sub-byte box that
-is no whole number of 16-element groups; a multicast TMA load; stmatrix shapes other than m8n8; the fixed objects and
-data-predicated writes above meeting a store source; `mbarrier.inval` (as P1-1's pass).
+is no whole number of 16-element groups; a multicast TMA load whose CTA mask is not a
+constant or names a CTA outside the cluster; stmatrix shapes other than m8n8; the fixed
+objects and data-predicated writes above meeting a store source; `mbarrier.inval` (as
+P1-1's pass).
 Tagged `R7:` as in the P1-1 pass (the `named_bar` events, the role split): a named
 barrier reached by part of the role, a named-barrier id or count that is not constant
 (one uniform per warp splits the role), a count that is not a positive multiple of 32,

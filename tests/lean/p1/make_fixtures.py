@@ -1046,6 +1046,83 @@ def assume_p1():
     )
 
 
+def misses_p1():
+    """P1-1 with P1-2: role w (one warp) bulk-stores 16 bytes from smem + SRC, a source without
+    static bounds whose `misses` (KIR change 19) name the mbarrier object [64, 72), waits for
+    it, then stores TMEM cols [0, 32) of lane quarter 0; role r (warp 4) loads them after w's
+    `ready` arrive (MODE 0, PASS) or without waiting (MODE 1, FAIL). Where the store's bytes
+    meet the run (SRC 64) only P1-2 is undecided: the trace goes on, so P1-1 stays decided, its
+    FAIL included (a KIR `assume` stopped the trace there, leaving P1-1 undecided)."""
+    f = "misses_p1.py"
+    store = ev("bulk_store", f"{f}:10", kind="bulk", warp=c(0), lane=c(0), sym="smem",
+               src=var("SRC"), bytes=16, misses=[{"lo": 64, "hi": 72, "what": "an mbarrier object"}])  # fmt: skip
+    w_body = [
+        store,
+        ev("bulk_commit", f"{f}:11"),
+        ev("bulk_wait", f"{f}:12", n=0, read=True),
+        tmem("st", c(0), [rect("data", True, c(0), 32, c(0), 32)], f"{f}:13"),
+        twait(False, f"{f}:14"),
+        if_(mode_is(0), [arrive("ready", f"{f}:15")], [], f"{f}:15"),
+    ]
+    r_body = [
+        if_(mode_is(0), [wait("ready", c(0), f"{f}:20")], [], f"{f}:20"),
+        tmem("ld", c(4), [rect("data", False, c(0), 32, c(0), 32)], f"{f}:21"),
+        twait(True, f"{f}:22"),
+    ]
+    k = kernel(
+        "misses_p1",
+        [role("w", 1, w_body), role("r", 1, r_body)],
+        [("ready", 1)],
+        [
+            inp("meets", MODE=0, SRC=64),
+            inp("misses", MODE=0, SRC=128),
+            inp("race_meets", MODE=1, SRC=64),
+        ],
+        params=("MODE", "SRC"),
+    )
+    k["p1"] = ["P1-1", "P1-2"]
+    return k
+
+
+def tmem_reuse_tlx():
+    """The TMEM accumulator of the TLX race kernel (tests/e2e/cases/tmem_reuse_tlx.json,
+    tests/e2e/kernels/lkv_e2e_tmem_reuse_tlx.py `accumulate`): per tile t of M the MMA role
+    (one warp) writes D cols [0, 64) of the 128 lanes and commits to full[t]; the default
+    partition (4 warps) waits on full[t] (parity 0), each warp loads cols [0, 64) of its lane
+    quarter, waits for the load and arrives on `empty` (once per warp). MODE 1 (drain): from
+    the second tile on the MMA role waits on `empty` before its MMA (PASS); 0 (race): it does
+    not (FAIL from the second tile on: the next tile's MMA against the loads; one tile reuses
+    nothing: PASS)."""
+    f = "tmem_reuse_tlx.py"
+    t = var("t")
+    later = b("and", mode_is(1), cmp("sge", t, c(1)), 1)
+    mma_body = [
+        if_(
+            later, [wait("empty", parity(b("sub", t, c(1))), f"{f}:52")], [], f"{f}:51"
+        ),
+        mma(0, f"{f}:57", ncols=64),
+        ev("commit_arrive", f"{f}:57", bar="full", idx=t),
+    ]
+    default_body = [
+        ev("wait", f"{f}:44", bar="full", idx=t, parity=c(0)),
+        per_warp("ld", 0, 64, f"{f}:46", False, lo=0, hi=4),
+        twait(True, f"{f}:46"),
+        arrive("empty", f"{f}:47", per_warp=True),
+    ]
+    roles = [
+        role("default", 4, [for_("t", c(0), var("M"), default_body, f"{f}:43")]),
+        role("mma", 1, [for_("t", c(0), var("M"), mma_body, f"{f}:50")]),
+    ]
+    inputs = [
+        inp("drain_three_tiles", M=3, MODE=1),
+        inp("race_one_tile", M=1, MODE=0),
+        inp("race_three_tiles", M=3, MODE=0),
+    ]
+    k = kernel("tmem_reuse_tlx", roles, [("empty", 4)], inputs)
+    k["barriers"].append({"name": "full", "count": c(1), "num": var("M")})
+    return k
+
+
 def hang():
     """A wait that never returns (nobody arrives on `never`) before an unordered copy: FAIL
     with the N3 note that happens-before after the blocked wait is vacuous."""
@@ -1200,6 +1277,8 @@ FIXTURES = {
     "ranges_relative": ranges_relative,
     "meta_oob_p1": meta_oob,
     "assume_p1": assume_p1,
+    "misses_p1": misses_p1,
+    "tmem_reuse_tlx": tmem_reuse_tlx,
     "hang_vacuous": hang,
     "cluster_pair": cluster_pair,
     "ledger_cycle": ledger_cycle,

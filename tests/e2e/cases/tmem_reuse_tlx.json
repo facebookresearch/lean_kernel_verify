@@ -1,0 +1,16 @@
+{
+ "name": "tmem_reuse_tlx",
+ "description": "P1-1 TMEM accumulator reuse (tests/e2e/kernels/lkv_e2e_tmem_reuse_tlx.py `accumulate`): ITEMS 128x64 fp32 tiles A @ B computed by one MMA warp into one TMEM accumulator and loaded by the 4-warp default partition, ITEMS = columns / 64. drain_*: the MMA warp waits on the default partition's `empty` arrive before it overwrites the accumulator (P1-1 PASS); race_*: it does not (P1-1 FAIL from the second tile on; race_one_tile has one tile, nothing to reuse: PASS). P0 must pass on every input (PTX translation).",
+ "src_root": "../kernels",
+ "source": "tests/e2e/kernels/lkv_e2e_tmem_reuse_tlx.py",
+ "module": "lkv_e2e_tmem_reuse_tlx",
+ "entry": "run_accumulate",
+ "kernel": "accumulate",
+ "num_sms": 2,
+ "intended_writes": {"out_ptr": "all"},
+ "inputs": [
+  {"name": "drain_three_tiles", "args": {"out": {"dtype": "float32", "shape": [128, 192]}, "drain": 1}},
+  {"name": "race_one_tile", "args": {"out": {"dtype": "float32", "shape": [128, 64]}, "drain": 0}},
+  {"name": "race_three_tiles", "args": {"out": {"dtype": "float32", "shape": [128, 192]}, "drain": 0}}
+ ]
+}

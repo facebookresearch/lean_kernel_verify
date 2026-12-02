@@ -167,8 +167,10 @@ _CMPS = {
 def evaluate(facts, params, metadata=None, pid=(0, 0, 0), role=0):  # noqa: C901 (one case per KIR node and statement)
     """Trace of role `role` on one CTA: [("gload"|"gstore"|"gatomic", tensor, [offset]),
     ("work", {field: value}), ("overflow", node op), ("meta_oob", tensor, index),
-    ("assert", msg), ("assume", msg) (the role stops there), (event, bar, idx[, parity])
-    for barrier events]. A metadata tensor
+    ("assert", msg), ("assume", msg) (the role stops there), ("bulk_store", lo, hi,
+    [(lo, hi) of the runs of its `misses` that [lo, hi) meets]) (the bytes a P1-2 store
+    reads, its source read signed: Eval.lean's bulkStore, StoreReuse.lean's metRuns),
+    (event, bar, idx[, parity]) for barrier events]. A metadata tensor
     read with several indices has contents {(i0, i1, ...): value}."""
     env, trace, metadata = dict(params), [], metadata or {}
 
@@ -239,6 +241,23 @@ def evaluate(facts, params, metadata=None, pid=(0, 0, 0), role=0):  # noqa: C901
             trace.append(("overflow", t["o"]))
         return [_wrap(r, t["w"]) for r in out]
 
+    def event(s):  # the trace entry of an event statement
+        if s["ev"] in ("gload", "gstore", "gatomic"):
+            offs = tex(s["offsets"])
+            if s["mask"] is not None:
+                offs = [o for o, m in zip(offs, tex(s["mask"])) if m]
+            return (s["ev"], s["tensor"], offs)
+        if s["ev"] == "work":
+            return ("work", {f: ex(v) for f, v in s["fields"].items()})
+        if s["ev"] == "bulk_store":  # KIR change 19
+            lo = _wrap(ex(s["src"]), s["src"]["w"])
+            hi = lo + s["bytes"]
+            met = [(m["lo"], m["hi"]) for m in s.get("misses", ())
+                   if max(lo, m["lo"]) < min(hi, m["hi"])]  # fmt: skip
+            return ("bulk_store", lo, hi, met)
+        par = (ex(s["parity"]),) if "parity" in s else ()
+        return (s["ev"], s.get("bar"), ex(s["idx"]) if s.get("idx") else None) + par
+
     def run_(stmts):
         for s in stmts:
             op = s["op"]
@@ -264,19 +283,8 @@ def evaluate(facts, params, metadata=None, pid=(0, 0, 0), role=0):  # noqa: C901
                 if not ex(s["cond"]):
                     trace.append(("assume", s["msg"]))
                     raise _Stop
-            elif s["ev"] in ("gload", "gstore", "gatomic"):
-                offs = tex(s["offsets"])
-                if s["mask"] is not None:
-                    offs = [o for o, m in zip(offs, tex(s["mask"])) if m]
-                trace.append((s["ev"], s["tensor"], offs))
-            elif s["ev"] == "work":
-                trace.append(("work", {f: ex(v) for f, v in s["fields"].items()}))
             else:
-                par = (ex(s["parity"]),) if "parity" in s else ()
-                trace.append(
-                    (s["ev"], s.get("bar"), ex(s["idx"]) if s.get("idx") else None)
-                    + par
-                )
+                trace.append(event(s))
 
     try:
         run_(facts.roles[role]["body"])

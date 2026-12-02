@@ -114,6 +114,11 @@ Rules of kir.md beyond its field tables, which lean/KV relies on:
   "capacity" {"ctas": int, "clusters": int (optional)} and "sync_groups" (lists of linear CTA
   indices that synchronize outside the model). A KIR with `gclaim` events has a top-level
   "representative" list naming "claims".
+* Store sources without static bounds (kir.md, change 19): a `bulk_store` may carry "misses",
+  a non-empty list of byte runs {"lo": int, "hi": int, "what": string} (lo < hi) of its
+  `sym` written outside the P1-2 events, `what` naming the writes; on an input where the
+  bytes the store reads, [src, src + bytes) with `src` read signed, meet a run, P1-2 is
+  undecided (the store's order with those writes is not modeled). Nothing else reads it.
 """
 
 import json
@@ -183,7 +188,7 @@ EVENT_FIELDS = {
     "named_bar": ({"id", "count", "sync"}, {"all"}),
     "nb_open": ({"kind", "certain", "why", "id", "count", "sync"}, set()),
     "nb_rep": ({"begin", "why"}, {"key"}),
-    "bulk_store": ({"kind", "warp", "sym", "src", "bytes"}, {"lane", "tmap"}),
+    "bulk_store": ({"kind", "warp", "sym", "src", "bytes"}, {"lane", "tmap", "misses"}),
     "bulk_commit": (set(), set()),
     "bulk_wait": ({"n", "read"}, set()),
     "smem_write": (
@@ -922,6 +927,7 @@ class _Checker:
             if t is not None and self.keys(f"{path}.tmap", t, {"base", "addr"}):
                 self.string(f"{path}.tmap.base", t["base"])
                 self.expr_w(f"{path}.tmap.addr", t["addr"], scope, (32, 64))
+            self.misses(path, s)
             return
         self._check_cluster_fields(path, ev, s, scope)
         if "async" in s:
@@ -949,6 +955,24 @@ class _Checker:
             self.err(f"{path}.offsets", "byte offsets must have w=32 or 64")
         if s["mask"] is not None:
             self.err(f"{path}.mask", "must be null (Layer 2 reads no smem_write mask)")
+
+    def misses(self, path: str, s: dict) -> None:
+        """The optional `misses` of bulk_store s (kir.md, change 19): a non-empty list of byte
+        runs {"lo", "hi", "what"}, lo < hi integers, `what` a string."""
+        if "misses" not in s:
+            return
+        path, runs = f"{path}.misses", s["misses"]
+        if not (isinstance(runs, list) and runs):
+            self.err(path, "expected a non-empty list")
+            return
+        for i, m in enumerate(runs):
+            p = f"{path}[{i}]"
+            if not self.keys(p, m, {"lo", "hi", "what"}):
+                continue
+            self.string(f"{p}.what", m["what"])
+            lo_ok = self.int_field(f"{p}.lo", m["lo"])
+            if self.int_field(f"{p}.hi", m["hi"]) and lo_ok and m["lo"] >= m["hi"]:
+                self.err(p, "a run needs lo < hi")
 
     def p1_event(self, path, ev, s, scope):
         """tmem / tmem_wait / named_bar events of a P1 KIR (kir.md, change 10)."""

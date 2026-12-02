@@ -867,6 +867,58 @@ P1_2_MUTATIONS = [
         "leader",
     ),
     (
+        "misses",
+        "a store's misses that is no list (KIR change 19)",
+        lambda k: first(k, "bulk_store", "misses").update(
+            misses={"lo": 0, "hi": 4, "what": "an mbarrier object"}
+        ),
+        "misses: expected a non-empty list",
+    ),
+    (
+        "misses",
+        "a store's empty misses",
+        lambda k: first(k, "bulk_store", "misses").update(misses=[]),
+        "misses: expected a non-empty list",
+    ),
+    (
+        "misses",
+        "a run of misses without what",
+        lambda k: first(k, "bulk_store", "misses")["misses"][0].pop("what"),
+        "missing field 'what'",
+    ),
+    (
+        "misses",
+        "a run of misses with an unknown field",
+        lambda k: first(k, "bulk_store", "misses")["misses"][0].update(cta=c(1)),
+        "unknown field 'cta'",
+    ),
+    (
+        "misses",
+        "an empty run of misses",
+        lambda k: first(k, "bulk_store", "misses")["misses"][1].update(hi=64),
+        "a run needs lo < hi",
+    ),
+    (
+        "misses",
+        "a run of misses whose bound is no integer",
+        lambda k: first(k, "bulk_store", "misses")["misses"][0].update(lo=c(0)),
+        ".lo: expected an integer",
+    ),
+    (
+        "misses",
+        "a run of misses whose what is no string",
+        lambda k: first(k, "bulk_store", "misses")["misses"][0].update(what=["x"]),
+        ".what: expected a string",
+    ),
+    (
+        "same_thread",
+        "misses on a write",
+        lambda k: first(k, "smem_write").update(
+            misses=[{"lo": 0, "hi": 4, "what": "an mbarrier object"}]
+        ),
+        "unknown field 'misses'",
+    ),
+    (
         "staging",
         "cta_threads not a multiple of 32",
         lambda k: k.update(cta_threads=100),

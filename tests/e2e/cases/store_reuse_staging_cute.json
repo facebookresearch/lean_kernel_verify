@@ -1,0 +1,15 @@
+{
+ "name": "store_reuse_staging_cute",
+ "description": "P1-2 staging-buffer reuse, CuTe DSL (tests/e2e/kernels/lkv_e2e_store_reuse_cute.py `Staging`, the twin of store_reuse_staging_tlx): 64x64 fp16 tiles written by 128 threads into one shared-memory staging buffer and stored by TMA, tiles = columns / 64. drain_*: the buffer is rewritten only after `cp.async.bulk.wait_group.read 0` and a CTA barrier (P1-2 PASS); race_*: right away (P1-2 FAIL from the second tile on; race_one_tile has one tile, nothing to reuse: PASS). P0 must pass on every input.",
+ "source": {"package": "lkv_e2e_store_reuse_cute.py", "src": "../kernels"},
+ "entry": "lkv_e2e_store_reuse_cute:run",
+ "builder": "../kernels/lkv_e2e_store_reuse_cute.py:args",
+ "num_sms": 2,
+ "max_iters": 4096,
+ "kernels": {"Staging": {"intended_writes": {"mX": "all"}}},
+ "inputs": [
+  {"name": "drain_three_tiles", "tiles": 3, "drain": true},
+  {"name": "race_one_tile", "tiles": 1, "drain": false},
+  {"name": "race_three_tiles", "tiles": 3, "drain": false}
+ ]
+}

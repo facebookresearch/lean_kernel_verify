@@ -24,9 +24,11 @@ First public release.
 - KIR `ir` accepts `"ptx"` (KIR translated from PTX; references/kir.md change 12).
 - KIR changes 14 (the P0-6 KIR: top-level `nbar`, events `named_bar`, `nb_open`,
   `nb_rep`), 15 (P1-2: top-level `p1` and `cta_threads`, events `bulk_store`,
-  `bulk_commit`, `bulk_wait`, `smem_write`, `tmap_write`) and 16 (the statement
+  `bulk_commit`, `bulk_wait`, `smem_write`, `tmap_write`), 16 (the statement
   `assume`, a model assumption: false on an input, its role stops there and the input
-  is undecided). `lkv.py` reports P0-6 with the P0 specs (report.json `variants_nb`,
+  is undecided) and 19 (`bulk_store` `misses`: the byte runs a store source without
+  static bounds must miss on each input, checked by P1-2 alone, U5 where it meets one).
+  `lkv.py` reports P0-6 with the P0 specs (report.json `variants_nb`,
   `nb_not_checked`; report.md "P0-6 under the warp-ahead reading" and "P0-6 barrier
   sites not counted") and each P1 spec in a section of its own; `--p1-strict` and
   `--no-p1` apply to both P1 specs.
@@ -44,7 +46,11 @@ First public release.
   verdict (TMEM addresses absolute or relative to the allocation, as Triton reads it
   back from `tcgen05.alloc`'s slot; a store several lanes of a warp execute, as a CuTe
   TMA store, one store per lane; swizzled shared-memory addresses; the shared image of
-  packed sub-byte TMA). The frontends' report.json `p1` is a list with one entry per P1
+  packed sub-byte TMA; a multicast TMA load's landing in each CTA of its constant mask;
+  a store source without static bounds checked on each input, by P1-2 alone, against the
+  shared bytes written outside the events and the writes under a data predicate:
+  `bulk_store` `misses`, KIR change 19, undecided where a store meets them). The
+  frontends' report.json `p1` is a list with one entry per P1
   outcome. Refusals name the PTX instruction, its source line and its PTX line.
   report.json `translation` and a line of report.md name the translation of a run. With
   CuTe DSL 4.4.2 the source locations are best effort, as report.json `loc_quality` and

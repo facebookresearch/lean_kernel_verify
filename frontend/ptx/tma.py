@@ -334,13 +334,10 @@ class Tma:
         tr.capture_landing(
             i, cluster._address(tr, i.operands[0]), nb, "cta_mask" in extra
         )
-        if (p12 := bulk.of(tr)) is not None:  # P1-2: its landing
-            if "cta_mask" in extra:
-                tr.fail(
-                    i,
-                    "P1-2: a multicast TMA load (it writes other CTAs' shared memory)",
-                )
-            bulk.landing(p12, tr, i, i.operands[0], _hw_bytes(tr, i, d))
+        # P1-2: its landing (in each CTA of a multicast)
+        if (p12 := bulk.of(tr)) is not None:
+            mask = extra.get("cta_mask")
+            bulk.landing(p12, tr, i, i.operands[0], _hw_bytes(tr, i, d), mask)
         lanes = self._lanes(tr, i, "TMA load") or _one_thread(tr)
         uses = len(tr.barriers)  # (_landed_on)
         if d.kind == "kernel":

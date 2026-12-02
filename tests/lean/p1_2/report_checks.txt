@@ -13,3 +13,11 @@ same_thread !F1: the write at same_thread.py:8
 same_thread !F1: the write at same_thread.py:23
 same_thread !NOTES lane0_lane0 P1-2
 assume_stop 1 role trace(s) stop at a model assumption that does not hold (the write misses the capture), so P1-2 is not decided
+misses P1: P1-2: 1 bulk store(s), 0 write(s), 0 unordered conflicting pair(s) (0 undecided)
+misses P1: P1-2: 1 bulk store(s) (1 meeting shared bytes written outside the events), 0 write(s), 0 unordered conflicting pair(s) (0 undecided)
+misses P1: P1-2: 3 bulk store(s) (3 meeting shared bytes written outside the events)
+misses P1: P1-2: 1 bulk store(s) (1 meeting shared bytes written outside the events), 1 write(s), 1 unordered conflicting pair(s) (0 undecided)
+misses !UNDECIDED racy_write_meets P1-2
+misses !role trace(s) stop
+misses !model assumption
+staging_lane0 P1: P1-2: 3 bulk store(s), 384 write(s), 0 unordered conflicting pair(s) (0 undecided), 1 named-barrier slot(s), 0 blocked wait(s)

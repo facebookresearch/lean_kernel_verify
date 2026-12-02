@@ -72,7 +72,11 @@ in the lock reading (its landing may then complete before the store reads), whos
 not known to precede the store's issue (below); U4 a pair unordered even in the lock reading
 (also a tensormap pair of two clusters) whose store or write follows a wait the P1 ledger
 finds blocked in its role (`firstBlocked`: in the lockstep model that event never runs, so the
-pair may never run); an F pair in a
+pair may never run); U5 a store whose bytes meet, on the input, a run of its KIR `misses`
+(change 19: shared bytes written outside the P1-2 events, e.g. an mbarrier object or a write
+under a data predicate, that the frontend could not keep off a source without static
+bounds): their order with the store's read is not modeled (`Store.meets`; the role's trace
+goes on, so this decides nothing else); an F pair in a
 cluster with a named barrier used with two counts or whose ledger does not converge; a
 stopped role trace.
 
@@ -113,6 +117,8 @@ structure Store where
   loc : Loc
   /-- Trace position of the wait of its issuer that completes it (the trace size: none). -/
   done : Nat
+  /-- The runs of the KIR's `misses` (change 19) that `[lo, hi)` meets on this input (U5). -/
+  meets : List ByteRun := []
   deriving Inhabited
 
 structure Write where
@@ -264,8 +270,13 @@ def closures (named : Array NamedSlot) (exact : Array Bool) (ledger : Array Slot
 /-- The closure before position `q` of role `r`: after the role's waits before `q`. -/
 def before (C : Ctx) (H : Array (Array Hb)) (r q : Nat) : Hb := TmemReuse.before C.waits H r q
 
-/-- The stores (with their completing waits) and writes of a cluster's roles; role `g` runs in
-the CTA of rank `g / nr`. -/
+/-- The runs of `misses` that the bytes `[lo, hi)` meet (offsets read signed, as every offset:
+a source at `-8` meets a run at `0`). -/
+def metRuns (lo hi : Int) (misses : List ByteRun) : List ByteRun :=
+  misses.filter fun m => max lo m.lo < min hi m.hi
+
+/-- The stores (with their completing waits and the runs of their `misses` they meet) and
+writes of a cluster's roles; role `g` runs in the CTA of rank `g / nr`. -/
 def accessesOf (croles : Array RoleTrace) (nr : Nat) : Array Store × Array Write := Id.run do
   let mut stores : Array Store := #[]
   let mut writes : Array Write := #[]
@@ -277,10 +288,10 @@ def accessesOf (croles : Array RoleTrace) (nr : Nat) : Array Store × Array Writ
     let mut commits : Nat := 0
     for (e, pos) in rt.events.zipIdx do
       match e.ev with
-      | .bulkStore kind who sym lo hi tmap =>
+      | .bulkStore kind who sym lo hi tmap misses =>
         pending := pending.push (stores.size, commits)
         stores := stores.push { role := r, pos, who, cta := rank, kind, sym, lo, hi, tmap, loc := e.loc,
-                                done := rt.events.size }
+                                done := rt.events.size, meets := metRuns lo hi misses }
       | .bulkCommit => commits := commits + 1
       | .bulkWait n =>
         -- the groups of all but the n most recent commits are complete
@@ -574,9 +585,11 @@ def ctxs (r : Run) (Ls : Ledgers) : Array Ctx :=
   let nkr := r.host.kernel.roles.length
   (r.clusters.zip Ls).map fun (c, (_, L)) => build c L nkr r.host.kernel.cta_threads
 
-/-- In every cluster of `Cs` every conflicting pair is ordered in the sound reading, and no
-tensormap a store of one cluster reads is written by another cluster. -/
-def HoldsOn (Cs : Array Ctx) : Prop := (∀ c ∈ Cs, (pairs c).isEmpty = true) ∧ (crossPairs Cs).isEmpty = true
+/-- In every cluster of `Cs` every conflicting pair is ordered in the sound reading and no
+store's bytes meet a run of its `misses` (U5), and no tensormap a store of one cluster reads is
+written by another cluster. -/
+def HoldsOn (Cs : Array Ctx) : Prop :=
+  (∀ c ∈ Cs, (pairs c).isEmpty = true ∧ c.stores.all (·.meets.isEmpty) = true) ∧ (crossPairs Cs).isEmpty = true
 
 instance (Cs : Array Ctx) : Decidable (HoldsOn Cs) := by unfold HoldsOn; infer_instance
 
@@ -596,7 +609,7 @@ def withPairs (Cs : Array Ctx) : ClusterPairs :=
 
 /-- `decide (HoldsOn Cs)` from `withPairs Cs` (`holdsOnB_eq`). -/
 def holdsOnB (cps : ClusterPairs) : Bool :=
-  (cps.1.all fun (_, ps) => ps.isEmpty) && cps.2.isEmpty
+  (cps.1.all fun (C, ps) => ps.isEmpty && C.stores.all (·.meets.isEmpty)) && cps.2.isEmpty
 
 theorem holdsOnB_eq (Cs : Array Ctx) : holdsOnB (withPairs Cs) = decide (HoldsOn Cs) := by
   rw [Bool.eq_iff_iff, decide_eq_true_iff]
@@ -646,6 +659,22 @@ def pairIssue (h : Host) (C : Ctx) (i j : Nat) (k : PairKind) (extra : Nat) : Is
   let tag := if k == .fail then "" else "not decided on this input: "
   { loc := x.loc, context := s!"{ctxName h C.pid} roles {h.gRoleName C.pid s.role} / {h.gRoleName C.pid x.role}", msg := tag ++ msg ++ more }
 
+/-- U5: one `not decided` line per (store line, run) of the stores of `C` whose bytes meet a run
+of their KIR `misses` (`Store.meets`), with the number of the others. -/
+def metIssues (h : Host) (C : Ctx) : Array Issue := Id.run do
+  -- (store line, run, the first such store, the others)
+  let mut keys : Array (Loc × ByteRun × Nat × Nat) := #[]
+  for (s, i) in C.stores.zipIdx do
+    for m in s.meets do
+      match keys.findIdx? fun (l, m', _, _) => l == s.loc && m' == m with
+      | some t => keys := keys.modify t fun (l, m', i', e) => (l, m', i', e + 1)
+      | none => keys := keys.push (s.loc, m, i, 0)
+  return keys.map fun (_, m, i, e) =>
+    let s := C.stores[i]!
+    let more := if e = 0 then "" else s!" ({e} more store(s) at this line in this {if h.csize ≤ 1 then "CTA" else "cluster"})"
+    { loc := s.loc, context := s!"{ctxName h C.pid} role {h.gRoleName C.pid s.role}",
+      msg := s!"not decided on this input: the {s.describe h C} meets {s.sym} [{m.lo}, {m.hi}), bytes written outside the P1-2 events ({m.what}): their order with the store's read is not modeled{more}" }
+
 /-- Pairs of kind `k`, one line per distinct (write line, store line) with a count. -/
 def pairIssues (h : Host) (C : Ctx) (ps : Array (Nat × Nat × PairKind)) (k : PairKind) : Array Issue :=
   groupPairs ps k (fun i j => (C.writes[j]!.loc, C.stores[i]!.loc)) fun i j e => pairIssue h C i j k e
@@ -659,6 +688,8 @@ structure P2Out where
   writes : Nat
   pairs : Nat
   undecided : Nat
+  /-- Stores whose bytes meet a run of their `misses` (U5). -/
+  met : Nat
   named : Nat
   inconsistent : Array Int
   blocked : Nat
@@ -666,7 +697,7 @@ structure P2Out where
 /-- P1-2's verdict lines and notes on run `r` with its P1 ledgers `Ls` (module doc): a
 stopped-trace line, then per cluster its certain F1/F2 lines (or, with a named barrier used
 with two counts or a ledger that does not converge, a `not decided` line and them), the
-cross-cluster F2 lines, then the U1-U4 lines (each a `not decided` line), after a
+cross-cluster F2 lines, then the U1-U5 lines (each a `not decided` line), after a
 `not decided` head line if nothing is certain. -/
 def analyze (r : Run) (Ls : Ledgers) : P2Out :=
   let Cs := ctxs r Ls
@@ -686,6 +717,7 @@ where
   let mut nst := 0
   let mut nwr := 0
   let mut npairs := 0
+  let mut nmet := 0
   let mut nnamed := 0
   let mut incons : Array Int := #[]
   let mut nblocked := 0
@@ -697,8 +729,9 @@ where
     issues := issues ++ und ++ fails
     let u := pairIssues h C ps .lockOnly ++ pairIssues h C ps .maybeSame ++ pairIssues h C ps .landing ++
       pairIssues h C ps .blocked
-    undec := undec ++ u
+    undec := undec ++ u ++ metIssues h C
     nund := nund + (ps.filter (·.2.2 != .fail)).size
+    nmet := nmet + (C.stores.filter (!·.meets.isEmpty)).size
     -- N1: stores never completed; N2: blocked waits
     for s in C.stores do
       if s.done ≥ C.sizes[s.role]! then
@@ -728,9 +761,13 @@ where
     else
       certain := true
       issues := issues.push { loc := x.loc, context, msg := s!"F2: {pair}" }
-  issues := withUndecided issues certain undec
-    s!"{nund} conflicting pair(s) of a bulk store and a write are ordered only under the lockstep reading or by a same-thread program order the KIR does not pin down; P1-2 is proved only if sound happens-before orders every pair"
+  let unordered := s!"{nund} conflicting pair(s) of a bulk store and a write are ordered only under the lockstep reading or by a same-thread program order the KIR does not pin down"
+  let metMsg := s!"{nmet} bulk store(s) read shared bytes written outside the P1-2 events, in an order with those writes the KIR does not give"
+  issues := withUndecided issues certain undec <|
+    if nmet = 0 then s!"{unordered}; P1-2 is proved only if sound happens-before orders every pair"
+    else if nund = 0 then s!"{metMsg}; P1-2 is proved only if no store's source meets such bytes"
+    else s!"{unordered}; {metMsg}; P1-2 is proved only if sound happens-before orders every pair and no store's source meets such bytes"
   return { issues := undecided r ++ issues, notes, certain, stores := nst, writes := nwr, pairs := npairs, undecided := nund,
-           named := nnamed, inconsistent := incons, blocked := nblocked }
+           met := nmet, named := nnamed, inconsistent := incons, blocked := nblocked }
 
 end KV.StoreReuse

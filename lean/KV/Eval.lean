@@ -357,9 +357,11 @@ inductive Ev where
   (P0-6 KIR `nb_rep`; `key`: its identity across the roles of one split role, or empty). -/
   | nbRep (isBegin : Bool) (key : String)
   /-- A bulk asynchronous store (P1-2): its issuing thread, the shared-memory bytes
-  `[lo, hi)` of symbol `sym` it reads (in the issuing CTA), and the tensormap it reads
-  (global buffer, first byte; 128 bytes) if any. -/
+  `[lo, hi)` of symbol `sym` it reads (in the issuing CTA), the tensormap it reads
+  (global buffer, first byte; 128 bytes) if any, and the KIR's `misses` (change 19): runs of
+  bytes of `sym` written outside the P1-2 events that `[lo, hi)` must not meet. -/
   | bulkStore (kind : BulkKind) (who : Who) (sym : String) (lo hi : Int) (tmap : Option (String × Int))
+      (misses : List ByteRun)
   /-- cp.async.bulk.commit_group of every thread of the role. -/
   | bulkCommit
   /-- cp.async.bulk.wait_group{.read} `n` of every thread of the role. -/
@@ -1010,11 +1012,11 @@ def execEvent : Event → M Unit
     emit loc (.namedBar i c sync all (r.warps * 32))
   | .nb_open certain why loc => emit loc (.nbOpen certain why)
   | .nb_rep b key loc => emit loc (.nbRep b key)
-  | .bulk_store kind warp lane sym src bytes tmap loc => do
+  | .bulk_store kind warp lane sym src bytes tmap misses loc => do
     let who : Who := { warp := ← evalInt loc warp, lane := ← lane.mapM (evalInt loc) }
     let lo ← evalInt loc src
     let tm ← tmap.mapM fun (base, a) => return (base, ← evalInt loc a)
-    emit loc (.bulkStore kind who sym lo (lo + bytes) tm)
+    emit loc (.bulkStore kind who sym lo (lo + bytes) tm misses)
   | .bulk_commit loc => emit loc .bulkCommit
   | .bulk_wait n loc => emit loc (.bulkWait n)
   | .smem_write sym offsets bytes warp lane sync async cta slot loc => do
@@ -1133,7 +1135,7 @@ def Event.locOf : Event → Loc
   | .tma_reduce _ _ l | .gload _ _ _ l | .gstore _ _ _ l | .gatomic _ _ _ l
   | .work _ l | .tmem _ _ _ _ _ l | .tmem_wait _ l
   | .named_bar _ _ _ _ l | .nb_open _ _ l | .nb_rep _ _ l
-  | .bulk_store _ _ _ _ _ _ _ l | .bulk_commit l | .bulk_wait _ l
+  | .bulk_store _ _ _ _ _ _ _ _ l | .bulk_commit l | .bulk_wait _ l
   | .smem_write _ _ _ _ _ _ _ _ _ l | .tmap_write _ _ _ l
   | .handoff_put _ _ l | .handoff_get _ _ l | .gsig _ _ _ _ l | .gwait _ _ _ _ l
   | .gclaim _ _ _ _ _ l | .rput _ _ _ _ l | .rget _ _ _ _ _ l => l

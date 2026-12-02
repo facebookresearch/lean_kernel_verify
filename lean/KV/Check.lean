@@ -25,8 +25,9 @@ Entry points.
   a later phase than their issue order shows (Ledger.lean, "Landers"), for P0-6 on an
   `nb_open` not marked certain or a pairing it cannot decide (NamedBarriers.lean), or for
   P1-1 and P1-2 pairs that only the lockstep reading, named barriers used with two counts
-  or another round of a ledger that does not converge might order, and P1-2's other
-  undecided pairs (TmemReuse.lean, StoreReuse.lean). The evaluation-error line names the
+  or another round of a ledger that does not converge might order, P1-2's other
+  undecided pairs and its stores whose bytes meet shared bytes written outside its events
+  (KIR change 19; TmemReuse.lean, StoreReuse.lean). The evaluation-error line names the
   kind (Eval.lean `ErrKind`).
 * A role that loads metadata outside the tensor stops there (Eval.lean): P0-1 fails with
   that load, and P0-2..P0-6, P1-1 and P1-2 hold only on runs where every role trace is
@@ -250,7 +251,8 @@ def SpecId.p1Part (s : SpecId) (r : Run) (sh : Shared) (holds : Bool) : SpecResu
   else
     let o := StoreReuse.analyze.analyzeWith r sh.store.get
     ({ spec := s, holds, issues := o.issues, notes := o.notes, certain := o.certain },
-     s!"P1-2: {o.stores} bulk store(s), {o.writes} write(s), {o.pairs} unordered conflicting pair(s) ({o.undecided} undecided), " ++
+     s!"P1-2: {o.stores} bulk store(s){if o.met = 0 then "" else s!" ({o.met} meeting shared bytes written outside the events)"}, " ++
+       s!"{o.writes} write(s), {o.pairs} unordered conflicting pair(s) ({o.undecided} undecided), " ++
        slots o.named o.inconsistent o.blocked)
 
 /-- Verdict, counterexamples and notes of spec `s` on run `r` from the shared analyses `sh`
