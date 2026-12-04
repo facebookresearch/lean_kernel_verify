@@ -17,6 +17,7 @@ inline-PTX and strided-metadata tests also check the Lean verdicts of their KIR
 
 import ctypes
 import importlib.metadata
+import importlib.util
 import json
 import os
 import platform
@@ -174,11 +175,15 @@ def elected(ptx: str, instr: str) -> list:
 
 def skip_unless_cute_dsl_loads(test: unittest.TestCase) -> None:
     """Skip a case that loads the CuTe DSL where its native MLIR library cannot load:
-    the aarch64 build links libcuda.so.1, which CPU-only hosts lack."""
+    the aarch64 build of DSL 4.4.2 links libcuda.so.1, which CPU-only hosts lack."""
     if platform.machine() == "x86_64":
         return
+    spec = importlib.util.find_spec("cutlass")
+    packages = (spec.submodule_search_locations if spec else None) or []
     try:
-        ctypes.CDLL("libcuda.so.1")
+        for package in packages:
+            for library in Path(package).glob("_mlir/_mlir_libs/_cutlass_ir*.so"):
+                ctypes.CDLL(str(library))
     except OSError as error:
         test.skipTest(str(error))
 
