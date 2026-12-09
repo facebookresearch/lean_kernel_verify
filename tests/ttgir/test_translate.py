@@ -19,7 +19,15 @@ from pathlib import Path
 import torch
 
 from ...frontend import kir as kir_contract
-from ...frontend.ttgir import host_env, kir_build as K, provenance, to_kir, var_names
+from ...frontend.ttgir import (
+    case_args,
+    gpu_free,
+    host_env,
+    kir_build as K,
+    provenance,
+    to_kir,
+    var_names,
+)
 from ...frontend.ttgir.export_src import imported_modules, package_of
 from ...frontend.ttgir.host_reads import HostAliasError, HostReads
 from ...frontend.ttgir.mlir_text import parse, walk
@@ -1290,6 +1298,55 @@ class EvaluateTest(unittest.TestCase):
             self.assertEqual(K.evaluate(e, {"s": 768}), want, e)
         with self.assertRaisesRegex(ValueError, "division by zero"):
             K.evaluate(K.bin_("sdiv", c32(1), K.var("z", 32), 32), {"z": 0})
+
+
+class PlacementTest(unittest.TestCase):
+    """Placement queries of tensors that stand for CUDA tensors (gpu_free.CudaOnCpu)."""
+
+    def test_tensors_standing_for_cuda_tensors_answer_cuda_device_0(self):
+        x = case_args.build_arg({"dtype": "float32", "shape": [4]}, {})
+        h = case_args.build_arg(
+            {"dtype": "int32", "values": [1, 2], "device": "cpu"}, {}
+        )
+        with gpu_free.CudaOnCpu():
+            self.assertEqual(
+                (x.is_cuda, x.is_cpu, x.device, x.device.type, x.get_device()),
+                (True, False, torch.device("cuda", 0), "cuda", 0),
+            )
+            self.assertEqual(
+                (h.is_cuda, h.device.type, h.get_device()), (False, "cpu", -1)
+            )
+            made = {
+                "empty_like": torch.empty_like(x),
+                "device_of": torch.empty(3, device=x.device),
+                "cuda": torch.zeros(2, device="cuda"),
+                "view": x[1:],
+                "op": x + h.sum(),
+                "split": torch.split(x, 2)[1],
+                "cuda_move": h.cuda(),
+                "to_cuda": h.to("cuda"),
+            }
+            for name, t in made.items():
+                self.assertTrue(t.is_cuda, name)
+            host = {
+                "factory": torch.empty(2),
+                "host_like": torch.empty_like(x, device="cpu"),
+                "cpu_move": x.cpu(),
+                "to_cpu": x.to("cpu"),
+            }
+            for name, t in host.items():
+                self.assertFalse(t.is_cuda, name)
+            self.assertTrue(x.is_cuda)  # its moves returned new views
+            self.assertFalse(h.is_cuda)
+            self.assertEqual(
+                x.cpu().data_ptr(), x.data_ptr()
+            )  # aliases: HostReads checks writes
+            self.assertEqual(made["empty_like"].device, x.device)
+            self.assertEqual(
+                x.device, torch.device("cuda", 0)
+            )  # a device value, as on the GPU
+            self.assertTrue(torch.empty(1, device=torch.device("cuda")).is_cuda)
+        self.assertFalse(x.is_cuda)  # outside the dump's mode: where it really is
 
 
 class HostEnvTest(unittest.TestCase):

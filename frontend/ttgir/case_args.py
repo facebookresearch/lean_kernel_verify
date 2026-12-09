@@ -9,22 +9,33 @@ import importlib
 
 import torch
 
+from .gpu_free import mark_on_device
+
 
 def build_arg(spec, ns: dict):
     """Case-file argument -> Python value. Tensors are {"dtype", "shape"} (zero-filled)
-    or {"dtype", "values"}; {"ref": name} is a value bound by a setup step or another
-    argument; everything else is passed through as is."""
+    or {"dtype", "values"}, plus an optional "device": they stand for tensors on CUDA
+    device 0 (gpu_free.mark_on_device: placement queries answer cuda:0 during the host
+    run), or for host tensors with "device": "cpu"; {"ref": name} is a value bound by a
+    setup step or another argument; everything else is passed through as is."""
     if not isinstance(spec, dict):
         return spec
     if set(spec) == {"ref"}:
         if spec["ref"] not in ns:
             raise ValueError(f"unbound ref {spec['ref']!r}")
         return ns[spec["ref"]]
-    if set(spec) == {"dtype", "shape"}:
-        return torch.zeros(spec["shape"], dtype=getattr(torch, spec["dtype"]))
-    if set(spec) == {"dtype", "values"}:
-        return torch.tensor(spec["values"], dtype=getattr(torch, spec["dtype"]))
-    raise ValueError(f"unsupported argument spec {spec}")
+    keys, device = set(spec) - {"device"}, spec.get("device", "cuda")
+    if device not in ("cuda", "cpu") or keys not in (
+        {"dtype", "shape"},
+        {"dtype", "values"},
+    ):
+        raise ValueError(f"unsupported argument spec {spec}")
+    dtype = getattr(torch, spec["dtype"])
+    if "shape" in keys:
+        t = torch.zeros(spec["shape"], dtype=dtype)
+    else:
+        t = torch.tensor(spec["values"], dtype=dtype)
+    return mark_on_device(t) if device == "cuda" else t
 
 
 def build_call(case: dict, inp: dict, module) -> dict:

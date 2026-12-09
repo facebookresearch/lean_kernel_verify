@@ -261,6 +261,21 @@ def run_cpu_alias(meta, out, write, BLOCK=16):
     int_index[(2,)](meta, out, BLOCK=BLOCK)
 
 
+def run_on_device(x, h, BLOCK=128):
+    # A router's placement checks: the case's tensors stand for CUDA tensors, h is a host
+    # tensor; what the host makes from them follows torch's placement rules.
+    if not x.is_cuda or x.device.type != "cuda" or x.get_device() != 0:
+        raise ValueError("x must be a CUDA tensor")
+    if h.is_cuda:
+        raise ValueError("h must be a host tensor")
+    out = torch.empty_like(x)
+    if not (out.is_cuda and out.device == x.device and not x.cpu().is_cuda):
+        raise ValueError("placement")
+    if torch.tensor([1, 2]).is_cuda or not h.cuda().is_cuda or h.is_cuda:
+        raise ValueError("host placement")
+    probe[(triton.cdiv(out.numel(), BLOCK),)](out, out.numel(), BLOCK=BLOCK)
+
+
 def run_ptr_array(meta, other, out, target, use, BLOCK=16):
     # scatter_rows writes meta (or another buffer) through its address; then meta is metadata
     # of int_index, or the host reads it.
@@ -842,6 +857,27 @@ class TtgirFrontendTest(unittest.TestCase):
                 c = stream_case(use)
                 with self.assertRaisesRegex(exc, msg):
                     dump.run(c, self.out / c["name"])
+
+    def test_placement_queries_answer_cuda_for_the_case_tensors(self):
+        # Routers validate placement (x.is_cuda, x.device): the case's tensors stand for
+        # CUDA tensors, unless the case places one on the host.
+        args = {
+            "x": {"dtype": "float32", "shape": [256]},
+            "h": {"dtype": "int32", "values": [1, 2], "device": "cpu"},
+        }
+        c = case(
+            self.root,
+            "lkv_test_kernels",
+            "run_on_device",
+            "probe",
+            [{"name": "n256", "args": args}],
+            intended_writes={"x_ptr": "all"},
+            name="test_on_device",
+        )
+        d = dump.run(c, self.out / c["name"])
+        self.assertNotIn("host_error", d["inputs"][0])
+        self.assertEqual([la["grid"] for la in d["inputs"][0]["launches"]], [[2, 1, 1]])
+        self.assert_valid(to_kir.translate(self.out / c["name"] / "dump.json", c))
 
     def test_cuda_device_context_is_a_no_op_for_device_0(self):
         def device_case(device):
