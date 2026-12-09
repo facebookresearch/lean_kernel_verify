@@ -514,7 +514,11 @@ dynamic slot or under a runtime condition is refused (`ir_ops_ptx.md`, "mbarrier
   its box is the descriptor's block, the same in every launch. Triton cuts a block into
   hardware boxes, one copy each; the copies of one block (the next ones of the first's
   opcode and descriptor, at the block's other boxes, under the same mask and mbarrier) are
-  one event at the first's coordinates.
+  one event at the first's coordinates. So is one copy instruction whose statically known
+  issuing threads, the elected lane of each of several warps, copy exactly the block's
+  boxes once each (TLX splits a block over warps 0-1 by the warp index, on the role's one
+  mbarrier for a load): one event at the block's origin, its transaction bytes the
+  block's.
 * **CuTe host descriptor**: `tma<k>_<base>` (k: its index among the kernel's tensormap
   parameters; base: the tensor its address lies in), with synthetic params
   `<d>.shape.i`, `<d>.stride.i` valued per launch from the decoded CUtensorMap in the
@@ -794,7 +798,10 @@ Triton cuts a block into ("TMA descriptors" above) have one `tma_load`, which ca
 bytes: each later message's landing names the block's slot too, and the `tma_load`, emitted
 at the first message, moves after the latest landing of the block (P1 KIR only; the P0 KIR
 keeps it at the first message), so that every landing of the block lies before its load
-with only the block's other landings between (`tma._later_landed`). A multicast load, one
+with only the block's other landings between (`tma._later_landed`). A block one
+instruction copies through the elected lanes of several warps is one `tma_load` right
+after that instruction's landings (a P1 pass that splits the role per warp leaves each
+role part of the block's boxes: refused, as any incomplete block). A multicast load, one
 whose mbarrier is a select between arrays or one whose load computes the slot index only
 after the landing names none (P1-3 takes the order of such a landing with a generic access
 as undecided, U3, never a race: `specs.md` "P1-3").

@@ -15,7 +15,10 @@ footprint, stores and reduces as gstore/gatomic footprints), coordinates reverse
 sub-byte formats (PackedSubByte: KIR in bytes, the dim-0 coordinate asserted a multiple of
 the hardware's granularity and converted, a store or reduce the hardware traps on asserted
 false, packed Triton and in-kernel descriptors refused), a zero-length tensor's
-descriptor (extents 0, no footprint); the issuing threads (elect: one per warp; k = 1, 2 or
+descriptor (extents 0, no footprint); a block of several boxes (consecutive messages, or
+one instruction whose elected lanes in two warps issue its boxes: a reduce, and a load on one
+mbarrier, one event at the block's origin; one warp's box, or two at one box, refused); the
+issuing threads (elect: one per warp; k = 1, 2 or
 32 lanes of a warp: loads and reduces, tensor and bulk, once per lane with its own
 operands, stores once per distinct (descriptor, coordinates, shared source) or (global
 address, shared source), the cache policy not part of it, as tests/ptx/test_gpu_tma_issue.py
@@ -422,6 +425,29 @@ class HostTtgir(unittest.TestCase):
         (ev,) = events(f, "tma_reduce")
         self.assertEqual(ev["coords"][1], {"e": "const", "w": 32, "v": 32})
         self.assertEqual(kir_errors(f, {}), [])
+        # a load split the same way (TLX splits a block over warps 0-1), each warp's box
+        # landing on its own half, on one mbarrier that thread 0 expects the block's bytes
+        # on: one tma_load at the block's origin
+        load = (
+            "    shl.b32 %r14, %r12, 12;\n    add.s32 %r15, %r6, %r14;\n"
+            "    @%p1 mbarrier.arrive.expect_tx.shared::cta.b64 _, [%r2], 8192;\n"
+            "    @%p2 cp.async.bulk.tensor.2d.shared::cta.global.mbarrier::complete_tx::bytes"
+            " [%r15], [%rd2, {%r8, %r5}], [%r2];\n"
+        )
+        body = PRE.format(n=5) + TMAP32 + parity + load
+        f = run(body, TTGIR_PARAMS, blocks=blocks, threads=64)
+        self.assertEqual(f.refusals, [])
+        (ev,) = events(f, "tma_load")
+        self.assertEqual((ev["desc"], ev["bar"]), ("desc_x", "mbar_0"))
+        self.assertEqual(ev["coords"][1], {"e": "const", "w": 32, "v": 32})
+        self.assertEqual(kir_errors(f, {}), [])
+        # one warp issues one box of the block: refused as before
+        f = run(body, TTGIR_PARAMS, blocks=blocks, threads=32)
+        self.assertIn("its block [64, 64] has 2", f.refusals[0]["msg"])
+        # both warps at the same box: no block
+        f = run(body.replace("    add.s32 %r8, %r7, %r13;\n", "    mov.b32 %r8, %r7;\n"),
+                TTGIR_PARAMS, blocks=blocks, threads=64)  # fmt: skip
+        self.assertIn("its block [64, 64] has 2", f.refusals[0]["msg"])
 
     def test_coordinate_marked_as_address(self):
         body = (

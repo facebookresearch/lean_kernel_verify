@@ -91,7 +91,9 @@ Events, by policy `tma` (frontend/cute/ops_mem.py, frontend/ttgir/to_kir.py):
     a block into (the next ones of the first's opcode and descriptor in its basic block,
     before any other event) are one event at the first's coordinates, as the TTGIR
     frontend's: each later one must be at another box of the block under the same mask
-    and mbarrier (_message).
+    and mbarrier (_message). So is one instruction whose statically known issuing
+    threads, one lane in each of several warps, issue exactly the block's boxes once each
+    (a load on the role's one mbarrier: one event for all; _threads_block).
   "footprint" (CuTe): `tma_load` plus a `gload` of its footprint on the base (the box
     elements inside the extents: frontend/cute/ops_mem.py _box_footprint); a store or
     reduce is a `gstore`/`gatomic` of its footprint on the base.
@@ -351,6 +353,15 @@ class Tma:
         if d.kind == "kernel":
             self._kernel_load(tr, i, d, coords, (sym, off, extra), lanes)
             return self._landed_on(tr, i, uses)
+        origin = None
+        if d.msg is not None and not self.footprint:
+            origin = self._threads_block(tr, d, d.msg, coords)
+        if origin is not None:  # the issuing threads' messages are one block: once
+            tr.barrier_event("tma_load", sym, off, "once", desc=d.name, coords=origin,
+                             **extra)  # fmt: skip
+            self._landed_on(tr, i, uses)
+            d.uses.add("tma_load")
+            return
         if d.msg is not None and not self._message(tr, i, d, d.msg, coords, (sym, off)):
             return self._later_landed(tr, i)  # a later message: its first stands for it
         tr.barrier_event("tma_load", sym, off, "thread", lanes=lanes, desc=d.name,
@@ -510,7 +521,8 @@ class Tma:
     def _threads_block(self, tr: Translator, d: Desc, msg: list, coords: list):
         """The coordinates of the block, if the statically known issuing threads (one lane
         per warp, several warps) of this instruction issue exactly its boxes once each
-        (TLX's dQ reduce: warp parity picks the half of the block), else None."""
+        (TLX's dQ reduce: warp parity picks the half of the block; TLX splits a load's
+        block over warps 0-1 the same way, on one mbarrier), else None."""
         _uni, var = tr.split_mask()
         act = tr.active(var)
         if act is None or len(act) < 2 or not _one_lane_per_warp(tr):

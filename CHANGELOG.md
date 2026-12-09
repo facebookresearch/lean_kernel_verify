@@ -606,3 +606,8 @@ First public release.
   only there: `if i % 4 == 0: wait(bars + 2 * i)`). Such an offset was "not provably a
   multiple of 8 bytes from its array" and the variant refused (`tests/ptx/test_mem.py`
   `test_offset_aligned_by_the_arm_condition`).
+- PTX translation: a TMA load whose block one instruction issues as several boxes, one by
+  the elected lane of each of several warps (TLX splits a block over warps 0-1 by the warp
+  index), is one `tma_load` of the block at its origin on the role's mbarrier, as a TMA
+  store or reduce split that way already was. Before, it was refused ("1 TMA messages of
+  descriptor ... before another event, its block ... has 2") (`tests/ptx/test_tma.py`).
