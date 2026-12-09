@@ -1484,6 +1484,7 @@ def md_env(report):
         f"- case `env`: {pairs(env['case'])}",
         f"- shell values ignored (unset before the compiler and kernel imports): {pairs(env['unset'])}",
         f"- read by the exported sources (unset unless effective): {', '.join(map(code, env['read_by_sources'])) or 'none'}",
+        f"- read through computed keys or aliases, unset in the environment (decided at run time): {', '.join(map(code, env.get('read_at_runtime') or {})) or 'none'}",
         f"- effective (variables the exported sources read, compiler switches): {pairs(env['effective'])}",
     ]
     if "triton_cache_invalidating" in env:

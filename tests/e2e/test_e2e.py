@@ -664,11 +664,19 @@ class Unit(unittest.TestCase):
             "- case `env`: `FLASH_ATTENTION_ARCH=sm_100`",
             "- shell values ignored (unset before the compiler and kernel imports): `TRITON_X=1`",
             "- read by the exported sources (unset unless effective): `FA_CLC`, `FLASH_ATTENTION_ARCH`",
+            "- read through computed keys or aliases, unset in the environment (decided at "
+            "run time): none",
             "- effective (variables the exported sources read, compiler switches): "
             "`FLASH_ATTENTION_ARCH=sm_100`, `TRITON_CACHE_DIR=/tmp/c`",
             "- Triton cache-invalidating variables: none",
         ):
             self.assertIn(line, env)
+        computed = {**ENV, "read_at_runtime": {"FA_SPLIT": "/src/k.py:3"}}
+        self.assertIn(
+            "- read through computed keys or aliases, unset in the environment (decided at "
+            "run time): `FA_SPLIT`",
+            env_section(markdown(self.report(LEAN_OUT, 1, env=computed))),
+        )
         cute = {k: v for k, v in ENV.items() if k != "triton_cache_invalidating"}
         self.assertNotIn(
             "Triton", env_section(markdown(self.report(LEAN_OUT, 1, env=cute)))

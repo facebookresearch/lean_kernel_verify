@@ -11,16 +11,19 @@ kernel sources are imported, `pin` unsets
 
   * every variable the exported sources read by name: `os.environ.get(K)`,
     `os.getenv(K)`, `os.environ[K]`, `K in os.environ`, `os.environ.pop(K)`,
-    `os.environ.setdefault(K)` with K a string literal or a module-level string constant
-    (any other key is an error: the variable cannot be pinned), and
+    `os.environ.setdefault(K)` with K a string literal or a module-level string constant,
+    and
   * every compiler switch (is_compiler_switch): TRITON_*, CUTE_DSL_*, MLIR_*, LLVM_* and
     NVPTX_* variables and the triton.knobs variables outside those prefixes,
 
 except those the case's `env` sets, then applies the case's `env` and the frontend's own
-settings (which a case may not override). Until `release`, a read of any other variable
-by code under the scanned roots (through an alias of `os` or `os.environ`, a computed
-key the scan could not see, ...) and any enumeration of the environment from there raise
-EnvError: their values would come from the shell. `drop` unsets more switches found once
+settings (which a case may not override). A read the scan cannot name (a computed key,
+e.g. `os.environ.get(name)` in a helper, or a read through an alias of `os` or
+`os.environ`) is decided when it happens: until `release`, a read by code under the
+scanned roots of a variable that is neither pinned nor a compiler switch reads it as unset
+if the process environment does not hold it (recorded: `record`'s "read_at_runtime"),
+and raises EnvError if it does (that value would come from the shell, or from host code
+that set it); any enumeration of the environment from there raises EnvError. `drop` unsets more switches found once
 the compiler is imported (the TTGIR dump: libtriton's cache-invalidating variables).
 `record` gives dump.json's "env": what was pinned and the effective values at the end of
 the dump.
@@ -66,7 +69,15 @@ class EnvError(Exception):
 
 def source_reads(roots: list) -> set:
     """Names of the environment variables the Python files under `roots` (files or
-    directories) read; EnvError names every read whose variable cannot be determined."""
+    directories) read by name (scan)."""
+    return scan(roots)[0]
+
+
+def scan(roots: list) -> tuple[set, list]:
+    """The environment reads of the Python files under `roots` (files or directories):
+    the names of the variables read by name, and the `file:line` of every read whose
+    variable the scan cannot name (a computed key), which the guard decides when it
+    happens (pin, _guard)."""
     names, unknown = set(), []
     for root in map(Path, roots):
         for path in sorted(root.rglob("*.py")) if root.is_dir() else [root]:
@@ -81,12 +92,7 @@ def source_reads(roots: list) -> set:
                     unknown.append(f"{path}:{line}")
                 else:
                     names.add(key)
-    if unknown:
-        raise EnvError(
-            f"cannot tell which environment variable is read at {', '.join(unknown)} (the key is "
-            "not a string literal or module-level string constant), so the dump cannot pin it"
-        )
-    return names
+    return names, unknown
 
 
 def _reads(tree: ast.Module) -> Iterator[tuple[str | None, int]]:
@@ -154,11 +160,13 @@ def _is_environ(node: "ast.expr") -> bool:
 
 def pin(case_env: dict, roots: list, own: dict) -> dict:
     """Pin the environment for a dump of the sources under `roots`; returns the first part
-    of the record: {"case", "own", "unset": {variable: dropped shell value}, "read_by_sources"}."""
+    of the record: {"case", "own", "unset": {variable: dropped shell value}, "read_by_sources",
+    "computed_reads": [file:line of each read the scan cannot name]}."""
     clash = sorted(set(case_env) & set(own))
     if clash:
         raise EnvError(f"the case's env sets {clash}, which the frontend sets itself")
-    reads = source_reads(roots)
+    reads, computed = scan(roots)
+    RUNTIME_READS.clear()
     unset = {}
     for name in sorted(os.environ):
         if name not in case_env and (name in reads or is_compiler_switch(name)):
@@ -172,6 +180,7 @@ def pin(case_env: dict, roots: list, own: dict) -> dict:
         "own": dict(own),
         "unset": unset,
         "read_by_sources": sorted(reads),
+        "computed_reads": computed,
     }
 
 
@@ -187,11 +196,23 @@ def drop(pinned: dict, names: Iterable[str]) -> None:
             pinned["unset"][name] = os.environ.pop(name)
 
 
+# Variables read under the roots that the scan could not name and the process environment
+# did not hold (read as unset): variable -> file:line of its first read (record).
+RUNTIME_READS: dict = {}
+
+
 def _guard(roots: list, pinned: set) -> None:
     """Until release(), an environment read by code under `roots` of a variable that is
-    neither pinned nor a compiler switch, and any enumeration of the environment from
-    there, raise EnvError (the scan did not see the read, so the shell's value would be
-    used)."""
+    neither pinned nor a compiler switch (the scan did not see the read: a computed key or
+    an alias) reads it as unset if the process environment does not hold it, and raises
+    EnvError if it does (the shell's value, or one host code set, would be used); any
+    enumeration of the environment from there raises EnvError.
+
+    Reading an absent variable as unset is what pinning gives every variable the sources
+    read by name, and it is exact: the variable is unset for every reader of the process
+    environment, not only for the sources (pinning before the imports exists so that the
+    variables the shell sets are unset for the compiler and the kernel modules too; one the
+    shell sets but only a computed read names raises instead)."""
     getitem, iterate = _ENVIRON
     under_roots: dict = {}  # code file name -> its resolved path if under one of the roots, else None
 
@@ -218,9 +239,15 @@ def _guard(roots: list, pinned: set) -> None:
             and not is_compiler_switch(str(key))
             and (where := reader())
         ):
+            try:
+                getitem(self, key)
+            except KeyError:
+                RUNTIME_READS.setdefault(str(key), where)
+                raise
             raise EnvError(
                 f"{where} reads environment variable {key}, which the source scan did not find "
-                "(read through an alias?), so the dump did not pin it"
+                "(a computed key or an alias) and which is set, so the dump cannot pin it: "
+                "unset it in the shell, or set it in the case's env"
             )
         return getitem(self, key)
 
@@ -242,11 +269,12 @@ def release() -> None:
 def record(pinned: dict) -> dict:
     """dump.json "env": the pin record plus the effective values, now, of every variable
     the sources read and of every compiler switch (the frontend's own settings and any the
-    host code set while it ran)."""
-    reads = set(pinned["read_by_sources"])
+    host code set while it ran), and "read_at_runtime": the variables the guard read as
+    unset for reads the scan could not name, each with its first reader's file:line."""
+    reads = set(pinned["read_by_sources"]) | set(RUNTIME_READS)
     effective = {
         k: v
         for k, v in sorted(os.environ.items())
         if k in reads or is_compiler_switch(k)
     }
-    return {**pinned, "effective": effective}
+    return {**pinned, "effective": effective, "read_at_runtime": dict(RUNTIME_READS)}

@@ -180,7 +180,9 @@ architecture switches of the kernel package), and so does the DSL. Before the DS
 the kernel package are imported, dump unsets every variable the
 exported sources and the case's builder read by name (`os.environ.get(K)`,
 `os.getenv(K)`, `os.environ[K]`, `K in os.environ`, `os.environ.pop/setdefault(K)`, K a
-literal or a module-level string constant; any other read is an error) and every
+literal or a module-level string constant; a read the scan cannot name, a computed key
+or an alias, reads an absent variable as unset and fails the dump on a set one, as in
+`frontend_ttgir.md`, "Environment") and every
 compiler switch (`CUTE_DSL_*`, `TRITON_*`, `MLIR_*`, `LLVM_*`, `NVPTX_*` and the
 `triton.knobs` variables outside those prefixes), except those the case's `env` sets
 (e.g. a kernel package's architecture override for CPU compilation); then it sets

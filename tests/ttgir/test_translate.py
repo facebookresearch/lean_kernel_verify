@@ -1315,13 +1315,15 @@ os.environ["LKV_T_STORE"] = "1"
             host_env.source_reads([self.root(self.SRC)]),
             {"LKV_T_CONST", "LKV_T_GET", "LKV_T_ITEM", "LKV_T_IN", "LKV_T_GETENV"},
         )
-        with self.assertRaisesRegex(
-            host_env.EnvError,
-            r"cannot tell which environment variable is read at .*m.py:3",
-        ):
-            host_env.source_reads(
-                [self.root("import os\nname = 'X'\nv = os.environ.get(name.lower())\n")]
-            )
+        # A computed key cannot be pinned before the imports: the scan lists the read, and
+        # the guard decides it when it happens (test_computed_reads_are_decided_at_runtime).
+        computed = self.root(
+            "import os\nname = 'X'\nv = os.environ.get(name.lower())\n"
+        )
+        names, sites = host_env.scan([computed])
+        self.assertEqual(names, set())
+        self.assertEqual(len(sites), 1)
+        self.assertRegex(sites[0], r"pkg/m.py:3$")
 
     def test_directories_named_like_python_files_are_scanned_inside(self):
         # A package directory may be named `x.py` (a kernel library keeps a module and the
@@ -1439,6 +1441,50 @@ def by_library():
             os.environ.clear()
             os.environ.update(saved)
         self.assertEqual(m.by_imported_environ(), saved.get("LKV_T_ALIAS"))
+
+    COMPUTED = """import os
+
+
+def flag(name):
+    return os.environ.get("LKV_T_" + name)
+
+
+def present(name):
+    return ("LKV_T_" + name) in os.environ
+"""
+
+    def test_computed_reads_are_decided_at_runtime(self):
+        # A variable the scan cannot name reads as unset when the process environment does
+        # not hold it (what pinning gives a variable read by name), recorded with its
+        # reader; one the environment holds would come from the shell: EnvError.
+        root = self.root(self.COMPUTED)
+        spec = importlib.util.spec_from_file_location(
+            "lkv_t_computed", root / "pkg" / "m.py"
+        )
+        m = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(m)
+        saved = dict(os.environ)
+        try:
+            os.environ.pop("LKV_T_ABSENT", None)
+            os.environ["LKV_T_SHELL"] = "1"
+            pinned = host_env.pin({"LKV_T_CASE": "7"}, [root], {})
+            self.assertEqual(len(pinned["computed_reads"]), 2)
+            self.assertIsNone(m.flag("ABSENT"))
+            self.assertFalse(m.present("ABSENT"))
+            self.assertEqual(m.flag("CASE"), "7")  # the case's env is pinned
+            with self.assertRaisesRegex(
+                host_env.EnvError,
+                r"pkg/m.py:5 reads environment variable LKV_T_SHELL, which the source "
+                r"scan did not find \(a computed key or an alias\) and which is set",
+            ):
+                m.flag("SHELL")
+            rec = host_env.record(pinned)
+            self.assertEqual(list(rec["read_at_runtime"]), ["LKV_T_ABSENT"])
+            self.assertRegex(rec["read_at_runtime"]["LKV_T_ABSENT"], r"pkg/m.py:5$")
+        finally:
+            host_env.release()
+            os.environ.clear()
+            os.environ.update(saved)
 
     def test_compiler_switches(self):
         # Every triton.knobs variable is a compiler switch (except CC, the launcher's C

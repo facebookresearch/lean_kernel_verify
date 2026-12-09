@@ -595,14 +595,38 @@ class CuteFrontendTest(unittest.TestCase):
             os.environ.clear()
             os.environ.update(saved)
 
-    def test_environment_reads_the_scan_cannot_see_are_refused(self):
-        # The case builder reads a variable through an alias of os.environ.
+    def test_environment_reads_the_scan_cannot_see_are_decided_at_runtime(self):
+        # The case builder reads a variable through an alias of os.environ, which the scan
+        # cannot name. Absent from the process environment, it reads as unset: what pinning
+        # gives a variable read by name, and so for every reader of the environment (the
+        # DSL compiler included), recorded with its reader. Set (by the shell or host code),
+        # its value would come from outside the case: EnvError.
         skip_unless_cute_dsl_loads(self)
-        with self.assertRaisesRegex(
-            host_env.EnvError,
-            r"kernels.py:\d+ reads environment variable LKV_CUTE_TEST_ALIAS",
-        ):
-            run_case("env_alias", "run_env_fill", "args_env_alias", [{"name": "i"}])
+        kernels = {"_fill_host": {"intended_writes": {"mOut": "all"}}}
+        # (a key the scan cannot name: this file is under the case's source root, and a
+        # read of the variable by name here would pin it)
+        alias = "LKV_CUTE_TEST_" + "ALIAS"
+        saved = dict(os.environ)
+        try:
+            os.environ.pop(alias, None)
+            report, _, recorded = run_case("env_alias", "run_env_fill", "args_env_alias",
+                                           [{"name": "i"}], kernels)  # fmt: skip
+            self.assert_valid(report)
+            self.assertRegex(
+                recorded["env"]["read_at_runtime"]["LKV_CUTE_TEST_ALIAS"],
+                r"kernels.py:\d+$",
+            )
+            os.environ[alias] = "64"
+            with self.assertRaisesRegex(
+                host_env.EnvError,
+                r"kernels.py:\d+ reads environment variable LKV_CUTE_TEST_ALIAS, which the "
+                r"source scan did not find \(a computed key or an alias\) and which is set",
+            ):
+                run_case("env_alias_set", "run_env_fill", "args_env_alias",
+                         [{"name": "i"}], kernels)  # fmt: skip
+        finally:
+            os.environ.clear()
+            os.environ.update(saved)
 
     def test_metadata_bounded_copies(self):
         skip_unless_cute_dsl_loads(self)

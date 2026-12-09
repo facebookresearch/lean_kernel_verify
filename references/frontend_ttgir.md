@@ -175,9 +175,8 @@ compiler passes (e.g. `TRITON_PROMOTE_MBAR_TO_NAMED_BARRIER`) read environment v
 Before Triton and the kernel module are imported, dump pins the environment
 (`host_env.py`): it unsets every variable the exported sources read by name
 (`os.environ.get(K)`, `os.getenv(K)`, `os.environ[K]`, `K in os.environ`,
-`os.environ.pop/setdefault(K)`, K a string literal or a module-level string constant; a
-read whose variable cannot be determined is an error) and every compiler switch: the
-`TRITON_*`, `CUTE_DSL_*`, `MLIR_*`, `LLVM_*` and `NVPTX_*` variables and the
+`os.environ.pop/setdefault(K)`, K a string literal or a module-level string constant)
+and every compiler switch: the `TRITON_*`, `CUTE_DSL_*`, `MLIR_*`, `LLVM_*` and `NVPTX_*` variables and the
 `triton.knobs` variables outside those prefixes (`USE_IR_LOC`, which points every TTGIR
 location at the IR file, `USE_PTX_LOC`, `DISABLE_PTXAS_OPT`, `PTXAS_OPTIONS`,
 `ENABLE_TILE`; `tests/ttgir` checks that every knob is covered), except those the case's
@@ -187,10 +186,16 @@ cache is never read) and `TRITON_PRESERVE_PTX_SOURCE_PATHS=1` (Triton keeps each
 `.file` path, which the PTX translation maps to the export). Once Triton is
 imported, the variables of libtriton's cache-invalidating list that the shell set (the
 ones its passes read, e.g. `DISABLE_MMA_V5`, `ALLOW_LHS_TMEM_LAYOUT_CONVERSION`) are
-dropped too. Until the dump ends, a read by the exported sources of any other variable
-(through an alias of `os` or `os.environ`, a key the scan cannot see) and any enumeration
-of the environment from them (`dict(os.environ)`) raise `EnvError` with the source line:
-their values would come from the shell. dump.json `"env"` records the case's `env`, the
+dropped too. Until the dump ends, a read by the exported sources of any other variable (a
+computed key such as `os.environ.get(name)` in a helper, or a read through an alias of
+`os` or `os.environ`) is decided when it happens: if the process environment does not
+hold the variable, it reads as unset, exactly what pinning gives a variable read by name
+(it is unset for every reader, the compiler included), and dump.json
+`env.read_at_runtime` records it with its first reader's line; if the environment holds
+it (the shell set it, or host code did), it raises `EnvError` with the source line, since
+that value would come from the shell. Any enumeration of the environment from them
+(`dict(os.environ)`) raises `EnvError`. `env.computed_reads` lists the reads the scan
+could not name. dump.json `"env"` records the case's `env`, the
 frontend's own settings (`own`), the shell values it dropped (`unset`), the variables the
 sources read, the effective values at the end of the run (variables the sources read and
 compiler switches, including the knobs dump sets, e.g. `TRITON_ALWAYS_COMPILE`) and
@@ -288,7 +293,8 @@ Consequences that are checked, not assumed:
 {"case": "...", "kernel": "...", "source": "...", "src_root": "...", "num_sms": 2,
  "target": {"name": "sm_100", "arch": 100, "max_shared_mem": 232448},
  "compiler": {"name": "triton", "version": "...", "libtriton_sha256": "..."},
- "env": {"case", "own", "unset", "read_by_sources", "effective", "triton_cache_invalidating"},
+ "env": {"case", "own", "unset", "read_by_sources", "computed_reads", "effective",
+         "read_at_runtime", "triton_cache_invalidating"},
  "specs": {"<key>": {"kernel", "ttgir": "<key>.ttgir", "signature", "constexprs",
                      "attrs", "specialization": {param: [type, key]}, "options",
                      "shared_bytes"}},
