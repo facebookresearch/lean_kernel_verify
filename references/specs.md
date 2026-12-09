@@ -162,7 +162,15 @@ waiting role's last wait, with presumed skips counted at the phase they skip to
    no evidence that they follow the waited phases (e.g. count 1 where two roles
    each arrive once per tile);
 4. a missing wait on a data-ready slot: a static waiter with no wait, arrival or
-   transaction event on a slot that completes and receives TMA bytes.
+   transaction event on a slot that completes and receives TMA bytes, and that no role
+   waits on (the bytes land unobserved; P0-4 reports them too).
+
+UNDECIDED (`TripCount.undecided`, a `not decided on this input` line per static waiter and
+slot): a static waiter with no wait, arrival or transaction event on a slot that completes
+and receives TMA bytes, while another role waits on the slot. The barrier events cannot tell
+a missing wait of that role from the slots of one array split between roles by design
+(replicated or ping-pong consumers, each waiting on its own slots), so P0-2 is refuted
+without a certain counterexample there; the other rules' lines stay certain.
 
 Notes (`TripCount.notes`), with the slot and loc: phases that complete after the
 phase a role's last wait needs (e.g. CUTLASS `producer_tail`'s trailing
@@ -1620,9 +1628,11 @@ with at least one note, whatever their outcome (a PASS can have notes).
   (bytes of a waited phase), not as a P0-2 hang.
 - A static waiter of a barrier array is expected on every completing slot with
   TMA bytes that it does not produce, so two roles that split the slots of one
-  TMA barrier array between them fail P0-2. A consumer that waits on some slots
-  of the array but skips others it should consume is caught only where it has no
-  event on the skipped slot.
+  TMA barrier array between them leave P0-2 undecided (a missing wait and a split by
+  design look alike in the barrier events); it fails only on a slot no role waits on. A
+  consumer that waits on some slots of the array but skips others it should consume is
+  caught only where it has no event on the skipped slot (undecided where another role
+  waits on it).
 - Expect-before-load is checked within the issuing role; cross-role transaction
   patterns fail P0-4.
 - Segments split one dim; rows of pointer offsets need non-overlapping strides.

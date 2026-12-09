@@ -47,3 +47,5 @@ cluster_dsmem_relay evaluation error (unexpected): cluster.py:53: cta (0,0,0) ro
 handoff evaluation error (model limit): handoff.py:16: cta (0,0,0): handoff mbox: a putter's next put of the channel (handoff.py:7) follows no wait that pairs with an arrive of the reading role after this read (KIR change 17)
 handoff evaluation error (model limit): handoff.py:16: cta (0,0,0): handoff mbox: the waits of the reading role on the slot of its last wait do not pair with the arrives on it
 handoff_ring evaluation error (model limit): handoff_ring.py:16: cta (0,0,0): handoff ring: a putter's next put of the channel (handoff_ring.py:10) follows no wait that pairs with an arrive of the reading role after this read (KIR change 17)
+split_slots !receives 8192 TMA bytes (a data-ready barrier)
+split_slots UNDECIDED split_t2 P0-2

@@ -1,0 +1,545 @@
+{
+ "kir_version": 1,
+ "kernel": "split_slots",
+ "source": "tests/lean/split_slots.kir.json",
+ "ir": "ptx",
+ "grid": [
+  {
+   "e": "const",
+   "v": 1,
+   "w": 32
+  },
+  {
+   "e": "const",
+   "v": 1,
+   "w": 32
+  },
+  {
+   "e": "const",
+   "v": 1,
+   "w": 32
+  }
+ ],
+ "params": [
+  {
+   "name": "T",
+   "type": "i32"
+  },
+  {
+   "name": "SKIP",
+   "type": "i32"
+  }
+ ],
+ "tensors": [
+  {
+   "name": "a",
+   "kind": "desc",
+   "elem_bytes": 2,
+   "shape": [
+    {
+     "e": "const",
+     "v": 128,
+     "w": 32
+    },
+    {
+     "e": "const",
+     "v": 4096,
+     "w": 32
+    }
+   ],
+   "strides": [
+    {
+     "e": "const",
+     "v": 4096,
+     "w": 32
+    },
+    {
+     "e": "const",
+     "v": 1,
+     "w": 32
+    }
+   ],
+   "segments": null,
+   "role": "input",
+   "metadata": false,
+   "box": [
+    64,
+    32
+   ]
+  },
+  {
+   "name": "out",
+   "kind": "desc",
+   "elem_bytes": 2,
+   "shape": [
+    {
+     "e": "const",
+     "v": 64,
+     "w": 32
+    },
+    {
+     "e": "const",
+     "v": 16,
+     "w": 32
+    }
+   ],
+   "strides": [
+    {
+     "e": "const",
+     "v": 16,
+     "w": 32
+    },
+    {
+     "e": "const",
+     "v": 1,
+     "w": 32
+    }
+   ],
+   "segments": null,
+   "role": "output",
+   "metadata": false,
+   "box": [
+    64,
+    16
+   ]
+  }
+ ],
+ "barriers": [
+  {
+   "name": "full",
+   "count": {
+    "e": "const",
+    "v": 1,
+    "w": 32
+   },
+   "num": {
+    "e": "const",
+    "v": 2,
+    "w": 32
+   }
+  },
+  {
+   "name": "empty",
+   "count": {
+    "e": "const",
+    "v": 1,
+    "w": 32
+   },
+   "num": {
+    "e": "const",
+    "v": 2,
+    "w": 32
+   }
+  }
+ ],
+ "roles": [
+  {
+   "name": "prod",
+   "warps": 1,
+   "threads_per_issue": 1,
+   "body": [
+    {
+     "op": "for",
+     "var": "i",
+     "lb": {
+      "e": "const",
+      "v": 0,
+      "w": 32
+     },
+     "ub": {
+      "e": "var",
+      "name": "T",
+      "w": 32
+     },
+     "step": {
+      "e": "const",
+      "v": 1,
+      "w": 32
+     },
+     "body": [
+      {
+       "op": "event",
+       "ev": "wait",
+       "loc": "split_slots.py:4",
+       "bar": "empty",
+       "idx": {
+        "e": "const",
+        "v": 0,
+        "w": 32
+       },
+       "parity": {
+        "e": "bin",
+        "o": "xor",
+        "a": {
+         "e": "bin",
+         "o": "and",
+         "a": {
+          "e": "var",
+          "name": "i",
+          "w": 32
+         },
+         "b": {
+          "e": "const",
+          "v": 1,
+          "w": 32
+         },
+         "w": 32
+        },
+        "b": {
+         "e": "const",
+         "v": 1,
+         "w": 32
+        },
+        "w": 32
+       }
+      },
+      {
+       "op": "event",
+       "ev": "expect_tx",
+       "loc": "split_slots.py:5",
+       "bar": "full",
+       "idx": {
+        "e": "const",
+        "v": 0,
+        "w": 32
+       },
+       "bytes": {
+        "e": "const",
+        "v": 4096,
+        "w": 32
+       }
+      },
+      {
+       "op": "event",
+       "ev": "arrive",
+       "loc": "split_slots.py:5",
+       "bar": "full",
+       "idx": {
+        "e": "const",
+        "v": 0,
+        "w": 32
+       }
+      },
+      {
+       "op": "event",
+       "ev": "tma_load",
+       "loc": "split_slots.py:6",
+       "desc": "a",
+       "coords": [
+        {
+         "e": "const",
+         "v": 0,
+         "w": 32
+        },
+        {
+         "e": "bin",
+         "o": "mul",
+         "a": {
+          "e": "var",
+          "name": "i",
+          "w": 32
+         },
+         "b": {
+          "e": "const",
+          "v": 32,
+          "w": 32
+         },
+         "w": 32
+        }
+       ],
+       "bar": "full",
+       "idx": {
+        "e": "const",
+        "v": 0,
+        "w": 32
+       }
+      },
+      {
+       "op": "event",
+       "ev": "wait",
+       "loc": "split_slots.py:8",
+       "bar": "empty",
+       "idx": {
+        "e": "const",
+        "v": 1,
+        "w": 32
+       },
+       "parity": {
+        "e": "bin",
+        "o": "xor",
+        "a": {
+         "e": "bin",
+         "o": "and",
+         "a": {
+          "e": "var",
+          "name": "i",
+          "w": 32
+         },
+         "b": {
+          "e": "const",
+          "v": 1,
+          "w": 32
+         },
+         "w": 32
+        },
+        "b": {
+         "e": "const",
+         "v": 1,
+         "w": 32
+        },
+        "w": 32
+       }
+      },
+      {
+       "op": "event",
+       "ev": "expect_tx",
+       "loc": "split_slots.py:9",
+       "bar": "full",
+       "idx": {
+        "e": "const",
+        "v": 1,
+        "w": 32
+       },
+       "bytes": {
+        "e": "const",
+        "v": 4096,
+        "w": 32
+       }
+      },
+      {
+       "op": "event",
+       "ev": "arrive",
+       "loc": "split_slots.py:9",
+       "bar": "full",
+       "idx": {
+        "e": "const",
+        "v": 1,
+        "w": 32
+       }
+      },
+      {
+       "op": "event",
+       "ev": "tma_load",
+       "loc": "split_slots.py:10",
+       "desc": "a",
+       "coords": [
+        {
+         "e": "const",
+         "v": 64,
+         "w": 32
+        },
+        {
+         "e": "bin",
+         "o": "mul",
+         "a": {
+          "e": "var",
+          "name": "i",
+          "w": 32
+         },
+         "b": {
+          "e": "const",
+          "v": 32,
+          "w": 32
+         },
+         "w": 32
+        }
+       ],
+       "bar": "full",
+       "idx": {
+        "e": "const",
+        "v": 1,
+        "w": 32
+       }
+      }
+     ],
+     "loc": "split_slots.py:3"
+    }
+   ]
+  },
+  {
+   "name": "cons0",
+   "warps": 1,
+   "threads_per_issue": 1,
+   "body": [
+    {
+     "op": "for",
+     "var": "i",
+     "lb": {
+      "e": "const",
+      "v": 0,
+      "w": 32
+     },
+     "ub": {
+      "e": "var",
+      "name": "T",
+      "w": 32
+     },
+     "step": {
+      "e": "const",
+      "v": 1,
+      "w": 32
+     },
+     "body": [
+      {
+       "op": "event",
+       "ev": "wait",
+       "loc": "split_slots.py:21",
+       "bar": "full",
+       "idx": {
+        "e": "const",
+        "v": 0,
+        "w": 32
+       },
+       "parity": {
+        "e": "bin",
+        "o": "and",
+        "a": {
+         "e": "var",
+         "name": "i",
+         "w": 32
+        },
+        "b": {
+         "e": "const",
+         "v": 1,
+         "w": 32
+        },
+        "w": 32
+       }
+      },
+      {
+       "op": "event",
+       "ev": "arrive",
+       "loc": "split_slots.py:22",
+       "bar": "empty",
+       "idx": {
+        "e": "const",
+        "v": 0,
+        "w": 32
+       }
+      }
+     ],
+     "loc": "split_slots.py:20"
+    },
+    {
+     "op": "event",
+     "ev": "tma_store",
+     "loc": "split_slots.py:25",
+     "desc": "out",
+     "coords": [
+      {
+       "e": "const",
+       "v": 0,
+       "w": 32
+      },
+      {
+       "e": "const",
+       "v": 0,
+       "w": 32
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "name": "cons1",
+   "warps": 1,
+   "threads_per_issue": 1,
+   "body": [
+    {
+     "op": "for",
+     "var": "i",
+     "lb": {
+      "e": "const",
+      "v": 0,
+      "w": 32
+     },
+     "ub": {
+      "e": "bin",
+      "o": "sub",
+      "a": {
+       "e": "var",
+       "name": "T",
+       "w": 32
+      },
+      "b": {
+       "e": "var",
+       "name": "SKIP",
+       "w": 32
+      },
+      "w": 32
+     },
+     "step": {
+      "e": "const",
+      "v": 1,
+      "w": 32
+     },
+     "body": [
+      {
+       "op": "event",
+       "ev": "wait",
+       "loc": "split_slots.py:31",
+       "bar": "full",
+       "idx": {
+        "e": "const",
+        "v": 1,
+        "w": 32
+       },
+       "parity": {
+        "e": "bin",
+        "o": "and",
+        "a": {
+         "e": "var",
+         "name": "i",
+         "w": 32
+        },
+        "b": {
+         "e": "const",
+         "v": 1,
+         "w": 32
+        },
+        "w": 32
+       }
+      },
+      {
+       "op": "event",
+       "ev": "arrive",
+       "loc": "split_slots.py:32",
+       "bar": "empty",
+       "idx": {
+        "e": "const",
+        "v": 1,
+        "w": 32
+       }
+      }
+     ],
+     "loc": "split_slots.py:30"
+    }
+   ]
+  }
+ ],
+ "case": {
+  "name": "split",
+  "inputs": [
+   {
+    "name": "split_t2",
+    "params": {
+     "T": 2,
+     "SKIP": 0
+    },
+    "intended_writes": {
+     "out": "all"
+    }
+   },
+   {
+    "name": "skip_t1",
+    "params": {
+     "T": 1,
+     "SKIP": 1
+    },
+    "intended_writes": {
+     "out": "all"
+    }
+   }
+  ]
+ }
+}

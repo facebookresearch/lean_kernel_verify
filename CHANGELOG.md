@@ -410,3 +410,10 @@ First public release.
   of its own (report.json `totals_p1["P1-3"]`); `--p1-strict` and `--no-p1` apply to it;
   the legacy translations do not check it (`tests/lean/p1_3`, `tests/ptx/test_proxy.py`,
   `tests/e2e/cases/proxy_fence_tlx.json`).
+- P0-2: a static waiter of a barrier array that has no event on a slot which completes and
+  receives TMA bytes is a certain violation only where no role waits on that slot (the bytes
+  land unobserved, which P0-4 reports too). Where another role waits on it, the barrier
+  events cannot tell a missing wait from the array's slots split between roles by design
+  (replicated or ping-pong consumers, each waiting on its own slots): P0-2 is undecided
+  there, with a `not decided` line per static waiter and slot (`TripCount.undecided`;
+  `tests/lean/split_slots`). Such kernels failed P0-2 before.

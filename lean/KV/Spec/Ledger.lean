@@ -408,6 +408,10 @@ count; a role that only arrives or issues bytes on it is one of its producers). 
 def SlotLedger.touches (L : SlotLedger) (role : Nat) : Bool :=
   L.roles.any fun rs => rs.role == role && !(rs.waits.isEmpty && rs.arrivals.isEmpty && rs.tx.isEmpty)
 
+/-- Some role waits on the slot (P0-2: a static waiter that misses it may then be one of
+several roles that split the array's slots between them by design). -/
+def SlotLedger.waitedOn (L : SlotLedger) : Bool := L.roles.any (!·.waits.isEmpty)
+
 /-- Arrivals on the slot at trace positions before `cuts[role]`, over all roles. -/
 def SlotLedger.arrivedBefore (L : SlotLedger) (cuts : Array Nat) : Int :=
   L.roles.foldl (fun n rs => n + rs.arrivedBefore cuts[rs.role]!) 0

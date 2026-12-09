@@ -20,7 +20,9 @@ Entry points.
   (`SpecResult.certain`). Without one it is undecided, and an `UNDECIDED` line says so:
   on an evaluation error of kind `limit` or `unexpected` (every spec; a `kernel` error is
   certain), after a role trace stopped (below), for P0-2 and P0-4 on a cluster
-  whose barrier ledger does not converge (Ledger.lean, `unconverged`), for P0-4 on a slot
+  whose barrier ledger does not converge (Ledger.lean, `unconverged`), for P0-2 on a slot
+  that a static waiter misses while another role waits on it (TripCount.lean, `undecided`:
+  a missing wait or slots split between roles by design), for P0-4 on a slot
   whose transaction bytes break it only through another CTA's landings that may complete
   a later phase than their issue order shows (Ledger.lean, "Landers"), for P0-6 on an
   `nb_open` not marked certain or a pairing it cannot decide (NamedBarriers.lean), or for
@@ -281,9 +283,10 @@ def SpecId.p1Part (s : SpecId) (r : Run) (sh : Shared) (holds : Bool) : SpecResu
 def SpecId.resultWith (s : SpecId) (r : Run) (sh : Shared) : SpecResult :=
   let holds := s.holdsWith r sh
   let un := undecided r
-  -- `un` and `undec` (P0-2, P0-4: clusters whose ledger did not converge; P0-4: slots whose
-  -- landers' bytes balance only if a landing completes a later phase than its issue order
-  -- shows) are the only issues of a P0 spec that are not certain counterexamples.
+  -- `un` and `undec` (P0-2, P0-4: clusters whose ledger did not converge; P0-2: a static
+  -- waiter that misses a data-ready slot another role waits on; P0-4: slots whose landers'
+  -- bytes balance only if a landing completes a later phase than its issue order shows) are
+  -- the only issues of a P0 spec that are not certain counterexamples.
   let p0 (own nts : Array Issue) (undec : Array Issue := #[]) : SpecResult :=
     { spec := s, holds, issues := un ++ undec ++ own, notes := nts, certain := !own.isEmpty }
   match s with
@@ -293,7 +296,7 @@ def SpecId.resultWith (s : SpecId) (r : Run) (sh : Shared) : SpecResult :=
       certain := !own.isEmpty }
   | .tripCount =>
     let Ls := sh.ledgers.get
-    p0 (TripCount.issues r.host Ls) (TripCount.notes r.host Ls) (unconverged r.host Ls)
+    p0 (TripCount.issues r.host Ls) (TripCount.notes r.host Ls) (unconverged r.host Ls ++ TripCount.undecided r.host Ls)
   | .coverage =>
     -- `Coverage.issues r.certainPart` and `Coverage.notes r` from the shared targets and
     -- ledgers: `r.certainPart` is `r` unless a trace stopped at an `assume`

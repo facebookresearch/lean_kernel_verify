@@ -32,10 +32,14 @@ extracted model:
   waited phase it has no share of;
 * a missing wait on a data-ready slot: a role whose code waits on the barrier array has
   no wait, arrival or transaction event on a slot that completes and receives TMA bytes
-  (a `bar_init` does not count). A role with an arrival or transaction bytes on the slot
+  (a `bar_init` does not count), and no role waits on the slot (so the bytes land
+  unobserved, which P0-4 reports too). A role with an arrival or transaction bytes on the slot
   is one of its producers and is not expected to wait; this matters where one array holds
   several logical barriers, as the CuTe frontend's per-pipeline arrays of full and empty
-  barriers do.
+  barriers do. Where another role waits on the slot, the static waiter's missing event is
+  either a missing wait or the array's slots split between roles by design (replicated or
+  ping-pong consumers, each waiting on its own slice): P0-2 is then not decided on the input
+  (`undecided`), not refuted with a certain counterexample.
 
 P0-2 is decided on the CTAs whose roles all ran to their end; an input with a stopped
 role trace (an out-of-bounds metadata load, P0-1, or an assumption that does not hold)
@@ -126,8 +130,21 @@ def slotIssues (h : Host) (pid : Nat × Nat × Nat) (L : SlotLedger) : Array Iss
     out := out.push (issue L.firstLoc
       s!"the arrivals of the {L.lockstep} waited phase(s) do not split into per-role shares that sum to the count {L.count} and end at arrive events ({"; ".intercalate arrivers}), and no initialization arrival forms phase 1 by itself: a waited phase completes early, so the count does not match the arrivals per phase, the arriving roles disagree on their per-phase share, or a role's arrivals may land in a waited phase it has no share of")
   for r in L.staticWaiters do
+    if !L.touches r && 0 < L.completions && 0 < L.tmaBytes && !L.waitedOn then
+      out := out.push (issue L.firstLoc s!"{missedWait h pid L r} and receives {L.tmaBytes} TMA bytes (a data-ready barrier), and no role waits on it")
+  return out
+
+/-- The `not decided` lines of a static waiter that misses a slot which completes, receives TMA
+bytes and another role waits on: a missing wait, or the slots of one array split between roles
+by design (module doc). -/
+def undecidedSlot (h : Host) (pid : Nat × Nat × Nat) (L : SlotLedger) : Array Issue := Id.run do
+  if L.count ≤ 0 || !L.waitedOn then return #[]
+  let waiters := ", ".intercalate ((L.roles.filter (!·.waits.isEmpty)).map (h.gRoleName pid ·.role)).toList
+  let mut out := #[]
+  for r in L.staticWaiters do
     if !L.touches r && 0 < L.completions && 0 < L.tmaBytes then
-      out := out.push (issue L.firstLoc s!"{missedWait h pid L r} and receives {L.tmaBytes} TMA bytes (a data-ready barrier)")
+      out := out.push { loc := L.firstLoc, context := h.slotCtx pid L.slot,
+                        msg := s!"not decided on this input: {missedWait h pid L r} and receives {L.tmaBytes} TMA bytes, which role(s) {waiters} wait on: a missing wait of this role, or the slots of one barrier array split between roles by design (each waiting on its own slots), which the barrier events do not tell apart; the lines of this spec that are not `not decided` lines are certain counterexamples" }
   return out
 
 def slotNotes (h : Host) (pid : Nat × Nat × Nat) (L : SlotLedger) : Array Issue := Id.run do
@@ -149,6 +166,9 @@ def slotNotes (h : Host) (pid : Nat × Nat × Nat) (L : SlotLedger) : Array Issu
 
 /-- Counterexamples of P0-2 on the ledgers `Ls` of a run on host `h`. -/
 def issues (h : Host) (Ls : Ledgers) : Array Issue := forSlots Ls (slotIssues h)
+
+/-- `not decided` lines of P0-2 on the ledgers `Ls` (`undecidedSlot`). -/
+def undecided (h : Host) (Ls : Ledgers) : Array Issue := forSlots Ls (undecidedSlot h)
 
 /-- Notes of P0-2 on the ledgers `Ls` of a run on host `h`. -/
 def notes (h : Host) (Ls : Ledgers) : Array Issue := forSlots Ls (slotNotes h)

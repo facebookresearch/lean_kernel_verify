@@ -131,6 +131,11 @@ distinct_locs             no_cta           FAIL PASS PASS PASS PASS
 # A bar_init does not make the default role touch a slot.
 init_role_static_waiter   consumer_short   PASS FAIL PASS FAIL PASS
 init_role_static_waiter   consumer_full    PASS PASS PASS PASS PASS
+# Two consumers that split the slots of one TMA barrier array (each waits on its own slot, as
+# replicated TLX tasks do): a static waiter's missing event on a slot another role waits on is
+# not decided (a missing wait or a split by design); on a slot nobody waits on it is certain.
+split_slots               split_t2         PASS UNDECIDED PASS PASS PASS
+split_slots               skip_t1          PASS FAIL PASS FAIL PASS
 # A wait that never returns in the optimistic progress pass (cross-role cycle).
 empty_parity_deadlock     correct_parity   PASS PASS PASS PASS PASS
 empty_parity_deadlock     wrong_parity     PASS FAIL PASS PASS PASS
