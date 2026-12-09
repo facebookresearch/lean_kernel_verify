@@ -20,10 +20,16 @@ expressions, and refuses every other shape:
   half is data stores `tag << 32` with `data_lo`. A trap-on-timeout
   path makes `timeout` true (taken to be never taken). Registers the loop writes are Data after
   it.
+* Exchanges: `atom.exch` of a sync word is a store of its operand (`gsig`), its old value Data.
 * Claims (policy `claims` "representative"): a fetch-add whose old value the census classifies as
-  a claim (it indexes memory or bounds a loop) is a `gclaim`, its old value a fresh variable;
-  the claimers are the CTAs that claim on the word, in linear order (lean/KV/Eval.lean gives the
-  k-th claim the value of the chain a fetch-add hands out, `claimsFeasible`).
+  a claim (it indexes memory or bounds a loop: a work cursor) or as a last-arriver ticket
+  (`last_arriver`, `old == N - 1`; `last_mod`, `old % k == k - 1`: the CTA whose turn is last
+  finishes a reduction) is a `gclaim`, its old value a fresh variable; the claimers are the CTAs
+  that claim on the word, in linear order (lean/KV/Eval.lean gives the k-th claim the value of
+  the chain a fetch-add hands out, `claimsFeasible`; a ticket is one claim per CTA, so the last
+  claiming CTA in linear order is the last arriver). A fetch-add whose old value is only
+  stored (`relay`: Triton broadcasts a scalar atomic's result through shared memory) is a
+  claim too.
 * Relay channels (policy `relay_channels` [{symbol (regex), start, slots, stride, name?}]): a
   shared array region of `slots` slots of `stride` bytes, written once per slot and CTA (a claim
   ring): st.shared to slot k is `rput`, ld.shared `rget` (Lean: the value the CTA's earlier role
@@ -229,6 +235,12 @@ def _packed_tag(tr, i, reg: str):
     return None
 
 
+# The census idioms of a fetch-add a claim models (module doc): a work cursor, the two
+# last-arriver tickets, and a relay (its old value stored: Triton's scalar atomics broadcast
+# it to the block through shared memory, where it is a cursor or a ticket again).
+CLAIM_IDIOMS = ("claim", "last_arriver", "last_mod", "relay")
+
+
 def atomic(tr, i, mn: str, name: str, off, ret: bool) -> None:
     """red / atom on a sync word: a claim (`gclaim`) under the policy claims, else refused."""
     st = tr.k.gsync
@@ -237,7 +249,10 @@ def atomic(tr, i, mn: str, name: str, off, ret: bool) -> None:
     site = st.by_line.get(i.line) or {}
     idiom = site.get("idiom") if site.get("kind") == "fetch" else None
     mods = i.opcode.split(".")
-    if not (ret and idiom == "claim" and st.claims and "add" in mods):
+    if ret and "exch" in mods:
+        _exchange(tr, i, name, off, w)
+        return
+    if not (ret and idiom in CLAIM_IDIOMS and st.claims and "add" in mods):
         tr.fail(
             i,
             f"{mn} on the sync tensor {name}: only claims (policy claims) are modeled",
@@ -246,6 +261,24 @@ def atomic(tr, i, mn: str, name: str, off, ret: bool) -> None:
         tr.operand(i, 2, w), f"the operand of a claim on the sync word {name}"
     )
     _claim(tr, i, name, off, v, w, tr.loc())
+
+
+def _exchange(tr, i, name: str, off, w: int) -> None:
+    """atom.exch on a sync word: a store of its operand (`gsig`, as `store`), its old value Data.
+    Triton's last arriver resets its ticket word for the next launch this way (Eval.lean
+    `claimStoreProblems`: a store to a claimed word must follow the word's last claim)."""
+    v = tr.as_int(
+        tr.operand(i, 2, w), f"the value an exchange stores to the sync word {name}"
+    )
+    loc = tr.loc()
+    sync_event(tr, [off, v], lambda x, j: {
+        "op": "event", "ev": "gsig", "tensor": name, "index": j(x[0]), "value": j(x[1]),
+        "loc": loc}, release_only=True)  # fmt: skip
+    dst = i.operands[0]
+    if dst[0] == "reg":
+        tr.write(
+            dst[1], interp.Data(f"the old value of an exchange of {name} at {loc}")
+        )
 
 
 def _claim(tr, i, name: str, off, v, w: int, loc: str) -> None:

@@ -1096,9 +1096,22 @@ key is off.
   block packs it from an integer tag (`mov.b64 d, {data, tag}`) is a `gsig` of `tag << 32`
   with `data_lo` (fp32 partials).
 - *Claims* (case `claims: "representative"`): a fetch-add whose old value the census
-  classifies as a claim (it indexes memory or bounds a loop) is a `gclaim`, its old value a
-  fresh variable; the KIR's top level then says `representative: ["claims"]`. Any other
-  atomic on a sync word is refused, and so is a claim without the case key.
+  classifies as a claim (it indexes memory or bounds a loop: a work cursor) or as a
+  last-arriver ticket (`old == N - 1`, `old % k == k - 1`: the CTA whose turn is last
+  finishes a reduction; one claim per CTA, so under the representative turns the last
+  claiming CTA in linear order is the last arriver) is a `gclaim`, its old value a fresh
+  variable; the KIR's top level then says `representative: ["claims"]`. Any other atomic on a
+  sync word is refused, and so is a claim without the case key.
+- *Exchanges*: an `atom.exch` of a sync word is a store of its operand (`gsig`), its old
+  value Data (Triton's last arriver resets its ticket word with `tl.atomic_xchg(cnt, 0)`;
+  the evaluation checks that the store follows the word's last claim, specs.md "P0-7").
+- *Automatic claims* (TLX/Triton, `translate.translate`): a variant refused because a data
+  value reaches a root, translated without the policy key `gsync` (and not with `gsync`
+  false), whose entry has a fetch-add the census classifies as a claim or a ticket, is
+  translated again with `gsync` and `claims: "representative"`; it keeps that translation if
+  it is not refused, else its first refusal with the second's reason. Every PASS of such a
+  KIR is reported UNDECIDED (`PASS on one feasible schedule only`), every FAIL is
+  witnessed by the representative schedule (specs.md "P0-7").
 - *Relay channels* (case `relay_channels: [{symbol, start, slots, stride, name?}]`): a shared
   array region (`symbol` a regex of the shared symbol, from byte `start`) of `slots` slots of
   `stride` bytes, written once per slot and CTA (a claim ring): a st.shared to slot k is an

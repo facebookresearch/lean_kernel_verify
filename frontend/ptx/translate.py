@@ -244,7 +244,51 @@ class _Handoffs(Exception):
 def translate(ptx_text: str, entry: str, launch_records: list, pol: dict,
               module=None) -> Facts:  # fmt: skip
     """The Facts of one kernel; a refusal stops the variant. `module`: ptx_text already
-    parsed (never modified: the translation works on a copy of the entry function)."""
+    parsed (never modified: the translation works on a copy of the entry function). A
+    TLX/Triton variant refused because a data value reaches a root, without the policy
+    gsync (and not opted out of it, `gsync` False), whose entry has a fetch-add the census
+    reads as a work claim or a last-arriver ticket, is translated again with gsync and its
+    claims under the representative schedule (`auto_claims`): it keeps that translation if
+    it has no refusal, else the first refusal with why the claims did not carry it."""
+    facts = _translate_once(ptx_text, entry, launch_records, pol, module)
+    if (facts.refusals and pol.get("family") == "ttgir" and "gsync" not in pol
+            and _DATA_ROOT.search(facts.refusals[0]["msg"])
+            and auto_claims(ptx_text, entry, pol, module)):  # fmt: skip
+        again = _translate_once(ptx_text, entry, launch_records,
+                                {**pol, "gsync": True, "claims": "representative"}, module)  # fmt: skip
+        if not again.refusals:
+            return again
+        if facts.refusals[0]["kind"] != "error":
+            facts.refusals = [dict(facts.refusals[0], msg=(
+                f"{facts.refusals[0]['msg']} (translated again with the claims under the "
+                f"representative schedule: {again.refusals[0]['msg']})"))]  # fmt: skip
+    return facts
+
+
+# A refusal of a data value at a root (interp.DataRoot's message, slice soundness).
+_DATA_ROOT = re.compile(r"\(slice soundness\)|becomes data")
+
+
+def auto_claims(ptx_text: str, entry: str, pol: dict, module=None) -> bool:
+    """The entry (and what it calls) has a fetch-add that gsev.py models as a claim: a work
+    cursor or a last-arriver ticket (gsev.CLAIM_IDIOMS)."""
+    try:
+        sites = gsync.function_census(
+            module or parse.parse(ptx_text),
+            entry,
+            gsync.HELPERS,
+            pol.get("src_root", ""),
+        )["sites"]
+    except Exception:  # noqa: BLE001 - no census, no retry
+        return False
+    return any(
+        s["kind"] == "fetch" and s.get("idiom") in gsev.CLAIM_IDIOMS for s in sites
+    )
+
+
+def _translate_once(ptx_text: str, entry: str, launch_records: list, pol: dict,
+                    module=None) -> Facts:  # fmt: skip
+    """translate without the retry with claims."""
     facts = Facts(entry)
     run = _translate_gsync if pol.get("gsync") is True else _translate
     try:

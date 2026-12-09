@@ -445,6 +445,99 @@ class Claims(unittest.TestCase):
         self.assertTrue(self.claim().refusals)
 
 
+# A last-arriver ticket (Triton's `if tl.atomic_add(cnt, 1) == tl.num_programs(0) - 1:`):
+# thread 0 takes a ticket, the CTA whose ticket is the last one stores out[0].
+TICKET = """
+    ld.param.u64 %rd1, [k_param_0];
+    ld.param.u64 %rd3, [k_param_1];
+    mov.u32 %r1, %tid.x;
+    mov.u32 %r6, %nctaid.x;
+    setp.eq.s32 %p1, %r1, 0;
+    mov.u32 %r2, 0;
+    @%p1 atom.global.gpu.acq_rel.add.u32 %r2, [%rd1], 1;
+    add.s32 %r7, %r6, -1;
+    LAST
+    and.pred %p3, %p1, %p2;
+    @!%p3 bra $END;
+    mov.u32 %r3, 5;
+    st.global.u32 [%rd3], %r3;
+    RESET
+$END:
+    ret;
+"""
+LAST_ARRIVER = "setp.eq.s32 %p2, %r2, %r7;"
+# the old value only stored to shared memory (Triton's broadcast of a scalar atomic's result)
+RELAY = "@%p1 st.shared.b32 [smem], %r2;\n    setp.eq.s32 %p2, %r7, %r7;"
+LAST_MOD = "and.b32 %r8, %r2, 7;\n    setp.eq.s32 %p2, %r8, 7;"
+
+
+class Tickets(unittest.TestCase):
+    """Last-arriver tickets are claims (gsev.CLAIM_IDIOMS); a TLX/Triton variant refused at a
+    data root that has one is translated again with them (translate.translate)."""
+
+    def ticket(
+        self, last: str = LAST_ARRIVER, reset: str = "", **pol: object
+    ) -> "T.Facts":
+        body = TICKET.replace("LAST", last).replace("RESET", reset)
+        return run(
+            body, family="ttgir", ptrs=("cnt", "out"), scalars=(), threads=32, **pol
+        )
+
+    def claimed(self, f: "T.Facts") -> None:
+        self.assertEqual(f.refusals, [])
+        self.assertEqual((f.sync, f.representative), ({"cnt": 32}, ["claims"]))
+        (c,) = events(f, "gclaim")
+        self.assertEqual((c["tensor"], c["value"]["v"]), ("cnt", 1))
+        (st,) = [e for e in events(f, "gstore") if e["tensor"] == "out"]
+        self.assertIn(c["var"], str(st["mask"]))
+        self.assertEqual(kir_errors(f), [])
+
+    def test_tickets_are_claims(self) -> None:
+        for last in (LAST_ARRIVER, LAST_MOD):
+            with self.subTest(last=last):
+                self.claimed(self.ticket(last, gsync=True, claims="representative"))
+                self.assertIn(
+                    "only claims", self.ticket(last, gsync=True).refusals[0]["msg"]
+                )
+        f = self.ticket(RELAY, gsync=True, claims="representative")
+        self.assertEqual((f.refusals, f.representative), ([], ["claims"]))
+        self.assertEqual(len(events(f, "gclaim")), 1)
+        self.assertIn("only claims", self.ticket(RELAY, gsync=True).refusals[0]["msg"])
+
+    def test_reset_by_exchange_is_a_store(self) -> None:
+        # the last arriver leaves the word at 0 for the next launch (tl.atomic_xchg): a gsig of
+        # 0 after the claim; its old value is Data (a use of it is refused)
+        reset = "@%p3 atom.global.gpu.relaxed.exch.b32 %r9, [%rd1], 0;"
+        f = self.ticket(reset=reset)
+        self.claimed(f)
+        (s,) = events(f, "gsig")
+        self.assertEqual((s["tensor"], s["value"]["v"]), ("cnt", 0))
+        used = (
+            reset
+            + "\n    setp.eq.s32 %p4, %r9, 0;\n    @%p4 st.global.u32 [%rd3+4], %r3;"
+        )
+        msg = self.ticket(reset=used).refusals[0]["msg"]
+        self.assertRegex(
+            msg,
+            r"claims under the representative schedule: st\.global\.u32 .*predicate",
+        )
+
+    def test_refused_at_a_data_root_translated_again_with_claims(self) -> None:
+        self.claimed(self.ticket())
+        self.claimed(self.ticket(LAST_MOD))
+        # opted out of gsync: no retry; a CuTe variant: no retry
+        (r,) = self.ticket(gsync=False).refusals
+        self.assertIn("(slice soundness)", r["msg"])
+        self.assertNotIn("translated again", r["msg"])
+        # a data root with no claim in the kernel: no retry
+        body = TICKET.replace("LAST", LAST_ARRIVER).replace(
+            "@%p1 atom.global.gpu.acq_rel.add.u32 %r2, [%rd1], 1;",
+            "@%p1 ld.global.relaxed.gpu.u32 %r2, [%rd1];",
+        )
+        f = run(body, family="ttgir", ptrs=("cnt", "out"), scalars=(), threads=32)
+        self.assertNotIn("translated again", f.refusals[0]["msg"])
+
+
 class ParsedOnce(unittest.TestCase):
     """translate.translate of a module the caller parsed under policy gsync: no parse of
     the text, the module as parsed afterwards, and the Facts of the text, twice."""

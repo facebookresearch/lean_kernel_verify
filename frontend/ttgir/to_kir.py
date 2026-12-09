@@ -2268,6 +2268,8 @@ def _gsync_policy(case: dict) -> dict:
     frontend_ttgir.md "Global synchronization"): `gsync`, `sync_tensors`, `claims`,
     `relay_channels`, and `protocols` (proto.py)."""
     out: dict = {"protocols": [dict(p) for p in case.get("protocols", ())]}
+    if "gsync" in case and not case["gsync"]:
+        out["gsync"] = False  # no translation again with claims (ptx/translate.py)
     if case.get("gsync"):
         out.update(gsync=True, sync_tensors=list(case.get("sync_tensors", ())),
                    claims=case.get("claims"), relay_channels=list(case.get("relay_channels", ())))  # fmt: skip

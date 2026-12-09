@@ -1282,7 +1282,10 @@ claiming CTAs claim in turn. The passes end at a fixed point (at most 256). Then
 the turns agree with the order the run imposes between CTAs, conservatively: where CTA s
 reaches CTA t (t takes a tag s stores, through any chain; the CTAs of a cluster or of an
 input's `sync_groups`, e.g. a protocol region's teams, reach each other), s claims on the word
-once, in an earlier turn; else the input is a limit of the model. Every spec of a KIR with
+once, in an earlier turn; and `claimStoreProblems` that every store to a claimed word (`gsig`,
+e.g. the last arriver resetting its ticket word for the next launch) follows the word's last
+claim, the one reading the highest value, in the role that makes it, so that no claim reads
+it; else the input is a limit of the model. Every spec of a KIR with
 claims may depend on which work a CTA claims, so `scripts/lkv.py` (`SCHEDULE_SPECS`) reports
 each PASS on it UNDECIDED (`PASS on one feasible schedule only`) and keeps a FAIL, which that
 schedule witnesses. Trusted: a tagged word's store of a tag is the one store of that tag, read by

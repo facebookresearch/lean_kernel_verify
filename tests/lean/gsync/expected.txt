@@ -28,6 +28,13 @@ claims                    grouped          UNDECIDED UNDECIDED UNDECIDED UNDECID
 # (contradicted); the take orders them as the turns do (agreed).
 claim_turns               contradicted     UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED
 claim_turns               agreed           PASS PASS PASS PASS PASS PASS
+# Last-arriver tickets (one claim per CTA): the CTA whose turn is last stores once and resets the
+# word after its claim (last); a compare no ticket meets never stores (never), one that two
+# tickets meet stores twice (twice); a reset before the claims may be read: a limit (early_reset).
+tickets                   last             PASS PASS PASS PASS PASS PASS
+tickets                   never            PASS PASS FAIL PASS PASS PASS
+tickets                   twice            PASS PASS FAIL PASS PASS PASS
+tickets                   early_reset      UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED
 # Relay slots: every slot read is written (written); slot 3 is never written and its value is
 # used: a limit of the model (unwritten).
 relay                     written          PASS PASS PASS PASS PASS PASS

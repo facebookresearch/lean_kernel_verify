@@ -6,7 +6,7 @@
 """Writes the global-synchronization fixtures of tests/lean/gsync (kir.md change 18): tagged
 words (a take of a stored tag, of a tag no CTA stores, of tag 0), co-residency, a take that a
 named barrier keeps its store from (a hang), claims (feasible, a CTA that stops early, CTAs
-that synchronize), claim turns the tagged words may contradict, relay slots (written,
+that synchronize), last-arriver tickets, claim turns the tagged words may contradict, relay slots (written,
 unwritten), a long take chain and a take of data.
 
     python3 -I tests/lean/gsync/make_fixtures.py OUT_DIR    (writes OUT_DIR/<fixture>.kir.json)
@@ -165,6 +165,33 @@ FIX["claim_turns"] = kernel(
      inp("agreed", {"ORDER": 0}, intended_writes={"out": "all"}, capacity={"ctas": 2})],
 )  # fmt: skip
 FIX["claim_turns"]["representative"] = ["claims"]
+
+# Last-arriver tickets: each of 4 CTAs takes one ticket (a claim); the CTA whose ticket is LAST
+# stores out[0] and resets the ticket word to 0 (a gsig after its claim: no claim reads it), or
+# (EVERY 1) every CTA whose ticket is at least LAST does. LAST 3 under the representative turns:
+# the last CTA stores once (PASS); LAST 4: no ticket reads 4, out[0] is never written (P0-3
+# FAIL, on every schedule); EVERY with LAST 2: two CTAs store (P0-3 FAIL); EARLY: every CTA
+# resets the word before its ticket, a store a claim may read: a limit of the model.
+RESET = ev("gsig", "tk.py:13", tensor="cnt", index=c(0), value=c(0))
+FIX["tickets"] = kernel(
+    "tickets", 4, ["LAST", "EVERY", "EARLY"],
+    [tensor("cnt", 1, sync=32), tensor("out", 1, role="output")],
+    [role("w", 1, [iff(cmp("ne", var("EARLY"), c(0)), [dict(RESET, loc="tk.py:9")]),
+                   claim("cnt", "k", "tk.py:10"),
+                   iff(cmp("ne", var("EVERY"), c(0)),
+                       [iff(cmp("sge", var("k"), var("LAST")), [gstore("out", c(0), "tk.py:12")])],
+                       [iff(cmp("eq", var("k"), var("LAST")),
+                            [gstore("out", c(0), "tk.py:11"), RESET])])])],
+    [inp("last", {"LAST": 3, "EVERY": 0, "EARLY": 0}, intended_writes={"out": "all"},
+         capacity={"ctas": 4}),
+     inp("never", {"LAST": 4, "EVERY": 0, "EARLY": 0}, intended_writes={"out": "all"},
+         capacity={"ctas": 4}),
+     inp("twice", {"LAST": 2, "EVERY": 1, "EARLY": 0}, intended_writes={"out": "all"},
+         capacity={"ctas": 4}),
+     inp("early_reset", {"LAST": 3, "EVERY": 0, "EARLY": 1}, intended_writes={"out": "all"},
+         capacity={"ctas": 4})],
+)  # fmt: skip
+FIX["tickets"]["representative"] = ["claims"]
 
 # Relay slots: role p claims 3 items and relays each through slot j of channel ring; role c
 # reads slot j + OFF and stores out at the value (OFF 0: PASS; OFF 1: slot 3 is never written,

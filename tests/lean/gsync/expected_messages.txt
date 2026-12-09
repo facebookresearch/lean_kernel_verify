@@ -5,6 +5,9 @@ coresident cr.py:20: cta (0,0,0) role c: co-residency: 3 global wait(s) need sto
 coresident cr.py:20: cta (0,0,0) role c: not decided: 3 global wait(s) need stores of other CTAs of the launch (tag 1 on mail[1]), and the input gives no co-resident capacity
 barrier_cycle nb.py:20: cta (0,0,0) role b: global wait never returns (hang): tag 1 on the tagged word mail[0]: 1 store(s) of the launch carry it, none reached when no role instance can move
 claims the claim assignment is not an outcome of the fetch-adds: the 4 claims on ctr[0] read j x 1 for j = [0, 1, 2, 4]
+tickets tensor out: 1 intended element(s) never written by a plain store: rows [0, 1)
+tickets the representative claim order: a store to the claimed word cnt[0] at tk.py:9 does not follow the word's last claim in the same role, so a claim may read it
+tickets tensor out: 1 element(s) written more than once by plain stores (rows [0, 1)); e.g. offset 0 (row 0) 2 times, by tk.py:12 (cta (2,0,0) role w) and tk.py:12 (cta (3,0,0) role w)
 relay rl.py:22: cta (0,0,0) role c: relay ring: the value of slot 3 field 0, read at rl.py:21 before any write of it
 claims the representative claim order: CTA 0 reaches CTA 1 (tagged words, cluster or protocol region), but claims on ctr[0] 3 time(s) in turn 0 against turn 1
 claim_turns the representative claim order: CTA 1 reaches CTA 0 (tagged words, cluster or protocol region), but claims on ctr[0] 1 time(s) in turn 1 against turn 0

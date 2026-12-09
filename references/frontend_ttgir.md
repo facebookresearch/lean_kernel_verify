@@ -152,9 +152,12 @@ Opt-in case keys for kernels that synchronize CTAs through global memory (the PT
 translation only; `frontend_ptx.md`, "Global synchronization"; kir.md change 18, P0-7):
 
 * `gsync: true` turns spin waits on tagged words, stores to sync words and (with `claims:
-  "representative"`) work-cursor claims into sync events; `sync_tensors` adds sync tensors
-  the census does not find; `relay_channels: [{"symbol", "start", "slots", "stride",
-  "name"?}]` declares shared-memory claim rings.
+  "representative"`) work-cursor claims and last-arriver tickets into sync events;
+  `sync_tensors` adds sync tensors the census does not find; `relay_channels: [{"symbol",
+  "start", "slots", "stride", "name"?}]` declares shared-memory claim rings. Without the
+  key, a variant refused because a data value reaches a root whose kernel has such a claim
+  or ticket is translated again with `gsync` and `claims: "representative"`
+  (`frontend_ptx.md`, "Global synchronization"); `gsync: false` keeps it refused.
 * `protocols: [{"tensor", "start"?}]` names the words of small atomic team protocols (proto.py):
   each input becomes one input per reachable outcome of the teams
   (`<input>@proto:<tensor>:<vector>`).

@@ -500,3 +500,16 @@ First public release.
   expression deeper than about 500 levels (a lane's add or select chain) stopped `lkv.py check`
   with "maximum recursion depth exceeded"; such KIRs now check up to the nesting Python's JSON
   decoder reads, about 9000 levels (`tests/lean/emit_shared.py`).
+- PTX translation: last-arriver tickets (a fetch-add whose old value is compared with N - 1,
+  or its remainder with k - 1: the CTA whose turn is last finishes a reduction) are claims
+  under the policy `claims: "representative"`, like work cursors: one claim per CTA, so the
+  last claiming CTA in linear order is the last arriver. A TLX/Triton variant refused
+  because a data value reaches a root, whose kernel has such a claim or ticket, is now
+  translated again with `gsync` and representative claims unless its case sets `gsync`
+  false: its PASSes are reported UNDECIDED (one feasible schedule) and its FAILs are
+  witnessed by that schedule. A fetch-add whose old value is only stored (Triton broadcasts a
+  scalar atomic's result to the block through shared memory) is a claim too, and an
+  `atom.exch` of a sync word a store of its operand (`gsig`, its old value Data): the last
+  arriver's reset of its ticket word. The evaluation checks that a store to a claimed word
+  follows the word's last claim in the role that makes it (`claimStoreProblems`; else a
+  limit) (`tests/ptx/test_proto.py` `Tickets`, `tests/lean/gsync` `tickets`).

@@ -2118,14 +2118,41 @@ def claimTurnProblems (r : Run) : Array (Word × String) := Id.run do
 imposes between CTAs (`claimTurnProblems` finds no word). Why not, else `none`. -/
 def claimTurnsFeasible (r : Run) : Option String := (claimTurnProblems r)[0]?.map (·.2)
 
+/-- Per claimed word that a role stores to (`gsig`), why a claim may read that store: the claims
+read the representative schedule's turns, which no store changes only if every store on the word
+follows its last claim (the one reading the highest value) in the trace of the role that makes
+that claim, e.g. a last arriver that resets its ticket word for the next launch. -/
+def claimStoreProblems (r : Run) : Array (Word × String) := Id.run do
+  let mut top : Std.HashMap Word Int := {}
+  for c in r.ctas do
+    for t in c.roles do
+      for (w, old, _) in t.claimed do
+        top := top.insert w (max old (top.getD w old))
+  let mut out := #[]
+  for c in r.ctas do
+    for t in c.roles do
+      for (e, j) in t.events.zipIdx do
+        let .gsig w _ := e.ev | continue
+        let some last := top[w]? | continue
+        if out.any (·.1 == w) then continue
+        let after := (t.events.toList.take j).any fun x => match x.ev with
+          | .gclaim w' _ (some old) => w' == w && old == last
+          | _ => false
+        unless after do
+          let name := s!"{(r.host.tensors[w.t]?.map (·.decl.name)).getD "?"}[{w.e}]"
+          out := out.push (w, s!"a store to the claimed word {name} at {e.loc} does not follow the word's last claim in the same role, so a claim may read it")
+  return out
+
 /-- The checks of a whole run `r` (`eval`): its handoffs (`checkHandoffs`; `putters` from
-`handoffPlan`) and its claims (`claimsFeasible`, `claimTurnsFeasible`). -/
+`handoffPlan`) and its claims (`claimsFeasible`, `claimTurnsFeasible`, `claimStoreProblems`). -/
 def checkRun (k : Kernel) (r : Run) (putters : Std.HashMap String (List Nat)) : Except EvalError Unit := do
   unless putters.isEmpty do checkHandoffs k r putters
   if let some why := claimsFeasible r then
     throw { msg := s!"the claim assignment is not an outcome of the fetch-adds: {why}",
             loc := "", context := "run", kind := .limit }
   if let some why := claimTurnsFeasible r then
+    throw { msg := s!"the representative claim order: {why}", loc := "", context := "run", kind := .limit }
+  if let some why := (claimStoreProblems r)[0]?.map (·.2) then
     throw { msg := s!"the representative claim order: {why}", loc := "", context := "run", kind := .limit }
 
 /-- The claimed words of a run that some role also stores to (a store the representative
