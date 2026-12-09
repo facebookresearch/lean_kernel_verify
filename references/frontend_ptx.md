@@ -142,7 +142,9 @@ exit edges to it join through an exit flag); a block reached on two paths that m
 later is emitted on each path. `interp.py` translates it:
 
 * An if with a condition uniform over the role is a KIR `if`; registers that differ at the
-  join become `select`s (or variables assigned in both arms). A thread-varying condition
+  join become `select`s (or variables assigned in both arms, which keep the trailing zeros
+  both arms' values share: an mbarrier address after a guarded loop, its exit value or its
+  entry value, keeps an exact index). A thread-varying condition
   is a mask: both arms are translated in place, events carry the mask, registers merge by
   `select`, and a divisor or metadata-load index under the mask is replaced where the mask
   is false, so a path not taken never stops the evaluation. A predicated instruction is a
@@ -428,7 +430,7 @@ except slots that only constant offsets name and the same roles use alike (the u
 stages of one pipeline stay one array, as P0-2's static-waiter rule expects). A use's
 array is the one holding the constant part of its offset (a loop-carried address keeps
 that constant outside the carried slot), its index `(offset - start) / 8`, exact by
-structure or known trailing zeros; if the index is not exact the use is refused (an
+structure or known trailing zeros (of loop-carried and if-merged variables too); if the index is not exact the use is refused (an
 if-chain over candidate arrays would make unreachable waits static waiters). The constant
 need not lie in the slot's own array: LLVM may fold another array's offset into it
 (`B[i]` at `A + 8 n + 8 i`, A the n slots before B, e.g. TLX's `smem_empty_bars[(c - 1) %

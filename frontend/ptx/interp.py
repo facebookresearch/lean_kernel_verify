@@ -43,7 +43,8 @@ constant bounds (_counted), else a `while` on an exit flag with the policy's max
 the registers it writes that are live at its header or exit are carried in slots (kinds
 widened, and the trailing zeros of a slot narrowed, to a fixed point;
 assigned in parallel at every back edge and exit edge), and an exit edge clears the
-flag. A register the body writes before reading it, read only after the loop, starts its
+flag. A register merged at an `if`'s join in a variable keeps the trailing zeros both arms'
+values share. A register the body writes before reading it, read only after the loop, starts its
 slot at any value (Data after the loop if the body makes it data); after the loop it is
 the loop-invariant value every edge leaves it at, if there is one. A Wait is one `wait`
 event per role.
@@ -1194,6 +1195,15 @@ class Translator:
             pre += self.assign(slot, E.const(0, E.width(x)) if base is None else base)
             then_s += self.assign(slot, x)
             else_s += self.assign(slot, y)
+            # It holds one arm's value after the `if`: the trailing zeros both share (an
+            # mbarrier offset after a guarded loop, its exit or its entry value: _resolve's
+            # index stays exact)
+            tz = min(
+                E.tz(self.content(slot, x), self.slot_facts),
+                E.tz(self.content(slot, y), self.slot_facts),
+            )
+            for n in _slot_vars(slot):
+                self.slot_facts[n] = tz
             self.env[r] = self.read(slot)
         self.stmts += pre
         if then_s or else_s:

@@ -440,3 +440,9 @@ First public release.
   MMA issuer arms its own slot k and the rank-k CTA's loader multicasts into slot k of every
   CTA, its own included (`tests/lean/cross_role_arming`, `cluster_multicast_arming`). The
   `not decided` line of a lander no longer says "another CTA of the cluster".
+- PTX translation: a register merged at an `if`'s join in a variable (a value the branch
+  computes) keeps the trailing zeros both arms' values share, as loop-carried variables do.
+  Triton's software-pipelined `tl.dot` loops guard the loop with an `if` and wait on the MMA
+  barrier after it, at the loop's last address or its entry address; that offset was "not
+  provably a multiple of 8 bytes from its array" and the variant refused
+  (`tests/ptx/test_sync.py` `test_index_after_a_guarded_loop`).

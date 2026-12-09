@@ -25,7 +25,8 @@ which is removed, and is refused otherwise; parts of a CuTe role that emit nothi
 merged. Pipelines: a
 wait in a loop with stage and phase slots, the LSR form of `fulls[blk % 2]` (also an
 integer slot whose entry holds the array's start: an induction variable), a barrier
-index computed after a loop from registers the loop defines, an smem descriptor (bit
+index computed after a loop from registers the loop defines (also after a guarded loop,
+through an if-merged variable), an smem descriptor (bit
 operations on a shared address) carried in a loop; a select between two arrays on a
 uniform condition (an `if` of two events).
 """
@@ -758,6 +759,40 @@ LOOP:
         for n, idx in ((3, 1), (4, 0)):
             arrives = [t[2] for t in evaluate(f, {"n": n}) if t[0] == "arrive"]
             self.assertEqual(arrives, [idx, 1])
+
+    def test_index_after_a_guarded_loop(self):
+        # Triton's pipelined `tl.dot` loop: the MMA barrier's address is computed in each
+        # trip (smem + 8 idx + 64, idx cycling 0, 1 through a select) and waited on after the
+        # loop, which a guard skips when n < 1. After the guard the address is the loop's
+        # exit value or its entry value smem + 64: a merge slot, which keeps the trailing
+        # zeros both arms share (8 | 8 idx + 64), so the index is exact.
+        f = sync("""
+    @%p12 mbarrier.init.shared::cta.b64 [%r10+64], 1;
+    @%p12 mbarrier.init.shared::cta.b64 [%r10+72], 1;
+    add.s32 %r50, %r10, 64;
+    setp.lt.s32 %p20, %r2, 1;
+    @%p20 bra SKIP;
+    mov.b32 %r51, 0;
+    mov.b32 %r59, 0;
+LOOP:
+    shl.b32 %r52, %r51, 3;
+    add.s32 %r53, %r10, %r52;
+    add.s32 %r50, %r53, 64;
+    @%p12 mbarrier.arrive.shared::cta.b64 _, [%r50];
+    add.s32 %r54, %r51, 1;
+    setp.gt.s32 %p21, %r54, 1;
+    selp.b32 %r51, 0, %r54, %p21;
+    add.s32 %r59, %r59, 1;
+    setp.lt.s32 %p22, %r59, %r2;
+    @%p22 bra LOOP;
+SKIP:
+    @%p12 mbarrier.arrive.shared::cta.b64 _, [%r50];
+""")
+        self.assertEqual(f.refusals, [])
+        for n, idx in ((0, [0]), (1, [0, 0]), (2, [0, 1, 1]), (3, [0, 1, 0, 0])):
+            arrives = [t[2] for t in evaluate(f, {"n": n}) if t[0] == "arrive"]
+            self.assertEqual(arrives, idx)
+        self.assertEqual(kir_errors(f), [])
 
     def test_smem_descriptor_is_data(self):
         # tcgen05 smem descriptors: bit operations on a shared address depend on where
