@@ -142,6 +142,14 @@ split_slots               skip_t1          PASS FAIL PASS FAIL PASS
 barrier_place             in_b             PASS PASS PASS PASS PASS
 barrier_place             outside          FAIL FAIL FAIL FAIL FAIL
 barrier_place_waiter      split            PASS UNDECIDED PASS PASS PASS
+# A role of the slot's own CTA that only loads into a slot another role arms is a lander
+# (attributed by its issue order): balanced PASS, short bytes a certain FAIL, loads issued
+# with no order to the phases not decided; the multicast form (each CTA arms its own slot k,
+# the rank-k CTA's loader fills slot k of every CTA, its own included) PASS.
+cross_role_arming         ordered          PASS PASS PASS PASS PASS
+cross_role_arming         short_load       PASS PASS PASS FAIL PASS
+cross_role_arming         unordered        PASS PASS PASS UNDECIDED PASS
+cluster_multicast_arming  t3               PASS PASS PASS PASS PASS
 # A wait that never returns in the optimistic progress pass (cross-role cycle).
 empty_parity_deadlock     correct_parity   PASS PASS PASS PASS PASS
 empty_parity_deadlock     wrong_parity     PASS FAIL PASS PASS PASS

@@ -431,3 +431,12 @@ First public release.
   (a source index out of range looks the same in the PTX: such a kernel now fails only
   through the effects of the misdirected event, e.g. a hang) (`tests/lean/barrier_place`,
   `barrier_place_waiter`, `tests/ptx/test_sync.py` `test_index_leaving_its_array`).
+- P0-4: a role whose only events on a slot are transaction landings is a lander also when it
+  runs in the slot's own CTA, not only in another CTA: its bytes are attributed by its issue
+  order (each landing put in the first phase it can complete, `Ledger.lean` "Landers"), with
+  the same certain and undecided cases. Before, such a role's loads were "not covered by an
+  earlier expect_tx of this role" and the arming role's phases lacked their bytes, a certain
+  FAIL although PTX lets any role arm a slot: e.g. TLX multicast pipelines, where each CTA's
+  MMA issuer arms its own slot k and the rank-k CTA's loader multicasts into slot k of every
+  CTA, its own included (`tests/lean/cross_role_arming`, `cluster_multicast_arming`). The
+  `not decided` line of a lander no longer says "another CTA of the cluster".

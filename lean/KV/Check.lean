@@ -23,7 +23,8 @@ Entry points.
   whose barrier ledger does not converge (Ledger.lean, `unconverged`), for P0-2 on a slot
   that a static waiter misses while another role waits on it (TripCount.lean, `undecided`:
   a missing wait or slots split between roles by design), for P0-4 on a slot
-  whose transaction bytes break it only through another CTA's landings that may complete
+  whose transaction bytes break it only through landers' landings (roles that land bytes on
+  it without arriving or expecting there) that may complete
   a later phase than their issue order shows (Ledger.lean, "Landers"), for P0-6 on an
   `nb_open` not marked certain or a pairing it cannot decide (NamedBarriers.lean), or for
   P1-1..P1-3 pairs that only the lockstep reading, named barriers used with two counts

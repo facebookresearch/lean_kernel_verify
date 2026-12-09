@@ -1,0 +1,413 @@
+{
+ "kir_version": 1,
+ "kernel": "cluster_multicast_arming",
+ "source": "tests/lean/cluster_multicast_arming.kir.json",
+ "ir": "ptx",
+ "grid": [
+  {
+   "e": "const",
+   "v": 2,
+   "w": 32
+  },
+  {
+   "e": "const",
+   "v": 1,
+   "w": 32
+  },
+  {
+   "e": "const",
+   "v": 1,
+   "w": 32
+  }
+ ],
+ "cluster": [
+  2,
+  1,
+  1
+ ],
+ "params": [
+  {
+   "name": "T",
+   "type": "i32"
+  }
+ ],
+ "tensors": [
+  {
+   "name": "x",
+   "kind": "desc",
+   "elem_bytes": 2,
+   "shape": [
+    {
+     "e": "const",
+     "v": 64,
+     "w": 32
+    },
+    {
+     "e": "const",
+     "v": 4096,
+     "w": 32
+    }
+   ],
+   "strides": [
+    {
+     "e": "const",
+     "v": 4096,
+     "w": 32
+    },
+    {
+     "e": "const",
+     "v": 1,
+     "w": 32
+    }
+   ],
+   "segments": null,
+   "role": "input",
+   "metadata": false,
+   "box": [
+    32,
+    64
+   ]
+  }
+ ],
+ "barriers": [
+  {
+   "name": "full",
+   "count": {
+    "e": "const",
+    "v": 1,
+    "w": 32
+   },
+   "num": {
+    "e": "const",
+    "v": 2,
+    "w": 32
+   }
+  },
+  {
+   "name": "empty",
+   "count": {
+    "e": "const",
+    "v": 2,
+    "w": 32
+   },
+   "num": {
+    "e": "const",
+    "v": 2,
+    "w": 32
+   }
+  }
+ ],
+ "roles": [
+  {
+   "name": "mma",
+   "warps": 1,
+   "threads_per_issue": 1,
+   "body": [
+    {
+     "op": "for",
+     "var": "t",
+     "lb": {
+      "e": "const",
+      "v": 0,
+      "w": 32
+     },
+     "ub": {
+      "e": "var",
+      "name": "T",
+      "w": 32
+     },
+     "step": {
+      "e": "const",
+      "v": 1,
+      "w": 32
+     },
+     "body": [
+      {
+       "op": "event",
+       "ev": "expect_tx",
+       "loc": "cluster_multicast_arming.py:4",
+       "bar": "full",
+       "idx": {
+        "e": "const",
+        "v": 0,
+        "w": 32
+       },
+       "bytes": {
+        "e": "const",
+        "v": 4096,
+        "w": 32
+       }
+      },
+      {
+       "op": "event",
+       "ev": "arrive",
+       "loc": "cluster_multicast_arming.py:4",
+       "bar": "full",
+       "idx": {
+        "e": "const",
+        "v": 0,
+        "w": 32
+       }
+      },
+      {
+       "op": "event",
+       "ev": "expect_tx",
+       "loc": "cluster_multicast_arming.py:4",
+       "bar": "full",
+       "idx": {
+        "e": "const",
+        "v": 1,
+        "w": 32
+       },
+       "bytes": {
+        "e": "const",
+        "v": 4096,
+        "w": 32
+       }
+      },
+      {
+       "op": "event",
+       "ev": "arrive",
+       "loc": "cluster_multicast_arming.py:4",
+       "bar": "full",
+       "idx": {
+        "e": "const",
+        "v": 1,
+        "w": 32
+       }
+      },
+      {
+       "op": "event",
+       "ev": "wait",
+       "loc": "cluster_multicast_arming.py:5",
+       "bar": "full",
+       "idx": {
+        "e": "const",
+        "v": 0,
+        "w": 32
+       },
+       "parity": {
+        "e": "bin",
+        "o": "and",
+        "a": {
+         "e": "var",
+         "name": "t",
+         "w": 32
+        },
+        "b": {
+         "e": "const",
+         "v": 1,
+         "w": 32
+        },
+        "w": 32
+       }
+      },
+      {
+       "op": "event",
+       "ev": "wait",
+       "loc": "cluster_multicast_arming.py:5",
+       "bar": "full",
+       "idx": {
+        "e": "const",
+        "v": 1,
+        "w": 32
+       },
+       "parity": {
+        "e": "bin",
+        "o": "and",
+        "a": {
+         "e": "var",
+         "name": "t",
+         "w": 32
+        },
+        "b": {
+         "e": "const",
+         "v": 1,
+         "w": 32
+        },
+        "w": 32
+       }
+      },
+      {
+       "op": "event",
+       "ev": "arrive",
+       "loc": "cluster_multicast_arming.py:6",
+       "bar": "empty",
+       "idx": {
+        "e": "const",
+        "v": 0,
+        "w": 32
+       },
+       "cta": {
+        "e": "const",
+        "v": 0,
+        "w": 32
+       }
+      },
+      {
+       "op": "event",
+       "ev": "arrive",
+       "loc": "cluster_multicast_arming.py:6",
+       "bar": "empty",
+       "idx": {
+        "e": "const",
+        "v": 1,
+        "w": 32
+       },
+       "cta": {
+        "e": "const",
+        "v": 1,
+        "w": 32
+       }
+      }
+     ],
+     "loc": "cluster_multicast_arming.py:3"
+    }
+   ]
+  },
+  {
+   "name": "loader",
+   "warps": 1,
+   "threads_per_issue": 1,
+   "body": [
+    {
+     "op": "let",
+     "var": "r",
+     "expr": {
+      "e": "bin",
+      "o": "urem",
+      "a": {
+       "e": "pid",
+       "axis": 0,
+       "w": 32
+      },
+      "b": {
+       "e": "const",
+       "v": 2,
+       "w": 32
+      },
+      "w": 32
+     }
+    },
+    {
+     "op": "for",
+     "var": "t",
+     "lb": {
+      "e": "const",
+      "v": 0,
+      "w": 32
+     },
+     "ub": {
+      "e": "var",
+      "name": "T",
+      "w": 32
+     },
+     "step": {
+      "e": "const",
+      "v": 1,
+      "w": 32
+     },
+     "body": [
+      {
+       "op": "event",
+       "ev": "wait",
+       "loc": "cluster_multicast_arming.py:11",
+       "bar": "empty",
+       "idx": {
+        "e": "var",
+        "name": "r",
+        "w": 32
+       },
+       "parity": {
+        "e": "bin",
+        "o": "xor",
+        "a": {
+         "e": "bin",
+         "o": "and",
+         "a": {
+          "e": "var",
+          "name": "t",
+          "w": 32
+         },
+         "b": {
+          "e": "const",
+          "v": 1,
+          "w": 32
+         },
+         "w": 32
+        },
+        "b": {
+         "e": "const",
+         "v": 1,
+         "w": 32
+        },
+        "w": 32
+       }
+      },
+      {
+       "op": "event",
+       "ev": "tma_load",
+       "loc": "cluster_multicast_arming.py:12",
+       "desc": "x",
+       "coords": [
+        {
+         "e": "bin",
+         "o": "mul",
+         "a": {
+          "e": "var",
+          "name": "r",
+          "w": 32
+         },
+         "b": {
+          "e": "const",
+          "v": 32,
+          "w": 32
+         },
+         "w": 32
+        },
+        {
+         "e": "bin",
+         "o": "mul",
+         "a": {
+          "e": "var",
+          "name": "t",
+          "w": 32
+         },
+         "b": {
+          "e": "const",
+          "v": 64,
+          "w": 32
+         },
+         "w": 32
+        }
+       ],
+       "bar": "full",
+       "idx": {
+        "e": "var",
+        "name": "r",
+        "w": 32
+       },
+       "cta_mask": {
+        "e": "const",
+        "v": 3,
+        "w": 32
+       }
+      }
+     ],
+     "loc": "cluster_multicast_arming.py:9"
+    }
+   ]
+  }
+ ],
+ "case": {
+  "name": "multicast_arming",
+  "inputs": [
+   {
+    "name": "t3",
+    "params": {
+     "T": 3
+    }
+   }
+  ]
+ }
+}

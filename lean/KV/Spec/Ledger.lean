@@ -132,11 +132,13 @@ role issues on another CTA's slot (a remote arrive, a multicast commit, a TMA lo
 on the pair leader's barrier, a bulk copy into another CTA) counts on that slot like a local
 one, and happens-before runs over all of them.
 
-Landers. A role of another CTA whose only events on a slot are transaction landings (a TMA
-load or `complete_tx`, no arrival, no expect_tx) lands bytes a role of the slot's CTA
-expects: the other CTA of a pair loading into the leader's barrier, or a peer copying into
-this CTA. (Within a CTA, transaction bytes keep the rule above: the role that expects them
-arrives.) Its bytes are attributed by its issue order: a landing belongs to phase f + 1 (at
+Landers. A role whose only events on a slot are transaction landings (a TMA load or
+`complete_tx`, no arrival, no expect_tx) lands bytes another role expects: the other CTA of a
+pair loading into the leader's barrier, a peer copying into this CTA, or a loader of the
+slot's own CTA filling a slot another role arms (TLX multicast pipelines: each CTA's MMA
+issuer arms its own slot k, which the rank-k CTA's loader fills in every CTA, its own
+included). (A role that arrives or expects on the slot keeps the rule above: its loads must
+be covered by its own expect_tx.) Its bytes are attributed by its issue order: a landing belongs to phase f + 1 (at
 most K + 1), f the highest phase of the slot that surely completed before the landing is
 issued (sound happens-before with the precise needs above, whose cuts also use the bytes a
 phase needs, "Bytes carry order" below, `TxRec.floor`; e.g. the other CTA
@@ -302,10 +304,10 @@ def RoleSlot.required (rs : RoleSlot) : Int := (rs.waits.back?.map (·.phase)).g
 bug then): the `assumedPhase` of its last wait (the largest). -/
 def RoleSlot.needed (rs : RoleSlot) : Int := (rs.waits.back?.map (·.assumedPhase)).getD 0
 
-/-- A lander (module doc): a role of another CTA whose only events on the slot are
-transaction landings. -/
+/-- A lander (module doc): a role whose only events on the slot are transaction landings (no
+arrival, no expect_tx), of another CTA or of the slot's own. -/
 def RoleSlot.lander (rs : RoleSlot) : Bool :=
-  rs.remote && rs.arrivals.isEmpty && !rs.tx.isEmpty && rs.tx.all (·.load)
+  rs.arrivals.isEmpty && !rs.tx.isEmpty && rs.tx.all (·.load)
 
 /-- Index of the first entry of `rs.arrivals` satisfying the monotone predicate `p`
 (`rs.arrivals.size` if none). -/

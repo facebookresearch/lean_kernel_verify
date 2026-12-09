@@ -21,14 +21,16 @@ certain in the extracted model:
 * TMA bytes landing in a phase nobody waits for, or on a slot nobody waits on: no wait
   ever synchronizes with that load (phase K + 1 is the last phase, so every such load is
   in a phase up to K + 1);
-* a tma_load not covered by earlier expect_tx bytes of its role in its phase (or by no
-  expect_tx of its role at all), or transaction bytes whose phase is unknown (Ledger.lean,
-  lockstep phase contents).
+* a tma_load of a role that arrives or expects on the slot not covered by earlier expect_tx
+  bytes of its role in its phase (or by no expect_tx of its role at all), or transaction
+  bytes whose phase is unknown (Ledger.lean, lockstep phase contents).
 
 The transaction clauses (the last three, `SlotLedger.TxOk`) fail only if they fail under
 every share assignment that fits the lockstep contents (Ledger.lean; the counterexamples
-show the attribution under the representative one). Bytes another CTA lands on the slot (a
-lander) are put in the first phase they can complete by its issue order; if the clauses
+show the attribution under the representative one). Bytes a role lands on the slot without
+arriving or expecting there (a lander: another CTA's role, or a loader of the slot's CTA
+whose slot another role arms) are put in the first phase they can complete by its issue
+order; if the clauses
 fail under some share assignment only because such a landing may complete a later phase,
 the slot is not decided and lists only the `not decided` line for them (`undecided`,
 Ledger.lean "Landers").
@@ -150,7 +152,7 @@ def undecidedSlot (h : Host) (pid : Nat × Nat × Nat) (L : SlotLedger) : Array 
   | some p =>
     let who := ", ".intercalate ((L.roles.filter (·.lander)).map (h.gRoleName pid ·.role)).toList
     #[{ loc := p.loc, context := ctx h pid L none,
-        msg := s!"not decided on this input: role(s) {who} (another CTA of the cluster) land transaction bytes on the slot without arriving or expecting bytes there, and the barrier events do not show which phase each landing completes: with each put in the first phase it can complete by its issue order (after the phases that surely completed before it is issued), phase {p.phase} receives {p.landed} bytes for expect_tx {p.expect} bytes while the waited phases receive the bytes they expect in all, so a landing may complete a later phase instead, depending on an order the ledger does not see (e.g. a named barrier, which P0 does not model, or an order carried only by transaction bytes); the lines of this spec that are not `not decided` lines are certain counterexamples" }]
+        msg := s!"not decided on this input: role(s) {who} land transaction bytes on the slot without arriving or expecting bytes there, and the barrier events do not show which phase each landing completes: with each put in the first phase it can complete by its issue order (after the phases that surely completed before it is issued), phase {p.phase} receives {p.landed} bytes for expect_tx {p.expect} bytes while the waited phases receive the bytes they expect in all, so a landing may complete a later phase instead, depending on an order the ledger does not see (e.g. a named barrier, which P0 does not model, or an order carried only by transaction bytes); the lines of this spec that are not `not decided` lines are certain counterexamples" }]
 
 /-- Notes of P0-4 on run `r`: each barrier index that left its array and that the evaluation
 took to the slot its address holds (KIR change 25, Eval.lean `slotOf`), once per loc. -/
