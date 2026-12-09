@@ -108,6 +108,48 @@ class Global(unittest.TestCase):
         f = run(PRE + "    @%p9 ld.global.u8 %rs1, [%rd1];\n    ret;\n")
         self.assertIn("sub-element access", f.refusals[0]["msg"])
 
+    def test_offsets_through_a_right_shift_and_a_lane_table(self):
+        # LLVM's (sext(t) << 32) >> 30 is 4 t: exact for 4-byte elements
+        f = run(
+            PRE
+            + """
+    cvt.u64.u32 %rd2, %r1;
+    shl.b64 %rd4, %rd2, 32;
+    shr.s64 %rd5, %rd4, 30;
+    add.s64 %rd3, %rd1, %rd5;
+    ld.global.b32 %r5, [%rd3];
+    ret;
+"""
+        )
+        self.assertEqual((f.refusals, kir_errors(f)), ([], []))
+        (ev,) = [t for t in evaluate(f, {"n": 1}) if t[0] == "gload"]
+        self.assertEqual(ev[2], list(range(128)))
+        # 2 meta[lane] bytes into 2-byte elements: the per-lane loads make the product a
+        # lane table whose bound entries keep its trailing zero
+        f = run(
+            """
+    mov.u32 %r1, %tid.x;
+    ld.param.u64 %rd1, [k_param_0];
+    ld.param.u64 %rd8, [k_param_1];
+    setp.eq.s32 %p9, %r1, 0;
+    and.b32 %r3, %r1, 31;
+    mul.wide.u32 %rd6, %r3, 4;
+    add.s64 %rd7, %rd8, %rd6;
+    ld.global.u32 %r4, [%rd7];
+    mul.wide.s32 %rd9, %r4, 2;
+    add.s64 %rd10, %rd1, %rd9;
+    mov.b16 %rs1, 7;
+    @%p9 st.global.b16 [%rd10], %rs1;
+    ret;
+""",
+            ptrs=("x", "meta"),
+            elem={"x": 2},
+        )
+        self.assertEqual((f.refusals, kir_errors(f)), ([], []))
+        meta = {"meta": [5 + 3 * k for k in range(32)]}
+        trace = evaluate(f, {"n": 1}, metadata=meta)
+        self.assertEqual([t for t in trace if t[0] == "gstore"], [("gstore", "x", [5])])
+
     def test_loop_carried_pointers(self):
         # LSR: x + 4*tid and x + 4*n step by 512 per trip (TLX's M and D pointers): both
         # are uniform slots, the first with its thread term 4*tid kept outside; their

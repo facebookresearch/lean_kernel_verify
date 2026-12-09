@@ -470,3 +470,9 @@ First public release.
   destination or source is Data). It had no row, an error. `discard.global.L2` (a weak write of
   an indeterminate value to a 128-byte line, which kernels issue on scratch lines they have read)
   is refused by design rather than an error (`tests/ptx/test_interp.py` `SetInstruction`).
+- PTX translation: the per-lane values of a lane table (warp-cooperative code: a value computed
+  from per-lane loads or shuffles) keep the trailing zeros of what they hold, and a shift right
+  by a constant keeps the known zeros above it (LLVM's `(sext(i) << 32) >> 31` for `2 i`). A
+  global store whose byte offset went through either was "not provably a multiple of its
+  elements" and the variant refused (`tests/ptx/test_mem.py`
+  `test_offsets_through_a_right_shift_and_a_lane_table`).

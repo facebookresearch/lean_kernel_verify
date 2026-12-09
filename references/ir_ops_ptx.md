@@ -134,7 +134,9 @@ accesses, one per tensor, under the condition and under its negation (a load's v
 select of the two; a `cp.async` or bulk copy through it, or a generic access through a
 select between a shared and a global address, is refused). Any other address is
 refused. The element offset is the byte offset
-divided by the element size, which must be provably exact (known trailing zeros,
+divided by the element size, which must be provably exact (known trailing zeros, also of
+loop-carried and if-merged variables and lane-table entries, and those of a value shifted
+right by a constant above the shift, LLVM's `(sext(i) << 32) >> 31` for `2 i`;
 factorization), else the access is refused (a sub-element access). A generic address is
 made only by `cvta` (shared and local memory; a global one is its own generic address).
 Ordering, scope and `.volatile` change no event (Normalization). A weak integer load of

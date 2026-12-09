@@ -171,7 +171,8 @@ elect symbols; a value is uniform if substituting every thread of the role gives
 result (exact BitVec folding plus exact intervals). Shuffles, ballots and warp
 reductions substitute lanes, and a value computed from per-lane loads and shuffles is a table of 32 per-lane
 values, so warp-cooperative code (a varlen tile scheduler's per-lane `cu_seqlens` loads,
-prefix sums and ballots) is exact. The block must be (32k, 1, 1), and every launch of a
+prefix sums and ballots) is exact. Each bound entry keeps the trailing zeros of its value,
+so an address offset read through the table stays a provable multiple of its elements. The block must be (32k, 1, 1), and every launch of a
 variant must have the same block and cluster.
 
 * **TLX/Triton.** A kernel without a warp-specialize dispatch (the switch loop's `brx.idx`
@@ -430,7 +431,7 @@ except slots that only constant offsets name and the same roles use alike (the u
 stages of one pipeline stay one array, as P0-2's static-waiter rule expects). A use's
 array is the one holding the constant part of its offset (a loop-carried address keeps
 that constant outside the carried slot), its index `(offset - start) / 8`, exact by
-structure or known trailing zeros (of loop-carried and if-merged variables too); if the index is not exact the use is refused (an
+structure or known trailing zeros (of loop-carried and if-merged variables and lane-table entries too); if the index is not exact the use is refused (an
 if-chain over candidate arrays would make unreachable waits static waiters). The constant
 need not lie in the slot's own array: LLVM may fold another array's offset into it
 (`B[i]` at `A + 8 n + 8 i`, A the n slots before B, e.g. TLX's `smem_empty_bars[(c - 1) %

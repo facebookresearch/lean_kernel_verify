@@ -685,12 +685,17 @@ class Translator:
         )
 
     def lane_table(self, values: list, hint: str):
-        """table over lanes (32 values) or threads (32 * nw values); entries bound."""
+        """table over lanes (32 values) or threads (32 * nw values); entries bound, each
+        bound variable with the trailing zeros of its value (slot_facts: an address offset
+        or mbarrier index read through the table stays exact)."""
         bound: dict = {}
-        entries = tuple(
-            bound[v] if v in bound else bound.setdefault(v, self.bind(v, hint))
-            for v in values
-        )
+        for v in values:
+            if v not in bound:
+                b = bound[v] = self.bind(v, hint)
+                tz = E.tz(v, self.slot_facts) if b[0] == "var" and b is not v else 0
+                if tz:
+                    self.slot_facts[b[2]] = tz
+        entries = tuple(bound[v] for v in values)
         return E.table(self.thread_key(len(values) == 32), entries)
 
     def scalarize(self, v):

@@ -208,6 +208,21 @@ class PackedPredicates(unittest.TestCase):
         self.assertIs(E.cmp("eq", E.bin("lshr", m, c32(15)), c32(0)), E.not1(c[0]))
         self.assertEqual(E.cmp("ne", m, c32(0))[0], "cmp")  # several bits: no fold
 
+    def test_trailing_zeros_of_a_right_shift(self):
+        # the bits a shift by k drops lie below x's known zeros: tz(x >> k) = tz(x) - k
+        x = E.bin("shl", E.var("i", 64), E.const(32, 64))
+        for op in ("ashr", "lshr"):
+            self.assertEqual(E.tz(E.bin(op, x, E.const(31, 64))), 1)
+            self.assertEqual(E.tz(E.bin(op, x, E.const(32, 64))), 0)
+            self.assertEqual(E.tz(E.bin(op, x, E.const(40, 64))), 0)
+            self.assertEqual(E.tz(E.bin(op, E.var("j", 64), E.const(1, 64))), 0)
+        for v in range(-300, 300):  # against brute force
+            for k in range(0, 9):
+                c = E.const((v << 8) & 0xFFFFFFFF, 32)
+                got = E.tz(E.bin("ashr", E.bin("shl", E.var("v", 32), c32(8)), c32(k)))
+                exact = E.subst(E.bin("ashr", c, c32(k)), {})[2] & 0xFFFFFFFF
+                self.assertTrue(exact == 0 or exact % (1 << got) == 0, (v, k, got))
+
     def test_or_below_trailing_zeros(self):
         # (128 z + 32) | 64 = 128 z + 96: 32 and 64 lie below z's 7 trailing zeros
         z = E.bin("shl", E.var("z", 32), c32(7))

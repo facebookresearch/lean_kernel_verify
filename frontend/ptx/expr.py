@@ -321,6 +321,10 @@ def tz(e, facts: dict | None = None) -> int:
         return min(tz(x, facts) + tz(y, facts), w)
     if op == "shl" and is_const(y):
         return min(tz(x, facts) + _unsigned(y[2], w), w)
+    if op in ("ashr", "lshr") and is_const(y) and 0 <= y[2] < w:
+        # the bits shifted out are below the known zeros (LLVM's `(sext(i) << 32) >> 31`)
+        t = tz(x, facts)
+        return w if t >= w else max(t - y[2], 0)
     return 0
 
 
