@@ -237,8 +237,8 @@ module that sets one at import counts), `{"group.name": value}`; `env`, the comp
 switches whose values differ from the pinned environment's (also the variables Triton's
 native code reads, e.g. `DISABLE_MMA_V5`); `same_as_default` (below); `stages_hook`, the hook's
 function and source line, the key it gave Triton and the stages it `replaced`, `added` or
-`removed` (observed around Triton's own calls of it); `sources`, the generated sources the
-kernel was compiled from ("Generated sources"); and `unmodeled` (below). They are part of
+`removed` (observed around Triton's own calls of it); `sources`, the generated and library
+sources the kernel was compiled from ("Generated sources"); and `unmodeled` (below). They are part of
 the specialization's key: launches of one kernel compiled under different settings, or from
 different generated texts, are different variants. report.md lists them in its environment section, report.json under
 `compile`.
@@ -306,6 +306,20 @@ of a function of the same name there (the original that a generator such as
 (the PTX translation through a `.file` map, the TTGIR translation through its location
 table): KIR locations in it are `<name>:line`, work anchors and barrier names read its
 text, and report.md shows its lines and lists the generated sources with their origins.
+
+**Library kernels.** Host code may launch a kernel of the library Triton ships (e.g.
+`triton.tlx.ops.kernels.mm.sm100`'s `matmul_kernel_tma_ws_blackwell`, which a kernel
+module may wrap in its own autotuner): every location of it lies in the Triton package, none in the
+export. Where the launched kernel itself is defined in the Triton package (by its module
+path as imported: a link tree may map the files from elsewhere), its file and the file of
+every jit function it calls in the same top-level subpackage of `triton` (`triton/tlx/`
+there) are library sources: recorded as generated sources are (the same check that each
+function was compiled from its file's text), with `kind` "library", the KIR name
+`<triton/...>` by the module path, the copy at `library/triton/...`, and an `origin` naming
+the module. The functions of other subpackages, the language's own helpers
+(`triton/language/`) among them, stay no sources, so an instruction inlined from one is
+located at its caller's line, as for an exported kernel; and a kernel of the export that
+calls a library jit function keeps that function no source (as before).
 
 ## Occupancy queries
 
@@ -545,7 +559,7 @@ conventions").
   conditions or masks).
 * `loc` is `fbcode/<path relative to src_root>:line` of the innermost location in the
   kernel's source tree (the call site, for lines inside the Triton library), or
-  `<name>:line` in a generated source the dump recorded ("Generated sources"). An event
+  `<name>:line` in a generated or library source the dump recorded ("Generated sources"). An event
   whose location is not such a line is an error (a compiler switch such as `USE_IR_LOC`
   rewrote the locations).
 * Constexpr branches are resolved at compile time, so the mask-free variant a flag

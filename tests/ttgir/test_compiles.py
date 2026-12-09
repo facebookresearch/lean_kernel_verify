@@ -33,7 +33,10 @@ and what to_kir makes of it, in the PTX translation and in the legacy TTGIR one:
   its locations as `<name>:line` (work anchors read the copy); a text that is not the one
   the function was compiled from (replaced since, or an exported function whose source was
   replaced) refuses the specialization; two texts under one file name are two sources and
-  two specializations.
+  two specializations;
+* a kernel of the library Triton ships (`triton.tlx.ops`' softmax) is a library source with
+  the helper of its subpackage it calls, both copied and named `<triton/...>`, both
+  translations locate every event on their lines.
 """
 
 import os
@@ -68,6 +71,7 @@ import linecache
 import triton
 import triton.language as tl
 from triton import knobs
+from triton.tlx.ops.kernels.norm._common import _stage_load
 
 
 @triton.jit
@@ -213,6 +217,30 @@ def edited(x_ptr, n, BLOCK: tl.constexpr):
 def run_edited(x):
     edited._unsafe_update_src(edited.src.replace("+ 1", "+ 5"))
     edited[_grid(x)](x, x.numel(), BLOCK=128)
+
+
+@triton.jit
+def calls_library(x_ptr, y_ptr):
+    # an exported kernel that loads through the library's helper
+    rows = tl.arange(0, 8)
+    cols = tl.arange(0, 64)
+    idx = rows[:, None] * 64 + cols[None, :]
+    x = _stage_load(x_ptr, idx, idx < 512, 8, 64, DIRECT=True, NW=4, TPR=16, V=4)
+    tl.store(y_ptr + idx, x, mask=idx < 512)
+
+
+def run_calls_library(x, y):
+    calls_library[(1,)](x, y, num_warps=4)
+
+
+def run_library(x, y):
+    # a kernel of the library Triton ships, launched as its own host code does (an 8 x 64
+    # softmax: one CTA of 8 rows, a 16-thread row, vectors of 4)
+    from triton.tlx.ops.kernels.norm._softmax import _softmax
+
+    m, n = x.shape
+    _softmax[(1,)](x, None, y, m, n, x.stride(), (0, 0), y.stride(), 8, 64, 4, 16, 4, 1,
+                   False, num_warps=4, enable_fp_fusion=False)
 '''
 
 X = {"dtype": "float32", "shape": [300]}
@@ -450,6 +478,56 @@ class CompilesTest(unittest.TestCase):
         with mock.patch.dict(os.environ, {"LKV_FRONTEND": "ptx"}):
             (nb,) = to_kir.translate_nb(self.out / c["name"] / "dump.json", c).values()
         self.assertIsInstance(nb, dict)
+
+    def test_library_kernels_are_their_own_sources(self):
+        # The kernel and its helper of the same Triton subpackage (triton/tlx/) are library
+        # sources; the language's helpers (tl.max, tl.sum: triton/language/) are none, the
+        # instructions inlined from them located at their callers' lines.
+        lib = "triton/tlx/ops/kernels/norm"
+        c = case(self.root, "run_library", "_softmax", intended_writes={"Y": "all"})
+        c["inputs"] = [{"name": "i", "args": {"x": {"dtype": "float32", "shape": [8, 64]},
+                                              "y": {"dtype": "float32", "shape": [8, 64]}}}]  # fmt: skip
+        d = dump.run(c, self.out / c["name"])
+        names = [f"<{lib}/_softmax.py>", f"<{lib}/_common.py>"]
+        (key,) = d["specs"]
+        self.assertEqual(d["specs"][key]["compile"], {"sources": names})
+        for name in names:
+            gen = d["generated_sources"][name]
+            self.assertEqual(
+                (gen["kind"], gen["path"]), ("library", f"library/{name[1:-1]}")
+            )
+            self.assertEqual(gen["origin"]["file"], name[1:-1])
+            text = (self.out / c["name"] / gen["path"]).read_text()
+            self.assertEqual(len(text.splitlines()), gen["lines"])
+        for frontend in ("ptx", "legacy"):
+            with self.subTest(frontend=frontend):
+                (kir,) = self.translate(c, frontend).values()
+                self.assertIsInstance(kir, dict, kir)
+                every = locs(kir, kinds={e for r in kir["roles"] for e in
+                                         (x["ev"] for x in events(r["body"]))})  # fmt: skip
+                self.assertTrue(every)
+                self.assertTrue(all(loc.split(":")[0] in names for loc in every), every)
+                # the load comes from the helper (_stage_load), the store from the kernel
+                self.assertEqual({loc.split(":")[0] for loc in locs(kir)}, set(names))
+        # a kernel of the export that calls a library jit function keeps it no source (as
+        # before): the load the helper makes is located at the caller's line
+        c = case(
+            self.root,
+            "run_calls_library",
+            "calls_library",
+            intended_writes={"y_ptr": "all"},
+        )
+        c["inputs"] = [{"name": "i", "args": {"x": {"dtype": "float32", "shape": [512]},
+                                              "y": {"dtype": "float32", "shape": [512]}}}]  # fmt: skip
+        d = dump.run(c, self.out / c["name"])
+        (key,) = d["specs"]
+        self.assertNotIn("compile", d["specs"][key])
+        self.assertNotIn("generated_sources", d)
+        (kir,) = self.translate(c, "ptx").values()
+        self.assertIsInstance(kir, dict, kir)
+        self.assertEqual(
+            {loc.split(":")[0] for loc in locs(kir)}, {f"fbcode/{MODULE}.py"}
+        )
 
     def test_texts_that_are_not_the_compiled_ones_are_refused(self):
         for entry, kernel, args, why in (

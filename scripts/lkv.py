@@ -1546,7 +1546,11 @@ def md_compile(report):
                 if hook.get(k)
             )
             parts.append(f"compile-stage hook {name}: {what or 'no stage changed'}")
-        parts += [f"generated source {n}" for n in rec.get("sources", [])]
+        kinds = {n: g.get("kind", "generated")
+                 for n, g in report.get("generated_sources", {}).items()}  # fmt: skip
+        parts += [
+            f"{kinds.get(n, 'generated')} source {n}" for n in rec.get("sources", [])
+        ]
         line = f"- `{key}` compiled at its launch under: " + (
             "; ".join(map(code, parts)) or "-"
         )
@@ -1578,6 +1582,14 @@ def md_compile(report):
         )
     for name, g in sorted(report.get("generated_sources", {}).items()):
         o = g.get("origin") or {}
+        if g.get("kind") == "library":  # compiles.py "Library kernels"
+            out.append(
+                f"- library source {code(name)} ({g['lines']} lines, copy "
+                f"`frontend/{g['path']}`): a file of the Triton package (module "
+                f"{code(str(o.get('module')))}), function{'s' if len(g['functions']) > 1 else ''} "
+                + ", ".join(code(f["function"]) for f in g["functions"])
+            )
+            continue
         where = f"{o.get('file')}:{o['line']}" if o.get("line") else o.get("file")
         out.append(
             f"- generated source {code(name)} ({g['lines']} lines, copy "

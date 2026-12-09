@@ -36,7 +36,8 @@ holds the specialization, the options and the hook's hash, not the knobs).
                knobs.nvidia.use_meta_ws = False writes) and that compile the kernel as the
                baseline values do (compiled once more under those to check: TTGIR, PTX
                and metadata the same): no setting, so not part of the key;
-  sources      the generated sources the kernel was compiled from (below), by KIR name;
+  sources      the generated and library sources the kernel was compiled from (below), by
+               KIR name;
   unmodeled    settings whose effect the analysis does not reproduce, each with the
                reason (to_kir refuses every variant of such a spec, a gap): a hook that
                changes the stage list or the `cubin` stage (the GPU's binary need not come
@@ -61,6 +62,17 @@ unroll_varargs copies). Functions in other files (the Triton library, other pack
 no analyzed sources, as before. dump.py writes each generated source to
 <out>/generated/<name>.py and lists it in dump.json `generated_sources`; the translations
 read it as a source, its KIR locations `<name>:line` (to_kir.py, generated_files).
+
+Library kernels. A kernel that is itself defined in the Triton package (host code launches
+a kernel of the library Triton ships, e.g. `triton.tlx.ops.kernels.mm.sm100`'s
+`matmul_kernel_tma_ws_blackwell`) has no line in the export, so none of its locations
+would name an analyzed source. Its file, and the file of every jit function it calls in the
+same top-level subpackage of `triton` (`triton/tlx/` there), are then library sources,
+recorded as generated sources are (the same check that the function was compiled from the
+file's text; `kind` "library", KIR name `<triton/...>` by the module path as imported, a
+copy under <out>/library/). The functions of other subpackages, the language's own helpers
+(`triton/language/`) among them, stay no sources: an instruction inlined from one is
+located at its caller's line, as for an exported kernel.
 """
 
 import ast
@@ -196,6 +208,7 @@ class Generated:
     text: str
     origin: dict
     functions: list = field(default_factory=list)  # [{"function", "line"}]
+    kind: str = "generated"  # or "library": a file of the Triton package (module doc)
 
     @property
     def sha256(self) -> str:
@@ -203,6 +216,8 @@ class Generated:
 
     def path(self) -> str:
         """Its file below the dump's output directory."""
+        if self.kind == "library":  # <triton/...>: its module path
+            return f"library/{self.name.strip('<>')}"
         stem = re.sub(r"[^\w.@-]", "_", self.name.strip("<>")) or "source"
         return f"generated/{stem}.py"
 
@@ -214,6 +229,7 @@ class Generated:
             "lines": len(self.text.splitlines()),
             "functions": self.functions,
             "origin": self.origin,
+            **({"kind": self.kind} if self.kind != "generated" else {}),
         }
 
 
@@ -262,6 +278,8 @@ class Compiles:
         self.knobs0 = knob_state()
         self.env0 = env_state()
         self.triton_dir = Path(triton.__file__).resolve().parent
+        # (as imported: a link tree may map files from elsewhere into the package)
+        self.triton_pkg = Path(triton.__file__).parent
         self.generated: dict = {}  # KIR name -> Generated, the run's
         # Kernel-cache entry (id(jit), device key, cache key) -> (jit, kernel, record) of
         # the run's launch compiles (capture.Capture.kernel), for every input: the inputs
@@ -293,7 +311,7 @@ class Compiles:
                 options=options,
             )
         seconds = time.time() - t0
-        self._sources(parsed, record)
+        self._sources(parsed, record, jit)
         record = {k: v for k, v in record.items() if v}
         if record.get("env") and not set(record) & {
             "knobs",
@@ -353,19 +371,27 @@ class Compiles:
                 "on the GPU it runs before the compile and may skip the compile and the launch"
             )
 
-    def _sources(self, parsed: list, record: dict) -> None:
-        """Classify every jit function the compile parsed (module doc): exported ones
-        checked, generated ones recorded (record["sources"])."""
+    def _sources(self, parsed: list, record: dict, kernel) -> None:
+        """Classify every jit function the compile of `kernel` parsed (module doc): exported
+        ones checked, generated ones recorded, and for a library kernel the library ones
+        (record["sources"])."""
         names, seen, files = [], set(), {}
+        own = self._module_path(Path(kernel.file_name))
+        library = own.split("/")[1] if own and own.count("/") > 1 else None
         for fn in parsed:
             if id(fn) in seen:
                 continue
             seen.add(id(fn))
             path = Path(fn.file_name)
             if path.is_file():
-                resolved = path.resolve()
-                if resolved.is_relative_to(self.triton_dir):
+                module = self._module_path(path)
+                if module is not None:
+                    if library is not None and module.split("/")[1] == library:
+                        gen = self._library(fn, path, module, record)
+                        if gen is not None and gen.name not in names:
+                            names.append(gen.name)
                     continue
+                resolved = path.resolve()
                 if resolved not in files and resolved.is_relative_to(self.root):
                     files[resolved] = _file_lines(resolved)
                 if resolved in files and not _compiled_from(fn, files[resolved]):
@@ -379,6 +405,40 @@ class Compiles:
             if gen is not None and gen.name not in names:
                 names.append(gen.name)
         record["sources"] = names
+
+    def _module_path(self, path: Path) -> str | None:
+        """`triton/...`, the path in the Triton package of a file of it (as imported, or
+        resolved), else None."""
+        if path.is_relative_to(self.triton_pkg):
+            return f"triton/{path.relative_to(self.triton_pkg)}"
+        resolved = path.resolve()
+        if resolved.is_relative_to(self.triton_dir):
+            return f"triton/{resolved.relative_to(self.triton_dir)}"
+        return None
+
+    def _library(self, fn, path: Path, module: str, record: dict) -> Generated | None:
+        """The library source (module doc) of jit function fn, defined in the Triton
+        package's file `path` (`module`: its path there), or None (unmodeled: not compiled
+        from that file's text)."""
+        lines = _file_lines(path)
+        if not _compiled_from(fn, lines):
+            record["unmodeled"].append(
+                f"jit function {fn.__qualname__} was compiled from a text that is not its "
+                f"file's ({module}:{fn.def_file_line_number}): its locations would name "
+                "lines of another text"
+            )
+            return None
+        name = f"<{module}>"
+        gen = self.generated.get(name)
+        if gen is None:
+            gen = Generated(fn.file_name, name, "".join(lines),
+                            {"library": "triton", "module": fn.__module__, "file": module},
+                            kind="library")  # fmt: skip
+            self.generated[name] = gen
+        entry = {"function": fn.__qualname__, "line": fn.def_file_line_number}
+        if entry not in gen.functions:
+            gen.functions.append(entry)
+        return gen
 
     def _generated(self, fn, record: dict) -> Generated | None:
         lines = linecache.getlines(fn.file_name)

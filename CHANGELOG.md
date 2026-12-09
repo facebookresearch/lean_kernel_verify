@@ -623,3 +623,13 @@ First public release.
   "Sequential contents"). E.g. a TLX epilogue ring whose slots one consumer releases for some
   fills and an output store role for the rest, each release ordered after the previous one
   through the producer's wait and the next fill (`tests/lean/alternating_release`).
+- TLX/Triton dump: a kernel the host launches from the library Triton ships (e.g.
+  `triton.tlx.ops.kernels.mm.sm100`'s `matmul_kernel_tma_ws_blackwell`) is analyzed with its
+  own files as sources: the kernel's file and the files of the jit functions it calls in the
+  same subpackage of `triton` are library sources, recorded and copied as generated sources
+  are (dump.json `generated_sources` entries of `kind` "library", KIR locations
+  `<triton/...>:line`). Before, every location of such a kernel lay outside the export and
+  each variant was refused ("bar_init in role default has location 'unknown'"). The
+  language's helpers stay no sources (their instructions located at the caller's line), and
+  exported kernels are unchanged (`tests/ttgir/test_compiles.py`
+  `test_library_kernels_are_their_own_sources`).

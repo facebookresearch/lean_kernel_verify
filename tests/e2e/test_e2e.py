@@ -789,6 +789,36 @@ class Unit(unittest.TestCase):
             env,
         )
 
+    def test_report_lists_library_sources(self):
+        # A library kernel's files (frontend/ttgir/compiles.py "Library kernels").
+        name = "<triton/tlx/ops/kernels/mm/sm100.py>"
+        entry = {
+            "file": "/x/triton/tlx/ops/kernels/mm/sm100.py",
+            "path": "library/triton/tlx/ops/kernels/mm/sm100.py",
+            "sha256": "0" * 64,
+            "lines": 1580,
+            "functions": [{"function": "matmul_kernel_tma_ws_blackwell", "line": 1170}],
+            "origin": {"library": "triton", "module": "triton.tlx.ops.kernels.mm.sm100",
+                       "file": "triton/tlx/ops/kernels/mm/sm100.py"},
+            "kind": "library",
+        }  # fmt: skip
+        dump = {
+            "specs": {"k__1": {"compile": {"sources": [name]}}},
+            "generated_sources": {name: entry},
+        }
+        settings = lkv_py.compile_settings(dump)
+        env = env_section(markdown(self.report(LEAN_OUT, 1, env=ENV, **settings)))
+        self.assertIn(
+            f"- `k__1` compiled at its launch under: `library source {name}`", env
+        )
+        self.assertIn(
+            f"- library source `{name}` (1580 lines, copy "
+            "`frontend/library/triton/tlx/ops/kernels/mm/sm100.py`): a file of the Triton "
+            "package (module `triton.tlx.ops.kernels.mm.sm100`), function "
+            "`matmul_kernel_tma_ws_blackwell`",
+            env,
+        )
+
     def test_report_lists_entries_that_apply_to_no_tensor(self):
         # A TLX/Triton case entry whose parameter is None or a scalar in a variant.
         absent = {"k__2": {"stat_ptr": "None", "n": "i32"}}
