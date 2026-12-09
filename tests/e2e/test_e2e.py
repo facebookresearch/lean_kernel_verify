@@ -30,9 +30,10 @@
   --no-p1 reaches the frontends (LKV_P1=0 for the TTGIR to_kir, --no-p1 for the CuTe
   binary), and without it the TTGIR to_kir gets LKV_P1=1 whatever the shell's value;
   `run` translates with --frontend, else $LKV_FRONTEND, else ptx (both families);
-  the report renders the frontend's environment record, and there marks the source lines
-  of the CuTe DSL 4.4.2 PTX translation (LKV_FRONTEND=ptx) best effort (report.json
-  `loc_quality`; a legacy report has no such key).
+  the report renders the frontend's environment record and the TLX/Triton dump's compile
+  settings (report.json `compile`), and there marks the source lines of the CuTe DSL 4.4.2
+  PTX translation (LKV_FRONTEND=ptx) best effort (report.json `loc_quality`; a legacy
+  report has no such key).
 * lean_fixtures: `lkv.py check` on tests/lean/*.kir.json gives the verdicts of
   tests/lean/expected.txt (FAIL where it says UNDECIDED), and lkv files every text of
   tests/lean/expected_messages.txt under the right kind: a `note: ` text among the notes
@@ -683,6 +684,42 @@ class Unit(unittest.TestCase):
         )
         # `check` runs no frontend: no environment section.
         self.assertNotIn("## Environment", markdown(self.report(LEAN_OUT, 1)))
+
+    def test_report_lists_the_compile_settings(self):
+        hook = {"function": "m.ptx_hook", "source": "fbcode/m.py:3"}
+        dump = {
+            "specs": {
+                "k__1": {
+                    "compile": {
+                        "knobs": {"nvidia.use_meta_ws": True},
+                        "env": {"TRITON_USE_META_WS": "1"},
+                        "stages_hook": {"hook": hook, "key": "h", "replaced": ["ptx"]},
+                    }
+                },
+                "k__2": {"compile": {"unmodeled": ["a jit_cache_hook is installed"]}},
+                "k__3": {},
+            }
+        }
+        settings = lkv_py.compile_settings(dump)
+        self.assertEqual(sorted(settings["compile"]), ["k__1", "k__2"])
+        env = env_section(markdown(self.report(LEAN_OUT, 1, env=ENV, **settings)))
+        self.assertIn(
+            "- `k__1` compiled at its launch under: `nvidia.use_meta_ws=true`; "
+            "`TRITON_USE_META_WS=1`; `compile-stage hook m.ptx_hook (fbcode/m.py:3): "
+            "replaced ['ptx']`",
+            env,
+        )
+        self.assertIn(
+            "- `k__2` compiled at its launch under: -; NOT reproduced (every variant "
+            "refused): a jit_cache_hook is installed",
+            env,
+        )
+        # no specialization compiled under host settings: no record, no lines
+        self.assertEqual(lkv_py.compile_settings({"specs": {"k__3": {}}}), {})
+        self.assertNotIn(
+            "compiled at its launch",
+            env_section(markdown(self.report(LEAN_OUT, 1, env=ENV))),
+        )
 
     def test_cute_ptx_locations_are_best_effort(self):
         # The CuTe binary stands in as its to_kir alone, on the recorded DSL 4.4.2

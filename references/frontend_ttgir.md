@@ -202,7 +202,58 @@ sources read, the effective values at the end of the run (variables the sources 
 compiler switches, including the knobs dump sets, e.g. `TRITON_ALWAYS_COMPILE`) and
 `triton_cache_invalidating` (`libtriton.get_cache_invalidating_env_vars()`, the variables
 Triton's own cache key includes: the frontend's `TRITON_PRESERVE_PTX_SOURCE_PATHS` and any
-the case sets). `lkv.py run` copies the record into its report.
+the case sets). `lkv.py run` copies the record into its report. A compiler switch or knob
+that host code sets while it runs applies to the compiles of the launches it makes then
+("Compiler settings at the launch").
+
+## Compiler settings at the launch
+
+Triton reads part of what it compiles under when it compiles, not from the launch's
+options: the knobs (`triton.knobs.*`, e.g. `knobs.nvidia.use_meta_ws`, which the NVIDIA
+backend reads when it builds the TTGIR pipeline, or `knobs.language.allow_npot`), the
+compiler switches of the environment (a knob's setter also sets its variable) and a
+compile-stage hook (`knobs.runtime.add_stages_inspection_hook`: Triton calls it for a key
+and with the stage table, which it may change, e.g. replace the `ptx` stage by a rewrite of
+its output). Host code sets them around a launch (`with knobs.nvidia.scope():
+knobs.nvidia.use_meta_ws = True` and the launch inside). So the dump compiles every launch at
+the launch (patch 6), inside the host's call, as Triton does on a cache miss: under the
+settings in effect there, once per kernel-cache entry (jit function, device, cache key). A
+later launch with the same entry runs that kernel, as Triton's in-memory cache returns it
+on the GPU whatever the settings are then (its key holds the specialization, the options
+and a hook's hash, not knob values). A warmup compiles alike (patch 13), and the launches of
+its entry get its kernel. Like the GPU's, the dump is one process: a switch the compiler's
+native code reads once per process (e.g. `TRITON_ALLOW_NPOT`, which Triton's IR verifiers
+read into a static at their first use) has the value of the process's first compile that
+reads it, in the dump as in a fresh process running the case's inputs.
+
+dump.json `specs[<key>].compile` records, where they are not empty: `knobs`, the knob values
+that differ from the frontend's own (taken before the kernel module is imported, so a
+module that sets one at import counts), `{"group.name": value}`; `env`, the compiler
+switches whose values differ from the pinned environment's; `stages_hook`, the hook's
+function and source line, the key it gave Triton and the stages it `replaced`, `added` or
+`removed` (observed around Triton's own calls of it); and `unmodeled` (below). They are part
+of the specialization's key: launches of one kernel compiled under different settings are
+different variants. report.md lists them in its environment section, report.json under
+`compile`.
+
+The compiled kernel is the one the GPU runs as long as the stages a hook replaced are
+`ptx` or earlier ones. Where that does not hold, or another setting has an effect the
+analysis does not reproduce, `unmodeled` names it and to_kir refuses every variant of the
+specialization (P0, P0-6 and P1; a gap: UNDECIDED, with that reason):
+
+* a hook that replaces the `cubin` stage, or adds, removes or reorders stages: the GPU's
+  binary need not come from the analyzed PTX;
+* Triton's IR override (`TRITON_KERNEL_OVERRIDE`, `knobs.compilation.override`, or an
+  `ir_override` option): stages read from files the export does not hold;
+* a `knobs.runtime.jit_cache_hook`: on the GPU it runs before the compile and may skip the
+  compile and the launch.
+
+A hook that replaces a stage after `ttgir` (`llir`, `ptx`) leaves the PTX the one that runs:
+the PTX translation translates it, but the legacy TTGIR translation refuses the
+specialization (a gap: its TTGIR is not what runs), and the dump takes the kernel's write
+set as unknown (every pointer argument) instead of reading it from the TTGIR. A
+`jit_post_compile_hook`, which `_do_compile` calls after the compile to observe it, is not
+called (it changes nothing that is compiled); it is recorded if the host installs one.
 
 ## What dump runs, and what it monkeypatches (trust base)
 
@@ -220,14 +271,14 @@ at the analyzed revision.
 | 3 | `CudaOnCpu` TorchFunctionMode during import and the host call: any `device="cuda"`/`torch.device("cuda")` argument becomes cpu; `Tensor.pin_memory()` returns the tensor; `pin_memory=` kwargs are dropped. Placement queries (`Tensor.is_cuda`, `is_cpu`, `device`, `get_device()`) of a tensor that stands for a CUDA tensor answer CUDA device 0: the case's tensor arguments (unless the case gives `"device": "cpu"`), what a CUDA placement request created or moved, and what a torch call made from such a tensor without a placement request (views, results, `*_like` tensors); `.cpu()`/`.to(<host>)` of one and `.cuda()`/`.to("cuda")` of a host tensor return a new view of the same storage with the other placement; `torch.device("cuda")` itself stays a CUDA device (requests made with it are rewritten) | values are unchanged; only placement differs, and what host code reads of it: a CUDA tensor's queries answer cuda:0 as on the GPU (host code validates placement, e.g. routers raise on CPU tensors, and sizes allocations with `device=x.device`), torch puts an op's result on its inputs' device, and torch's own code inside a call sees the CPU tensors (the mode is off there). Where the GPU would copy (a move between host and device) the CPU run returns a view of the same storage, so a later write to it is refused (`HostReads`, below) |
 | 4 | `triton.knobs.nvidia.enable_c_cache = False` (before the kernel module is imported) | the C launch fast path would bypass `JITFunction.run`; no effect on the IR |
 | 5 | `triton.knobs.compilation.always_compile = True` | the compile cache is keyed by content, not path: a hit would return TTGIR whose locs name another export |
-| 6 | `JITFunction.run` wrapped to record `(args, kwargs, grid)`; `JITFunction._do_compile` replaced by a recorder that returns None for a launch (a `warmup` compile, e.g. `kernel.warmup(...)`, is not recorded: it does not launch, and returns the compiled kernel, 13) | `run` reaches `_do_compile` only after the real binder and `_pack_args` computed signature, constexprs, divisibility attrs and options; returning None makes `run` return before launching, so host code that keeps a launch's return value (a CompiledKernel on the GPU) to launch through it later without the JIT (a bound launcher) gets None and keeps taking the launch path, and launching through a CompiledKernel the capture did return (a warmup's, 13) raises. The grid is evaluated on the binder's bound arguments, as `run` would; a grid callable is host code, and its reads are tracked like any other |
+| 6 | `JITFunction.run` wrapped to record `(args, kwargs, grid)`; `JITFunction._do_compile` replaced by a recorder that compiles the launch's specialization there, as `_do_compile` would (once per kernel-cache entry, under the compiler settings in effect at the launch: "Compiler settings at the launch"), records the launch and returns None (a `warmup` compile, e.g. `kernel.warmup(...)`, is not recorded: it does not launch, and returns the compiled kernel, 13) | `run` reaches `_do_compile` only after the real binder and `_pack_args` computed signature, constexprs, divisibility attrs and options, inside the host's call, so the compile sees the knobs, environment and compile-stage hook the host has in effect, as Triton's does on the GPU; returning None makes `run` return before launching, so host code that keeps a launch's return value (a CompiledKernel on the GPU) to launch through it later without the JIT (a bound launcher) gets None and keeps taking the launch path, and launching through a CompiledKernel the capture did return (a warmup's, 13) raises. The grid is evaluated on the binder's bound arguments, as `run` would; a grid callable is host code, and its reads are tracked like any other |
 | 7 | `Autotuner.run` replaced: for every config of `prune_configs()` (after `early_config_prune` / `perf_model`): if the tuner would benchmark (several configs, or `ir_config_prune`), zero the `reset_to_zero` arguments (`pre_hook(..., reset_only=True)`); set `best_config` to the config; call the config's `pre_hook`; then `fn.run(..., **config.all_kwargs())` | that is what `Autotuner.run` does for the config it selects on a cold tuning cache; analyzing every candidate covers whichever one benchmarking would pick. Host code that runs after the autotuned launch sees `best_config` = the last candidate. `include_npot` autotuners are refused |
 | 8 | a `torch.library.custom_op` entry point is called through its `_init_fn` | the Python body is the op; the dispatcher would only add fake-tensor checks |
 | 9 | the case's `env` (pinned, above) and `module_overrides` | explicit host configuration of the analyzed run; reported with the case |
 | 10 | `HostReads` TorchFunctionMode (with a TorchDispatchMode for aten ops) during the host calls, one for the whole run (`host_reads.py`) | observes torch calls (it calls each one unchanged) to track which data comes from launch arguments; see below |
 | 11 | `torch.cuda.current_stream(device)` -> one stand-in for device 0's default stream whose only attribute is the handle `cuda_stream` = 0; any other attribute raises, and so does any device but 0 (a `cpu` device stands for device 0: patch 3 placed its tensors on the CPU) | the CPU run creates no stream, so the current stream is the default one, and 0 is the handle patch 1 reports to the launch path; host code reads it, e.g. to key per-stream buffers |
 | 12 | `torch.cuda.device(device)` -> a context that changes nothing for device 0 (a `cpu` device stands for it, as in 11) and for -1 (torch's "no device"); any other device raises | device 0 is already the current device (2: `device_count` 1, `current_device` 0), so making it current is a no-op; placement only, like 3 |
-| 13 | `kernel.warmup(...)` (`_do_compile` with `warmup`) compiles the specialization the launch would compile (as Launch.compile, 6) and returns that CompiledKernel; a second warmup of the same kernel-cache entry returns the same one. Its `_init_handles()` loads nothing and sets `function` to a stand-in CUfunction handle; launching it through the CompiledKernel raises. During the host run `ctypes.CDLL("libcuda.so[.1]")` and `ctypes.cdll.LoadLibrary("libcuda.so[.1]")` return a stand-in with only `cuFuncSetAttribute` (and `cuTensorMapEncodeTiled`, 15), on such a handle only, for `CU_FUNC_ATTRIBUTE_REQUIRED_CLUSTER_{WIDTH,HEIGHT,DEPTH}` only (any other driver function, attribute or handle raises): it returns `CUDA_ERROR_NOT_PERMITTED` (800) for a kernel whose PTX fixes its cluster dims (`.reqnctapercluster`), else 0 after recording the value; every later launch with that kernel-cache entry carries the attributes set so far in its LaunchRecord, `attrs.func_attributes`, and a launch of a kernel whose handle the host loaded (`_init_handles()`) with no attribute recorded fails the dump | warmup compiles without launching on the GPU too, and later launches with that entry run the compiled kernel it cached, so attributes set on its function apply to them (not to other specializations, e.g. other constexprs); the driver documents the return codes (cluster dims set at compile time cannot be set at run time) and checks the values only at launch, so they are recorded as given (unset dims 0, the driver's default); a loaded handle may also reach a driver call the CPU run does not see (a library loaded before the host call, cuda-python), so a launch whose handle the stand-in never recorded an attribute for is not modeled |
+| 13 | `kernel.warmup(...)` (`_do_compile` with `warmup`) compiles the specialization the launch would compile (as a launch does, 6) and returns that CompiledKernel; a second warmup, or a launch, of the same kernel-cache entry gets the same one (and a warmup after a launch of the entry the launch's). Its `_init_handles()` loads nothing and sets `function` to a stand-in CUfunction handle; launching it through the CompiledKernel raises. During the host run `ctypes.CDLL("libcuda.so[.1]")` and `ctypes.cdll.LoadLibrary("libcuda.so[.1]")` return a stand-in with only `cuFuncSetAttribute` (and `cuTensorMapEncodeTiled`, 15), on such a handle only, for `CU_FUNC_ATTRIBUTE_REQUIRED_CLUSTER_{WIDTH,HEIGHT,DEPTH}` only (any other driver function, attribute or handle raises): it returns `CUDA_ERROR_NOT_PERMITTED` (800) for a kernel whose PTX fixes its cluster dims (`.reqnctapercluster`), else 0 after recording the value; every later launch with that kernel-cache entry carries the attributes set so far in its LaunchRecord, `attrs.func_attributes`, and a launch of a kernel whose handle the host loaded (`_init_handles()`) with no attribute recorded fails the dump | warmup compiles without launching on the GPU too, and later launches with that entry run the compiled kernel it cached, so attributes set on its function apply to them (not to other specializations, e.g. other constexprs); the driver documents the return codes (cluster dims set at compile time cannot be set at run time) and checks the values only at launch, so they are recorded as given (unset dims 0, the driver's default); a loaded handle may also reach a driver call the CPU run does not see (a library loaded before the host call, cuda-python), so a launch whose handle the stand-in never recorded an attribute for is not modeled |
 | 14 | while dump builds a launch's LaunchRecord, after the host call (`capture.launch_record`), the driver stand-in's `utils.fill_tma_descriptor_tiled` (`gpu_free.recorded_tma_fills`) returns its arguments (address, CUtensorMap data type, element size, box, shape, strides, swizzle, padding) instead of encoding a CUtensorMap; at any other time it is absent (host code calling it raises, 1), and the other descriptor fills (im2col, 1-D/2-D) always raise | Triton's own launcher code (`wrap_handle_tensordesc`, `make_tensordesc_arg`) derives each host descriptor's device parameter from the bound arguments, so the record is what the driver would be asked to encode; the parameter list is checked against the PTX `.entry` (count, kind, size, alignment) and block and cluster against `.reqntid` / `.reqnctapercluster`, any difference failing the dump; no host code runs while it is installed |
 | 15 | the libcuda stand-in's `cuTensorMapEncodeTiled` (`tensormaps.TensorMaps.encode`) checks its twelve arguments against the requirements cuda.h documents for the function (tensormap address 64-byte aligned, data type and rank 1-5, global address 16-byte aligned (32-byte with interleave 32B or a packed 16-byte format), extents in [1, 2^32], strides multiples of 16 (32 likewise) below 2^40, box in [1, 256] with an inner extent a multiple of 16 bytes within the swizzle span, element strides in [1, 8], the interleave, swizzle, L2 promotion and OOB-fill enums and their documented combinations) and raises on any argument outside them, failing the dump; otherwise it records the encoding (data type, rank, global address and the host storage it lies in, extents, strides, box, element strides, interleave, swizzle, L2 promotion, OOB fill, the calling source line) and writes, where the driver writes the 128-byte CUtensorMap, a blob naming the record (`tensormaps.MAGIC`, the record's index and the sha256 of its JSON; no CUtensorMap starts with `MAGIC`), returning `CUDA_SUCCESS`. A launch argument whose first 128 bytes are a recorded blob carries the record (dump.json, the LaunchRecord parameter's `tensormap`, with `at`, the blob's offset in its storage, and `storage` resolved at the launch: the storage of its global address that a live tensor holds then, else null, which to_kir refuses); bytes that start with `MAGIC` but are no recorded blob fail the dump | for arguments the driver accepts, the CUtensorMap encodes exactly these fields (the driver's undocumented fields, e.g. its L2 hints, are not read by the analysis), and the PTX translation reads the descriptor from the record, not from bytes (frontend_ptx.md, "TMA descriptors"); the blob is what the host copies around, so a tensormap reaches the kernel only through data that holds the whole blob, unchanged |
 | 16 | a one-program launch (grid (1, 1, 1)) of a kernel whose parameters are two pointers and constexprs, whose compiled TTGIR is exactly a 1-D copy of N elements from one pointer parameter to the other (`tensormaps.copy_kernel`: `tt.make_range {start = 0, end = N}`, one splat and one `tt.addptr` per pointer, one unmasked `tt.load`, one unmasked `tt.store` of the loaded value (a `ttg.convert_layout` of it allowed), `tt.return`, nothing else), runs on the CPU (`capture.Capture.carry`) when the N elements' bytes are 128, lie in the source's storage, are exactly a recorded blob (15) and have no launched source (HostReads: no launch may have written them), and the destination bytes lie in their storage, apart from the source's: the bytes are copied (dump.json `cpu_copies`), the launch's writes are not stale, and any other launch is skipped as every launch is | TTGIR's `tt.load`/`tt.store` of a tensor of pointers without a mask move every element, so on the GPU the destination holds the source's N elements after the launch; the source bytes are the host's own (no launch wrote them), so the GPU's copy reads the same bytes, provided the host neither changes nor frees the source before the GPU runs the asynchronous copy (assumed, not checked: e.g. a host that keeps its pinned sources in a list it clears every 16 encodings frees the oldest only after later launches on the stream, which run after the copy) |
@@ -277,7 +328,8 @@ Consequences that are checked, not assumed:
   meta.cpu(); shifted -= 2` before a launch reading `meta`).
 * Arguments are snapshotted at capture time (later pre-hooks mutate descriptors).
 * The specialization compiled is the one the launch would compile on the GPU: same
-  `ASTSource` signature, constexprs and attrs, same options, same target. Triton derives
+  `ASTSource` signature, constexprs and attrs, same options, same target, and the
+  compiler settings in effect at the launch ("Compiler settings at the launch"). Triton derives
   `tt.divisibility = 16` from `data_ptr % 16` of pointers and from int values (and turns
   ints equal to 1 into constexprs); the values are the GPU's, and so are the pointer
   residues because every tensor's storage base is checked to be 16-byte aligned (CUDA
@@ -298,7 +350,8 @@ Consequences that are checked, not assumed:
          "read_at_runtime", "triton_cache_invalidating"},
  "specs": {"<key>": {"kernel", "ttgir": "<key>.ttgir", "signature", "constexprs",
                      "attrs", "specialization": {param: [type, key]}, "options",
-                     "shared_bytes"}},
+                     "shared_bytes",
+                     "compile": {"knobs", "env", "stages_hook", "unmodeled"}}},  // if any
  "inputs": [{"name", "other_launches": [kernel names],
              "stale_reads": [{"op", "loc", "after": launches before it, "writers": [writer]}],
              "launches": [{"spec": "<key>", "index": position among all launches of the run,
@@ -322,7 +375,8 @@ whose address hint points into the storage).
 storage_offset, storage: [lo, hi) bytes of the whole storage, data_ptr, values (integer
 tensors)}` or `{"kind": "desc", dtype, elem_bytes, shape, strides, block_shape, padding,
 base}`.
-`<key>` hashes kernel, signature, constexprs, attrs and options.
+`<key>` hashes kernel, signature, constexprs, attrs and options, and the `compile` record's
+settings where it has some ("Compiler settings at the launch").
 
 Whichever translation runs (the PTX translation, `frontend_ptx.md`, and the P0-6 barrier
 pass read them), a spec also has `ptx`, `ptx_sha256`, `tensordesc_meta`, `global_scratch`
@@ -586,6 +640,10 @@ and checks neither P1 spec (P0-6, whose KIR comes from the PTX, is checked under
 * Environment variables read by name in the exported sources are pinned, as are
   compiler switches; variables read by libraries outside those prefixes (torch,
   torchao) are not.
+* A specialization is compiled under the settings of the first launch (or warmup) of its
+  kernel-cache entry in the dump's run, the case's inputs in order in one process; a
+  production process may have compiled the entry earlier, under other settings (Triton's
+  cache keeps no knob values).
 * `test_gpu_parity` needs a GB300 (or B200) host. Without a GPU it skips.
 * CLC is analyzed under three schedules, not every schedule the hardware may produce.
 * 2-CTA (cluster) kernels need cross-CTA events (target CTA of an arrive, DSMEM copies)

@@ -531,3 +531,16 @@ First public release.
   address for every thread, in the same statement list and by threads that surely run, so its
   bounds are checked there (`Translator._polled`); else the variant is refused
   (`tests/ptx/test_interp.py` `TimedPolls`).
+- TLX/Triton dump: each launch is compiled at the launch, as Triton's `_do_compile` would,
+  under the compiler settings the host has in effect there: knobs (e.g.
+  `knobs.nvidia.use_meta_ws`, `knobs.language.allow_npot`), compiler switches and a
+  compile-stage hook (`knobs.runtime.add_stages_inspection_hook`), once per kernel-cache
+  entry (a later launch of the entry runs that kernel, as on the GPU). Before, the dump
+  compiled after the host call under its own settings, so settings made around a launch
+  were lost (and a launch under a stage hook failed the capture). dump.json
+  `specs[...].compile`, report.json `compile` and report.md record the settings that differ
+  from the frontend's own; they are part of the specialization key. A setting whose effect
+  LKV does not reproduce (a hook that replaces the `cubin` stage or changes the stage list,
+  Triton's IR override, a `jit_cache_hook`) refuses every variant of the specialization
+  (UNDECIDED); a hook that replaces the `llir` or `ptx` stage is translated from the hooked
+  PTX and refused by the legacy TTGIR translation (`tests/ttgir/test_compiles.py`).

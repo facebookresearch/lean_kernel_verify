@@ -1467,6 +1467,48 @@ def md_variants(report):
     return out
 
 
+def compile_settings(dump):
+    """report.json's `compile`, where there is some: the TLX/Triton dump's
+    per-specialization compile records (the host's compiler settings at the launch,
+    unmodeled settings: dump.json `specs[key].compile`)."""
+    records = {
+        k: s["compile"] for k, s in dump.get("specs", {}).items() if s.get("compile")
+    }
+    return {"compile": records} if records else {}
+
+
+def md_compile(report):
+    """The report.md lines of compile_settings: what each specialization was compiled
+    under, besides the frontend's own settings."""
+    out = []
+    for key, rec in sorted(report.get("compile", {}).items()):
+        parts = [f"{k}={json.dumps(v)}" for k, v in rec.get("knobs", {}).items()]
+        parts += [f"{k}={v}" for k, v in rec.get("env", {}).items()]
+        hook = rec.get("stages_hook")
+        if hook:
+            fn = hook["hook"]
+            name = (
+                f"{fn['function']} ({fn['source']})"
+                if isinstance(fn, dict) and "function" in fn
+                else str(fn)
+            )
+            what = ", ".join(
+                f"{k} {hook[k]}"
+                for k in ("replaced", "added", "removed")
+                if hook.get(k)
+            )
+            parts.append(f"compile-stage hook {name}: {what or 'no stage changed'}")
+        line = f"- `{key}` compiled at its launch under: " + (
+            "; ".join(map(code, parts)) or "-"
+        )
+        if rec.get("unmodeled"):
+            line += "; NOT reproduced (every variant refused): " + "; ".join(
+                rec["unmodeled"]
+            )
+        out.append(line)
+    return out
+
+
 def md_env(report):
     """The environment the frontend ran with (dump.json "env",
     frontend/ttgir/host_env.py), and the variants whose source lines are best effort
@@ -1491,6 +1533,7 @@ def md_env(report):
         out.append(
             f"- Triton cache-invalidating variables: {pairs(env['triton_cache_invalidating'])}"
         )
+    out += md_compile(report)
     if report.get("loc_quality"):
         out.append(
             "- source locations are best effort in "
@@ -1836,7 +1879,9 @@ def cmd_run(args):
         if not args.p1:
             kirs = [k for k in kirs if not k.name.endswith(".p1.json")]
             P1_NOT_CHECKED.clear()
-        report["env"] = json.loads((out / "frontend" / "dump.json").read_text())["env"]
+        dump = json.loads((out / "frontend" / "dump.json").read_text())
+        report["env"] = dump["env"]
+        report.update(compile_settings(dump))
         report["variants"] = layer2(kirs, out, Sources(root), args.jobs, args.timeout)
     except RuntimeError as e:
         log(str(e))

@@ -9,9 +9,13 @@ Two hooks (both documented in references/frontend_ttgir.md):
 
 * `JITFunction._do_compile` is replaced by a recorder. `JITFunction.run` reaches it after
   the real binder and `_pack_args` computed the specialization (signature, constexprs,
-  divisibility attrs, backend options), exactly as for a GPU launch. The recorder also
-  evaluates the launch grid on the real bound arguments and returns None, which makes
-  `run` return before any launch.
+  divisibility attrs, backend options), exactly as for a GPU launch. The recorder compiles
+  the specialization there, as `_do_compile` would, under the compiler settings the host
+  has in effect at the launch (knobs, environment, a compile-stage hook: compiles.py),
+  once per kernel-cache entry `(jit, device, key)`: a later launch with that entry gets
+  the same kernel, as Triton's cache hit gives it on the GPU. It also evaluates the launch
+  grid on the real bound arguments and returns None, which makes `run` return before any
+  launch.
 * `Autotuner.run` is replaced by a loop over every config the autotuner would benchmark
   for these arguments (`prune_configs`, i.e. after `early_config_prune`/`perf_model`).
   For each config it does what `Autotuner.run` does for the selected config on a cold
@@ -66,7 +70,6 @@ data may come from (`Launch.sources`) and the storages its integer arguments poi
 callable is host code and runs tracked; the binder and the argument snapshots run paused.
 """
 
-import contextlib
 import contextvars
 import copy
 import ctypes
@@ -82,13 +85,13 @@ from typing import Any, cast
 import torch
 import triton.backends.nvidia.driver as nvidia_driver
 from triton.backends.nvidia.driver import expand_signature, wrap_handle_tensordesc
-from triton.compiler import ASTSource, compile as triton_compile
 from triton.runtime.autotuner import Autotuner
 from triton.runtime.jit import JITFunction
 from triton.tools.tensor_descriptor import TensorDescriptor
 
 from ..ptx import launch as ptx_launch
 from . import gpu_free, tensormaps as tmaps
+from .compiles import Compiles
 from .host_reads import HostReads
 
 # Integer tensors up to this many elements are recorded with their contents (metadata).
@@ -122,29 +125,28 @@ class Launch:
     tensormaps: dict = field(default_factory=dict)
     # A launch the capture ran on the CPU (Capture.carry): {src, dst, bytes, tensormap}.
     cpu_copy: dict | None = None
-    # Its compiled kernel, where the capture compiled it (Capture.carry: a one-program
-    # launch with two pointer parameters), which dump.py takes instead of compiling again.
-    compiled: object = None
+    # The kernel the launch runs, compiled at the launch or at an earlier one with its
+    # kernel-cache entry (Capture.kernel), its compile record (compiles.py: the host's
+    # compiler settings) and the seconds its compile took (0 if it reused an earlier
+    # compile).
+    compiled: Any = None  # (a CompiledKernel: triton.compiler.compiler)
+    compile_record: dict = field(default_factory=dict)
+    compile_seconds: float = 0.0
 
     def key(self) -> str:
         """The specialization's key: a hash of kernel, signature, constexprs, attrs and
-        options (dump.json `specs`)."""
-        blob = json.dumps(
-            [self.kernel, self.signature, self.constexprs, self.attrs, self.options],
-            sort_keys=True,
-            default=str,
-        )
+        options, and of the compile record's settings where it has some (dump.json
+        `specs`)."""
+        parts = [self.kernel, self.signature, self.constexprs, self.attrs, self.options]
+        keyed = {k: v for k, v in self.compile_record.items() if k in KEYED}
+        if keyed:
+            parts.append(keyed)
+        blob = json.dumps(parts, sort_keys=True, default=str)
         return hashlib.sha256(blob.encode()).hexdigest()[:12]
 
-    def compile(self, mode, target: str):
-        """The compile JITFunction would do for this launch on the target GPU."""
-        signature, constexprs, attrs, options = self.compile_args
-        with mode:
-            return triton_compile(
-                ASTSource(self.jit, signature, constexprs, attrs),
-                target=gpu_free.TARGETS[target],
-                options=options,
-            )
+
+# The parts of a compile record (compiles.py) that make a specialization of their own.
+KEYED = ("knobs", "env", "stages_hook")
 
 
 # CUfunction_attribute values (cuda.h) that cuFuncSetAttribute may set: the ones the CPU
@@ -159,12 +161,13 @@ LIBCUDA = ("libcuda.so", "libcuda.so.1")
 class Function:
     """A kernel a `warmup` compiled: its stand-in CUfunction handle, the function
     attributes the host set on it, by LaunchRecord `func_attributes` entry, and whether
-    host code loaded the handle (`_init_handles()`)."""
+    host code loaded the handle (`_init_handles()`); its compile record (compiles.py)."""
 
     handle: int
     kernel: object  # the CompiledKernel
     attributes: dict = field(default_factory=dict)
     handed_out: bool = False
+    record: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -177,9 +180,10 @@ class Functions:
     by_handle: dict = field(default_factory=dict)
     by_entry: dict = field(default_factory=dict)
 
-    def add(self, entry: tuple, kernel) -> Function:
+    def add(self, entry: tuple, kernel, record: dict) -> Function:
         handle = 0x10000 + 0x100 * len(self.by_handle)
-        fn = self.by_handle[handle] = self.by_entry[entry] = Function(handle, kernel)
+        fn = Function(handle, kernel, record=record)
+        self.by_handle[handle] = self.by_entry[entry] = fn
 
         def init_handles():  # loads nothing: the CPU run has no device
             kernel.function = handle
@@ -264,13 +268,12 @@ class _CuFuncSetAttribute:
 @dataclass
 class Capture:
     reads: HostReads  # the dump's source tracking (shared by every input of the run)
-    target: str  # gpu_free.TARGETS key: what warmups compile for
-    # The run's warmup kernels and host-encoded tensormaps, shared by its inputs.
+    # The run's compiles (the target, the baseline of the compiler settings, the generated
+    # sources), warmup kernels and host-encoded tensormaps, shared by its inputs.
+    compiles: Compiles
     functions: Functions
     tensormaps: tmaps.TensorMaps
     launches: list = field(default_factory=list)
-    # Launch.key() -> the kernel carry compiled for it (once per specialization).
-    compiled: dict = field(default_factory=dict)
 
     def __enter__(self):
         self._saved = (
@@ -310,8 +313,13 @@ class Capture:
                     "does not see (a libcuda loaded before the host call, cuda-python) "
                     "may have set one"
                 )
+            kernel, record, seconds = capture.kernel(
+                entry, jit, signature, constexprs, options, attrs
+            )
             launch = _record(jit, device_key, signature, constexprs, options, attrs,
                              capture.reads, capture.tensormaps)  # fmt: skip
+            launch.compiled, launch.compile_record = kernel, record
+            launch.compile_seconds = seconds
             if fn is not None:
                 launch.func_attributes = copy.deepcopy(fn.attributes)
             capture.carry(launch)
@@ -350,8 +358,7 @@ class Capture:
         recorded tensormap's blob, and come from no launch (the source's data has no
         launched source: HostReads), and the destination bytes lie in its storage, apart
         from the source's. Then the destination holds what the GPU's holds after the launch
-        (`cpu_copy`). Any other launch is skipped as every launch is. The compiled kernel
-        (once per specialization) stays with the launch (`compiled`)."""
+        (`cpu_copy`). Any other launch is skipped as every launch is."""
         ptrs = [n for n, t in launch.signature.items() if t != "constexpr"]
         if (
             launch.grid != (1, 1, 1)
@@ -359,13 +366,7 @@ class Capture:
             or not all(str(launch.signature[n]).startswith("*") for n in ptrs)
         ):
             return
-        kernel = self.compiled.get(launch.key())
-        if kernel is None:
-            with self.reads.paused():
-                kernel = launch.compile(contextlib.nullcontext(), self.target)
-            self.compiled[launch.key()] = kernel
-        launch.compiled = kernel
-        got = tmaps.copy_kernel(kernel.asm["ttgir"])
+        got = tmaps.copy_kernel(launch.compiled.asm["ttgir"])
         if got is None:
             return
         n, eb, si, di = got
@@ -386,18 +387,34 @@ class Capture:
 
     def warmup(self, entry, jit, signature, constexprs, options, attrs):
         """JITFunction.warmup: the compile a launch with these arguments would do, as on
-        the GPU, returning the compiled kernel; a second warmup of the same kernel-cache
-        entry returns the same kernel (the GPU's cache hit)."""
+        the GPU, returning the compiled kernel; a later warmup or launch of the same
+        kernel-cache entry gets the same kernel (the GPU's cache hit), and so does a warmup
+        after a launch of the entry."""
         fn = self.functions.by_entry.get(entry)
         if fn is None:
-            with self.reads.paused():
-                kernel = triton_compile(
-                    ASTSource(jit, signature, constexprs, attrs),
-                    target=gpu_free.TARGETS[self.target],
-                    options=options.__dict__,
-                )
-            fn = self.functions.add(entry, kernel)
+            kernel, record, _ = self.kernel(
+                entry, jit, signature, constexprs, options, attrs
+            )
+            fn = self.functions.add(entry, kernel, record)
         return fn.kernel
+
+    def kernel(self, entry, jit, signature, constexprs, options, attrs) -> tuple:
+        """(kernel, compile record, compile seconds) of a launch or warmup with kernel-cache
+        entry `entry`: the kernel an earlier warmup or launch of the entry compiled (0 s), as
+        Triton's cache returns it on the GPU, else the compile of this launch, now, under the
+        host's settings (compiles.py; host reads paused)."""
+        fn = self.functions.by_entry.get(entry)
+        if fn is not None:
+            return fn.kernel, fn.record, 0.0
+        got = self.compiles.by_entry.get(entry)
+        if got is not None:
+            return got[1], got[2], 0.0
+        with self.reads.paused():
+            kernel, record, seconds = self.compiles.compile(
+                jit, signature, constexprs, attrs, options.__dict__
+            )
+        self.compiles.by_entry[entry] = (jit, kernel, record)
+        return kernel, record, seconds
 
 
 def _autotuner_run(tuner, *args, **kwargs):
@@ -474,6 +491,11 @@ def _launch(
     def by_name(paths: dict) -> dict:
         out = {}
         for path, value in paths.items():
+            if path == (len(names),) and paths is attrs:
+                # JITFunction.run appends ("custom_pipeline", hash) to the specialization
+                # while a compile-stage hook is installed; _pack_args makes it an attr of
+                # no parameter (the hook is in the compile record)
+                continue
             if len(path) != 1:
                 raise RuntimeError(
                     f"{jit.fn.__name__}: tuple kernel arguments are not supported"

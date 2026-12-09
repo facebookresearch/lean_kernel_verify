@@ -295,7 +295,10 @@ A verdict depends on exactly these items (`design.md`, "Trust base"):
    REV under the frontend's host patches (device queries, device placement,
    compile/launch interception, the case's `env`, a CUtensorMap the host encodes itself
    (its arguments checked against cuda.h, recorded) and its copy to the device by an exact
-   copy kernel, tabled in the frontend docs): the
+   copy kernel, tabled in the frontend docs; TLX/Triton compiles each launch at the launch,
+   under the knobs, compiler switches and compile-stage hook in effect there, and refuses
+   a variant compiled under a setting whose effect it does not reproduce,
+   frontend_ttgir.md "Compiler settings at the launch"): the
    kernel's PTX in the PTX translation (the default), else (`--frontend legacy`) its IR:
    TTGIR for `GPUTarget("cuda", 100|103)` or the CuTe `cute-to-nvvm` prefix stage at
    `sm_100a`; CuTe with the case's nvidia-cutlass-dsl (4.4.2 or 4.6.1). Nothing below it

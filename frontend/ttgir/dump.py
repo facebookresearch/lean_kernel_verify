@@ -13,9 +13,12 @@ compiler switches come from the case's `env` only. Then Triton and the kernel mo
 imported. For every input of the case the host entry point is called on CPU tensors
 (gpu_free.py answers device queries for the target, capture.py intercepts launches).
 Every launch is recorded with its bound arguments, constexprs, specialization, options
-and grid; each distinct specialization is compiled once with
+and grid, and compiled at the launch with
 `triton.compile(ASTSource(fn, signature, constexprs, attrs), target=<target>,
-options=...)`, the same call JITFunction makes on a cache miss on that GPU.
+options=...)`, the call JITFunction makes on a cache miss on that GPU, under the compiler
+settings the host has in effect there (knobs, environment, a compile-stage hook), once per
+kernel-cache entry (capture.py, compiles.py). A specialization's key also covers the
+settings that differ from the dump's own; dump.json `specs[key].compile` records them.
 
 An input the host refuses (host_errors.py: a `raise` or `assert` statement of the
 exported sources raises, or a torch check they call fails) keeps the launches made before the exception and records the exception
@@ -57,7 +60,6 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import time
 from pathlib import Path
 
 from . import host_env
@@ -176,7 +178,14 @@ def _run(case: dict, out: Path, wanted: set | None, target: str) -> dict:
     from triton._C import libtriton  # noqa: PLC0415
     from triton.backends.nvidia.compiler import get_ptxas  # noqa: PLC0415
 
-    from . import capture, case_args, gpu_free, provenance, tensormaps  # noqa: PLC0415
+    from . import (  # noqa: PLC0415
+        capture,
+        case_args,
+        compiles as compiles_mod,
+        gpu_free,
+        provenance,
+        tensormaps,
+    )
     from .host_errors import host_rejection  # noqa: PLC0415
     from .host_reads import HostReads  # noqa: PLC0415
 
@@ -184,11 +193,15 @@ def _run(case: dict, out: Path, wanted: set | None, target: str) -> dict:
     # shell set and the case does not are dropped too (libtriton reads them at compile time).
     host_env.drop(pinned, libtriton.get_cache_invalidating_env_vars())
     mode = gpu_free.install(case["num_sms"], target)
+    # The baseline of the compiler settings: the frontend's own, before the kernel module
+    # (which may set knobs at import) is loaded.
+    compiles = compiles_mod.Compiles(root, target)
     module, entry = load_entry(case, mode)
     ptxas_v = ptxas_version(get_ptxas(int(gpu_free.TARGETS[target].arch)).path)
 
     specs: dict = {}  # key -> first launch of the case's kernel with that specialization
     kernels: dict = {}  # key -> compiled kernel, for every launched specialization
+    records: dict = {}  # key -> its compile record (compiles.py)
     write_sets: dict = {}  # key -> params it may write (None: any pointer argument)
     inputs = []
     tracker = HostReads(
@@ -203,7 +216,7 @@ def _run(case: dict, out: Path, wanted: set | None, target: str) -> dict:
         if wanted is not None and inp["name"] not in wanted:
             continue
         rejected = None
-        with mode, capture.Capture(tracker, target, functions, tmaps) as cap:
+        with mode, capture.Capture(tracker, compiles, functions, tmaps) as cap:
             call = case_args.build_call(case, inp, module)
             try:
                 entry(**call)
@@ -216,11 +229,17 @@ def _run(case: dict, out: Path, wanted: set | None, target: str) -> dict:
             k = len(writes)
             key = spec_key(launch)
             if key not in kernels:
-                t0 = time.time()
-                kernels[key] = launch.compiled or launch.compile(mode, target)
-                write_sets[key] = provenance.written_params(kernels[key].asm["ttgir"])
+                kernels[key], records[key] = launch.compiled, launch.compile_record
+                # A stage hook that replaced a stage after ttgir: the TTGIR's write set
+                # need not be the kernel's (unknown: every pointer argument)
+                write_sets[key] = (
+                    None
+                    if compiles_mod.replaced_after_ttgir(launch.compile_record)
+                    else provenance.written_params(kernels[key].asm["ttgir"])
+                )
                 print(
-                    f"[dump] compiled {launch.kernel} {key} in {time.time() - t0:.1f}s",
+                    f"[dump] compiled {launch.kernel} {key} in {launch.compile_seconds:.1f}s"
+                    + (f" (compile: {sorted(records[key])})" if records[key] else ""),
                     file=sys.stderr,
                 )
             if launch.kernel == case["kernel"]:
@@ -310,6 +329,8 @@ def _run(case: dict, out: Path, wanted: set | None, target: str) -> dict:
             "profile_scratch_size": md.profile_scratch_size,
             "ptxas": {"path": ptxas.path, "version": ptxas.version},
         }
+        if records[key]:
+            compiled[key]["compile"] = records[key]
 
     dump = {
         "case": case["name"],

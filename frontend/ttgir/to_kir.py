@@ -1472,6 +1472,8 @@ def result_type(op: Op, k: int) -> str:
 # -- KIR document ---------------------------------------------------------------------------
 def build(ttgir: str, dump: dict, key: str, case: dict) -> dict:
     check_required_cluster(dump, key)
+    check_compile(dump, key)
+    check_ttgir_runs(dump, key)
     module = parse(ttgir, dump["src_root"])
     target = dump["target"]
     m = re.search(r'ttg\.target = "cuda:(\d+)"', module.attrs)
@@ -1752,6 +1754,31 @@ def check_required_cluster(dump: dict, key: str) -> None:
                            "hardware uses is not modeled)")  # fmt: skip
 
 
+def check_compile(dump: dict, key: str) -> None:
+    """KirError (gap) if the specialization was compiled under a host setting whose effect
+    the analysis does not reproduce (dump.json `specs[key].compile.unmodeled`, compiles.py:
+    e.g. a compile-stage hook that replaces the `cubin` stage, Triton's IR override): the
+    PTX and TTGIR LKV would read need not be what runs."""
+    unmodeled = (dump["specs"][key].get("compile") or {}).get("unmodeled")
+    if unmodeled:
+        raise KirError("compiled under host settings whose effect LKV does not reproduce "
+                       f"(gap: the analyzed code need not be what runs): {'; '.join(unmodeled)}")  # fmt: skip
+
+
+def check_ttgir_runs(dump: dict, key: str) -> None:
+    """The TTGIR translation's (build) KirError (gap) if a compile-stage hook replaced a stage
+    after `ttgir` (`llir`, `ptx`; dump.json `specs[key].compile.stages_hook`): the TTGIR is
+    not the code the GPU runs (the PTX translation reads the replaced stages' PTX)."""
+    hook = (dump["specs"][key].get("compile") or {}).get("stages_hook") or {}
+    after = [s for s in hook.get("replaced", ()) if s in ("llir", "ptx")]
+    if after:
+        fn = hook.get("hook") or {}
+        name = f"{fn['function']} ({fn['source']})" if "function" in fn else str(fn)
+        raise KirError(f"the compile-stage hook {name} replaced the {after} stage(s) "
+                       "(gap: the TTGIR is not what runs; the PTX translation reads the "
+                       "replaced stages' PTX)")  # fmt: skip
+
+
 def check_preferred_cluster(dump: dict, key: str) -> None:
     """The TTGIR translation's (build) KirError (gap) if a launch of the specialization
     asks for a preferred cluster (LaunchRecord attrs.preferred_cluster) other than its
@@ -1985,6 +2012,7 @@ def geometries(dump: dict, key: str) -> list:
     geometry with check_required_cluster's KirError (gap): the geometry checked may not be
     the one that runs (a refused `<key>@cluster` keeps its own reason)."""
     try:
+        check_compile(dump, key)
         check_required_cluster(dump, key)
         required = None
     except KirError as e:
