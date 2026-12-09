@@ -17,8 +17,9 @@ the hardware's granularity and converted, a store or reduce the hardware traps o
 false, packed Triton and in-kernel descriptors refused), a zero-length tensor's
 descriptor (extents 0, no footprint); a block of several boxes (consecutive messages, or
 one instruction whose elected lanes in two warps issue its boxes: a reduce, and a load on one
-mbarrier, one event at the block's origin; one warp's box, or two at one box, refused); the
-issuing threads (elect: one per warp; k = 1, 2 or
+mbarrier, one event at the block's origin; one warp's box, or two at one box, refused); a
+store through a select of two descriptors (each under its side; a thread-varying condition or
+a block of several boxes refused); the issuing threads (elect: one per warp; k = 1, 2 or
 32 lanes of a warp: loads and reduces, tensor and bulk, once per lane with its own
 operands, stores once per distinct (descriptor, coordinates, shared source) or (global
 address, shared source), the cache policy not part of it, as tests/ptx/test_gpu_tma_issue.py
@@ -448,6 +449,38 @@ class HostTtgir(unittest.TestCase):
         f = run(body.replace("    add.s32 %r8, %r7, %r13;\n", "    mov.b32 %r8, %r7;\n"),
                 TTGIR_PARAMS, blocks=blocks, threads=64)  # fmt: skip
         self.assertIn("its block [64, 64] has 2", f.refusals[0]["msg"])
+
+    def test_store_through_a_select_of_descriptors(self):
+        # LLVM merges `if n > 3: store(desc_x, ..) else: store(desc_y, ..)` into one store
+        # through a select of the two descriptors' addresses (and of the coordinates): the
+        # event on each under its side of the condition
+        two = TTGIR_PARAMS + [("tmap", "desc_y", {**META, "box": [64, 16]}),
+                              ("b32", "desc_y.shape.0", 256), ("b32", "desc_y.shape.1", 128),
+                              ("b64", "desc_y.stride.0", 128), ("b64", "desc_y.stride.1", 1)]  # fmt: skip
+        sel = (
+            "    mov.b32 %r11, k_param_6;\n    cvt.u64.u32 %rd3, %r11;\n"
+            "    cvta.param.u64 %rd4, %rd3;\n    setp.gt.s32 %p6, %r5, 3;\n"
+            "    selp.b64 %rd5, %rd2, %rd4, %p6;\n    selp.b32 %r8, 448, 512, %p6;\n"
+        )
+        store = STORE.replace("[%rd2, {%r7, %r5}]", "[%rd5, {%r8, %r5}]")
+        f = run(PRE.format(n=5) + TMAP32 + sel + store, two)
+        self.assertEqual(f.refusals, [])
+        (s,) = [s for s in statements(f.roles[0]["body"]) if s["op"] == "if"
+                and s["then"] and s["then"][0].get("ev") == "tma_store"]  # fmt: skip
+        self.assertEqual(
+            [s["then"][0]["desc"], s["else"][0]["desc"]], ["desc_x", "desc_y"]
+        )
+        self.assertEqual(f.written, ["desc_x", "desc_y"])
+        self.assertEqual(kir_errors(f, {}), [])
+        # a thread-varying condition is no select of descriptors; a block of several
+        # boxes behind one is refused
+        f = run(PRE.format(n=5) + TMAP32 + sel.replace("%r5, 3", "%r1, 3") + store, two)
+        self.assertIn("unknown provenance", f.refusals[0]["msg"])
+        f = run(
+            PRE.format(n=5) + TMAP32 + sel + store, two, blocks={"desc_y": [64, 32]}
+        )
+        self.assertIn("select of descriptors desc_x and desc_y other than of two whole-box",
+                      f.refusals[0]["msg"])  # fmt: skip
 
     def test_coordinate_marked_as_address(self):
         body = (

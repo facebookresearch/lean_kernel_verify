@@ -611,3 +611,8 @@ First public release.
   index), is one `tma_load` of the block at its origin on the role's mbarrier, as a TMA
   store or reduce split that way already was. Before, it was refused ("1 TMA messages of
   descriptor ... before another event, its block ... has 2") (`tests/ptx/test_tma.py`).
+- PTX translation: a TMA store or reduce through a select of two descriptor parameters on
+  a condition that is one value in the role (LLVM merges two stores of an if/else into one)
+  is the store on each descriptor under its side of the condition. Before, it was refused
+  ("TMA descriptor address of unknown provenance"). Only whole-box host descriptors issued
+  by one lane per warp, and not in the P1-2 pass (`tests/ptx/test_tma.py`).

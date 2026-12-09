@@ -399,6 +399,9 @@ class Tma:
         {, cache-policy}; cp.reduce.async.bulk.tensor.Nd.global.shared::cta.<op>.bulk_group
         likewise."""
         ops_ = i.operands
+        arms = self._desc_arms(tr, ops_[0])
+        if arms is not None:
+            return self._store_arms(tr, i, reduce, *arms)
         d = self._desc(
             tr, i, ops_[0]
         )  # (a host-encoded one is no store's: _make_global)
@@ -439,6 +442,54 @@ class Tma:
         loc = tr.loc()
         self._issue(tr, i, coords, key, lambda v, j: {
             "op": "event", "ev": ev, "desc": d.name, "coords": [j(c) for c in v], "loc": loc})  # fmt: skip
+
+    def _desc_arms(self, tr: Translator, op):
+        """(c, x, y) if the descriptor operand of op is select(c, x, y) of two descriptor
+        parameters' addresses with c one value in the role (LLVM merges `if c: store(A,
+        ..) else: store(B, ..)` into one store through a select), else None."""
+        v = tr.operand_value(op[1], 64)
+        if isinstance(v, Data) or v[0] != "select":
+            return None
+        c = tr.uniform(v[2])
+        ps = [_peel(x) for x in v[3:5]]
+        if c is None or any(p is None or not p[0][2].startswith("%d:")
+                            or not E.is_const(p[1], 0) for p in ps):  # fmt: skip
+            return None
+        return c, ps[0][0][2][3:], ps[1][0][2][3:]
+
+    def _store_arms(self, tr: Translator, i, reduce: bool, c, x: str, y: str) -> None:
+        """A TMA store or reduce through select(c, x, y) of two descriptor parameters: the
+        event on x under c, on y under its negation (each with the coordinates evaluated
+        as for its descriptor), once per issuing thread. Only whole-box host descriptors
+        of the TTGIR convention, outside P1-2 and issued by one lane per warp; else
+        refused."""
+        kind = "reduce" if reduce else "store"
+        ds = [self._host(tr, i, n) for n in (x, y)]
+        why = None
+        if bulk.of(tr) is not None:
+            why = "in the P1-2 pass (gap: its source bytes depend on the descriptor)"
+        elif self.footprint or any(
+            d.msg is not None or d.packed or d.empty for d in ds
+        ):
+            why = "other than of two whole-box descriptors without footprint"
+        elif self._lanes(tr, i, f"TMA {kind}"):
+            why = "that several lanes of a warp may execute"
+        if why:
+            tr.fail(i, f"TMA {kind} through a select of descriptors {ds[0].name} and "
+                       f"{ds[1].name} {why}")  # fmt: skip
+        ev = "tma_reduce" if reduce else "tma_store"
+        cs = [self._coords(tr, i, d, i.operands[0]) for d in ds]
+        for d in ds:
+            d.uses.add(ev)
+        loc, n = tr.loc(), len(cs[0])
+
+        def build(v, j):
+            arm = [{"op": "event", "ev": ev, "desc": d.name, "coords": [j(e) for e in vs],
+                    "loc": loc} for d, vs in zip(ds, (v[1 : 1 + n], v[1 + n :]))]  # fmt: skip
+            return {"op": "if", "cond": j(v[0]), "then": [arm[0]], "else": [arm[1]],
+                    "loc": loc}  # fmt: skip
+
+        self._issue(tr, i, [c, *cs[0], *cs[1]], None, build)
 
     def _kernel_load(self, tr: Translator, i, d: Desc, coords, slot, lanes) -> None:
         """A TMA load through an in-kernel descriptor (module doc): the footprint gload of

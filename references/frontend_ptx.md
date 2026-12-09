@@ -518,7 +518,12 @@ dynamic slot or under a runtime condition is refused (`ir_ops_ptx.md`, "mbarrier
   issuing threads, the elected lane of each of several warps, copy exactly the block's
   boxes once each (TLX splits a block over warps 0-1 by the warp index, on the role's one
   mbarrier for a load): one event at the block's origin, its transaction bytes the
-  block's.
+  block's. A TMA store or reduce through a select of two descriptor parameters on a
+  condition that is one value in the role (LLVM merges `if c: store(A, ..) else:
+  store(B, ..)` into one store) is the event on A under c and on B under its negation,
+  each with its descriptor's coordinates, when both are whole-box host descriptors
+  issued by one lane per warp; in the P1-2 pass (the store's source bytes depend on the
+  descriptor), or otherwise, it is refused.
 * **CuTe host descriptor**: `tma<k>_<base>` (k: its index among the kernel's tensormap
   parameters; base: the tensor its address lies in), with synthetic params
   `<d>.shape.i`, `<d>.stride.i` valued per launch from the decoded CUtensorMap in the
