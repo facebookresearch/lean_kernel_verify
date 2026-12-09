@@ -385,6 +385,10 @@ class Translator:
         # gsev.py (policy gsync): (statement list, its length) right after the role's last
         # named barrier of the whole role (mark_bar), else None
         self.gs_bar = None
+        # (statement list, tensor, element offset) of each global access with one offset
+        # for every thread that surely runs (mem_event): what a timed poll's loads may
+        # repeat (run, regions.Delay)
+        self.accessed: list = []
 
     # ---------------------------------------------------------------- basics
     def loc(self, i=None) -> str:
@@ -809,7 +813,7 @@ class Translator:
                 len(self.work_scopes), len(self.regions),
                 (self.nfresh, len(self.origin), dict(self.slot_iv), self.cur,
                  dict(self.iv_steps)),
-                self.gs_bar)  # fmt: skip
+                self.gs_bar, len(self.accessed))  # fmt: skip
 
     def restore(self, snap, forget: bool = True) -> None:
         """Back to a snapshot (a loop translated again): the statement lists, bindings,
@@ -818,7 +822,8 @@ class Translator:
         trace of the discarded work (forget), so that it does not change what the
         translation makes later (its variable numbers included)."""
         self.pending = None
-        n, nb, stmts, names, scopes, nc, env, facts, works, nw, nr, more, bar = snap
+        n, nb, stmts, names, scopes, nc, env, facts, works, nw, nr, more, bar, na = snap
+        del self.accessed[na:]
         del self.work_scopes[nw:]
         del self.regions[nr:]
         self.stmts = stmts
@@ -894,6 +899,8 @@ class Translator:
                 gsev.spin(self, node)
             elif isinstance(node, R.Delay):
                 head = self.k.mem.first_instr(node.header)
+                for i in node.loads:
+                    self._polled(i)
                 for r in self.tree.defs[node.header]:
                     self.env[r] = Data(f"{r} after the delay loop at {self.loc(head)}")
             elif node in (R.CONTINUE, R.BREAK):
@@ -1689,6 +1696,26 @@ class Translator:
         return {"op": "for", "var": t, "lb": _c32(0), "ub": _c32(32 * self.nw), "step": _c32(1),
                 "body": body, "loc": items[0][3]}  # fmt: skip
 
+    def _polled(self, i) -> None:
+        """A load of a timed poll (regions.Delay `loads`), which the model skips with its
+        loop: its address must have one value for every thread and be one that an access
+        of the role before the loop, in the same statement list and by threads that surely
+        run, has (mem_event; so its bounds are checked there), else the variant is refused."""
+        from .mem import _elem_bits, _vec  # mem.py imports this module
+
+        self.cur = i
+        g = self.k.mem._global(
+            self, i, i.operands[1], _vec(i.opcode) * _elem_bits(i.opcode) // 8
+        )
+        if g is None:
+            self.fail(i, "a timed poll's load from shared memory")
+        name, off, _n = g
+        if E.thread_varying(off) or not any(
+            s is self.stmts and t == name and o == off for s, t, o in self.accessed
+        ):
+            self.fail(i, f"a timed poll's load of {name} at an address no access of the role "
+                         "before the loop has: its bounds would not be checked")  # fmt: skip
+
     def mem_event(self, kind: str, tensor: str, off, n: int) -> None:
         """A gload/gstore/gatomic of n consecutive elements of `tensor` at element offset
         `off` (i64) by every issuing thread. Under the policy `vectorize` (Triton: the
@@ -1703,10 +1730,12 @@ class Translator:
         (_read_once). Without `vectorize` (CuTe: the CuTe frontend's events per issuing
         thread), or with a value no TExpr can carry (a metadata load or a division that
         may fail on another thread, a table), the event is issued per thread."""
+        uni, var = self.split_mask()
+        if E.is_const(uni, 1) and self.active(var) and not E.thread_varying(off):
+            self.accessed.append((self.stmts, tensor, off))
         if not self.k.vectorize:
             self._per_thread_access(kind, tensor, off, n)
             return
-        uni, var = self.split_mask()
         self._check_elected(var, [off])
         act = self.active(var)
         if act == []:
@@ -3771,6 +3800,8 @@ def _register_only(seq, warp: bool) -> bool:
             if not (_register_only(n.then, warp) and _register_only(n.else_, warp)):
                 return False
             continue
+        if isinstance(n, R.Delay):
+            continue  # registers only (a timed poll's loads: Translator._polled)
         if not isinstance(n, R.Block):
             return False  # Loop, Wait, CONTINUE, BREAK
         for i in n.instrs:

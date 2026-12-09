@@ -521,3 +521,13 @@ First public release.
   of a cluster that exchange partial sums each round through two buffers are now PASS, not
   undecided; through one buffer a peer may copy the next round before a third CTA's copy for
   this one lands, which stays undecided (`tests/lean/cluster_peer_rounds`).
+- PTX translation: a timed poll is translated as nothing, like a delay loop (Triton's
+  `while (seen < target) & (timer() < deadline): seen = atomic_add(cnt, 0)`, a rendezvous that
+  only times the kernel): a loop that also reads global words with strong loads at addresses
+  from before it and broadcasts them in the warp, every register deriving from a timer read,
+  such a load or a constant, whose one exit is taken once its timer passes a deadline from
+  before it (`regions._poll`). Its registers are Data after it, and the branch that skips it
+  controls no event. Each load must repeat an access of the role before the loop, with one
+  address for every thread, in the same statement list and by threads that surely run, so its
+  bounds are checked there (`Translator._polled`); else the variant is refused
+  (`tests/ptx/test_interp.py` `TimedPolls`).

@@ -332,6 +332,104 @@ DELAY:
         self.assertIn("while", ops)
 
 
+class TimedPolls(unittest.TestCase):
+    """Triton's `while (seen < target) & (timer() < deadline): seen = atomic_add(cnt, 0)`,
+    the add of 0 compiled to a relaxed load: a loop that polls an address an access of the
+    role before it has, broadcasts what it reads in the warp and ends once its timer passes
+    a deadline is translated as nothing (regions._poll), its registers Data after it, and
+    the branch that skips it as one that controls no event."""
+
+    POLL = """
+    mov.b32 %r5, 0;
+    setp.ne.s32 %p11, %r1, 0;
+    @%p11 bra ARRIVED;
+    red.global.gpu.relaxed.add.u32 [%rd1+4], 1;
+    ld.global.gpu.relaxed.b32 %r5, [%rd1+4];
+ARRIVED:
+    shfl.sync.idx.b32 %r6, %r5, 0, 31, -1;
+    mov.u64 %rd14, %globaltimer;
+    add.s64 %rd3, %rd14, 50000;
+    setp.ge.s32 %p13, %r6, %r2;
+    mov.u64 %rd15, %globaltimer;
+    setp.ge.s64 %p14, %rd15, %rd3;
+    or.pred %p15, %p13, %p14;
+    @%p15 bra DONE;
+    bra.uni POLL;
+LATCH:
+    shfl.sync.idx.b32 %r7, %r8, 0, 31, -1;
+    setp.lt.s32 %p17, %r7, %r2;
+    mov.u64 %rd16, %globaltimer;
+    setp.lt.s64 %p18, %rd16, %rd3;
+    and.pred %p19, %p17, %p18;
+    @!%p19 bra DONE;
+POLL:
+    mov.b32 %r8, 0;
+    @%p11 bra LATCH;
+    ld.global.gpu.relaxed.b32 %r8, [%rd1+4];
+    bra.uni LATCH;
+DONE:
+"""
+    STORE = DelayLoops.STORE
+
+    def test_timed_poll_is_nothing(self):
+        f = run(PRE + self.POLL + self.STORE)
+        self.assertEqual((f.refusals, kir_errors(f)), ([], []))
+        ops = [s["op"] for r in f.roles for s in statements(r["body"])]
+        self.assertNotIn("while", ops)
+        got = [t for t in evaluate(f, {"n": 3}) if t[0] != "let"]
+        # the arrival and the first read before the loop, the store after it
+        self.assertEqual(
+            sorted(t for t in got if t[0] in ("gload", "gatomic", "gstore")),
+            [("gatomic", "x", [1]), ("gload", "x", [1]), ("gstore", "x", [2])],
+        )
+        # its registers are Data after it
+        f = run(PRE + self.POLL + self.STORE.replace("%r1, 0", "%r7, 0"))
+        self.assertIn("reaches the predicate of an event", f.refusals[0]["msg"])
+
+    def test_poll_of_an_address_not_accessed_before(self):
+        # entered unconditionally (behind a branch on data, its refusal is the branch's)
+        poll = self.POLL.replace("    @%p15 bra DONE;\n", "")
+        f = run(PRE + poll + self.STORE)
+        self.assertEqual(f.refusals, [])
+        for what, body in {
+            "no access before": poll.replace(
+                "    red.global.gpu.relaxed.add.u32 [%rd1+4], 1;\n"
+                "    ld.global.gpu.relaxed.b32 %r5, [%rd1+4];\n", ""),
+            "another address": poll.replace(
+                "ld.global.gpu.relaxed.b32 %r8, [%rd1+4]", "ld.global.gpu.relaxed.b32 %r8, [%rd1+12]"),
+            "access in a branch": poll.replace("@%p11 bra ARRIVED", "@%p13 bra ARRIVED").replace(
+                "    setp.ne.s32 %p11, %r1, 0;\n", "    setp.ne.s32 %p11, %r1, 0;\n    setp.ne.s32 %p13, %r2, 0;\n"),
+            "guarded access": poll.replace(
+                "    red.global.gpu.relaxed.add.u32 [%rd1+4], 1;\n    ld.global",
+                "    setp.ne.s32 %p12, %r2, 0;\n    @%p12 red.global.gpu.relaxed.add.u32 [%rd1+4], 1;\n"
+                "    @%p12 ld.global"),
+        }.items():  # fmt: skip
+            with self.subTest(what):
+                f = run(PRE + body + self.STORE)
+                self.assertIn("a timed poll's load of x", f.refusals[0]["msg"])
+        # behind the branch on data: refused there
+        f = run(
+            PRE
+            + self.POLL.replace(
+                "[%rd1+4];\n    bra.uni LATCH", "[%rd1+12];\n    bra.uni LATCH"
+            )
+            + self.STORE
+        )
+        self.assertIn("reaches a branch condition", f.refusals[0]["msg"])
+
+    def test_other_polls_stay_loops(self):
+        # an exit the timer does not force, a store in the loop, a weak load: a loop as
+        # before, whose exit is data
+        for what, body in {
+            "exit on data": self.POLL.replace("and.pred %p19, %p17, %p18", "and.pred %p19, %p17, %p17"),
+            "store": self.POLL.replace("    bra.uni LATCH;", "    st.global.b32 [%rd1+12], %r8;\n    bra.uni LATCH;"),
+            "weak load": self.POLL.replace("ld.global.gpu.relaxed.b32 %r8", "ld.global.b32 %r8"),
+        }.items():  # fmt: skip
+            with self.subTest(what):
+                f = run(PRE + body + self.STORE)
+                self.assertIn("reaches a branch condition", f.refusals[0]["msg"])
+
+
 class ShrunkConstants(unittest.TestCase):
     def test_shift_takes_the_constant_closest_to_zero(self):
         # LLVM writes (n - 2 - i) << 7 as (n + 0x1FFFFFE - i) << 7 (a 2-CTA forward

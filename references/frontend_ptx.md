@@ -173,6 +173,21 @@ later is emitted on each path. `interp.py` translates it:
   it, and it is trusted to end (its exits compare the advancing timer with values from
   before it). Any other loop that reads a timer is a loop as above, where the timer value
   is data (a branch on it refuses the variant).
+* A timed poll is translated as nothing too (`regions._poll`, a Delay with `loads`):
+  Triton's `while (seen < target) & (timer() < deadline): seen = atomic_add(cnt, 0)`, the
+  add of 0 compiled to a relaxed load, a rendezvous that only times the kernel. Besides
+  what a delay loop holds it reads global memory with strong loads (`.relaxed`,
+  `.acquire`, `.volatile`) at addresses it does not compute, and broadcasts what they read
+  in the warp (`shfl`, `vote`); every register it writes derives from a timer read in it,
+  such a load or a constant; and its one exit edge, at the end of every trip, is taken once
+  the timer passes a deadline from before the loop (`@!p bra` with p = t & x, or `@p bra`
+  with p = t' | x, t a timer read `setp.lt` the deadline). Its registers are Data after it,
+  and the branch that skips it on the first test controls no event (`Translator._inert`).
+  Each load's address must have one value for every thread and be one that an access of
+  the role before the loop, in the same statement list and by threads that surely run,
+  has (`Translator._polled`), so its bounds are checked there; else the variant is refused.
+  Its convergence is trusted like the delay loop's end: every lane leaves it after the same
+  number of trips.
 
 ## Threads and roles
 

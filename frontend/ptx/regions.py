@@ -24,7 +24,7 @@ instruction says) becomes a tree of
                             ends on every path in CONTINUE (a back edge) or BREAK (an edge
                             to `exit`, the one block all exit edges go to, cfg.py's shape
                             rule; several exit edges join there: interp.py's exit flag)
-    Delay(header, exit, blocks)
+    Delay(header, exit, blocks, loads)
                             a delay loop (_delay; `build(..., delays=True)`, the roles
                             translate.py translates): a natural loop of integer
                             computation in which every register written derives from a
@@ -33,7 +33,10 @@ instruction says) becomes a tree of
                             access, event or warp collective. interp.py translates it as
                             nothing: the model has no time, the loop has no effect but its
                             registers (Data after it), and it ends once its timer passes
-                            the bound (trusted)
+                            the bound (trusted). With `loads`, a timed poll (_poll): it
+                            also reads global words with strong loads, ends once its
+                            timer passes a deadline, and each load repeats an access of
+                            the role before it (interp.py `_polled`)
     Wait(instr, header)     the blocking wait pseudo-instruction (_wait): a loop
                             that is exactly `L: try_wait.parity p, [a], ph(, hint); @!p bra
                             L` or `L: try_wait...; @p bra D; bra L; D:`, its predicate p
@@ -89,6 +92,7 @@ class Delay:
     header: str
     exit: str
     blocks: frozenset
+    loads: tuple = ()  # a timed poll's loads (_poll)
 
 
 @dataclass
@@ -298,6 +302,9 @@ class _Scope:
             return GSpin(h, g.exit[h], site, g.loops[h])
         if g.delays and _delay(g, h):
             return Delay(h, g.exit[h], g.loops[h])
+        loads = _poll(g, h) if g.delays else None
+        if loads:
+            return Delay(h, g.exit[h], g.loops[h], tuple(loads))
         return Loop(h, _Scope(g, h).seq(h, EXIT), g.exit[h], g.loops[h])
 
 
@@ -342,6 +349,108 @@ def _delay(g, h) -> bool:
     written = {r for i in instrs for r in dests(i)}
     guards = {i.guard[0] for i in instrs if i.base == "bra" and i.guard is not None}
     return timer and bool(guards) and (written | guards) <= timed
+
+
+_STRONG = frozenset(("relaxed", "acquire", "volatile"))
+
+
+def _poll(g, h):
+    """The loads of the loop at h if it is a timed poll, else None: Triton's `while (seen <
+    target) & (timer() < deadline): seen = atomic_add(cnt, 0)`, the add of 0 compiled to a
+    relaxed load. Besides what a delay loop holds (_delay) it reads global memory with
+    strong loads (`.relaxed`, `.acquire`, `.volatile`) at addresses it does not compute and
+    broadcasts what they read in the warp (`shfl`, `vote`); every register it writes derives
+    from a timer read in it, such a load or a constant (with registers it does not write);
+    and it ends once the timer passes a deadline it does not compute: its one exit edge
+    leaves the block that ends every trip (the loop's one back edge) at `@!p bra` with p =
+    t & x or t, or at `@p bra` with p = t' | x or t', where t is a timer read in the loop
+    `setp.lt` the deadline and t' one `setp.ge`/`setp.gt` it."""
+    blk = g.loops[h]
+    instrs = [i for b in blk for i in g.instrs(b)]
+    written = {r for i in instrs for r in dests(i)}
+    loads, timer = [], False
+    for i in instrs:
+        if i.base == "bra":
+            continue
+        try:
+            cls = ops.classify(i)[0]
+        except ops.UnknownInstruction:
+            return None
+        mn = ops.mnemonic(i.opcode)
+        if mn == "nanosleep":
+            continue
+        if mn == "ld.global" and _STRONG & set(i.opcode.split(".")):
+            op = i.operands[1]
+            if op[0] != "mem" or op[1][0] != "reg" or op[1][1] in written:
+                return None
+            loads.append(i)
+            continue
+        if cls != "value" or mn.split(".")[0] in ("elect", "redux"):
+            return None
+        timer = timer or any(op[0] == "sreg" and op[1] in TIMERS for op in i.operands)
+    if not (timer and loads and _derived(instrs, written, loads)):
+        return None
+    return loads if _ends_by_time(g, h, blk, instrs, written) else None
+
+
+def _derived(instrs, written, loads) -> bool:
+    """Every register the loop writes derives from a timer read in it, one of its loads,
+    or a constant (other inputs: registers it does not write) (_poll)."""
+    ok: set = set()
+    changed = True
+    while changed:
+        changed = False
+        for i in instrs:
+            ds = set(dests(i))
+            if i.base == "bra" or not ds or ds <= ok:
+                continue
+            src = (reads_of(i) - ds) | ({i.guard[0]} if i.guard is not None else set())
+            if (
+                i in loads
+                or any(op[0] == "sreg" and op[1] in TIMERS for op in i.operands)
+                or all(r in ok or r not in written for r in src)
+            ):
+                ok |= ds
+                changed = True
+    return written <= ok
+
+
+def _ends_by_time(g, h, blk, instrs, written) -> bool:
+    """The loop's one exit edge is taken once its timer passes a deadline (_poll)."""
+    outs = [(u, s) for u in blk for s in g.succ[u] if s not in blk]
+    backs = [u for u in blk if h in g.succ[u]]
+    if len(outs) != 1 or backs != [outs[0][0]]:
+        return False
+    u, out = outs[0]
+    br = g.instrs(u)[-1] if g.instrs(u) else None
+    if br is None or br.base != "bra" or br.guard is None or br.operands[0][1] != out:
+        return False
+    defs = {r: i for i in instrs for r in dests(i)}
+    timers = {r for r, i in defs.items()
+              if i.base == "mov" and i.operands[1][0] == "sreg" and i.operands[1][1] in TIMERS}  # fmt: skip
+
+    def cmp(
+        p, past: bool
+    ) -> bool:  # p: the timer compared with a deadline, true once past
+        i = defs.get(p)
+        if i is None or i.base != "setp" or len(i.operands) != 3:
+            return False
+        o = i.opcode.split(".")[1]
+        a, b = (x[1] if x[0] == "reg" else None for x in i.operands[1:])
+        if a in timers and b is not None and b not in written:
+            return o in (("ge", "gt") if past else ("lt", "le"))
+        if b in timers and a is not None and a not in written:
+            return o in (("lt", "le") if past else ("gt", "ge"))
+        return False
+
+    p, neg = br.guard
+    i = defs.get(p)
+    join, arms = (
+        (i.base, [x[1] for x in i.operands[1:] if x[0] == "reg"]) if i else ("", [])
+    )
+    if neg:  # exits once p is false: p = t & x, t false once past
+        return cmp(p, False) or (join == "and" and any(cmp(q, False) for q in arms))
+    return cmp(p, True) or (join == "or" and any(cmp(q, True) for q in arms))
 
 
 def _wait(g, h):
