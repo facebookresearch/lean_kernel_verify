@@ -38,7 +38,10 @@ synchronizes with phase k+2 or later instead of the phase k after its previous w
 because phase k+1 surely completed before it: intended if the role skips phases on
 purpose, a wrong phase if not); expect_tx bytes with no load in a phase nobody waits for
 (transaction bytes pending after the last wait, e.g. CUTLASS producer_tail's trailing
-arrive_and_expect_tx), and expect_tx bytes on a slot nobody waits on.
+arrive_and_expect_tx), expect_tx bytes on a slot nobody waits on, and barrier indexes outside
+their array that the evaluation took to the slot their address holds (KIR change 25,
+`placedNotes`: intended where the compiler folds one array's offset into another's, a bug of
+the kernel if its source indexes the array out of range).
 
 P0-4 is decided on the CTAs whose roles all ran to their end; an input with a stopped
 role trace (an out-of-bounds metadata load, P0-1, or an assumption that does not hold)
@@ -148,6 +151,18 @@ def undecidedSlot (h : Host) (pid : Nat × Nat × Nat) (L : SlotLedger) : Array 
     let who := ", ".intercalate ((L.roles.filter (·.lander)).map (h.gRoleName pid ·.role)).toList
     #[{ loc := p.loc, context := ctx h pid L none,
         msg := s!"not decided on this input: role(s) {who} (another CTA of the cluster) land transaction bytes on the slot without arriving or expecting bytes there, and the barrier events do not show which phase each landing completes: with each put in the first phase it can complete by its issue order (after the phases that surely completed before it is issued), phase {p.phase} receives {p.landed} bytes for expect_tx {p.expect} bytes while the waited phases receive the bytes they expect in all, so a landing may complete a later phase instead, depending on an order the ledger does not see (e.g. a named barrier, which P0 does not model, or an order carried only by transaction bytes); the lines of this spec that are not `not decided` lines are certain counterexamples" }]
+
+/-- Notes of P0-4 on run `r`: each barrier index that left its array and that the evaluation
+took to the slot its address holds (KIR change 25, Eval.lean `slotOf`), once per loc. -/
+def placedNotes (r : Run) : Array Issue := Id.run do
+  let mut out : Array Issue := #[]
+  for c in r.ctas do
+    for t in c.roles do
+      for (loc, what) in t.placed do
+        unless out.any (·.loc == loc) do
+          out := out.push { loc, context := s!"cta {pidStr c.pid} role {r.host.roleName t.role}",
+                            msg := s!"barrier index {what}, by its address (KIR change 25): intended where the compiler folds one barrier array's offset into another's (e.g. strength-reduced induction variables), a bug of the kernel if its source indexes the array out of range" }
+  return out
 
 /-- `not decided` lines of P0-4 on the ledgers `Ls` (`undecidedSlot`). -/
 def undecided (h : Host) (Ls : Ledgers) : Array Issue := forSlots Ls (undecidedSlot h)

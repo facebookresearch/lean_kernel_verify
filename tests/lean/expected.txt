@@ -136,6 +136,12 @@ init_role_static_waiter   consumer_full    PASS PASS PASS PASS PASS
 # not decided (a missing wait or a split by design); on a slot nobody waits on it is certain.
 split_slots               split_t2         PASS UNDECIDED PASS PASS PASS
 split_slots               skip_t1          PASS FAIL PASS FAIL PASS
+# Barrier arrays with their places (KIR change 25): an index that leaves its array addresses
+# the slot of the array of that symbol that holds it (in_b); an address no array holds is a
+# kernel error (outside). A role whose wait resolves so is a static waiter of that array.
+barrier_place             in_b             PASS PASS PASS PASS PASS
+barrier_place             outside          FAIL FAIL FAIL FAIL FAIL
+barrier_place_waiter      split            PASS UNDECIDED PASS PASS PASS
 # A wait that never returns in the optimistic progress pass (cross-role cycle).
 empty_parity_deadlock     correct_parity   PASS PASS PASS PASS PASS
 empty_parity_deadlock     wrong_parity     PASS FAIL PASS PASS PASS

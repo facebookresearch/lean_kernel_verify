@@ -111,7 +111,7 @@ Facts (refusals non-empty: the variant is refused, everything else empty):
                statements (frontend/kir.py), addr marks applied per role (mark_addr,
                frontend/cute/to_kir.py's, plus: the mul.hi and sign-extension
                expansions are not marked)
-    barriers   [{"name", "count", "num"}] (KIR)
+    barriers   [{"name", "count", "num", "place"}] (KIR; `place`: change 25)
     tensors    {name: {"uses": [gload|gstore|gatomic], "metadata", "elem_bytes"}}:
                the tensors the bodies access or `load`
     params     {name: width}: KIR scalar params the bodies read (ld.param)

@@ -29,6 +29,9 @@ Rules of kir.md beyond its field tables, which lean/KV relies on:
   that arrives for that phase.
 * Host-side Exprs (grid, tensor shape/strides, barrier count/num) may use only params:
   no pid, nprog, load or loop variables.
+* A barrier array may carry `place` (change 25): {"sym": its shared-memory symbol, "off":
+  the byte offset of slot 0, a multiple of 8}; the arrays of one symbol with a const `num`
+  cover disjoint bytes.
 * Variables: one mutable environment per role. `let` assigns: it creates a variable or
   overwrites a visible one of the same width (loop-carried values, scf.if results). A
   variable is readable after a `let` in its block or an enclosing block (a name first
@@ -364,6 +367,43 @@ class _Checker:
             self.err(path, "expected a string")
             return False
         return True
+
+    def place(self, path, p) -> None:
+        """Change 25: a barrier array's `place`, its shared-memory symbol and the byte
+        offset of its slot 0 (a multiple of 8, an mbarrier's alignment)."""
+        if self.keys(path, p, {"sym", "off"}) and self.string(f"{path}.sym", p["sym"]):
+            if not p["sym"]:
+                self.err(f"{path}.sym", "must not be empty")
+            if self.int_field(f"{path}.off", p["off"], lo=0) and p["off"] % 8:
+                self.err(
+                    f"{path}.off",
+                    "must be a multiple of 8 (an mbarrier is 8-byte aligned)",
+                )
+
+    def places_disjoint(self, barriers) -> None:
+        """Change 25: the arrays of one symbol with a const `num` cover disjoint bytes (an
+        index that leaves its array names the slot of the one array holding its address)."""
+        spans = []
+        for i, b in enumerate(barriers):
+            p, n = (
+                (b.get("place"), b.get("num")) if isinstance(b, dict) else (None, None)
+            )
+            if not (
+                isinstance(p, dict) and isinstance(n, dict) and n.get("e") == "const"
+            ):
+                continue
+            if (
+                isinstance(p.get("sym"), str)
+                and is_int(p.get("off"))
+                and is_int(n.get("v"))
+            ):
+                spans.append((p["sym"], p["off"], p["off"] + 8 * n["v"], i))
+        spans.sort()
+        for (s, _a, end, i), (s2, a2, _e2, j) in zip(spans, spans[1:]):
+            if s == s2 and a2 < end:
+                self.err(
+                    f"$.barriers[{j}].place", f"overlaps the bytes of $.barriers[{i}]"
+                )
 
     def int_field(self, path, x, lo=None):
         if not is_int(x):
@@ -1346,14 +1386,17 @@ class _Checker:
                 self.err("$.barriers", "a P0-6 KIR declares no barriers")
             for i, b in enumerate(k["barriers"]):
                 path = f"$.barriers[{i}]"
-                if self.keys(path, b, {"name", "count", "num"}) and self.string(
-                    f"{path}.name", b["name"]
-                ):
+                if self.keys(
+                    path, b, {"name", "count", "num"}, {"place"}
+                ) and self.string(f"{path}.name", b["name"]):
                     if b["name"] in self.barriers:
                         self.err(f"{path}.name", f"duplicate barrier '{b['name']}'")
                     self.barriers.add(b["name"])
                     self.expr(f"{path}.count", b["count"], host, device=False)
                     self.expr(f"{path}.num", b["num"], host, device=False)
+                    if "place" in b:
+                        self.place(f"{path}.place", b["place"])
+            self.places_disjoint(k["barriers"])
         if self.list_field("$.roles", k["roles"]):
             if not k["roles"]:
                 self.err("$.roles", "must not be empty")

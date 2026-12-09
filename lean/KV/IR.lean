@@ -311,6 +311,10 @@ structure Barrier where
   name : String
   count : Expr
   num : Expr
+  /-- KIR change 25: the shared-memory symbol of the array and the byte offset of its slot 0
+  (`none`: not given). An index out of the array's range addresses byte offset `off + 8 i` of
+  the symbol: the slot of the array of that symbol that holds it (`slotOf`). -/
+  place : Option (String × Nat) := none
   deriving Repr, Inhabited
 
 structure Role where

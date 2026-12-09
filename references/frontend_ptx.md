@@ -428,8 +428,14 @@ except slots that only constant offsets name and the same roles use alike (the u
 stages of one pipeline stay one array, as P0-2's static-waiter rule expects). A use's
 array is the one holding the constant part of its offset (a loop-carried address keeps
 that constant outside the carried slot), its index `(offset - start) / 8`, exact by
-structure or known trailing zeros; if either is unknown the use is refused (an if-chain
-over candidate arrays would make unreachable waits static waiters). Two forms LLVM makes
+structure or known trailing zeros; if the index is not exact the use is refused (an
+if-chain over candidate arrays would make unreachable waits static waiters). The constant
+need not lie in the slot's own array: LLVM may fold another array's offset into it
+(`B[i]` at `A + 8 n + 8 i`, A the n slots before B, e.g. TLX's `smem_empty_bars[(c - 1) %
+N]` after a loop that steps an induction variable for `smem_full_bars`), so the index may
+leave its array. Every KIR array carries its `place`, its symbol and start (`kir.md` change
+25), and Lean takes an index outside its array's range to the slot of the array that holds
+its address (`slotOf`), a kernel error only where no array holds it. Two forms LLVM makes
 of a static choice are resolved when the offset's own constant is no mbarrier:
 * an induction variable: a uniform integer loop slot to which every edge of its loop
   adds a constant (strength reduction of `start + 8 * i` into a counter that starts at
@@ -442,6 +448,12 @@ of a static choice are resolved when the offset's own constant is no mbarrier:
   each hold an mbarrier (`if c: wait(A[i]) else: wait(B[j])` if-converted into one wait
   on a selected address): the event becomes `if c { event on A } else { event on B }`,
   the TTGIR's own branch; any other select is refused.
+When no reading's constants lie in arrays (the constant in the padding between two arrays,
+the rest reaching the next one), an array of the symbol names the use nominally (the last
+one starting at or below the constant, at a multiple of 8 bytes from it, else the first above
+it: `mem._nominal`), and Lean resolves its index by the places as above (an address no array
+holds, e.g. a data buffer's, is a kernel error there); a symbol without an array refuses the
+use.
 
 Counts must be host values. A private synchronous cycle that `mbarrier.inval` ends (TLX's `tlx.async_dot`
 without mBarriers) is removed from the KIR; any other inval is refused (`ir_ops_ptx.md`,

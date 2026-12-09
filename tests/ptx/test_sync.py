@@ -64,6 +64,23 @@ def refusal(f) -> str:
     return f.refusals[0]["msg"] if f.refusals else ""
 
 
+def placed(f, bar: str, idx: int):
+    """(array, index) of the slot that holds index `idx` of array `bar`, as Lean's slotOf
+    resolves it by the arrays' places (kir.md change 25); None if no array holds it."""
+    arrays = {b["name"]: b for b in f.barriers}
+    p = arrays[bar]["place"]
+    a = p["off"] + 8 * idx
+    for b in f.barriers:
+        q, n = b["place"], b["num"]["v"]
+        if (
+            q["sym"] == p["sym"]
+            and q["off"] <= a < q["off"] + 8 * n
+            and (a - q["off"]) % 8 == 0
+        ):
+            return b["name"], (a - q["off"]) // 8
+    return None
+
+
 TCGEN05 = """
     @%p12 mbarrier.init.shared::cta.b64 [%r10], 1;
     @%p11 tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%r10+16], 128;
@@ -623,11 +640,16 @@ LOOP:
             arrives = [t[2] for t in evaluate(f, {"n": n}) if t[0] == "arrive"]
             self.assertEqual(arrives, idx)
         self.assertEqual(kir_errors(f), [])
-        # not stepped by a constant on every edge: no induction variable, refused as before
-        for step in ("xor.b32 %r50, %r50, 8;", "add.s32 %r50, %r50, %r58;"):
-            self.assertIn(
-                "is not an initialized mbarrier", refusal(sync(loop.format(step=step)))
-            )
+        # not stepped by a constant on every edge: no induction variable, so the offset's
+        # constant (0) lies in no array: the array names it nominally (kir.md change 25),
+        # and the exact address leaves every array from the third trip on (xor: smem+48,
+        # no mbarrier: a kernel error in Lean), as the PTX does
+        f = sync(loop.format(step="xor.b32 %r50, %r50, 8;"))
+        self.assertEqual(f.refusals, [])
+        arrives = [t[1:3] for t in evaluate(f, {"n": 4}) if t[0] == "arrive"]
+        self.assertEqual([placed(f, *a) for a in arrives],
+                         [("mbar_64", 0), ("mbar_64", 1), None, None])  # fmt: skip
+        self.assertEqual(kir_errors(f), [])
 
     def test_select_between_two_arrays(self):
         # `if c: arrive(A[0]) else: arrive(B[0])` if-converted by LLVM into one arrive on
@@ -652,9 +674,63 @@ LOOP:
             ]
             self.assertEqual(arrives, [(bar, 0)])
         self.assertEqual(kir_errors(f), [])
-        # an arm that is no mbarrier: refused
+        # an arm that is no mbarrier: the select's sum names an array nominally (kir.md
+        # change 25), and CTA 1's address, smem+256, is no slot of any (a kernel error in
+        # Lean)
         f = sync(body.replace("selp.b32 %r71, 64, 128", "selp.b32 %r71, 64, 256"))
-        self.assertIn("is not an initialized mbarrier", refusal(f))
+        self.assertEqual(f.refusals, [])
+        got = [
+            [
+                placed(f, *t[1:3])
+                for t in evaluate(f, {"n": 1}, pid=(pid, 0, 0))
+                if t[0] == "arrive"
+            ]
+            for pid in (0, 1)
+        ]
+        self.assertEqual(got, [[("mbar_64", 0)], [None]])
+
+    def test_index_leaving_its_array(self):
+        # LLVM folds another array's offset into the constant: `B[i]` (B at smem+80, 2
+        # slots) at smem + 72 + 8 (i + 1), 72 the last slot of A (smem+64, 2 slots). The use
+        # names A, the array holding 72, with index 1 + i + 1 out of A's range; each array
+        # carries its place (kir.md change 25), from which Lean takes that index to B[i].
+        # With 72 in the padding after A (A one slot), A names it nominally, as Lean
+        # resolves it the same way.
+        for a_slots in (2, 1):
+            init_a = "".join(
+                f"    @%p12 mbarrier.init.shared::cta.b64 [%r10+{64 + 8 * s}], 1;\n"
+                for s in range(a_slots)
+            )
+            f = sync(
+                init_a
+                + """
+    @%p12 mbarrier.init.shared::cta.b64 [%r10+80], 2;
+    @%p12 mbarrier.init.shared::cta.b64 [%r10+88], 2;
+    mov.u32 %r70, %ctaid.x;
+    and.b32 %r71, %r70, 1;
+    add.s32 %r72, %r71, 1;
+    shl.b32 %r73, %r72, 3;
+    add.s32 %r74, %r10, %r73;
+    @%p12 mbarrier.arrive.shared::cta.b64 _, [%r74+72];
+"""
+            )
+            self.assertEqual(f.refusals, [])
+            self.assertEqual(
+                [(b["name"], b["place"]) for b in f.barriers],
+                [
+                    ("mbar_64", {"sym": "smem", "off": 64}),
+                    ("mbar_80", {"sym": "smem", "off": 80}),
+                ],
+            )
+            for pid in (0, 1):
+                (arrive,) = [
+                    t[1:3]
+                    for t in evaluate(f, {"n": 1}, pid=(pid, 0, 0))
+                    if t[0] == "arrive"
+                ]
+                self.assertEqual(arrive, ("mbar_64", 2 + pid))
+                self.assertEqual(placed(f, *arrive), ("mbar_80", pid))
+            self.assertEqual(kir_errors(f), [])
 
     def test_index_computed_after_a_loop(self):
         # %r61 is written before it is read in every trip and read after the loop only

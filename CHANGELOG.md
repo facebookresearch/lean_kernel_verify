@@ -417,3 +417,17 @@ First public release.
   (replicated or ping-pong consumers, each waiting on its own slots): P0-2 is undecided
   there, with a `not decided` line per static waiter and slot (`TripCount.undecided`;
   `tests/lean/split_slots`). Such kernels failed P0-2 before.
+- PTX translation and Lean, KIR change 25: every barrier array carries its `place`, its
+  shared-memory symbol and the byte offset of its slot 0. The translation names an mbarrier
+  by the array that holds the constant part of its address, which LLVM may take from an
+  adjacent array (`B[i]` addressed as `A + 8 n + 8 i`, A the n slots before B), so an index
+  may leave its array: Lean now takes such an index to the slot of the array that holds its
+  address (`Host.placeSlot`) and reports a kernel error only where no array holds it. A
+  barrier index out of range was a kernel error before, which failed every spec of such a
+  kernel although it waits on a valid mbarrier. An address whose constant part lies in no
+  array (the padding between two arrays) is named nominally by an array of its symbol and
+  resolved the same way (refused before), a role whose wait resolves to another array is
+  that array's static waiter in the run (P0-2), and P0-4 notes each such index once per loc
+  (a source index out of range looks the same in the PTX: such a kernel now fails only
+  through the effects of the misdirected event, e.g. a hang) (`tests/lean/barrier_place`,
+  `barrier_place_waiter`, `tests/ptx/test_sync.py` `test_index_leaving_its_array`).

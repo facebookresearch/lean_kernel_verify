@@ -104,7 +104,11 @@ def presumedWhy (rs : RoleSlot) (w : WaitRec) : String :=
 def phases (lo hi : Int) : String := if lo = hi then s!"phase {lo} completes" else s!"phases {lo}..{hi} complete"
 
 def missedWait (h : Host) (cid : Nat × Nat × Nat) (L : SlotLedger) (r : Nat) : String :=
-  s!"role {h.gRoleName cid r} waits on {h.barriers[L.slot.bar]!.decl.name} in its code but has no wait, arrival or transaction event on {h.slotName L.slot} in this run (a bar_init does not count), while {completes L}"
+  let nr := max 1 h.kernel.roles.length
+  -- a static waiter whose code names the array, or one that waited on a slot of it in this run
+  -- at an index that left the array its code names (KIR change 25, Ledger.lean)
+  let code := ((staticWaiters h)[L.slot.bar]?.getD #[]).contains (r % nr)
+  s!"role {h.gRoleName cid r} waits on {h.barriers[L.slot.bar]!.decl.name} {if code then "in its code" else "in this run"} but has no wait, arrival or transaction event on {h.slotName L.slot} in this run (a bar_init does not count), while {completes L}"
 
 def slotIssues (h : Host) (pid : Nat × Nat × Nat) (L : SlotLedger) : Array Issue := Id.run do
   let issue (loc : Loc) (msg : String) : Issue := { loc, context := h.slotCtx pid L.slot, msg }

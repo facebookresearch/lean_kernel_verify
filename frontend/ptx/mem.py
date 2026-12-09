@@ -90,7 +90,12 @@ stage). A use belongs to the array holding the constant of its offset's
 top-level sum (sync.top_const); its index is (offset - start) / 8, exact
 by structure or known trailing zeros (a loop-carried offset slot keeps its constant part
 outside, slot_base), else it is refused: an if-chain over candidate arrays would
-make unreachable waits static waiters for P0-2. Names: `mbar_<start>` (CuTe), or the
+make unreachable waits static waiters for P0-2. The constant part need not be in the slot's
+own array: LLVM may fold another array's offset into it (`b[i]` at `a + 8 n + 8 i`, with a
+the start of the adjacent array of n slots), so an index out of its array's range is no
+error of the kernel by itself; each KIR array carries its `place` (symbol, start; kir.md
+change 25), and Lean takes such an index's address to the slot of the array that holds it
+(an address no array holds stays a kernel error). Names: `mbar_<start>` (CuTe), or the
 Python assignment target of the init's source line (TLX `k_fulls = tlx.alloc_barriers(..)`
 -> k_fulls, `_n` on a repeat), else `mbar_<start>`.
 """
@@ -838,7 +843,9 @@ class Memory:
     # ------------------------------------------------------------- barrier arrays
     def barriers(self, translators: list) -> list:
         """Barrier arrays from the constant init offsets; resolves every event's bar and
-        idx and each role's threads_per_issue. KIR barrier list."""
+        idx and each role's threads_per_issue. KIR barrier list, each array with its
+        `place` (kir.md change 25): its shared symbol and the byte offset of its slot 0,
+        where Lean finds the slot of an index that leaves the array (_resolve)."""
         uses = [u for tr in translators for u in tr.barriers]
         inits = _inits(uses)
         arrays = _runs(inits)
@@ -864,7 +871,12 @@ class Memory:
                 u.event.update({"op": "if", "cond": cond, "then": [then],
                                 "else": [other], "loc": then["loc"]})  # fmt: skip
         return [
-            {"name": names[(s, a)], "count": c, "num": {"e": "const", "w": 32, "v": n}}
+            {
+                "name": names[(s, a)],
+                "count": c,
+                "num": {"e": "const", "w": 32, "v": n},
+                "place": {"sym": s, "off": a},
+            }
             for s, a, n, c, _k in arrays
         ] + cluster.barriers(translators)
 
@@ -1161,10 +1173,15 @@ def _split(arrays: list, uses: list, profiles: dict) -> list:
 
 def _resolve(u, arrays: list, names: dict) -> None:
     """Set the event's bar and idx: the array holding the constant part c of its
-    offset, idx = (c - start) / 8 + the rest / 8 (BarrierUse.rest); if no array holds c,
+    offset, idx = (c - start) / 8 + the rest / 8 (BarrierUse.rest; the rest may take the
+    address into another array: Lean resolves it by the arrays' `place`); if no array holds c,
     the first other reading of the offset (BarrierUse.readings) whose constants all are in
     arrays: the constant counting its induction variables' entry constants (LLVM's
-    strength-reduced `start + 8 * i`), with its rest, or a select between two arrays."""
+    strength-reduced `start + 8 * i`), with its rest, or a select between two arrays; if no
+    reading's are, an array of the symbol that names it nominally (_nominal: c may lie between
+    two arrays, e.g. in the padding after one, with the rest reaching the next), whose index
+    Lean takes to the slot that holds the address (an address no array holds is a kernel
+    error there)."""
 
     def holding(c):
         return next(
@@ -1177,7 +1194,10 @@ def _resolve(u, arrays: list, names: dict) -> None:
         if all(arrs):
             break
     else:
-        raise _err(u, f"{u.sym}+{u.const} is not an initialized mbarrier")
+        nominal = _nominal(u, arrays)
+        if nominal is None:
+            raise _err(u, f"{u.sym}+{u.const} is not an initialized mbarrier")
+        return _set_slot(u, u.event, nominal, u.const, u.rest, names)
     cond, arms = reading
     if cond is not None:
         # a select between two arrays: the event for the first arm, a copy for the
@@ -1187,6 +1207,19 @@ def _resolve(u, arrays: list, names: dict) -> None:
         _set_slot(u, u.select[1], arrs[1], c, rest, names)
     c, rest = arms[0]
     _set_slot(u, u.event, arrs[0], c, rest, names)
+
+
+def _nominal(u, arrays: list):
+    """The array that names use u whose offset's constant c no array holds (_resolve):
+    of the arrays of its symbol at a multiple of 8 bytes from c (its index then exact), the
+    last one starting at or below c, else the first above it; None if there is none. Any of
+    them gives the same address (start + 8 idx = c + rest), whose slot Lean finds by the
+    arrays' `place` (kir.md change 25)."""
+    cands = [x for x in arrays if x[0] == u.sym and (u.const - x[1]) % 8 == 0]
+    below = [x for x in cands if x[1] <= u.const]
+    if below:
+        return max(below, key=lambda x: x[1])
+    return min(cands, key=lambda x: x[1], default=None)
 
 
 def _set_slot(u, event: dict, arr, c: int, rest, names: dict) -> None:

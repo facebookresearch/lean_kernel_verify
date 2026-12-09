@@ -1,0 +1,271 @@
+{
+ "kir_version": 1,
+ "kernel": "barrier_place_waiter",
+ "source": "tests/lean/barrier_place_waiter.kir.json",
+ "ir": "ptx",
+ "grid": [
+  {
+   "e": "const",
+   "v": 1,
+   "w": 32
+  },
+  {
+   "e": "const",
+   "v": 1,
+   "w": 32
+  },
+  {
+   "e": "const",
+   "v": 1,
+   "w": 32
+  }
+ ],
+ "params": [
+  {
+   "name": "MODE",
+   "type": "i32"
+  }
+ ],
+ "tensors": [
+  {
+   "name": "x",
+   "kind": "desc",
+   "elem_bytes": 2,
+   "shape": [
+    {
+     "e": "const",
+     "v": 32,
+     "w": 32
+    },
+    {
+     "e": "const",
+     "v": 128,
+     "w": 32
+    }
+   ],
+   "strides": [
+    {
+     "e": "const",
+     "v": 128,
+     "w": 32
+    },
+    {
+     "e": "const",
+     "v": 1,
+     "w": 32
+    }
+   ],
+   "segments": null,
+   "role": "input",
+   "metadata": false,
+   "box": [
+    32,
+    64
+   ]
+  }
+ ],
+ "barriers": [
+  {
+   "name": "a",
+   "count": {
+    "e": "const",
+    "v": 1,
+    "w": 32
+   },
+   "num": {
+    "e": "const",
+    "v": 2,
+    "w": 32
+   },
+   "place": {
+    "sym": "smem",
+    "off": 64
+   }
+  },
+  {
+   "name": "b",
+   "count": {
+    "e": "const",
+    "v": 1,
+    "w": 32
+   },
+   "num": {
+    "e": "const",
+    "v": 2,
+    "w": 32
+   },
+   "place": {
+    "sym": "smem",
+    "off": 80
+   }
+  }
+ ],
+ "roles": [
+  {
+   "name": "prod",
+   "warps": 1,
+   "threads_per_issue": 1,
+   "body": [
+    {
+     "op": "event",
+     "ev": "expect_tx",
+     "loc": "barrier_place_waiter.py:3",
+     "bar": "b",
+     "idx": {
+      "e": "const",
+      "v": 0,
+      "w": 32
+     },
+     "bytes": {
+      "e": "const",
+      "v": 4096,
+      "w": 32
+     }
+    },
+    {
+     "op": "event",
+     "ev": "arrive",
+     "loc": "barrier_place_waiter.py:3",
+     "bar": "b",
+     "idx": {
+      "e": "const",
+      "v": 0,
+      "w": 32
+     }
+    },
+    {
+     "op": "event",
+     "ev": "tma_load",
+     "loc": "barrier_place_waiter.py:3",
+     "desc": "x",
+     "coords": [
+      {
+       "e": "const",
+       "v": 0,
+       "w": 32
+      },
+      {
+       "e": "const",
+       "v": 0,
+       "w": 32
+      }
+     ],
+     "bar": "b",
+     "idx": {
+      "e": "const",
+      "v": 0,
+      "w": 32
+     }
+    },
+    {
+     "op": "event",
+     "ev": "expect_tx",
+     "loc": "barrier_place_waiter.py:4",
+     "bar": "b",
+     "idx": {
+      "e": "const",
+      "v": 1,
+      "w": 32
+     },
+     "bytes": {
+      "e": "const",
+      "v": 4096,
+      "w": 32
+     }
+    },
+    {
+     "op": "event",
+     "ev": "arrive",
+     "loc": "barrier_place_waiter.py:4",
+     "bar": "b",
+     "idx": {
+      "e": "const",
+      "v": 1,
+      "w": 32
+     }
+    },
+    {
+     "op": "event",
+     "ev": "tma_load",
+     "loc": "barrier_place_waiter.py:4",
+     "desc": "x",
+     "coords": [
+      {
+       "e": "const",
+       "v": 0,
+       "w": 32
+      },
+      {
+       "e": "const",
+       "v": 64,
+       "w": 32
+      }
+     ],
+     "bar": "b",
+     "idx": {
+      "e": "const",
+      "v": 1,
+      "w": 32
+     }
+    }
+   ]
+  },
+  {
+   "name": "c0",
+   "warps": 1,
+   "threads_per_issue": 1,
+   "body": [
+    {
+     "op": "event",
+     "ev": "wait",
+     "loc": "barrier_place_waiter.py:8",
+     "bar": "a",
+     "idx": {
+      "e": "const",
+      "v": 2,
+      "w": 32
+     },
+     "parity": {
+      "e": "const",
+      "v": 0,
+      "w": 32
+     }
+    }
+   ]
+  },
+  {
+   "name": "c1",
+   "warps": 1,
+   "threads_per_issue": 1,
+   "body": [
+    {
+     "op": "event",
+     "ev": "wait",
+     "loc": "barrier_place_waiter.py:12",
+     "bar": "b",
+     "idx": {
+      "e": "const",
+      "v": 1,
+      "w": 32
+     },
+     "parity": {
+      "e": "const",
+      "v": 0,
+      "w": 32
+     }
+    }
+   ]
+  }
+ ],
+ "case": {
+  "name": "place_waiter",
+  "inputs": [
+   {
+    "name": "split",
+    "params": {
+     "MODE": 0
+    }
+   }
+  ]
+ }
+}

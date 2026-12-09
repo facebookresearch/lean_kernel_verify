@@ -157,3 +157,6 @@ handoff handoff.py:16: cta (0,0,0) role reader: handoff mbox: its putter role re
 handoff_group handoff.py:8: cta (0,0,0) role putter_b: handoff mbox: its putter roles recorded different values at their arrive 1 on full[0]
 handoff_ring handoff_ring.py:16: cta (0,0,0) role reader: handoff ring[1]: its putter role recorded no value at its arrive 1 on full[0]
 ledger_chain ledger_chain.py:5: cta (0,0,0) slot s[0] role c: wait #1 has parity 0, expected 1 (consumer convention, sequence [0, 0]): it repeats the previous parity, but 2 arrival(s) may precede it and 2 complete the next phase
+barrier_place barrier_place.py:4: cta (0,0,0) role prod: barrier index a[4] out of range (num 2), at smem+96, which no mbarrier array holds
+barrier_place_waiter barrier_place_waiter.py:4: cta (0,0,0) slot b[1]: not decided on this input: role c0 waits on b in this run but has no wait, arrival or transaction event on b[1] in this run (a bar_init does not count), while the slot completes 1 times (1 arrivals / count 1) and receives 4096 TMA bytes, which role(s) c1 wait on
+barrier_place note: barrier_place.py:4: cta (0,0,0) role prod: barrier index a[2] (num 2) is b[0], by its address (KIR change 25)

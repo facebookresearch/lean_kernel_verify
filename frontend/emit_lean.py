@@ -555,7 +555,13 @@ def emit(
         "  tensors := [\n    " + ",\n    ".join(map(tensor, k["tensors"])) + "]",
         "  barriers := "
         + llist(
-            f"{{ name := {lstr(b['name'])}, count := {expr(b['count'])}, num := {expr(b['num'])} }}"
+            f"{{ name := {lstr(b['name'])}, count := {expr(b['count'])}, num := {expr(b['num'])}"
+            + (
+                f", place := some ({lstr(b['place']['sym'])}, {b['place']['off']})"
+                if "place" in b
+                else ""
+            )
+            + " }"
             for b in k["barriers"]
         ),
         f"  roles := {llist(role_defs)}",

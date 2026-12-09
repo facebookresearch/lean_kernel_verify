@@ -370,7 +370,8 @@ structure SlotLedger where
   tmaBytes : Int
   /-- One entry per role that touched the slot, in role order. -/
   roles : Array RoleSlot
-  /-- Roles whose code waits on this barrier array. -/
+  /-- Roles whose code waits on this barrier array, or that waited on one of its slots in
+  their CTA in this run (an index that leaves its array: KIR change 25). -/
   staticWaiters : Array Nat
   /-- Some role's code initializes this barrier array: the slot needs exactly one
   `bar_init` in its CTA (an array no `bar_init` names, as in hand-written fixtures, is taken
@@ -1120,6 +1121,10 @@ def ledger (h : Host) (c : ClusterTrace) (precise : Bool := false) : Array SlotL
   let slot (s : Slot) : Nat := base[s.cta * nb + s.bar]! + s.idx
   let tx (load : Bool) (n : Int) (loc : Loc) (pos : Nat) (rs : RoleSlot) : RoleSlot :=
     { rs with tx := rs.tx.push { load, bytes := n, loc, arrivedBefore := rs.total, pos } }
+  -- per barrier array, the kernel's roles that waited on one of its slots in their own CTA in
+  -- this cluster: a static waiter too (an index that leaves its array waits on another array's
+  -- slot, KIR change 25; otherwise the role's code names the array anyway)
+  let mut waited : Array (Array Nat) := Array.replicate nb #[]
   for rt in roles do
     let r := rt.role
     for (e, pos) in rt.events.zipIdx do
@@ -1136,6 +1141,8 @@ def ledger (h : Host) (c : ClusterTrace) (precise : Bool := false) : Array SlotL
         let w : WaitRec := { parity := p, loc := e.loc, pos, minPhase := 0, assumedPhase := 0, phase := 0,
                              presumed := false, stale := none, lapped := none, blocked := none }
         L := bump L (slot s) e.loc r (fun rs => { rs with waits := rs.waits.push w }) id
+        if s.cta == r / nr && !waited[s.bar]!.contains (r % nr) then
+          waited := waited.modify s.bar (·.push (r % nr))
       | .tmaLoad _ _ s n | .landTx s n =>
         L := bump L (slot s) e.loc r (tx true n e.loc pos) fun l => { l with tmaBytes := l.tmaBytes + n }
       | _ => pure ()
@@ -1174,7 +1181,8 @@ def ledger (h : Host) (c : ClusterTrace) (precise : Bool := false) : Array SlotL
     cur := decomposed
     if converged || cycle then break
   let blocked := deadlocks cur (waitBounds cur n (·.assumedPhase)) sizes
-  let sw := staticWaiters h
+  let sw := (staticWaiters h).zipIdx.map fun (rs, b) =>
+    rs ++ (waited[b]?.getD #[]).filter (!rs.contains ·)
   let inited := initDeclared h
   let mark (rs : RoleSlot) : RoleSlot := { rs with waits := rs.waits.map fun w =>
     { w with blocked := (blocked.find? fun (r, p, _) => r == rs.role && p == w.pos).map (·.2.2) } }

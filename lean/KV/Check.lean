@@ -308,7 +308,8 @@ def SpecId.resultWith (s : SpecId) (r : Run) (sh : Shared) : SpecResult :=
     p0 issues notes
   | .barrier =>
     let Ls := sh.ledgers.get
-    p0 (Barrier.issues r.host Ls) (Barrier.notes r.host Ls) (unconverged r.host Ls ++ Barrier.undecided r.host Ls)
+    p0 (Barrier.issues r.host Ls) (Barrier.notes r.host Ls ++ Barrier.placedNotes r)
+      (unconverged r.host Ls ++ Barrier.undecided r.host Ls)
   | .maskElision =>
     -- `MaskElision.issues r.certainPart` and `MaskElision.notes r` from the shared targets and
     -- ledgers, as for P0-3

@@ -447,6 +447,42 @@ def split_putter(k):  # handoff: the putter as two parts of one role group
 
 MUTATIONS = [
     (
+        "barrier_place",
+        "a barrier place that is no object (KIR change 25)",
+        lambda k: k["barriers"][0].update(place="smem"),
+        "expected an object",
+    ),
+    (
+        "barrier_place",
+        "a barrier place without its offset",
+        lambda k: k["barriers"][0]["place"].pop("off"),
+        "missing field 'off'",
+    ),
+    (
+        "barrier_place",
+        "a barrier place of an empty symbol",
+        lambda k: k["barriers"][0]["place"].update(sym=""),
+        "must not be empty",
+    ),
+    (
+        "barrier_place",
+        "a barrier place at a negative offset",
+        lambda k: k["barriers"][0]["place"].update(off=-8),
+        "must be >= 0",
+    ),
+    (
+        "barrier_place",
+        "a barrier place off an 8-byte boundary",
+        lambda k: k["barriers"][0]["place"].update(off=68),
+        "must be a multiple of 8",
+    ),
+    (
+        "barrier_place",
+        "two barrier arrays over the same bytes",
+        lambda k: k["barriers"][1]["place"].update(off=72),
+        "overlaps the bytes of $.barriers[0]",
+    ),
+    (
         "pipeline_ok",
         "a warp_sync in a P0 KIR",
         lambda k: k["roles"][0]["body"].append(

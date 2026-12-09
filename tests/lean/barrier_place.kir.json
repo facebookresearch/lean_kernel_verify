@@ -1,0 +1,245 @@
+{
+ "kir_version": 1,
+ "kernel": "barrier_place",
+ "source": "tests/lean/barrier_place.kir.json",
+ "ir": "ptx",
+ "grid": [
+  {
+   "e": "const",
+   "v": 1,
+   "w": 32
+  },
+  {
+   "e": "const",
+   "v": 1,
+   "w": 32
+  },
+  {
+   "e": "const",
+   "v": 1,
+   "w": 32
+  }
+ ],
+ "params": [
+  {
+   "name": "MODE",
+   "type": "i32"
+  }
+ ],
+ "tensors": [
+  {
+   "name": "out",
+   "kind": "global",
+   "elem_bytes": 4,
+   "shape": [
+    {
+     "e": "const",
+     "v": 4,
+     "w": 32
+    }
+   ],
+   "strides": [
+    {
+     "e": "const",
+     "v": 1,
+     "w": 32
+    }
+   ],
+   "segments": null,
+   "role": "output",
+   "metadata": false
+  }
+ ],
+ "barriers": [
+  {
+   "name": "a",
+   "count": {
+    "e": "const",
+    "v": 1,
+    "w": 32
+   },
+   "num": {
+    "e": "const",
+    "v": 2,
+    "w": 32
+   },
+   "place": {
+    "sym": "smem",
+    "off": 64
+   }
+  },
+  {
+   "name": "b",
+   "count": {
+    "e": "const",
+    "v": 1,
+    "w": 32
+   },
+   "num": {
+    "e": "const",
+    "v": 2,
+    "w": 32
+   },
+   "place": {
+    "sym": "smem",
+    "off": 80
+   }
+  }
+ ],
+ "roles": [
+  {
+   "name": "prod",
+   "warps": 1,
+   "threads_per_issue": 1,
+   "body": [
+    {
+     "op": "for",
+     "var": "k",
+     "lb": {
+      "e": "const",
+      "v": 0,
+      "w": 32
+     },
+     "ub": {
+      "e": "const",
+      "v": 2,
+      "w": 32
+     },
+     "step": {
+      "e": "const",
+      "v": 1,
+      "w": 32
+     },
+     "body": [
+      {
+       "op": "event",
+       "ev": "arrive",
+       "loc": "barrier_place.py:4",
+       "bar": "a",
+       "idx": {
+        "e": "bin",
+        "o": "add",
+        "a": {
+         "e": "const",
+         "v": 2,
+         "w": 32
+        },
+        "b": {
+         "e": "bin",
+         "o": "add",
+         "a": {
+          "e": "var",
+          "name": "k",
+          "w": 32
+         },
+         "b": {
+          "e": "bin",
+          "o": "mul",
+          "a": {
+           "e": "const",
+           "v": 2,
+           "w": 32
+          },
+          "b": {
+           "e": "var",
+           "name": "MODE",
+           "w": 32
+          },
+          "w": 32
+         },
+         "w": 32
+        },
+        "w": 32
+       }
+      }
+     ],
+     "loc": "barrier_place.py:3"
+    }
+   ]
+  },
+  {
+   "name": "cons",
+   "warps": 1,
+   "threads_per_issue": 1,
+   "body": [
+    {
+     "op": "for",
+     "var": "k",
+     "lb": {
+      "e": "const",
+      "v": 0,
+      "w": 32
+     },
+     "ub": {
+      "e": "const",
+      "v": 2,
+      "w": 32
+     },
+     "step": {
+      "e": "const",
+      "v": 1,
+      "w": 32
+     },
+     "body": [
+      {
+       "op": "event",
+       "ev": "wait",
+       "loc": "barrier_place.py:8",
+       "bar": "b",
+       "idx": {
+        "e": "var",
+        "name": "k",
+        "w": 32
+       },
+       "parity": {
+        "e": "const",
+        "v": 0,
+        "w": 32
+       }
+      }
+     ],
+     "loc": "barrier_place.py:7"
+    },
+    {
+     "op": "event",
+     "ev": "gstore",
+     "loc": "barrier_place.py:9",
+     "tensor": "out",
+     "offsets": {
+      "t": "range",
+      "start": 0,
+      "end": 4,
+      "shape": [
+       4
+      ],
+      "w": 32
+     },
+     "mask": null
+    }
+   ]
+  }
+ ],
+ "case": {
+  "name": "place",
+  "inputs": [
+   {
+    "name": "in_b",
+    "params": {
+     "MODE": 0
+    },
+    "intended_writes": {
+     "out": "all"
+    }
+   },
+   {
+    "name": "outside",
+    "params": {
+     "MODE": 1
+    },
+    "intended_writes": {
+     "out": "all"
+    }
+   }
+  ]
+ }
+}

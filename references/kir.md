@@ -313,6 +313,22 @@ follow items 1 to 3, 6 and 8.
     landings: a landing's load (change 15's `bar`/`idx`, the role's next transaction event on
     the slot) may have other landings on its slot between it and the load (P1-2's landing test
     reads that too).
+25. **Barrier array places (PTX translation).** A barrier array may carry `place`
+    (`{"sym", "off"}`: its shared-memory symbol and the byte offset of its slot 0, a multiple
+    of 8; `frontend/kir.py` checks the shape and that the arrays of one symbol with a const
+    `num` cover disjoint bytes). An event's index outside its array's range is then the
+    address `off + 8 idx` of the symbol: the slot of the array of that symbol that holds it
+    (Eval.lean `slotOf`, `Host.placeSlot`), and a kernel error only if no array holds it at a
+    slot's start; without a place it stays a kernel error. The PTX translation gives every
+    array its place and names an mbarrier by the array that holds the constant part of its
+    address, which LLVM may take from an adjacent array (`B[i]` addressed as `A + 8 n + 8 i`
+    for the n slots of A before B), or nominally by an array of the symbol when no array
+    holds that constant (`frontend_ptx.md`, "Memory"). A role whose wait resolves so to
+    another array counts as that array's static waiter in the run (P0-2, `Ledger.lean`), and
+    P0-4 notes each resolution (`Barrier.placedNotes`): a source index out of range looks the
+    same in the PTX.
+    IR.lean's `Barrier` gained `place`, which `emit_lean.py` emits as `none` where absent:
+    old KIR stays valid and is decided as before.
 
 ## Top level
 
@@ -385,7 +401,9 @@ follow items 1 to 3, 6 and 8.
     strides must not overlap, so that an element offset has a unique row
     (checked per input).
 - `Barrier = {"name", "count": Expr, "num": Expr}` (an array of `num`
-  mbarriers).
+  mbarriers), optionally with `place` (change 25): `{"sym": str, "off": int}`, the
+  shared-memory symbol the array lies in and the byte offset of its slot 0 (a multiple of
+  8); the arrays of one symbol with a const `num` cover disjoint bytes.
 - `tmem` (P1 KIR only, change 10):
   `{"cols": 32 | 64 | 128 | 256 | 512, "base": "zero" | "relative"}`, the CTA's
   TMEM allocation. `zero`: addresses are absolute (the fake-zero-base idiom,

@@ -141,6 +141,7 @@ NOT_DECIDED_HEAD = "not decided on this input"
 EVAL_ERROR_KINDS = {
     ("eval_errors", "assert_fail"): "kernel",
     ("eval_errors", "barrier_index"): "kernel",
+    ("barrier_place", "outside"): "kernel",
     ("eval_errors", "for_step_zero"): "kernel",
     ("eval_errors", "negative_grid"): "kernel",
     ("eval_errors", "div_zero"): "limit",

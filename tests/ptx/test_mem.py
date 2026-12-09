@@ -816,11 +816,15 @@ LOOP:
     @%p9 mbarrier.arrive.shared::cta.b64 _, [%r15];
 """)
         self.assertIn("multiple of 8", f.refusals[0]["msg"])
+        # an address no array holds: the array of its symbol names it nominally, its index
+        # out of range (kir.md change 25: a kernel error in Lean)
         f = bars("""
     @%p12 mbarrier.init.shared::cta.b64 [%r10], 1;
     @%p9 mbarrier.arrive.shared::cta.b64 _, [%r10+64];
 """)
-        self.assertIn("not an initialized mbarrier", f.refusals[0]["msg"])
+        self.assertEqual(f.refusals, [])
+        (arrive,) = events(f, "arrive")
+        self.assertEqual((arrive["bar"], arrive["idx"]["v"]), ("mbar_0", 8))
 
 
 if __name__ == "__main__":

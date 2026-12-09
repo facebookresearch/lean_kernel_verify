@@ -22,7 +22,9 @@ and returns one event trace per (CTA, role).
 * Verdict errors (evaluation stops: every spec's theorem is refuted), each of a kind
   (`ErrKind`, references/specs.md "Evaluation errors"). `kernel`, a certain error of the
   kernel or its host on the input, so every spec FAILs: a failed device `assert`, a barrier
-  index out of range, a `for` that starts below its upper bound with a step that is not
+  index out of range (with a `place`, KIR change 25: whose address no mbarrier array of the
+  symbol holds; one that another array holds is that array's slot, `slotOf`), a `for` that
+  starts below its upper bound with a step that is not
   positive (it never ends; with no trips it runs nothing), a negative grid dimension, a
   grid the cluster dims do not divide, an event naming a CTA outside the cluster.
   `limit`, a known limit of the model, so no spec is decided and it is not an error:
@@ -466,6 +468,8 @@ structure RoleTrace where
   model does not fix reached (`gdirty`, stores of data). -/
   stores : Array (Word × Int) := #[]
   dirty : Array Word := #[]
+  /-- KIR change 25: the barrier indexes the role resolved by their address (St). -/
+  placed : Array (Loc × String) := #[]
 
 /-- Where a stopped trace stopped: the `assume`'s or the blocked take's loc, else its last
 event's (the `metaOob` event). -/
@@ -588,6 +592,9 @@ structure St where
   (`RoleTrace`). -/
   stores : Array (Word × Int) := #[]
   dirty : Array Word := #[]
+  /-- KIR change 25: the barrier indexes the role resolved by their address (`slotOf`), once
+  per loc: the loc and what it addressed (`RoleTrace`). -/
+  placed : Array (Loc × String) := #[]
   /-- Variables of `rget`s of slots no role wrote, or of takes whose store is data: reading one
   is a model limit, with its message (in a witness KIR, KIR change 23, also claims of words
   left out of the schedule: reading one stops the role). -/
@@ -923,6 +930,23 @@ def ctaOf (loc : Loc) (what : String) (cta : Option Expr) : M Nat := do
     if 0 ≤ r && r < c.host.csize then pure r.toNat
     else throwK loc .kernel s!"{what} names CTA rank {r}, outside the cluster of {c.host.csize} CTA(s)"
 
+/-- KIR change 25: the slot of array `b`'s index `i` outside its range, in the array of the
+same shared-memory symbol that holds byte offset `off + 8 i` (`b`'s `place` (sym, off)), as
+(array, index); none without a place or if no such array holds that offset at a slot's start.
+The frontend names an mbarrier by the array that holds the constant part of its address, which
+LLVM may take from an adjacent array (`b[i]` at `a + 8 n + 8 i`), so such an index is no error
+of the kernel by itself; the address is exact, so the slot that holds it is the one used. -/
+def Host.placeSlot (h : Host) (b : Nat) (i : Int) : Option (Nat × Nat) := do
+  let (s, o) ← (h.barriers[b]?).bind (·.decl.place)
+  let a : Int := o + 8 * i
+  h.barriers.zipIdx.findSome? fun (x, b') =>
+    match x.decl.place with
+    | some (s', o') =>
+      if s' == s && (o' : Int) ≤ a && a < o' + 8 * x.num && (a - o') % 8 == 0 then
+        some (b', (a - o').toNat / 8)
+      else none
+    | none => none
+
 def slotOf (loc : Loc) (bar : String) (idx : Expr) (cta : Nat) : M Slot := do
   let h := (← read).host
   let i ← evalInt loc idx
@@ -931,7 +955,16 @@ def slotOf (loc : Loc) (bar : String) (idx : Expr) (cta : Nat) : M Slot := do
   | some b =>
     let num := (h.barriers[b]?.map (·.num)).getD 0
     if 0 ≤ i && i < num then pure { bar := b, idx := i.toNat, cta }
-    else throwK loc .kernel s!"barrier index {bar}[{i}] out of range (num {num})"
+    else match h.placeSlot b i with
+      | some (b', j) =>
+        let what := s!"{bar}[{i}] (num {num}) is {h.barriers[b']!.decl.name}[{j}]"
+        modify fun st => if st.placed.any (·.1 == loc) then st else { st with placed := st.placed.push (loc, what) }
+        pure { bar := b', idx := j, cta }
+      | none =>
+        let where_ := match (h.barriers[b]?).bind (·.decl.place) with
+          | some (s, o) => s!", at {s}+{(o : Int) + 8 * i}, which no mbarrier array holds"
+          | none => ""
+        throwK loc .kernel s!"barrier index {bar}[{i}] out of range (num {num}){where_}"
 
 /-- The ranks of a CTA mask (`none`: the issuing CTA), ascending. A bit at or above the
 cluster size is a kernel error. -/
@@ -1347,7 +1380,7 @@ def runRoleRun (h : Host) (pid : Nat × Nat × Nat) (ri : Nat) (role : Role) (ra
     (ref : Bool := false) : RoleRun :=
   let trace (s : St) (stopped : Bool) (why : StopWhy) (blocked : Bool) : RoleTrace :=
     { role := ri, events := s.trace, stopped, why, claimed := s.claimed, puts := s.puts,
-      claimWords := s.claimWords, blocked, stores := s.stores, dirty := s.dirty }
+      claimWords := s.claimWords, blocked, stores := s.stores, dirty := s.dirty, placed := s.placed }
   match runM h pid role true (execBlock role.body) rank records cta relay prof ref with
   | .ok () s => { trace := .ok (trace s false .metaOob false), records := s.records, relay := s.relay,
                   evals := s.evals, profLoc := s.profLoc }
