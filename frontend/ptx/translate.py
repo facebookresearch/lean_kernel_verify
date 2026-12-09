@@ -41,6 +41,8 @@ Policy (a dict; `policy()` fills the family defaults):
                     "warps": partition refinement from the whole block, roles
                     warps<a>_<b> (CuTe)
     src_root        the export root: KIR locs name files below it
+    generated       {path: KIR name} (TTGIR): generated sources, source files like those
+                    below src_root, their KIR locs `<name>:line` (_locs)
     loc_prefix      "fbcode/" (TTGIR) or "" (CuTe)
     loc_mode        "file_line": the innermost .loc frame below src_root (TLX, DSL
                     4.6.1); "line_only": DSL 4.4.2, the one .file is the
@@ -775,9 +777,13 @@ def _launch_dims(fn, records) -> tuple:
 
 
 def _locs(fn, pol) -> tuple:
-    """({id(instr): KIR loc}, {id(instr): (source path, line)}) per policy loc_mode."""
+    """({id(instr): KIR loc}, {id(instr): (source path, line)}) per policy loc_mode. A frame
+    in a generated source (policy `generated`: {path: KIR name}, the TLX dump's
+    generated_sources as the PTX names them through parse's file_map) is a source frame
+    like one below src_root, its KIR loc `<name>:line`."""
     root = str(pol.get("src_root") or "").rstrip("/") + "/"
     prefix, mode = pol.get("loc_prefix", ""), pol.get("loc_mode", "file_line")
+    generated = pol.get("generated") or {}
     locs, srcs = {}, {}
     cur, src = "unknown", None
     lines: dict = {}
@@ -785,15 +791,20 @@ def _locs(fn, pol) -> tuple:
         loc = i.loc
         if pol.get("asm_locs") and i.asm is not None:
             loc = fn.asm_locs[i.asm] or loc
-        frame = _frame(loc, root, mode, lines)
+        frame = _frame(loc, root, mode, lines, generated)
         if frame is not None:
             src = frame
-            cur = f"{prefix}{frame[0][len(root) :]}:{frame[1]}"
+            name = generated.get(frame[0])
+            cur = (
+                f"{name}:{frame[1]}"
+                if name is not None
+                else f"{prefix}{frame[0][len(root) :]}:{frame[1]}"
+            )
         locs[id(i)], srcs[id(i)] = cur, src
     return locs, srcs
 
 
-def _frame(loc, root, mode, lines):
+def _frame(loc, root, mode, lines, generated=()):
     """(path, line) of the frame a KIR loc names, or None (inherit the previous one)."""
     if loc is None:
         return None
@@ -802,7 +813,7 @@ def _frame(loc, root, mode, lines):
             return None
         return loc.file, loc.line
     for f in loc.chain():
-        if f.file.startswith(root):
+        if f.file.startswith(root) or f.file in generated:
             return f.file, f.line
     return None
 

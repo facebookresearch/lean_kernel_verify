@@ -18,7 +18,9 @@ and grid, and compiled at the launch with
 options=...)`, the call JITFunction makes on a cache miss on that GPU, under the compiler
 settings the host has in effect there (knobs, environment, a compile-stage hook), once per
 kernel-cache entry (capture.py, compiles.py). A specialization's key also covers the
-settings that differ from the dump's own; dump.json `specs[key].compile` records them.
+settings that differ from the dump's own and the generated sources it was compiled from;
+dump.json `specs[key].compile` records them, and `generated_sources` the generated texts
+(written to <out>/generated/).
 
 An input the host refuses (host_errors.py: a `raise` or `assert` statement of the
 exported sources raises, or a torch check they call fails) keeps the launches made before the exception and records the exception
@@ -117,9 +119,18 @@ def load_entry(case: dict, mode):
     return module, entry
 
 
-def spec_key(launch) -> str:
-    """A launch's specialization key (capture.Launch.key)."""
-    return launch.key()
+def spec_key(launch, kernels: dict) -> str:
+    """A launch's specialization key (capture.Launch.key), told apart by its PTX's digest
+    where an earlier specialization with that key (in `kernels`) compiled to another PTX
+    (two jit functions of one name and signature, e.g. generated from different texts)."""
+    key = launch.key()
+    other = kernels.get(key)
+    if other is None or other is launch.compiled:
+        return key
+    ptx = launch.compiled.asm["ptx"]
+    if other.asm["ptx"] == ptx:
+        return key
+    return launch.key(hashlib.sha256(ptx.encode()).hexdigest())
 
 
 def main() -> None:
@@ -227,7 +238,7 @@ def _run(case: dict, out: Path, wanted: set | None, target: str) -> dict:
         cpu_copies: list[dict] = []
         for launch in cap.launches:
             k = len(writes)
-            key = spec_key(launch)
+            key = spec_key(launch, kernels)
             if key not in kernels:
                 kernels[key], records[key] = launch.compiled, launch.compile_record
                 # A stage hook that replaced a stage after ttgir: the TTGIR's write set
@@ -331,6 +342,14 @@ def _run(case: dict, out: Path, wanted: set | None, target: str) -> dict:
         }
         if records[key]:
             compiled[key]["compile"] = records[key]
+    generated = {
+        name: compiles.generated[name]
+        for rec in (records[k] for k in compiled)
+        for name in rec.get("sources", [])
+    }
+    for gen in generated.values():
+        (out / gen.path()).parent.mkdir(parents=True, exist_ok=True)
+        (out / gen.path()).write_text(gen.text)
 
     dump = {
         "case": case["name"],
@@ -357,6 +376,8 @@ def _run(case: dict, out: Path, wanted: set | None, target: str) -> dict:
         "specs": compiled,
         "inputs": inputs,
     }
+    if generated:
+        dump["generated_sources"] = {n: g.entry() for n, g in sorted(generated.items())}
     (out / "dump.json").write_text(json.dumps(dump, indent=1))
     rejected = sum("host_error" in i for i in inputs)
     print(

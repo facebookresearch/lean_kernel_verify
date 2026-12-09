@@ -4,7 +4,7 @@
 # LICENSE file in the root directory of this source tree.
 
 """The TTGIR dump compiles each launch under the compiler settings the host has in effect
-at the launch (frontend/ttgir/compiles.py).
+at the launch, and records generated sources (frontend/ttgir/compiles.py).
 
     buck2 test fbcode//lean_kernel_verify/tests/ttgir:test_compiles
 
@@ -22,7 +22,14 @@ and what to_kir makes of it, in the PTX translation and in the legacy TTGIR one:
   kernel; the legacy translation refuses the hooked specialization (its TTGIR is not
   what runs), the PTX translation translates it;
 * settings whose effect LKV does not reproduce (a hook that replaces the cubin stage, a
-  jit_cache_hook) refuse every variant of the specialization, naming the setting.
+  jit_cache_hook) refuse every variant of the specialization, naming the setting;
+* a jit function the host makes from text it generated (an `unroll_varargs`-style exec
+  under a `<...>` file name with linecache patched) is a generated source: its text and
+  origin are recorded, a copy is written next to dump.json, and both translations give
+  its locations as `<name>:line` (work anchors read the copy); a text that is not the one
+  the function was compiled from (replaced since, or an exported function whose source was
+  replaced) refuses the specialization; two texts under one file name are two sources and
+  two specializations.
 """
 
 import os
@@ -48,9 +55,10 @@ from ...frontend.ttgir import dump, to_kir
 
 MODULE = "lkv_host_compile"
 
-KERNELS = """
+KERNELS = '''
 import contextlib
 import functools
+import linecache
 
 import triton
 import triton.language as tl
@@ -130,7 +138,59 @@ def run_cache_hook(x):
         probe[_grid(x)](x, x.numel(), BLOCK=128)
     finally:
         knobs.runtime.jit_cache_hook = prev
+
+
+@triton.jit
+def gen_copy(x_ptr, n, BLOCK: tl.constexpr):  # the original the generator copies
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    tl.store(x_ptr + offs, tl.load(x_ptr + offs, mask=offs < n), mask=offs < n)
+
+
+GEN = """def gen_copy(x_ptr, n, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    v = tl.load(x_ptr + offs, mask=offs < n)
+    tl.store(x_ptr + offs, v + 2, mask=offs < n)
 """
+GEN_FILE = "<lkv-gen-copy-1>"
+_TEXTS = {}
+_getlines = linecache.getlines
+
+
+def _patched_getlines(filename, module_globals=None):
+    if filename in _TEXTS:
+        return _TEXTS[filename]
+    return _getlines(filename, module_globals)
+
+
+def make_generated(text=GEN):
+    # as unroll_varargs does: compile the text under a made-up file name whose lines
+    # linecache returns, exec it in this module's globals, jit the function
+    _TEXTS[GEN_FILE] = text.splitlines(keepends=True)
+    linecache.getlines = _patched_getlines
+    scope = {}
+    exec(compile(text, GEN_FILE, "exec"), globals(), scope)
+    return triton.jit(scope["gen_copy"])
+
+
+def run_generated(x, variant=False, stale=False):
+    kernel = make_generated(GEN.replace("v + 2", "v + 3") if variant else GEN)
+    if stale:  # the file name gets another text after the function was made
+        _TEXTS[GEN_FILE] = ("# replaced\\n" + GEN).splitlines(keepends=True)
+    kernel[_grid(x)](x, x.numel(), BLOCK=128)
+
+
+@triton.jit
+def edited(x_ptr, n, BLOCK: tl.constexpr):
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    tl.store(x_ptr + offs, tl.load(x_ptr + offs, mask=offs < n) + 1, mask=offs < n)
+
+
+def run_edited(x):
+    edited._unsafe_update_src(edited.src.replace("+ 1", "+ 5"))
+    edited[_grid(x)](x, x.numel(), BLOCK=128)
+'''
 
 X = {"dtype": "float32", "shape": [300]}
 
@@ -292,6 +352,81 @@ class CompilesTest(unittest.TestCase):
                 with mock.patch.dict(os.environ, {"LKV_FRONTEND": "ptx"}):
                     nb = to_kir.translate_nb(self.out / c["name"] / "dump.json", c)
                 self.assertIsInstance(nb[key], to_kir.KirError)
+
+    def test_generated_sources_are_sources(self):
+        c = case(self.root, "run_generated", "gen_copy", work={"block": "pid"})
+        d = dump.run(c, self.out / c["name"])
+        name = "<lkv-gen-copy-1>"
+        (key,) = d["specs"]
+        self.assertEqual(d["specs"][key]["compile"], {"sources": [name]})
+        gen = d["generated_sources"][name]
+        self.assertEqual(
+            {k: gen[k] for k in ("file", "path", "lines", "functions", "origin")},
+            {
+                "file": name,
+                "path": "generated/lkv-gen-copy-1.py",
+                "lines": 5,
+                "functions": [{"function": "gen_copy", "line": 1}],
+                "origin": {
+                    "module": MODULE,
+                    "function": "gen_copy",
+                    "file": f"fbcode/{MODULE}.py",
+                    "line": self.line_of("def gen_copy"),
+                },
+            },
+        )
+        copy = (self.out / c["name"] / gen["path"]).read_text()
+        self.assertEqual(copy, sys.modules[MODULE].GEN)
+        # both translations name the generated lines (load at 4, store at 5, the work
+        # field `pid` at 2: the anchors read the copy)
+        for frontend in ("ptx", "legacy"):
+            with self.subTest(frontend=frontend):
+                (kir,) = self.translate(c, frontend).values()
+                self.assertIsInstance(kir, dict)
+                self.assertEqual(locs(kir), {f"{name}:4", f"{name}:5"})
+                every = locs(kir, kinds={e for r in kir["roles"] for e in
+                                         (x["ev"] for x in events(r["body"]))})  # fmt: skip
+                self.assertTrue(all(loc.startswith(f"{name}:") for loc in every), every)
+                self.assertIn(
+                    "work", {x["ev"] for r in kir["roles"] for x in events(r["body"])}
+                )
+        with mock.patch.dict(os.environ, {"LKV_FRONTEND": "ptx"}):
+            (nb,) = to_kir.translate_nb(self.out / c["name"] / "dump.json", c).values()
+        self.assertIsInstance(nb, dict)
+
+    def test_texts_that_are_not_the_compiled_ones_are_refused(self):
+        for entry, kernel, args, why in (
+            ("run_generated", "gen_copy", {"stale": True},
+             r"gen_copy comes from <lkv-gen-copy-1>, which is no file, and the text"),
+            ("run_edited", "edited", {},
+             rf"edited was compiled from a text that is not its file's \(fbcode/{MODULE}.py:"),
+        ):  # fmt: skip
+            with self.subTest(entry=entry):
+                c = case(self.root, entry, kernel)
+                c["name"] += "_stale"
+                d = self.dump(c, **args)
+                (key,) = d["specs"]
+                (reason,) = d["specs"][key]["compile"]["unmodeled"]
+                self.assertRegex(reason, why)
+                err = self.translate(c, "ptx")[key]
+                self.assertIsInstance(err, to_kir.KirError)
+                self.assertEqual(err.kind, "gap")
+
+    def test_two_texts_under_one_file_name_are_two_sources(self):
+        c = case(self.root, "run_generated", "gen_copy", n_inputs=2)
+        c["name"] += "_two"
+        c["inputs"][1]["args"]["variant"] = True
+        d = dump.run(c, self.out / c["name"])
+        first, second = (i["launches"][0]["spec"] for i in d["inputs"])
+        self.assertNotEqual(first, second)
+        names = [d["specs"][k]["compile"]["sources"] for k in (first, second)]
+        self.assertEqual(names[0], ["<lkv-gen-copy-1>"])
+        self.assertRegex(names[1][0], r"^<lkv-gen-copy-1@[0-9a-f]{8}>$")
+        self.assertEqual(
+            {g["file"] for g in d["generated_sources"].values()}, {"<lkv-gen-copy-1>"}
+        )
+        kirs = self.translate(c, "ptx")
+        self.assertEqual(locs(kirs[second]), {f"{names[1][0]}:4", f"{names[1][0]}:5"})
 
 
 if __name__ == "__main__":

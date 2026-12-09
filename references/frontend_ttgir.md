@@ -231,9 +231,10 @@ that differ from the frontend's own (taken before the kernel module is imported,
 module that sets one at import counts), `{"group.name": value}`; `env`, the compiler
 switches whose values differ from the pinned environment's; `stages_hook`, the hook's
 function and source line, the key it gave Triton and the stages it `replaced`, `added` or
-`removed` (observed around Triton's own calls of it); and `unmodeled` (below). They are part
-of the specialization's key: launches of one kernel compiled under different settings are
-different variants. report.md lists them in its environment section, report.json under
+`removed` (observed around Triton's own calls of it); `sources`, the generated sources the
+kernel was compiled from ("Generated sources"); and `unmodeled` (below). They are part of
+the specialization's key: launches of one kernel compiled under different settings, or from
+different generated texts, are different variants. report.md lists them in its environment section, report.json under
 `compile`.
 
 The compiled kernel is the one the GPU runs as long as the stages a hook replaced are
@@ -246,7 +247,10 @@ specialization (P0, P0-6 and P1; a gap: UNDECIDED, with that reason):
 * Triton's IR override (`TRITON_KERNEL_OVERRIDE`, `knobs.compilation.override`, or an
   `ir_override` option): stages read from files the export does not hold;
 * a `knobs.runtime.jit_cache_hook`: on the GPU it runs before the compile and may skip the
-  compile and the launch.
+  compile and the launch;
+* a jit function compiled from a text that is not the one the dump can attest: one in an
+  exported file whose source was replaced (e.g. `_unsafe_update_src`), or a generated one
+  whose file name holds another text by now ("Generated sources").
 
 A hook that replaces a stage after `ttgir` (`llir`, `ptx`) leaves the PTX the one that runs:
 the PTX translation translates it, but the legacy TTGIR translation refuses the
@@ -254,6 +258,38 @@ specialization (a gap: its TTGIR is not what runs), and the dump takes the kerne
 set as unknown (every pointer argument) instead of reading it from the TTGIR. A
 `jit_post_compile_hook`, which `_do_compile` calls after the compile to observe it, is not
 called (it changes nothing that is compiled); it is recorded if the host installs one.
+
+## Generated sources
+
+Triton compiles a jit function from its source text (`JITCallable.src`, derived from the
+lines `inspect` gives for it when the JITFunction is made) and names its locations by the
+function's file and line. Host code may make a jit function at run time from text it
+generated: `unroll_varargs` (an xformers helper that kernel libraries copy) parses a kernel, unrolls
+its variadic loops, and compiles the result under a made-up file name such as
+`<unroll_varargs-NAME-N>`, patching `linecache.getlines` so that `inspect`
+finds the text. Its TTGIR and PTX locations name no exported file.
+
+While a launch compiles, the dump records every jit function Triton parses (the kernel and
+every jit function it calls). One whose file is under the export root must have been
+compiled from that file: the lines `inspect` gave for it are the file's lines at that
+position now, and its source is what Triton derives from them (checked). One whose file
+does not exist is a generated source: the text Python's `linecache` holds for that file
+name is recorded, after the same check against it. Either check failing makes the
+specialization `unmodeled` (refused, "Compiler settings at the launch"). Jit functions in
+other files (the Triton library, other packages) are no analyzed sources, as before.
+
+dump.py writes each generated source next to dump.json, `generated/<name>.py`, and lists it
+in dump.json `generated_sources` under its name in KIR locations: the file name if it has
+the `<...>` form, else `<basename>`, with `@` and a sha256 prefix of the text added where
+another text of the run has that name (two texts under one file name are two sources, and
+their kernels two variants). An entry has the `file` name Triton used, the copy's `path`, the
+text's `sha256` and `lines`, the `functions` defined from it (name, `def` line) and its
+`origin`: the module whose globals the function was made in, that module's file and the line
+of a function of the same name there (the original that a generator such as
+`unroll_varargs` copies), if there is one. Both translations read the copy as a source file
+(the PTX translation through a `.file` map, the TTGIR translation through its location
+table): KIR locations in it are `<name>:line`, work anchors and barrier names read its
+text, and report.md shows its lines and lists the generated sources with their origins.
 
 ## What dump runs, and what it monkeypatches (trust base)
 
@@ -351,7 +387,8 @@ Consequences that are checked, not assumed:
  "specs": {"<key>": {"kernel", "ttgir": "<key>.ttgir", "signature", "constexprs",
                      "attrs", "specialization": {param: [type, key]}, "options",
                      "shared_bytes",
-                     "compile": {"knobs", "env", "stages_hook", "unmodeled"}}},  // if any
+                     "compile": {"knobs", "env", "stages_hook", "sources",
+                                 "unmodeled"}}},                         // if any
  "inputs": [{"name", "other_launches": [kernel names],
              "stale_reads": [{"op", "loc", "after": launches before it, "writers": [writer]}],
              "launches": [{"spec": "<key>", "index": position among all launches of the run,
@@ -359,6 +396,9 @@ Consequences that are checked, not assumed:
                            "args": {param: snapshot}, "stale": {param: [writer]}}],
              "cpu_copies": [{"index", "kernel", "src", "dst", "bytes", "tensormap"}],
              "host_error": "..."}]}       // only on an input the host rejected (above)
+ "generated_sources": {"<name>": {"file", "path", "sha256", "lines", "functions",
+                                  "origin": {"module", "function", "file", "line"}}}
+                                          // if any ("Generated sources")
 ```
 
 `cpu_copies` (only when there are some) lists the launches patch 16 ran on the CPU: the
@@ -460,7 +500,8 @@ conventions").
   load index through operands that carry it (not through comparisons, select/if
   conditions or masks).
 * `loc` is `fbcode/<path relative to src_root>:line` of the innermost location in the
-  kernel's source tree (the call site, for lines inside the Triton library). An event
+  kernel's source tree (the call site, for lines inside the Triton library), or
+  `<name>:line` in a generated source the dump recorded ("Generated sources"). An event
   whose location is not such a line is an error (a compiler switch such as `USE_IR_LOC`
   rewrote the locations).
 * Constexpr branches are resolved at compile time, so the mask-free variant a flag
@@ -572,7 +613,8 @@ module and unsupported constructs it has its own rules and refusals (`frontend_p
   partitions (KIR barrier and tensor names are kernel-wide).
 * Malformed op text the translation does not expect is a `KirError` naming the op and
   its loc, never a crash.
-* Event locations: every event's `loc` is a line of the exported sources.
+* Event locations: every event's `loc` is a line of the exported sources or of a
+  generated source the dump recorded.
 * Case: `elision_flags` are boolean constexprs of the kernel.
 
 ## PTX translation
@@ -640,6 +682,10 @@ and checks neither P1 spec (P0-6, whose KIR comes from the PTX, is checked under
 * Environment variables read by name in the exported sources are pinned, as are
   compiler switches; variables read by libraries outside those prefixes (torch,
   torchao) are not.
+* A jit function made from generated text is a generated source only where its file name
+  is no file: text a host writes to a real file outside the export (e.g. a temporary
+  directory) is not an analyzed source, so its lines fall back to the export's call sites,
+  or the locations are refused where it has none.
 * A specialization is compiled under the settings of the first launch (or warmup) of its
   kernel-cache entry in the dump's run, the case's inputs in order in one process; a
   production process may have compiled the entry earlier, under other settings (Triton's

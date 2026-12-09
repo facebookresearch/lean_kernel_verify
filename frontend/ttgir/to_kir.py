@@ -1474,7 +1474,11 @@ def build(ttgir: str, dump: dict, key: str, case: dict) -> dict:
     check_required_cluster(dump, key)
     check_compile(dump, key)
     check_ttgir_runs(dump, key)
-    module = parse(ttgir, dump["src_root"])
+    module = parse(
+        ttgir,
+        dump["src_root"],
+        generated={f: n for n, f in generated_names(dump, key).items()},
+    )
     target = dump["target"]
     m = re.search(r'ttg\.target = "cuda:(\d+)"', module.attrs)
     if not m or int(m.group(1)) != target["arch"]:
@@ -1634,22 +1638,23 @@ def build_ptx(
     annotations = _annotations(case, [inp["name"] for inp, _ in launches], key)
     records = [la["launch"] for _, la in launches]
     text = (where / spec["ptx"]).read_text()
+    files, generated = generated_files(where, dump, key)
     try:
-        module = ptx_parse.parse(text)
+        module = ptx_parse.parse(text, file_map=files)
         fn = module.function(records[0]["entry"])
     except (ptx_parse.PtxSyntaxError, KeyError) as e:
         raise KirError(f"{spec['ptx']}: {type(e).__name__}: {e}", kind="error") from e
     if p1 and not any(T.p1_present(fn.instructions()).values()):
         return None, {s: ("none", p1specs.NONE[s]) for s in p1specs.SPECS}
     work = case.get("work", {})
+    roots = [dump["src_root"]] + ([str(where / GENERATED)] if generated else [])
     try:
-        sites, _notes = anchors.resolve(
-            work, "ttgir", fn, [dump["src_root"]], "file_line"
-        )
+        sites, _notes = anchors.resolve(work, "ttgir", fn, roots, "file_line")
     except anchors.AnchorError as e:
         raise KirError(f"case `work`: {e}", kind="error") from e
     per = T.per_fields(annotations)
-    pol = T.policy("ttgir", src_root=dump["src_root"], params=T.param_table(records, "ttgir", fn),
+    pol = T.policy("ttgir", src_root=dump["src_root"], generated=generated,
+                   params=T.param_table(records, "ttgir", fn),
                    tensors={n: {"elem_bytes": a["elem_bytes"], "float": a["dtype"].startswith(("float", "bfloat"))}
                             for n, a in snap0.items() if a["kind"] == "tensor"}, blocks=_desc_blocks(launches),
                    work={"fields": list(work), "mode": "gate", "per": per, "sites": sites},
@@ -1779,6 +1784,31 @@ def check_ttgir_runs(dump: dict, key: str) -> None:
                        "replaced stages' PTX)")  # fmt: skip
 
 
+# The dump's directory of generated sources (dump.json `generated_sources`, compiles.py).
+GENERATED = "generated"
+
+
+def generated_names(dump: dict, key: str) -> dict:
+    """{KIR name: file name} of the generated sources the specialization was compiled from
+    (dump.json `specs[key].compile.sources`, `generated_sources`): the file names the
+    TTGIR and PTX locations give them."""
+    sources = dump.get("generated_sources") or {}
+    names = (dump["specs"][key].get("compile") or {}).get("sources") or ()
+    return {n: sources[n]["file"] for n in names}
+
+
+def generated_files(where: Path, dump: dict, key: str) -> tuple[dict, dict]:
+    """The PTX translation's view of the specialization's generated sources: ({file name:
+    path of the dump's copy}, ptx parse's file_map, and {path: KIR name}, the policy's
+    `generated`)."""
+    sources = dump.get("generated_sources") or {}
+    files, names = {}, {}
+    for name, file in generated_names(dump, key).items():
+        path = str((where / sources[name]["path"]).resolve())
+        files[file], names[path] = path, name
+    return files, names
+
+
 def check_preferred_cluster(dump: dict, key: str) -> None:
     """The TTGIR translation's (build) KirError (gap) if a launch of the specialization
     asks for a preferred cluster (LaunchRecord attrs.preferred_cluster) other than its
@@ -1863,12 +1893,14 @@ def build_nb(
     snap0 = launches[0][1]["args"]
     records = [la["launch"] for _, la in launches]
     text = (where / spec["ptx"]).read_text()
+    files, generated = generated_files(where, dump, key)
     try:
-        module = ptx_parse.parse(text)
+        module = ptx_parse.parse(text, file_map=files)
         fn = module.function(records[0]["entry"])
     except (ptx_parse.PtxSyntaxError, KeyError) as e:
         raise KirError(f"{spec['ptx']}: {type(e).__name__}: {e}", kind="error") from e
-    pol = T.policy("ttgir", src_root=dump["src_root"], params=T.param_table(records, "ttgir", fn),
+    pol = T.policy("ttgir", src_root=dump["src_root"], generated=generated,
+                   params=T.param_table(records, "ttgir", fn),
                    tensors={n: {"elem_bytes": a["elem_bytes"]} for n, a in snap0.items()
                             if a["kind"] == "tensor"})  # fmt: skip
     pol["nb_written"] = nbar.writes(text, fn.name, pol["params"], module)
@@ -2361,12 +2393,14 @@ def _launches(dump: dict, key: str) -> list:
 def _check_roles(
     dump: dict, roles: list, work_fields, work_events: int, metadata: set, written: set
 ) -> None:
+    generated = dump.get("generated_sources") or {}
     for role in roles:
         for ev in events_of(role["body"]):
-            if not ev["loc"].startswith(REPO_PREFIX):
+            if not _source_loc(ev["loc"], generated):
                 raise KirError(
                     f"{ev['ev']} in role {role['name']} has location {ev['loc']!r}, not a line of the "
-                    "exported sources (did a compiler switch such as USE_IR_LOC rewrite the locations?)",
+                    "exported sources or of a generated source the dump recorded (did a "
+                    "compiler switch such as USE_IR_LOC rewrite the locations?)",
                     kind="error",
                 )
     if work_fields and not work_events:
@@ -2379,6 +2413,19 @@ def _check_roles(
             f"metadata tensor(s) {sorted(rewritten)} are written by {dump['kernel']} itself, "
             "so their contents during the launch are not the recorded ones"
         )
+
+
+def _source_loc(loc: str, generated: dict) -> bool:
+    """`loc` is a line of the exported sources (REPO_PREFIX) or of a generated source the
+    dump recorded (`<name>:line`, a line of its text)."""
+    if loc.startswith(REPO_PREFIX):
+        return True
+    name, _, line = loc.rpartition(":")
+    return (
+        name in generated
+        and line.isdigit()
+        and 1 <= int(line) <= generated[name]["lines"]
+    )
 
 
 def _check_case_names(case: dict, tensor_args: set, kernel: str) -> None:

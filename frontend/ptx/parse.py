@@ -199,9 +199,12 @@ def parse_file(path):
     return parse(Path(path).read_text(), str(path))
 
 
-def parse(text, path="<ptx>"):
+def parse(text, path="<ptx>", file_map=None):
+    """The module of a PTX text. `file_map` renames `.file` paths (a source the frontend
+    keeps elsewhere, e.g. a TLX dump's generated source: frontend_ttgir.md, "Generated
+    sources"); every Loc names the renamed path."""
     try:
-        return _module(text.rstrip("\0"), path)
+        return _module(text.rstrip("\0"), path, file_map or {})
     except _Err as e:
         raise PtxSyntaxError(f"{path}:{e.line}: {e}") from None
 
@@ -357,7 +360,7 @@ _VAR = re.compile(
 )
 
 
-def _module(text, path):
+def _module(text, path, file_map):
     items, strings = _lex(text)
     m = Module(path)
     for it in items:
@@ -365,7 +368,7 @@ def _module(text, path):
             f = _FILE.fullmatch(it[2])
             if not f:
                 raise _Err(it[1], f"bad .file: {it[2]}")
-            m.files[int(f[1])] = f[2]
+            m.files[int(f[1])] = file_map.get(f[2], f[2])
     i = 0
     while i < len(items):
         it = items[i]

@@ -103,8 +103,10 @@ the exported sources; an instruction without a `.loc`, or with line 0, keeps the
 one.
 
 * TLX: `fbcode/<path below src_root>:line` (the dump keeps the PTX's source paths with
-  `TRITON_PRESERVE_PTX_SOURCE_PATHS=1`); an event without such a line is an error (a
-  compiler switch rewrote the locations).
+  `TRITON_PRESERVE_PTX_SOURCE_PATHS=1`), or `<name>:line` in a generated source the dump
+  recorded (frontend_ttgir.md, "Generated sources": the `.file` that names it is mapped to
+  the dump's copy, a source like the files below src_root); an event without such a line
+  is an error (a compiler switch rewrote the locations).
 * CuTe DSL 4.6.1: `<path below the source root>:line`; the instructions of an inline asm
   block take the location where the block starts (the DSL gives them synthetic ones).
 * CuTe DSL 4.4.2: its PTX names the wrong source files (one `.file`, the kernel's, for

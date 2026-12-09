@@ -298,7 +298,9 @@ A verdict depends on exactly these items (`design.md`, "Trust base"):
    copy kernel, tabled in the frontend docs; TLX/Triton compiles each launch at the launch,
    under the knobs, compiler switches and compile-stage hook in effect there, and refuses
    a variant compiled under a setting whose effect it does not reproduce,
-   frontend_ttgir.md "Compiler settings at the launch"): the
+   frontend_ttgir.md "Compiler settings at the launch"; a jit function the host makes from
+   generated text is compiled from the text the dump records, checked, "Generated
+   sources"): the
    kernel's PTX in the PTX translation (the default), else (`--frontend legacy`) its IR:
    TTGIR for `GPUTarget("cuda", 100|103)` or the CuTe `cute-to-nvvm` prefix stage at
    `sm_100a`; CuTe with the case's nvidia-cutlass-dsl (4.4.2 or 4.6.1). Nothing below it

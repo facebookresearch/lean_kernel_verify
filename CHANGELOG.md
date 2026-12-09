@@ -544,3 +544,14 @@ First public release.
   Triton's IR override, a `jit_cache_hook`) refuses every variant of the specialization
   (UNDECIDED); a hook that replaces the `llir` or `ptx` stage is translated from the hooked
   PTX and refused by the legacy TTGIR translation (`tests/ttgir/test_compiles.py`).
+- TLX/Triton dump: jit functions the host makes at run time from text it generated (e.g. an
+  `unroll_varargs` helper, which compiles an unrolled copy of a kernel under a file name
+  such as `<unroll_varargs-NAME-N>`) are generated sources: the dump records the text Triton
+  compiled them from (checked against the function), with its origin (module, file, the
+  line of the function of the same name), writes a copy next to dump.json
+  (`generated_sources`), and both translations read it as a source, its KIR locations
+  `<name>:line`. Before, every location of such a kernel pointed outside the export and
+  to_kir failed ("location 'unknown'"). A jit function compiled from a text that is not
+  its file's (a replaced source, a generated file name that holds another text by now)
+  refuses its variants; two texts under one file name are two sources and two variants.
+  report.md lists the generated sources and shows their lines (`tests/ttgir/test_compiles.py`).

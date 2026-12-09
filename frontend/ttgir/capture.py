@@ -127,26 +127,29 @@ class Launch:
     cpu_copy: dict | None = None
     # The kernel the launch runs, compiled at the launch or at an earlier one with its
     # kernel-cache entry (Capture.kernel), its compile record (compiles.py: the host's
-    # compiler settings) and the seconds its compile took (0 if it reused an earlier
-    # compile).
+    # compiler settings, the generated sources) and the seconds its compile took (0 if
+    # it reused an earlier compile).
     compiled: Any = None  # (a CompiledKernel: triton.compiler.compiler)
     compile_record: dict = field(default_factory=dict)
     compile_seconds: float = 0.0
 
-    def key(self) -> str:
+    def key(self, extra=None) -> str:
         """The specialization's key: a hash of kernel, signature, constexprs, attrs and
-        options, and of the compile record's settings where it has some (dump.json
-        `specs`)."""
+        options, and of the compile record's settings and generated sources where it has
+        some (dump.json `specs`); `extra` (dump.py: the PTX's digest) tells apart two
+        compiles that would share a key."""
         parts = [self.kernel, self.signature, self.constexprs, self.attrs, self.options]
         keyed = {k: v for k, v in self.compile_record.items() if k in KEYED}
         if keyed:
             parts.append(keyed)
+        if extra is not None:
+            parts.append(extra)
         blob = json.dumps(parts, sort_keys=True, default=str)
         return hashlib.sha256(blob.encode()).hexdigest()[:12]
 
 
 # The parts of a compile record (compiles.py) that make a specialization of their own.
-KEYED = ("knobs", "env", "stages_hook")
+KEYED = ("knobs", "env", "stages_hook", "sources")
 
 
 # CUfunction_attribute values (cuda.h) that cuFuncSetAttribute may set: the ones the CPU

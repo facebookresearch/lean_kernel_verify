@@ -31,7 +31,8 @@
   binary), and without it the TTGIR to_kir gets LKV_P1=1 whatever the shell's value;
   `run` translates with --frontend, else $LKV_FRONTEND, else ptx (both families);
   the report renders the frontend's environment record and the TLX/Triton dump's compile
-  settings (report.json `compile`), and there marks the source lines of the CuTe DSL 4.4.2
+  settings (report.json `compile`) and generated sources (`generated_sources`, whose
+  lines the report reads in the dump's copy), and there marks the source lines of the CuTe DSL 4.4.2
   PTX translation (LKV_FRONTEND=ptx) best effort (report.json `loc_quality`; a legacy
   report has no such key).
 * lean_fixtures: `lkv.py check` on tests/lean/*.kir.json gives the verdicts of
@@ -719,6 +720,47 @@ class Unit(unittest.TestCase):
         self.assertNotIn(
             "compiled at its launch",
             env_section(markdown(self.report(LEAN_OUT, 1, env=ENV))),
+        )
+
+    def test_report_reads_and_lists_generated_sources(self):
+        name = "<unroll_varargs-k-0>"
+        with tempfile.TemporaryDirectory() as d:
+            copy = Path(d) / "generated" / "unroll_varargs-k-0.py"
+            copy.parent.mkdir()
+            copy.write_text("def k(p, x):\n    tl.store(p, x)\n")
+            src = lkv_py.Sources(None, {name: copy})
+            self.assertEqual(src.resolve(f"{name}:2"), (f"{copy}:2", "tl.store(p, x)"))
+            # a generated source names no exported file, and no other name is one
+            self.assertEqual(src.resolve("<unroll_varargs-k-1>:2"), (None, None))
+        entry = {
+            "file": name,
+            "path": "generated/unroll_varargs-k-0.py",
+            "sha256": "0" * 64,
+            "lines": 2,
+            "functions": [{"function": "k", "line": 1}],
+            "origin": {
+                "module": "m",
+                "function": "k",
+                "file": "fbcode/m.py",
+                "line": 7,
+            },
+        }
+        dump = {
+            "specs": {"k__1": {"compile": {"sources": [name]}}},
+            "generated_sources": {name: entry},
+        }
+        settings = lkv_py.compile_settings(dump)
+        self.assertEqual(settings["generated_sources"], {name: entry})
+        env = env_section(markdown(self.report(LEAN_OUT, 1, env=ENV, **settings)))
+        self.assertIn(
+            "- `k__1` compiled at its launch under: `generated source <unroll_varargs-k-0>`",
+            env,
+        )
+        self.assertIn(
+            "- generated source `<unroll_varargs-k-0>` (2 lines, copy "
+            "`frontend/generated/unroll_varargs-k-0.py`): made in module `m` "
+            "(fbcode/m.py:7), function `k`",
+            env,
         )
 
     def test_cute_ptx_locations_are_best_effort(self):

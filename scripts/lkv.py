@@ -499,17 +499,24 @@ def run_ttgir(case_path, root, fe, logs, sel, target, jobs=1):
 
 
 class Sources:
-    """IR loc `path:line` -> (exported file:line, text of that line)."""
+    """IR loc `path:line` -> (exported file:line, text of that line); a generated source's
+    loc `<name>:line` (`generated`: {name: path of the dump's copy}) -> that copy's line."""
 
-    def __init__(self, root):
+    def __init__(self, root, generated=None):
         self.root = root
+        self.generated = generated or {}
         self.files = {}
 
     def resolve(self, loc):
         path, _, line = loc.rpartition(":")
-        if self.root is None or not line.isdigit():
+        if not line.isdigit() or (self.root is None and path not in self.generated):
             return None, None
-        for cand in (self.root / path, self.root / path.removeprefix("fbcode/")):
+        cands = (
+            (self.generated[path],)
+            if path in self.generated
+            else (self.root / path, self.root / path.removeprefix("fbcode/"))
+        )
+        for cand in cands:
             if cand.is_file():
                 if cand not in self.files:
                     self.files[cand] = cand.read_text(errors="replace").splitlines()
@@ -1468,18 +1475,23 @@ def md_variants(report):
 
 
 def compile_settings(dump):
-    """report.json's `compile`, where there is some: the TLX/Triton dump's
-    per-specialization compile records (the host's compiler settings at the launch,
-    unmodeled settings: dump.json `specs[key].compile`)."""
+    """report.json's `compile` (the TLX/Triton dump's per-specialization compile records:
+    the host's compiler settings at the launch, generated sources, unmodeled settings,
+    dump.json `specs[key].compile`) and `generated_sources`, where there are some."""
+    out = {}
     records = {
         k: s["compile"] for k, s in dump.get("specs", {}).items() if s.get("compile")
     }
-    return {"compile": records} if records else {}
+    if records:
+        out["compile"] = records
+    if dump.get("generated_sources"):
+        out["generated_sources"] = dump["generated_sources"]
+    return out
 
 
 def md_compile(report):
     """The report.md lines of compile_settings: what each specialization was compiled
-    under, besides the frontend's own settings."""
+    under, besides the frontend's own settings, and the generated sources."""
     out = []
     for key, rec in sorted(report.get("compile", {}).items()):
         parts = [f"{k}={json.dumps(v)}" for k, v in rec.get("knobs", {}).items()]
@@ -1498,6 +1510,7 @@ def md_compile(report):
                 if hook.get(k)
             )
             parts.append(f"compile-stage hook {name}: {what or 'no stage changed'}")
+        parts += [f"generated source {n}" for n in rec.get("sources", [])]
         line = f"- `{key}` compiled at its launch under: " + (
             "; ".join(map(code, parts)) or "-"
         )
@@ -1506,6 +1519,15 @@ def md_compile(report):
                 rec["unmodeled"]
             )
         out.append(line)
+    for name, g in sorted(report.get("generated_sources", {}).items()):
+        o = g.get("origin") or {}
+        where = f"{o.get('file')}:{o['line']}" if o.get("line") else o.get("file")
+        out.append(
+            f"- generated source {code(name)} ({g['lines']} lines, copy "
+            f"`frontend/{g['path']}`): made in module {code(str(o.get('module')))} "
+            f"({where}), function{'s' if len(g['functions']) > 1 else ''} "
+            + ", ".join(code(f["function"]) for f in g["functions"])
+        )
     return out
 
 
@@ -1882,7 +1904,13 @@ def cmd_run(args):
         dump = json.loads((out / "frontend" / "dump.json").read_text())
         report["env"] = dump["env"]
         report.update(compile_settings(dump))
-        report["variants"] = layer2(kirs, out, Sources(root), args.jobs, args.timeout)
+        generated = {
+            n: out / "frontend" / g["path"]
+            for n, g in report.get("generated_sources", {}).items()
+        }
+        report["variants"] = layer2(
+            kirs, out, Sources(root, generated), args.jobs, args.timeout
+        )
     except RuntimeError as e:
         log(str(e))
         report["error"] = str(e)

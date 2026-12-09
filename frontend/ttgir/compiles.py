@@ -4,8 +4,9 @@
 # LICENSE file in the root directory of this source tree.
 
 """The compiles of the TLX/Triton dump: each launched specialization is compiled at its
-launch, under the compiler settings the host has in effect there (references/
-frontend_ttgir.md, patch 6 and "Compiler settings at the launch").
+launch, under the compiler settings the host has in effect there, and the dump records
+what Triton compiled it from (references/frontend_ttgir.md, patch 6, "Compiler settings
+at the launch" and "Generated sources").
 
 Triton compiles a launch inside `JITFunction.run` (`_do_compile`), while the host code that
 launched is running, and part of what it compiles under is read at that moment, not from
@@ -29,24 +30,51 @@ holds the specialization, the options and the hook's hash, not the knobs).
   stages_hook  the installed hook: its function and source line, the key it gave Triton
                and the stages it replaced, added or removed (observed around Triton's own
                calls of the hook);
+  sources      the generated sources the kernel was compiled from (below), by KIR name;
   unmodeled    settings whose effect the analysis does not reproduce, each with the
                reason (to_kir refuses every variant of such a spec, a gap): a hook that
                changes the stage list or the `cubin` stage (the GPU's binary need not come
                from the analyzed PTX), Triton's IR override (TRITON_KERNEL_OVERRIDE or an
                `ir_override` option: stages read from files the export does not hold), a
                `jit_cache_hook` (on the GPU it runs first and may skip the compile and the
-               launch).
+               launch), a function compiled from a text that is not its file's.
+
+Generated sources. Triton compiles each jit function from its source text
+(`JITCallable.src`, derived from the lines `inspect` gives for the function) and names its
+locations by the function's file and line. Host code may make a jit function at run time
+from text it generated: `unroll_varargs` compiles an unrolled copy of a kernel under the
+file name `<unroll_varargs-NAME-N>`, with `linecache.getlines` patched so that `inspect`
+finds the text. While a launch compiles, every jit function Triton parses is recorded. One
+whose file is under the export root must have been compiled from that file: its lines when
+the JITFunction was made are the file's lines at that position, and its `src` is what Triton
+derives from them (checked, else unmodeled). One whose file does not exist is a generated
+source: the text Python's linecache holds for the file name is recorded, after the same
+check against it, with its origin (the module whose globals it was made in, that module's
+file and the line of a function of the same name there, the original a generator such as
+unroll_varargs copies). Functions in other files (the Triton library, other packages) are
+no analyzed sources, as before. dump.py writes each generated source to
+<out>/generated/<name>.py and lists it in dump.json `generated_sources`; the translations
+read it as a source, its KIR locations `<name>:line` (to_kir.py, generated_files).
 """
 
+import ast
 import contextlib
 import functools
+import hashlib
+import linecache
 import os
+import re
+import textwrap
 import time
+import tokenize
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, cast
 
+import triton
 from triton import knobs
 from triton.compiler import ASTSource, compile as triton_compile
+from triton.runtime.jit import JITCallable, JITFunction
 
 from . import gpu_free
 from .host_env import is_compiler_switch
@@ -147,10 +175,69 @@ def named(desc) -> str:
     return str(desc)
 
 
+@dataclass
+class Generated:
+    """A generated source: `file`, Triton's name of it (the PTX `.file`, the TTGIR
+    location), `name`, its name in KIR locations, its text, and where it was made."""
+
+    file: str
+    name: str
+    text: str
+    origin: dict
+    functions: list = field(default_factory=list)  # [{"function", "line"}]
+
+    @property
+    def sha256(self) -> str:
+        return hashlib.sha256(self.text.encode()).hexdigest()
+
+    def path(self) -> str:
+        """Its file below the dump's output directory."""
+        stem = re.sub(r"[^\w.@-]", "_", self.name.strip("<>")) or "source"
+        return f"generated/{stem}.py"
+
+    def entry(self) -> dict:
+        return {
+            "file": self.file,
+            "path": self.path(),
+            "sha256": self.sha256,
+            "lines": len(self.text.splitlines()),
+            "functions": self.functions,
+            "origin": self.origin,
+        }
+
+
+def _derived_src(raw: list) -> str | None:
+    """The source JITCallable derives from the lines inspect gave for its function: dedented,
+    from the `def` on."""
+    src = textwrap.dedent("".join(raw))
+    m = re.search(r"^def\s+\w+\s*\(", src, re.MULTILINE)
+    return src[m.start() :] if m else None
+
+
+def _compiled_from(fn, lines: list) -> bool:
+    """fn was compiled from `lines` (a file's text, line by line with line ends): the lines
+    inspect gave when the JITFunction was made are at that position there, and its source is
+    what Triton derives from them (not replaced since, e.g. by `_unsafe_update_src`)."""
+    raw, start = list(fn.raw_src), fn.starting_line_number
+    return lines[start - 1 : start - 1 + len(raw)] == raw and fn.src == _derived_src(
+        raw
+    )
+
+
 def _rel(path: Path, root: Path) -> str:
     return (
         f"fbcode/{path.relative_to(root)}" if path.is_relative_to(root) else str(path)
     )
+
+
+def _file_lines(path: Path) -> list:
+    """A file's lines as linecache reads them for inspect (its encoding, universal newlines,
+    a final line end added)."""
+    with tokenize.open(path) as f:
+        lines = f.readlines()
+    if lines and not lines[-1].endswith("\n"):
+        lines[-1] += "\n"
+    return lines
 
 
 class Compiles:
@@ -163,6 +250,8 @@ class Compiles:
         self.target = target
         self.knobs0 = knob_state()
         self.env0 = env_state()
+        self.triton_dir = Path(triton.__file__).resolve().parent
+        self.generated: dict = {}  # KIR name -> Generated, the run's
         # Kernel-cache entry (id(jit), device key, cache key) -> (jit, kernel, record) of
         # the run's launch compiles (capture.Capture.kernel), for every input: the inputs
         # run like consecutive calls of one process, whose cache Triton keeps. The jit is
@@ -184,14 +273,16 @@ class Compiles:
                 f"the option ir_override={options['ir_override']!r} replaces a stage with "
                 "a file the export does not hold"
             )
+        parsed: list = []
         t0 = time.time()
-        with _observed_hook(record, self.root):
+        with _parses(parsed), _observed_hook(record, self.root):
             kernel = triton_compile(
                 ASTSource(jit, signature, constexprs, attrs),
                 target=gpu_free.TARGETS[self.target],
                 options=options,
             )
         seconds = time.time() - t0
+        self._sources(parsed, record)
         return kernel, {k: v for k, v in record.items() if v}, seconds
 
     def _knobs(self) -> dict:
@@ -219,6 +310,111 @@ class Compiles:
                 "is installed: "
                 "on the GPU it runs before the compile and may skip the compile and the launch"
             )
+
+    def _sources(self, parsed: list, record: dict) -> None:
+        """Classify every jit function the compile parsed (module doc): exported ones
+        checked, generated ones recorded (record["sources"])."""
+        names, seen, files = [], set(), {}
+        for fn in parsed:
+            if id(fn) in seen:
+                continue
+            seen.add(id(fn))
+            path = Path(fn.file_name)
+            if path.is_file():
+                resolved = path.resolve()
+                if resolved.is_relative_to(self.triton_dir):
+                    continue
+                if resolved not in files and resolved.is_relative_to(self.root):
+                    files[resolved] = _file_lines(resolved)
+                if resolved in files and not _compiled_from(fn, files[resolved]):
+                    record["unmodeled"].append(
+                        f"jit function {fn.__qualname__} was compiled from a text that is not "
+                        f"its file's ({_rel(resolved, self.root)}:{fn.def_file_line_number}): its "
+                        "locations would name lines of another text"
+                    )
+                continue
+            gen = self._generated(fn, record)
+            if gen is not None and gen.name not in names:
+                names.append(gen.name)
+        record["sources"] = names
+
+    def _generated(self, fn, record: dict) -> Generated | None:
+        lines = linecache.getlines(fn.file_name)
+        if not lines or not _compiled_from(fn, lines):
+            record["unmodeled"].append(
+                f"jit function {fn.__qualname__} comes from {fn.file_name}, which is no file, "
+                "and the text Python holds for that name is not the text it was compiled "
+                "from"
+            )
+            return None
+        text = "".join(lines)
+        same = [g for g in self.generated.values() if g.file == fn.file_name]
+        gen = next((g for g in same if g.text == text), None)
+        if gen is None:
+            gen = Generated(fn.file_name, self._name(fn.file_name, text), text,
+                            self._origin(fn))  # fmt: skip
+            self.generated[gen.name] = gen
+        entry = {"function": fn.__qualname__, "line": fn.def_file_line_number}
+        if entry not in gen.functions:
+            gen.functions.append(entry)
+        return gen
+
+    def _name(self, file: str, text: str) -> str:
+        """The KIR name of a generated source: Triton's name if it is a `<...>` name, else
+        `<basename>`; `@<sha256 prefix>` added where another text of the run has it."""
+        base = (
+            file
+            if file.startswith("<") and file.endswith(">")
+            else f"<{Path(file).name}>"
+        )
+        if base not in self.generated:
+            return base
+        return f"{base[:-1]}@{hashlib.sha256(text.encode()).hexdigest()[:8]}>"
+
+    def _origin(self, fn) -> dict:
+        """The module the generated function was made in (its globals), the module's file and
+        the line of the function of the same name there, if any."""
+        module = fn.__globals__.get("__name__") or fn.__module__
+        file = fn.__globals__.get("__file__")
+        out: dict = {
+            "module": module,
+            "function": fn.__name__,
+            "file": None,
+            "line": None,
+        }
+        if not file:
+            return out
+        path = Path(file).resolve()
+        out["file"] = _rel(path, self.root)
+        try:
+            tree = ast.parse(path.read_text())
+        except (OSError, SyntaxError, ValueError):
+            return out
+        lines = [
+            n.lineno
+            for n in ast.walk(tree)
+            if isinstance(n, ast.FunctionDef) and n.name == fn.__name__
+        ]
+        out["line"] = lines[0] if len(lines) == 1 else None
+        return out
+
+
+@contextlib.contextmanager
+def _parses(parsed: list):
+    """Record every jit function Triton parses (the kernel and every jit function it calls:
+    CodeGenerator calls JITCallable.parse for each)."""
+    orig = JITCallable.parse
+
+    def parse(self):
+        if isinstance(self, JITFunction):
+            parsed.append(self)
+        return orig(self)
+
+    JITCallable.parse = parse
+    try:
+        yield
+    finally:
+        JITCallable.parse = orig
 
 
 @contextlib.contextmanager

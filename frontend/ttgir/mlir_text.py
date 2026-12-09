@@ -154,12 +154,22 @@ REPO_PREFIX = "fbcode/"
 
 
 class _Locs:
-    """Resolves loc(...) syntax and #locN aliases to "file:line" of the innermost file loc."""
+    """Resolves loc(...) syntax and #locN aliases to "file:line" of the innermost file loc.
+    `generated` ({file name: KIR name}, the dump's generated sources) names files of
+    generated sources, which count as files of the source tree."""
 
-    def __init__(self, aliases: dict[str, str], src_root: str, repo_prefix: str):
+    def __init__(
+        self,
+        aliases: dict[str, str],
+        src_root: str,
+        repo_prefix: str,
+        generated: dict | None = None,
+    ):
         self.aliases = aliases
         self.src_root = src_root.rstrip("/") + "/" if src_root else ""
         self.repo_prefix = repo_prefix
+        self.generated = generated or {}
+        self.names = set(self.generated.values())
         self.cache: dict[str, str] = {}
 
     def resolve(self, loc: str) -> str:
@@ -189,7 +199,7 @@ class _Locs:
             # source tree, else the call site (e.g. `tl.cdiv` -> the line calling it).
             callee, caller = split_top(body[len("callsite(") : -1], " at ")
             inner = self._inner(callee)
-            if inner.startswith(self.repo_prefix) or not self.src_root:
+            if self._in_tree(inner) or not self.src_root:
                 return inner
             return self._inner(caller) or inner
         if body.startswith("fused"):
@@ -220,7 +230,13 @@ class _Locs:
         m = re.match(r'^"((?:[^"\\]|\\.)*)"\(', body)
         return m.group(1) if m else ""
 
+    def _in_tree(self, loc: str) -> bool:
+        """A resolved loc names a file of the source tree (or a generated source)."""
+        return loc.startswith(self.repo_prefix) or loc.rpartition(":")[0] in self.names
+
     def _path(self, path: str) -> str:
+        if path in self.generated:
+            return self.generated[path]
         if self.src_root and path.startswith(self.src_root):
             return self.repo_prefix + path[len(self.src_root) :]
         if "/triton/" in path:  # the compiler's own library, wherever it is installed
@@ -259,7 +275,13 @@ def _trailing_loc(text: str) -> tuple[str, str]:
 
 
 class Parser:
-    def __init__(self, text: str, src_root: str = "", repo_prefix: str = REPO_PREFIX):
+    def __init__(
+        self,
+        text: str,
+        src_root: str = "",
+        repo_prefix: str = REPO_PREFIX,
+        generated: dict | None = None,
+    ):
         self.lines = text.splitlines()
         loc_aliases, self.aliases = {}, {}
         for ln in self.lines:
@@ -269,7 +291,7 @@ class Parser:
             m = ATTR_ALIAS_RE.match(ln.strip())
             if m:
                 self.aliases[m.group(1)] = m.group(2)
-        self.locs = _Locs(loc_aliases, src_root, repo_prefix)
+        self.locs = _Locs(loc_aliases, src_root, repo_prefix, generated)
         self.i = 0
 
     # -- line cursor -------------------------------------------------------------------
@@ -561,8 +583,15 @@ def region_result_types(op: Op) -> list[str]:
     return []
 
 
-def parse(text: str, src_root: str = "", repo_prefix: str = REPO_PREFIX) -> Module:
-    return Parser(text, src_root, repo_prefix).parse()
+def parse(
+    text: str,
+    src_root: str = "",
+    repo_prefix: str = REPO_PREFIX,
+    generated: dict | None = None,
+) -> Module:
+    """The module of a TTGIR text; locations below src_root become repo_prefix + their
+    path, those in a generated source (`generated`: {file name: KIR name}) its KIR name."""
+    return Parser(text, src_root, repo_prefix, generated).parse()
 
 
 def walk(block: Block):
