@@ -1323,6 +1323,21 @@ os.environ["LKV_T_STORE"] = "1"
                 [self.root("import os\nname = 'X'\nv = os.environ.get(name.lower())\n")]
             )
 
+    def test_directories_named_like_python_files_are_scanned_inside(self):
+        # A package directory may be named `x.py` (a kernel library keeps a module and the
+        # directory of its shape variants under one name); its files are scanned, the
+        # directory itself is not a file to read.
+        root = self.root(self.SRC)
+        (root / "pkg" / "variants.py").mkdir()
+        (root / "pkg" / "variants.py" / "v.py").write_text(
+            "import os\nflag = os.environ.get('LKV_T_IN_DIR')\n"
+        )
+        self.assertEqual(
+            host_env.source_reads([root]),
+            {"LKV_T_CONST", "LKV_T_GET", "LKV_T_ITEM", "LKV_T_IN", "LKV_T_GETENV"}
+            | {"LKV_T_IN_DIR"},
+        )
+
     def test_pin_drops_shell_values_unless_the_case_sets_them(self):
         saved = dict(os.environ)
         try:

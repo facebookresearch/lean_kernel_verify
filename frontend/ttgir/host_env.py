@@ -70,6 +70,8 @@ def source_reads(roots: list) -> set:
     names, unknown = set(), []
     for root in map(Path, roots):
         for path in sorted(root.rglob("*.py")) if root.is_dir() else [root]:
+            if not path.is_file():
+                continue  # a directory whose name ends in .py (a package directory)
             try:
                 tree = ast.parse(path.read_text(errors="replace"), str(path))
             except SyntaxError as e:
