@@ -1709,7 +1709,8 @@ def build_ptx(
         ]
     doc = _document(dump, key, case, "ptx", facts.target, params, tensors, facts.barriers,
                     roles, launches, written, {}, facts.clc, facts.cluster, sync=facts.sync,
-                    protocols=facts.protocols, block=tuple(facts.block))  # fmt: skip
+                    protocols=facts.protocols, block=tuple(facts.block),
+                    synthetic=facts.values)  # fmt: skip
     if geometry is not None:
         doc["case"]["name"] += geometry_suffix(geometry)
     if p1:
@@ -2221,6 +2222,10 @@ def _desc_tensors(descs: dict, annotations: dict, written: set) -> list:
                     "shape": d["shape"], "strides": d["strides"], "box": d["box"],
                     "role": ann.get("role", "output" if name in written else "input"),
                     "segments": ann.get("segments"), "metadata": False})  # fmt: skip
+        if (
+            "origin" in d
+        ):  # a host-encoded tensormap in global memory (kir.md change 21)
+            out[-1]["origin"] = d["origin"]
     return out
 
 
@@ -2291,15 +2296,17 @@ def _document(dump: dict, key: str, case: dict, ir: str, target: str, params: li
               tensors: list, barriers: list, roles: list, launches: list, written: set,
               desc_bases: dict, uses_clc: bool, cluster: tuple = (1, 1, 1),
               sync: dict | None = None, protocols: list | None = None,
-              block: tuple = ()) -> dict:  # fmt: skip
+              block: tuple = (), synthetic: list | None = None) -> dict:  # fmt: skip
     """The KIR document: the inputs of every launch (one per CLC schedule with CLC, one per
     reachable outcome of the protocols' teams with protocol regions: _with_protocols);
-    `cluster` the launches' cluster dims (the PTX translation's Facts.cluster)."""
+    `cluster` the launches' cluster dims (the PTX translation's Facts.cluster);
+    `synthetic` per launch the values of the PTX translation's synthetic params
+    (Facts.values: a host-encoded tensormap's extents and strides)."""
     spec = dump["specs"][key]
     inputs = []
-    for inp, launch in launches:
+    for j, (inp, launch) in enumerate(launches):
         base = _input(_input_name(inp, launch, key), inp, launch, params, tensors, spec,
-                      case, written, desc_bases)  # fmt: skip
+                      case, written, desc_bases, (synthetic or [{}] * len(launches))[j])  # fmt: skip
         if sync:
             base.update(_capacity(dump, spec))
         inputs += _expand(base, protocols, uses_clc, dump, spec, case, cluster, block)
@@ -2382,6 +2389,7 @@ def _input(
     case: dict,
     written: set,
     desc_bases: dict,
+    synthetic: dict | None = None,
 ) -> dict:
     snap = launch["args"]
     values = {}
@@ -2390,6 +2398,9 @@ def _input(
         if pname.startswith(
             ("__clc_", "__proto")
         ):  # attached later (_with_clc, _with_protocols)
+            continue
+        if synthetic and pname in synthetic:  # the PTX translation's (Facts.values)
+            values[pname] = int(synthetic[pname])
             continue
         if pname in snap:
             values[pname] = int(snap[pname]["value"])
@@ -2411,6 +2422,9 @@ def _input(
             )
     metadata, shapes = {}, {}
     for t in tensors:
+        if "origin" in t:  # a host-encoded tensormap in global memory
+            shapes[t["name"]] = _check_global_tensormap(name, t, launch, written)
+            continue
         if (
             t["kind"] == "desc" and t["name"] in desc_bases
         ):  # in-kernel descriptor with host-side extents
@@ -2456,6 +2470,53 @@ def _input(
         "shapes": shapes,
         "intended_writes": intended,
     }
+
+
+def _check_global_tensormap(
+    input_name: str, t: dict, launch: dict, written: set
+) -> list:
+    """The KIR shape of desc `t`, a tensormap the host encoded into global memory (its
+    `origin`; frontend/ptx/tma.py _make_global), in a launch, after checking that every
+    in-extent element lies in the host storage its global address lies in at the launch
+    (the bytes from the address to the storage's end: TMA clips at the extents, so extents
+    beyond the allocation would hide out-of-bounds accesses, as _check_extents for host
+    descriptors). Refused: a global address in no live host storage, a tensormap an
+    earlier launch the CPU run skipped may have written (`stale`: the record would not be
+    what the kernel reads), and one in the storage of a tensor the kernel writes
+    (`written`: through another pointer into the same allocation; through its own
+    pointer the PTX translation refuses it)."""
+    param = t["origin"]["param"]
+    if stale := launch["stale"].get(param):
+        w = stale[0]
+        raise KirError(f"input {input_name}: the tensormap {param} points to may hold data "
+                       f"that launch {w['launch']} of {w['kernel']} (argument {w['param']}) "
+                       "writes before this launch; the CPU run skipped it, so the recorded "
+                       "encoding is not what the kernel reads")  # fmt: skip
+    blob = launch["args"][param]["storage"]
+    for w in sorted(written):
+        lo, hi = _arg_storage(launch["args"].get(w))
+        if w == param or (lo < blob[1] and blob[0] < hi):
+            raise KirError(f"input {input_name}: the tensormap {param} points to lies in the "
+                           f"storage of {w}, which the kernel writes")  # fmt: skip
+    rec = next(p for p in launch["launch"]["params"] if p["name"] == param)["tensormap"]
+    if rec["storage"] is None:
+        raise KirError(f"input {input_name}: the global address {rec['address']:#x} of "
+                       f"the tensormap {param} points to lies in no live host tensor at "
+                       "the launch")  # fmt: skip
+    kd = ptx_launch.kir_desc(rec, t["elem_bytes"])
+    count = (rec["storage"][1] - rec["address"]) // t["elem_bytes"]
+    _check_extents(input_name, t["name"], kd["shape"], kd["strides"],
+                   "the host storage its global address lies in",
+                   {"shape": [count], "strides": [1]})  # fmt: skip
+    return kd["shape"]
+
+
+def _arg_storage(rec: dict | None) -> tuple:
+    """The bytes [lo, hi) of the host storage a launch argument's snapshot holds (a
+    descriptor's: its base's), or (0, 0) if it holds none."""
+    if rec is None or rec.get("kind") not in ("tensor", "desc"):
+        return (0, 0)
+    return tuple((rec["base"] if rec["kind"] == "desc" else rec)["storage"])
 
 
 def _given_contents(case: dict, inp: dict, tensor: str, shape: list):

@@ -6,7 +6,7 @@
 """Case-driven TTGIR dump: run the real host code on CPU, capture the launch, compile.
 
     dump --case CASE.json [--out /tmp/lkv_out/tlx/<case>] [--inputs a,b]
-         [--src DIR] [--target sm_100|sm_103]
+         [--src DIR] [--target sm_100|sm_103]   (default: the case's `target`, else sm_100)
 
 The environment is pinned first (host_env.py): variables the exported sources read and
 compiler switches come from the case's `env` only. Then Triton and the kernel module are
@@ -116,18 +116,8 @@ def load_entry(case: dict, mode):
 
 
 def spec_key(launch) -> str:
-    blob = json.dumps(
-        [
-            launch.kernel,
-            launch.signature,
-            launch.constexprs,
-            launch.attrs,
-            launch.options,
-        ],
-        sort_keys=True,
-        default=str,
-    )
-    return hashlib.sha256(blob.encode()).hexdigest()[:12]
+    """A launch's specialization key (capture.Launch.key)."""
+    return launch.key()
 
 
 def main() -> None:
@@ -141,15 +131,18 @@ def main() -> None:
     ap.add_argument(
         "--target",
         choices=("sm_100", "sm_103"),
-        default="sm_100",
-        help="GPU the launch is captured and compiled for (gpu_free.TARGETS; default sm_100)",
+        help="GPU the launch is captured and compiled for (gpu_free.TARGETS; default: "
+        "the case's `target`, else sm_100)",
     )
     args = ap.parse_args()
     case = json.loads(args.case.read_text())
     if args.src:
         case["src_root"] = str(args.src.resolve())
     out = args.out or DEFAULT_OUT / case["name"]
-    run(case, out, set(args.inputs.split(",")) if args.inputs else None, args.target)
+    target = args.target or case.get("target", "sm_100")
+    if target not in ("sm_100", "sm_103"):
+        ap.error(f"case target {target!r}: expected sm_100 or sm_103")
+    run(case, out, set(args.inputs.split(",")) if args.inputs else None, target)
 
 
 def run(
@@ -183,7 +176,7 @@ def _run(case: dict, out: Path, wanted: set | None, target: str) -> dict:
     from triton._C import libtriton  # noqa: PLC0415
     from triton.backends.nvidia.compiler import get_ptxas  # noqa: PLC0415
 
-    from . import capture, case_args, gpu_free, provenance  # noqa: PLC0415
+    from . import capture, case_args, gpu_free, provenance, tensormaps  # noqa: PLC0415
     from .host_errors import host_rejection  # noqa: PLC0415
     from .host_reads import HostReads  # noqa: PLC0415
 
@@ -202,13 +195,15 @@ def _run(case: dict, out: Path, wanted: set | None, target: str) -> dict:
         root
     )  # one for the run: data may reach a later input (module-level caches)
     writes = []  # per launch of the run: storage -> the params that may write it
-    # The run's warmup kernels: host code keeps their handles in module-level caches.
+    # The run's warmup kernels and host-encoded tensormaps: host code keeps them in
+    # module-level caches.
     functions = capture.Functions()
+    tmaps = tensormaps.TensorMaps(tracker.storage, tracker.location)
     for inp in case["inputs"]:
         if wanted is not None and inp["name"] not in wanted:
             continue
         rejected = None
-        with mode, capture.Capture(tracker, target, functions) as cap:
+        with mode, capture.Capture(tracker, target, functions, tmaps) as cap:
             call = case_args.build_call(case, inp, module)
             try:
                 entry(**call)
@@ -216,12 +211,13 @@ def _run(case: dict, out: Path, wanted: set | None, target: str) -> dict:
                 if (rejected := host_rejection(e, root)) is None:
                     raise
         launches: list[dict] = []
+        cpu_copies: list[dict] = []
         for launch in cap.launches:
             k = len(writes)
             key = spec_key(launch)
             if key not in kernels:
                 t0 = time.time()
-                kernels[key] = launch.compile(mode, target)
+                kernels[key] = launch.compiled or launch.compile(mode, target)
                 write_sets[key] = provenance.written_params(kernels[key].asm["ttgir"])
                 print(
                     f"[dump] compiled {launch.kernel} {key} in {time.time() - t0:.1f}s",
@@ -248,7 +244,13 @@ def _run(case: dict, out: Path, wanted: set | None, target: str) -> dict:
                         },
                     }
                 )
-            writes.append(written_storages(launch, write_sets[key]))
+            if launch.cpu_copy is not None:  # ran on the CPU: its writes are not stale
+                cpu_copies.append(
+                    {"index": k, "kernel": launch.kernel, **launch.cpu_copy}
+                )
+            writes.append(
+                {} if launch.cpu_copy else written_storages(launch, write_sets[key])
+            )
         others = sorted(
             {la.kernel for la in cap.launches if la.kernel != case["kernel"]}
         )
@@ -266,6 +268,8 @@ def _run(case: dict, out: Path, wanted: set | None, target: str) -> dict:
             "other_launches": others,
             "stale_reads": reads,
         }
+        if cpu_copies:
+            record["cpu_copies"] = cpu_copies
         if rejected is not None:
             record["host_error"] = rejected
             print(

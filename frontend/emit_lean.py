@@ -302,9 +302,11 @@ def event(s):
     if ev == "tmap_write":
         return ctor(ev, lstr(s["base"]), expr(s["addr"]), expr(s["warp"]), loc)
     if ev == "handoff_put":
-        return ctor(ev, lstr(s["chan"]), expr(s["value"]), loc)
+        return ctor(
+            ev, lstr(s["chan"]), expr(s["value"]), opt_expr(s.get("index")), loc
+        )
     if ev == "handoff_get":
-        return ctor(ev, lstr(s["chan"]), lstr(s["var"]), loc)
+        return ctor(ev, lstr(s["chan"]), lstr(s["var"]), opt_expr(s.get("index")), loc)
     if ev == "gsig":
         return ctor(ev, lstr(s["tensor"]), expr(s["index"]), expr(s["value"]),
                     lbool(s.get("data_lo", False)), loc)  # fmt: skip

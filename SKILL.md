@@ -262,7 +262,9 @@ A verdict depends on exactly these items (`design.md`, "Trust base"):
 
 1. **The compiler output** for the analyzed config, produced by the real host code at
    REV under the frontend's host patches (device queries, device placement,
-   compile/launch interception, the case's `env`, tabled in the frontend docs): the
+   compile/launch interception, the case's `env`, a CUtensorMap the host encodes itself
+   (its arguments checked against cuda.h, recorded) and its copy to the device by an exact
+   copy kernel, tabled in the frontend docs): the
    kernel's PTX in the PTX translation (the default), else (`--frontend legacy`) its IR:
    TTGIR for `GPUTarget("cuda", 100|103)` or the CuTe `cute-to-nvvm` prefix stage at
    `sm_100a`; CuTe with the case's nvidia-cutlass-dsl (4.4.2 or 4.6.1). Nothing below it
@@ -279,7 +281,11 @@ A verdict depends on exactly these items (`design.md`, "Trust base"):
    through an in-kernel descriptor (PTX translation) reads the descriptor its role's
    `tensormap.cp_fenceproxy` wrote: assumed, not checked, that no other role rewrites
    that slot and that its role does not while a load through it is in flight (P1-2
-   checks that for stores).
+   checks that for stores). A TMA load through a pointer parameter holding a
+   host-encoded tensormap reads the encoding the host recorded (frontend_ttgir.md patch
+   15): checked that no global write of the kernel may reach its bytes and no launch the
+   CPU run skipped wrote them; assumed, not checked, that the host neither changes nor
+   frees the source of its copy to the device before the GPU runs it (patch 16).
 3. **`native_decide` (T1)**: the Lean compiler and runtime (its tasks run independent
    parts of the evaluation in parallel) and the native `libKV.so` (`#lkv_check`
    adds, per input, the axiom that the compiled evaluation's decisions are what it
@@ -353,10 +359,13 @@ A verdict depends on exactly these items (`design.md`, "Trust base"):
    before the store is ordered only through its mbarrier's bytes (a phase completes
    only with its expected bytes landed, an `expect_tx` applies to the phase current at
    its issue: `StoreReuse.landed`), else undecided (U3).
-9. **Handoffs only** (kir.md change 17): the parts of one role (a role split by warps)
+9. **Handoffs only** (kir.md changes 17, 22): the parts of one role (a role split by warps)
    arriving in lockstep, as P0 takes the threads of one role; the frontend's write set
    for a channel (every other shared write that may touch its bytes is refused, or
-   assumed to miss them where its offsets have no static bounds: a KIR `assume`).
+   assumed to miss them where its offsets have no static bounds: a KIR `assume`); for a
+   ring, the static bounds of the putter's offsets from the basic induction variables
+   (one `add r, r, c` per loop, each back edge checked to add c, values bounded by the
+   trip budget).
 10. **P0-7 only** (kir.md change 18): the optimistic progress of `specs.md` "P0-7"; a
     tagged word's store of a tag being the one store every take of that tag reads (not
     overwritten before them); relay slots written once per slot and CTA and delivered to

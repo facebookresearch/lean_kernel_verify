@@ -331,6 +331,38 @@ variant is translated again with them (translate.py):
   `ldmatrix` by the `stmatrix` rule) is a `handoff_get`: its destinations hold the value
   it binds.
 
+A **ring** (a queue of words a putter fills one at a time, e.g. a work queue indexed by a
+loop counter modulo its length): a `st.shared.{b,u,s}32` by the putter rule at an offset the
+same in every thread but no constant, whose offsets have static bounds [lo, hi - 4] with
+every offset lo + 4k (exact), is a candidate of the bytes [lo, hi) (`Kernel.handoff_rings`);
+its bounds may use the basic induction variables (below, `Translator.iv_bounds`: a loop
+counter i >= 0 makes LLVM's i srem n an element index in [0, n)). Its loads are the
+`ld.shared.{b,u,s}32` by the load rule at an offset the same in every thread but no
+constant, by the constant of the offset's top-level sum (with a strength-reduced pointer's
+constant part, which a loop slot keeps outside: the element it starts at) when a ring's
+bytes hold it (`Kernel.handoff_ring_loads`). Such bytes put by one role only and read by
+another make a ring channel of (hi - lo) / 4 elements; in the second translation a ring
+store of exactly its bytes by its putter is a `handoff_put` with `index` (offset - lo) / 4
+(kir.md change 22), and a ring load a `handoff_get` with that `index` after a KIR `assume`
+that it lies in [0, n) (a read outside the ring stops the role: UNDECIDED). Lean keys a
+ring's values by element, so a put of one element needs no order with a read of another.
+
+**Basic induction variables** (`Translator.iv_steps`): a loop-carried register that one
+unguarded `add r, r, c` of the loop writes (c an immediate) and that enters the loop with a
+constant value (an integer, or an offset from a slot's base) holds entry + c x t at the
+start of trip t; every back edge must show exactly that step, else it is no induction
+variable (and the loop is translated again if a bound rested on it, dropping the handoff
+candidates its aborted attempt recorded). Within the trip budget
+(a `while`'s max_iters, past which Lean errs, a `for`'s trips) its bounds are those of
+entry + c x t when they stay inside its signed width; after the loop its slot holds an exit
+value, at most one step further (a ring's last put after the loop, at the counter).
+Two of one loop with steps a and b, a dividing b, keep v = ev + (b / a)(u - eu), which
+`iv_bounds` substitutes before taking bounds (LLVM's `base + b * i` strength-reduced into a
+pointer stepped beside the counter i), and a x - (a 2^j) (x / 2^j) (the quotient
+truncated, LLVM's signed division) of an x >= 0 lies in [0, a (2^j - 1)]. These bounds
+serve only the rings above and P1-2's objects written outside the events (`P1-2 pass`);
+other footprints keep `bounds`.
+
 A variant the second translation refuses too keeps the first refusal, with the second's
 reason. Whether the value was handed off is decided per input in Lean (kir.md change 17):
 the get reads the putter's value at the arrive its last wait pairs with, and a run where
@@ -458,6 +490,27 @@ without mBarriers) is removed from the KIR; any other inval is refused (`ir_ops_
   hardware's (out-of-bounds fill included). Assumed, not checked: no other role
   rewrites the descriptor's slot, and its role does not rewrite it while a load through
   it is in flight (P1-2 checks that for stores).
+* **Host-encoded tensormap in global memory** (`tl._experimental_reinterpret_tensor_descriptor`
+  over a pointer: the host encoded the CUtensorMap itself, `frontend_ttgir.md` patches 15
+  and 16): a TMA load or prefetch whose tensormap address is a pointer parameter (offset 0)
+  that is no in-kernel descriptor of the role there (those come first: a descriptor the
+  role wrote at that address by `tensormap.cp_fenceproxy` is what the GPU reads) and
+  whose LaunchRecord entry carries `tensormap` in every launch, in a kernel that writes no
+  global memory through that parameter nor at an address of unknown origin (the PTX
+  write set, `translate.function_writes`: a cp_fenceproxy into global memory, or a TMA
+  store or reduce through such a tensormap, is one of unknown origin), is a host
+  descriptor `<param>.tmap` (e.g. `XMap.tmap`, apart from a global tensor `XMap` the
+  kernel may also read), its box and data type from the record (the same in every
+  launch), its shape and strides synthetic params `<d>.shape.i`, `<d>.stride.i` valued
+  per launch from the record (KIR order, elements), and its KIR `origin` (kir.md change
+  22) the parameter and the host line that encoded it. to_kir checks its extents against
+  the storage its global address lies in at the launch, as a host descriptor's against
+  its base, and refuses it where that storage is not live, where a launch the CPU run
+  skipped may have written the tensormap, or where the tensormap lies in the storage of
+  a tensor the kernel writes (another pointer into it). Refused too: a pointer without a
+  record in some launch (no descriptor of known provenance), a packed sub-byte format, a
+  tensormap not 64-byte aligned on the GPU (its offset in its storage) and launches
+  differing in box or data type.
 * **Bulk copies** (non-tensor `cp.async.bulk` global -> shared): the 1-D descriptor
   `bulk_<T>_<n>` over T's storage (box n elements), for the transaction bytes, plus the
   footprint `gload`.
@@ -610,7 +663,9 @@ every thread's).
 
 TMEM addresses are absolute or relative to the allocation. Absolute: the CuTe DSL's
 fake-zero-base idiom (constants and integer arithmetic on them), `tmem.base` `zero` with
-a 512-column allocation. Relative (`tmem.base` `relative`, any column count): an
+a 512-column allocation (whose address is 0, lane 0 and column 0: there a relative address
+is the absolute one, so a kernel may mix both, e.g. a TLX kernel's own column constants
+beside the allocation's address). Relative (`tmem.base` `relative`, any column count): an
 `ld.shared.{b,u,s}32` of the slot of a `tcgen05.alloc` earlier in its basic block, with a
 barrier sync between them that orders the allocating warp with every thread of the role
 and nothing there that may write shared memory or the alloc's address register (as any
@@ -635,7 +690,7 @@ table. The tags are the legacy CuTe P1 pass's where the reason is the same
 |---|---|
 | R1 | a TMEM address that is data (e.g. read back from shared memory other than as above), a memory address, or an address that is no offset from the allocation's |
 | R2 | not exactly one allocation, one in a loop or under a runtime lane condition, or with a non-constant or unsupported column count |
-| R3 | absolute addresses with an allocation under 512 columns; absolute and relative addresses mixed |
+| R3 | absolute addresses with an allocation under 512 columns, also mixed with relative ones |
 | R5 | shapes and kinds outside `ir_ops_ptx.md`, an unknown M or N, an M other than 128 (cta_group::1) or 128 / 256 (cta_group::2), an N outside [8, 256], cta_group::2 without a cluster of CTA pairs |
 | R6 | an ld/st with part of a warp active, a lane-varying address or under a runtime lane condition; a cp/mma in a role of several warps, under a runtime lane condition, issued by several threads or with a lane-varying operand |
 | R7 | a named barrier or `tcgen05.wait` reached by part of the role, a named-barrier id or count that is not constant (one uniform per warp splits the role), a count that is not a positive multiple of 32; an mbarrier wait, arrive or commit under a runtime lane condition in a role of several warps |
@@ -704,8 +759,10 @@ of it). Shared bytes written outside the events must not meet a store source: th
 mbarrier objects (8 bytes per initialized slot), tensormap staging buffers
 (`tensormap.replace`, 128 bytes), tcgen05.alloc's address slot (4 bytes) and CLC
 responses (16 bytes); a write under a predicate that depends on data must not meet one
-either (it is no event). Against a store source with static bounds that is checked
-statically; one without static bounds (an offset from a loop-carried slot or a
+either (it is no event). Such an object's bytes take the basic induction variables'
+bounds where its offset has none of its own ("Handoffs" above: CLC responses in a ring
+that a pointer stepped beside the loop counter indexes). Against a store source with
+static bounds that is checked statically; one without static bounds (an offset from a loop-carried slot or a
 parameter, as in the CuTe NVFP4 backward's epilogue) is checked on each input, by P1-2
 alone: its `bulk_store` lists those bytes of its symbol in `misses` (`kir.md` change
 19), one run per stretch of adjacent bytes naming what writes them (set by
@@ -1016,7 +1073,12 @@ the all-preferred geometry.
   after a wait of its own), so a branch, loop exit or address on any other such value is
   refused (in a CuTe kernel, on every one); so is one on a value a role reads back from
   its own store. A channel's value is taken only where the run shows the handoff (kir.md
-  change 17); elsewhere the input is a limit of the model (every spec undecided).
+  change 17); elsewhere the input is a limit of the model (every spec undecided). For a
+  ring (change 22) that shows only a putter's next put of the element a get read: a ring
+  that wraps (a put into an element that an earlier get read) is shown only where a wait
+  of the putter pairs with an arrive of the getter after the get, not where they are
+  ordered through a third role or a chain of slots; a ring's words whose offsets have no
+  static bounds (even with the basic induction variables) make no ring.
 * Memory ordering is not modeled: `.volatile`, `.relaxed`/`.acquire` and scopes change
   no event. A weak integer global load reads the input's recorded contents; a strong one
   (`.volatile`, `.relaxed`, `.acquire`) or a `.cv` one is Data, as another thread may

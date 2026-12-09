@@ -79,6 +79,84 @@ def run_desc(x, out, BLOCK=32):
     desc = TensorDescriptor.from_tensor(x, [BLOCK, BLOCK])
     n = x.shape[0]
     desc_copy[(triton.cdiv(n, BLOCK),)](desc, out, n, True, 0.5, 2**40, 1, BLOCK=BLOCK)
+
+
+@triton.jit
+def copy_map(src_ptr, dst_ptr, N: tl.constexpr):
+    offs = tl.arange(0, N)
+    tl.store(dst_ptr + offs, tl.load(src_ptr + offs))
+
+
+@triton.jit
+def copy_map_masked(src_ptr, dst_ptr, N: tl.constexpr):
+    offs = tl.arange(0, N)
+    tl.store(dst_ptr + offs, tl.load(src_ptr + offs, mask=offs < N - 1, other=0))
+
+
+@triton.jit
+def map_load(XMap, out_ptr, BM: tl.constexpr, BK: tl.constexpr):
+    desc = tl._experimental_reinterpret_tensor_descriptor(XMap, [BM, BK], tl.bfloat16)
+    tile = desc.load([0, 0])
+    offs = tl.arange(0, BM)[:, None] * BK + tl.arange(0, BK)[None, :]
+    tl.store(out_ptr + offs, tile)
+
+
+_BOUND = {}
+
+
+def run_bound(x, BLOCK=128):
+    # a bound launcher: keeps the launch's CompiledKernel and launches through it later
+    key = (tuple(x.shape), x.dtype)
+    bound = _BOUND.get(key)
+    if bound is not None:
+        return bound(x)
+    compiled = probe[(triton.cdiv(x.numel(), BLOCK),)](x, x.numel(), BLOCK=BLOCK)
+    if compiled is not None:
+        _BOUND[key] = lambda t: compiled[(1, 1, 1)](t, t.numel())
+
+
+@triton.jit
+def zero_bytes(p, N: tl.constexpr):
+    tl.store(p + tl.arange(0, N), tl.zeros([N], tl.uint8))
+
+
+def run_map(x, out, mode="exact"):
+    # mode: how the blob reaches the device ("exact": copy_map's one-program copy)
+    import ctypes
+
+    encode = ctypes.CDLL("libcuda.so.1").cuTensorMapEncodeTiled
+    encode.restype = ctypes.c_int
+    raw = ctypes.create_string_buffer(128 + 64)
+    addr = (ctypes.addressof(raw) + 63) // 64 * 64
+    rows, cols = x.shape
+    res = encode(
+        ctypes.c_void_p(addr), ctypes.c_int(9), ctypes.c_uint32(2),
+        ctypes.c_void_p(x.data_ptr()), (ctypes.c_uint64 * 2)(cols, rows),
+        (ctypes.c_uint64 * 1)(x.stride(0) * x.element_size()),
+        (ctypes.c_uint32 * 2)(64, 64), (ctypes.c_uint32 * 2)(1, 1),
+        ctypes.c_int(0), ctypes.c_int(3), ctypes.c_int(2), ctypes.c_int(0),
+    )
+    assert res == 0, res
+    pinned = torch.frombuffer(bytearray(ctypes.string_at(addr, 128)), dtype=torch.uint8)
+    pinned = pinned.pin_memory()
+    device_map = torch.empty(128, dtype=torch.uint8, device=x.device)
+    if mode == "masked":
+        copy_map_masked[(1,)](pinned, device_map, N=128)
+    elif mode == "grid2":
+        copy_map[(2,)](pinned, device_map, N=128)
+    elif mode == "half":
+        copy_map[(1,)](pinned, device_map, N=64)
+    elif mode == "written":  # a launch writes the source before the copy reads it
+        zero_bytes[(1,)](pinned, N=16)
+        copy_map[(1,)](pinned, device_map, N=128)
+    elif mode == "overlap":  # source and destination in one buffer, overlapping
+        buf = torch.zeros(256, dtype=torch.uint8, device=x.device)
+        buf[:128] = pinned
+        copy_map[(1,)](buf, buf[64:], N=128)
+        device_map = buf[64:192]
+    else:
+        copy_map[(1,)](pinned, device_map, N=128)
+    map_load[(1,)](device_map, out, BM=64, BK=64)
 """
 
 
@@ -258,6 +336,55 @@ class PtxCaptureTest(unittest.TestCase):
             {"bytes": 3 * gs["size"], "align": gs["align"]},
         )
         self.assertEqual(rec["grid"], [3, 1, 1])
+
+    def test_bound_launcher_takes_the_launch_path(self):
+        # the capture's launch returns None (patch 6), so a host that keeps the launch's
+        # CompiledKernel to launch through it later binds nothing: every input launches
+        # through the JIT and is captured
+        x = {"dtype": "float32", "shape": [256]}
+        c = case(self.root, "run_bound", "probe",
+                 [{"name": "first", "args": {"x": x}}, {"name": "second", "args": {"x": x}}])  # fmt: skip
+        d, _out = self.dump(c)
+        self.assertEqual([len(i["launches"]) for i in d["inputs"]], [1, 1])
+        self.assertTrue(all("host_error" not in i for i in d["inputs"]))
+
+    def test_host_encoded_tensormap(self):
+        # The stand-in records the encoding; the copy launch runs on the CPU (its TTGIR is
+        # an exact copy of the recorded blob), so map_load's XMap holds the blob and its
+        # LaunchRecord parameter carries the record. A copy launch that breaks a guard
+        # (Capture.carry) is skipped as any other: XMap carries no record.
+        x = {"dtype": "bfloat16", "shape": [64, 64]}
+        out = {"dtype": "bfloat16", "shape": [64, 64]}
+        modes = ["exact", "masked", "grid2", "half", "written", "overlap"]
+        c = case(self.root, "run_map", "map_load",
+                 [{"name": m, "args": {"x": x, "out": out, "mode": m}} for m in modes])  # fmt: skip
+        d, _out = self.dump(c)
+        exact, *skipped = d["inputs"]
+        (copy,) = exact["cpu_copies"]
+        self.assertEqual(
+            {k: copy[k] for k in ("kernel", "src", "dst", "bytes", "tensormap")},
+            {"kernel": "copy_map", "src": "src_ptr", "dst": "dst_ptr", "bytes": 128,
+             "tensormap": 0},
+        )  # fmt: skip
+        (la,) = [la for la in exact["launches"] if la["launch"]["entry"] == "map_load"]
+        (xmap,) = [p for p in la["launch"]["params"] if p["name"] == "XMap"]
+        rec = xmap["tensormap"]
+        self.assertEqual(
+            {k: rec[k] for k in ("index", "dtype", "rank", "dims", "strides_bytes", "box",
+                                 "swizzle", "l2", "oob_fill", "at")},
+            {"index": 0, "dtype": "BFLOAT16", "rank": 2, "dims": [64, 64],
+             "strides_bytes": [128], "box": [64, 64], "swizzle": "128B", "l2": "128B",
+             "oob_fill": "NONE", "at": 0},
+        )  # fmt: skip
+        self.assertEqual(rec["storage"][1] - rec["storage"][0], 64 * 64 * 2)
+        for inp in skipped:
+            with self.subTest(mode=inp["name"]):
+                self.assertNotIn("cpu_copies", inp)
+                (la,) = [
+                    la for la in inp["launches"] if la["launch"]["entry"] == "map_load"
+                ]
+                (xmap,) = [p for p in la["launch"]["params"] if p["name"] == "XMap"]
+                self.assertNotIn("tensormap", xmap)
 
     def test_parameters_disagreeing_with_the_ptx_fail(self):
         decls = ptx_launch.ptx_params(

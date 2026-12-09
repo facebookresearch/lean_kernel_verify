@@ -234,6 +234,18 @@ class Memory:
             and terms[0][1][2] == name  # fmt: skip
 
     @staticmethod
+    def step(e, name: str) -> int | None:
+        """c (signed, at e's width) if e is the slot variable `name` plus the constant c
+        (an induction variable's edge), else None."""
+        c, terms = _linear(e)
+        if len(terms) == 1 and terms[0][0] == 1 and terms[0][1][:1] == ("var",) \
+                and terms[0][1][2] == name:  # fmt: skip
+            w = E.width(e)
+            c %= 1 << w
+            return c - (1 << w) if c >> (w - 1) else c
+        return None
+
+    @staticmethod
     def iv_const(e, ivs: dict) -> int:
         """sum k * c0 over the terms k * v of e's linear form whose v is an induction
         variable with entry constant c0 (ivs: interp.Translator.slot_iv)."""

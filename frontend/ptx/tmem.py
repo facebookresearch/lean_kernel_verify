@@ -83,7 +83,8 @@ R1 a TMEM address that is data (e.g. read back from shared memory other than as 
 a memory address, or no offset from the allocation's; R2 not exactly one allocation, one
 in a loop or under a runtime lane condition, or of a non-constant or unsupported column
 count; R3 absolute addresses with an allocation under 512 columns, or absolute and
-relative ones mixed; R5 shapes and kinds outside the above, an unknown or unsupported M/N, a
+relative ones mixed with one (a 512-column allocation's address is 0, so there they are
+one kind: absolute); R5 shapes and kinds outside the above, an unknown or unsupported M/N, a
 block-scaled N over 256, cta_group::2 without a cluster; R6 an ld/st with part of a warp
 active, a lane-varying address or under a runtime lane condition, a cp/mma in a role of
 several warps, issued by several threads or with a lane-varying operand; R7 a named
@@ -262,9 +263,12 @@ class P1:
         if cols not in _ALLOC_COLS:
             raise interp.Unsupported("tcgen05.alloc", loc, f"R2: {cols} columns")
         bases = {b for r in roles for b in r.bases}
-        if len(bases) > 1:
+        # A 512-column allocation spans every column, so its address is 0 (lane 0, column
+        # 0): an address relative to it is the absolute one (the reading absolute addresses
+        # rest on), and both kinds may mix.
+        if len(bases) > 1 and cols != 512:
             raise interp.Unsupported("tcgen05.alloc", loc, "R3: absolute and allocation-relative "
-                                     "TMEM addresses mixed")  # fmt: skip
+                                     f"TMEM addresses mixed with a {cols}-column allocation")  # fmt: skip
         if bases == {"zero"} and cols != 512:
             raise interp.Unsupported("tcgen05.alloc", loc, f"R3: absolute TMEM addresses with a {cols}-column "
                                      "allocation (the allocation's address is not known)")  # fmt: skip

@@ -1838,18 +1838,8 @@ def writes(ptx_text: str, entry: str, params: list, module=None) -> list | None:
     stores of shared memory only ignored and a value loaded with a type of 32 bits or less
     taken as no pointer; None if unknown. The callers' metadata checks use it too (policy
     `nb_written`). `module`: ptx_text already parsed (it is only read)."""
-    return T.writes(ptx_text, entry, params, ignore=_shared_only, narrow=True,
+    return T.writes(ptx_text, entry, params, ignore=T.shared_only, narrow=True,
                     module=module)  # fmt: skip
-
-
-def _shared_only(i) -> bool:
-    """A store-like instruction of shared memory only (its opcode names a shared state
-    space and no global one, e.g. st.async.shared::cluster): it writes no tensor, whether
-    or not the op table has a row for it (translate.writes)."""
-    parts = i.opcode.split(".")
-    return (i.base in ("st", "cp", "red", "atom")
-            and any(p.startswith("shared") for p in parts)
-            and not any(p.startswith("global") for p in parts))  # fmt: skip
 
 
 def _name(family: str, role: str, tr, warps) -> str:

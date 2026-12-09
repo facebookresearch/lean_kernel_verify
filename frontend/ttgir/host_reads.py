@@ -47,6 +47,7 @@ frontend's own reads (argument snapshots) run `paused()`.
 
 import bisect
 import traceback
+import weakref
 from collections.abc import Iterable
 from contextlib import contextmanager
 from pathlib import Path
@@ -90,6 +91,8 @@ class HostReads(TorchFunctionMode):
         self._launched: set = set()
         self._derived: dict = {}  # storage key -> {(storage, t)}
         self._bytes: dict = {}  # storage key -> its size, for every storage a torch call touched
+        # storage key -> weak references to the tensors seen on it (storage(live=True))
+        self._live: dict = {}
         self._moved: dict = {}  # storage key -> the source line of a move that returned it
         self._keep: list = []
         self._paused = False
@@ -123,6 +126,22 @@ class HostReads(TorchFunctionMode):
             if i >= 0 and v < starts[i] + self._bytes[starts[i]]:
                 out.add(starts[i])
         return sorted(out)
+
+    def storage(self, address: int, live: bool = False) -> list | None:
+        """The byte range [lo, hi) of the storage some torch call touched that holds
+        `address`, or None (the storage of a global address host code hands to the
+        driver, tensormaps.py). `live`: only if a tensor seen on it is still alive (a
+        storage no seen tensor holds any more may be freed: None)."""
+        keys = self.pointees([address])
+        if not keys:
+            return None
+        if live and not any(r() is not None for r in self._live.get(keys[0], ())):
+            return None
+        return [keys[0], keys[0] + self._bytes[keys[0]]]
+
+    def location(self) -> str:
+        """The innermost frame of the exported sources in the current call stack."""
+        return self._loc()
 
     def launch(self, tensors: list, addressed: Iterable[int] = ()) -> list:
         """Per launch argument, the sources its data may come from ([[storage, t], ...]);
@@ -158,6 +177,10 @@ class HostReads(TorchFunctionMode):
             key = _key(t)
             if isinstance(key, int):
                 self._bytes[key] = t.untyped_storage().nbytes()
+                refs = [r for r in self._live.get(key, ()) if r() is not None]
+                if not any(r() is t for r in refs):
+                    refs.append(weakref.ref(t))
+                self._live[key] = refs
         name = getattr(func, "__name__", "")
         if name in MOVES and _aliasing_move(name, args, kwargs, result):
             self._moved[_key(result)] = self._loc()

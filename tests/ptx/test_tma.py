@@ -30,7 +30,11 @@ bulk reduce into this or the peer CTA's shared memory; every shared-memory write
 op table),
 and the refusals, a replace under a branch on data among them); the write set through
 descriptors; clusters, multicast and generic access to a descriptor refused; desc_base,
-segment_dims and the shared-memory bytes of a packed format's box (P1-2).
+segment_dims and the shared-memory bytes of a packed format's box (P1-2). A TMA load through a
+pointer parameter holding a host-encoded tensormap (frontend_ttgir.md patches 15 and 16): a
+host descriptor named after the parameter with its KIR `origin` (change 21) and per-launch
+shape and strides; refused: no record in some launch, a packed format, a tensormap not 64-byte
+aligned, launches differing in box, a store through it.
 """
 
 import math
@@ -154,7 +158,8 @@ def kir_errors(facts, tensors, metadata=None) -> list:
           for n, t in facts.tensors.items()]  # fmt: skip
     ts += [{"name": n, "kind": "desc", "elem_bytes": d["elem_bytes"], "box": d["box"],
             "shape": d["shape"] or [{"e": "const", "w": 64, "v": 1 << 20}], "strides": d["strides"] or [one],
-            "segments": None, "role": "output" if n in facts.written else "input", "metadata": False}
+            "segments": None, "role": "output" if n in facts.written else "input", "metadata": False,
+            **({"origin": d["origin"]} if "origin" in d else {})}
            for n, d in facts.descs.items()]  # fmt: skip
     values = {
         **dict.fromkeys(facts.params, 1),
@@ -389,6 +394,191 @@ class HostTtgir(unittest.TestCase):
         nodes = [s["expr"] for s in statements(f.roles[0]["body"]) if s["op"] == "let"]
         nodes += [c for e in events(f, "tma_store") for c in e["coords"]]
         self.assertTrue(any(x.get("o") == "add" and x.get("addr") for x in nodes))
+
+
+def encoded(at=0, elem_bits=16, dims=(384, 1100), box=(64, 128), dtype="BFLOAT16"):
+    """A LaunchRecord parameter's `tensormap`: the record of a host cuTensorMapEncodeTiled
+    call (frontend/ttgir/tensormaps.py) whose blob the pointer points to, `at` bytes into
+    its storage."""
+    return {"index": 0, "loc": "host.py:7", "dtype": dtype, "elem_bits": elem_bits,
+            "tf32": False, "rank": 2, "address": 0x10000, "dims": list(dims),
+            "strides_bytes": [dims[0] * elem_bits // 8], "box": list(box),
+            "estrides": [1, 1], "interleave": "NONE", "swizzle": "128B", "l2": "256B",
+            "oob_fill": "NONE", "storage": [0x10000, 0x10000 + (1 << 20)], "at": at}  # fmt: skip
+
+
+GLOBAL_PRE = """
+    mov.u32 %r1, %tid.x;
+    mov.u32 %r2, smem;
+    setp.eq.u32 %p1, %r1, 0;
+    @%p1 mbarrier.init.shared::cta.b64 [%r2], 1;
+    ld.param.u64 %rd2, [k_param_0];
+    ld.param.b32 %r5, [k_param_1];
+    mov.b32 %r7, 64;
+    add.s32 %r6, %r2, 1024;
+    elect.sync %r3|%p2, -1;
+"""
+GLOBAL_LOAD = """
+    @%p2 mbarrier.arrive.expect_tx.shared::cta.b64 _, [%r2], 16384;
+    @%p2 cp.async.bulk.tensor.2d.shared::cta.global.mbarrier::complete_tx::bytes [%r6], [%rd2, {%r7, %r5}], [%r2];
+"""
+
+
+def run_global(body, tensormaps, launches=1):
+    """translate() of a kernel whose parameter 0 (XMap, a pointer) points to a host-encoded
+    tensormap in each launch (`tensormaps`: one record or None per launch)."""
+    params = [("ptr", "XMap", 0x20000), ("b32", "n", 7)]
+    recs = records(params, "ttgir", 32, launches)
+    for r, tm in zip(recs, tensormaps):
+        if tm is not None:
+            r["params"][0]["tensormap"] = tm
+    table = T.param_table(recs, "ttgir", None, [])
+    pol = T.policy(
+        "ttgir", src_root=SRC, params=table, tensors={"XMap": {"elem_bytes": 1}}
+    )
+    return T.translate(kernel(body, params, 32), "k", recs, pol)
+
+
+class GlobalTensormap(unittest.TestCase):
+    """A TMA through a pointer parameter whose bytes hold a host-encoded tensormap
+    (frontend_ttgir.md patches 15 and 16; tma._make_global)."""
+
+    def test_load(self):
+        f = run_global(
+            GLOBAL_PRE + GLOBAL_LOAD, [encoded(), encoded(dims=(384, 1024))], 2
+        )
+        self.assertEqual(f.refusals, [])
+        (ev,) = events(f, "tma_load")
+        self.assertEqual(ev["desc"], "XMap.tmap")
+        self.assertEqual(
+            ev["coords"],
+            [{"e": "var", "w": 32, "name": "n"}, {"e": "const", "w": 32, "v": 64}],
+        )
+        d = f.descs["XMap.tmap"]
+        self.assertEqual(
+            (d["kind"], d["box"], d["elem_bytes"], d["origin"]),
+            ("host", [128, 64], 2, {"param": "XMap", "encode": "host.py:7"}),
+        )
+        names = ["XMap.tmap.shape.0", "XMap.tmap.shape.1", "XMap.tmap.stride.0",
+                 "XMap.tmap.stride.1"]  # fmt: skip
+        self.assertEqual([x["name"] for x in d["shape"] + d["strides"]], names)
+        self.assertEqual([f.values[k][names[0]] for k in (0, 1)], [1100, 1024])
+        self.assertEqual((f.values[0][names[1]], f.values[0][names[2]]), (384, 384))
+        self.assertEqual(kir_errors(f, {}), [])
+        d["origin"]["base"] = (
+            "x"  # KIR change 21: exactly the parameter and the host line
+        )
+        self.assertTrue(any("origin" in e for e in kir_errors(f, {})))
+
+    def test_refusals(self):
+        store = "    @%p2 cp.async.bulk.tensor.2d.global.shared::cta.bulk_group [%rd2, {%r7, %r5}], [%r6];\n"
+        cases = [
+            (GLOBAL_LOAD, [None], "holds no tensormap the host encoded"),
+            (GLOBAL_LOAD, [encoded(), None], "holds no tensormap the host encoded"),
+            (GLOBAL_LOAD, [encoded(elem_bits=4, dtype="16U4_ALIGN8B", box=(128, 128))],
+             "packed sub-byte"),
+            (GLOBAL_LOAD, [encoded(at=32)], "not 64-byte aligned"),
+            (GLOBAL_LOAD, [encoded(), encoded(box=(32, 128))], "differ in the tensormap's box"),
+            (store, [encoded()], "TMA store or reduce through a tensormap in global memory"),
+        ]  # fmt: skip
+        for body, tms, text in cases:
+            with self.subTest(text=text, n=len(tms)):
+                f = run_global(GLOBAL_PRE + body, tms, len(tms))
+                self.assertIn(text, f.refusals[0]["msg"] if f.refusals else "")
+
+    def test_read_and_tma_through_one_pointer(self):
+        # a global load of the tensormap's bytes besides the TMA through them: a global
+        # tensor XMap and the descriptor XMap.tmap, one KIR
+        read = "    ld.global.b32 %r9, [%rd2+16];\n"
+        f = run_global(GLOBAL_PRE + read + GLOBAL_LOAD, [encoded()])
+        self.assertEqual(f.refusals, [])
+        self.assertEqual(
+            (sorted(f.tensors), sorted(f.descs)), (["XMap"], ["XMap.tmap"])
+        )
+        self.assertEqual(kir_errors(f, {}), [])
+
+    def test_written_tensormap_refused(self):
+        # the kernel stores into the tensormap's bytes before its TMA through them: the
+        # GPU reads a changed descriptor, so the host's record is not it
+        store = "    st.global.b32 [%rd2+16], %r5;\n"
+        f = run_global(GLOBAL_PRE + store + GLOBAL_LOAD, [encoded()])
+        self.assertIn("the kernel writes global memory through XMap: it may rewrite",
+                      f.refusals[0]["msg"] if f.refusals else "")  # fmt: skip
+
+    def test_rewritten_tensormap(self):
+        # the kernel writes its own descriptor (over dv) into XMap's bytes with
+        # tensormap.cp_fenceproxy: a TMA after it reads that one (the in-kernel lookup
+        # comes first: a box descriptor and the gload of its footprint on dv), a TMA
+        # before it the host's, which the cp_fenceproxy may rewrite: refused
+        f = run_rewrite(REWRITE + REWRITE_TMA)
+        self.assertEqual(f.refusals, [])
+        self.assertEqual([e["desc"] for e in events(f, "tma_load")], ["box_2B_64x32"])
+        self.assertEqual([e["tensor"] for e in events(f, "gload")], ["dv"])
+        f = run_rewrite(REWRITE_TMA + REWRITE)
+        self.assertIn("a global write of the kernel has a target of unknown origin",
+                      f.refusals[0]["msg"] if f.refusals else "")  # fmt: skip
+
+    def test_in_kernel_descriptor_at_a_pointer_param(self):
+        # an in-kernel descriptor that cp_fenceproxy writes at offset 0 of a plain pointer
+        # parameter (no host record): the in-kernel one, as at the scratch
+        kp = KP[:3] + [("ptr", "ws", 0x80000)]
+        stage = STAGE.replace("add.s64 %rd12, %rd10, %rd11;", "mov.b64 %rd12, %rd10;")
+        load = ("    @%p1 mbarrier.init.shared::cta.b64 [%r2], 1;\n"
+                "    cvta.global.u64 %rd21, %rd20;\n    mov.b32 %r50, 0;\n    mov.b32 %r51, 32;\n"
+                "    add.s32 %r52, %r2, 8192;\n"
+                "    @%p2 cp.async.bulk.tensor.2d.shared::cta.global.mbarrier::complete_tx::bytes"
+                " [%r52], [%rd21, {%r50, %r51}], [%r2];\n")  # fmt: skip
+        f = run(stage + fill(0, 0, 20, 0) + load, kp, tensors={**KT, "ws": 1})
+        self.assertEqual(f.refusals, [])
+        self.assertEqual([e["desc"] for e in events(f, "tma_load")], ["box_2B_64x32"])
+
+
+# The kernel stages a descriptor over dv (rows = the scalar param) and copies it into XMap's
+# bytes; a TMA load through XMap + 0 (run_rewrite: XMap holds a host record).
+REWRITE = """
+    add.s32 %r40, %r2, 4096;
+    shl.b32 %r41, %r1, 2;
+    add.s32 %r42, %r40, %r41;
+    mov.b32 %r43, 0;
+    st.shared.b32 [%r42], %r43;
+    @!%p1 bra SKIP0;
+    cvt.u64.u32 %rd15, %r40;
+    ld.param.u64 %rd14, [k_param_1];
+    tensormap.replace.tile.global_address.shared::cta.b1024.b64 [%rd15], %rd14;
+    tensormap.replace.tile.rank.shared::cta.b1024.b32 [%rd15], 0x1;
+    tensormap.replace.tile.box_dim.shared::cta.b1024.b32 [%rd15], 0x0, 32;
+    tensormap.replace.tile.box_dim.shared::cta.b1024.b32 [%rd15], 0x1, 64;
+    tensormap.replace.tile.global_dim.shared::cta.b1024.b32 [%rd15], 0x0, 128;
+    tensormap.replace.tile.global_dim.shared::cta.b1024.b32 [%rd15], 0x1, %r5;
+    tensormap.replace.tile.global_stride.shared::cta.b1024.b64 [%rd15], 0x0, 256;
+    tensormap.replace.tile.element_stride.shared::cta.b1024.b32 [%rd15], 0x0, 1;
+    tensormap.replace.tile.elemtype.shared::cta.b1024.b32 [%rd15], 0xa;
+    tensormap.replace.tile.swizzle_mode.shared::cta.b1024.b32 [%rd15], 0x2;
+SKIP0:
+    cvt.u64.u32 %rd16, %r40;
+    tensormap.cp_fenceproxy.global.shared::cta.tensormap::generic.release.gpu.sync.aligned [%rd10], [%rd16], 0x80;
+"""
+REWRITE_TMA = """
+    mov.b32 %r50, 0;
+    mov.b32 %r51, 32;
+    add.s32 %r52, %r2, 8192;
+    @%p2 mbarrier.arrive.expect_tx.shared::cta.b64 _, [%r2], 4096;
+    @%p2 cp.async.bulk.tensor.2d.shared::cta.global.mbarrier::complete_tx::bytes [%r52], [%rd10, {%r50, %r51}], [%r2];
+"""
+
+
+def run_rewrite(body: str) -> "T.Facts":
+    pre = ("    mov.u32 %r1, %tid.x;\n    mov.u32 %r2, smem;\n"
+           "    ld.param.u64 %rd10, [k_param_0];\n    ld.param.b32 %r5, [k_param_2];\n"
+           "    setp.eq.u32 %p1, %r1, 0;\n    elect.sync %r3|%p2, -1;\n"
+           "    @%p1 mbarrier.init.shared::cta.b64 [%r2], 1;\n")  # fmt: skip
+    params = [("ptr", "XMap", 0x20000), ("ptr", "dv", 0x40000), ("b32", "rows", 70)]
+    recs = records(params, "ttgir", 32, 1)
+    recs[0]["params"][0]["tensormap"] = encoded()
+    table = T.param_table(recs, "ttgir", None, [])
+    pol = T.policy("ttgir", src_root=SRC, params=table,
+                   tensors={"XMap": {"elem_bytes": 1}, "dv": {"elem_bytes": 2}})  # fmt: skip
+    return T.translate(kernel(pre + body, params, 32), "k", recs, pol)
 
 
 class HostCute(unittest.TestCase):

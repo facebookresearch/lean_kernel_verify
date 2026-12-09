@@ -181,7 +181,7 @@ load's cycle, whose transaction bytes P0-4 checks).
 
 | Instruction | KIR (TLX / CuTe) |
 |---|---|
-| `cp.async.bulk.tensor.{1-5}d.shared{::cluster}.global.mbarrier::complete_tx::bytes{.multicast::cluster}{.cta_group::2} [dst], [tmap, {c}], [mbar]` (the two modifiers in either order: TLX writes `.cta_group::2.multicast::cluster`) | `tma_load(desc, coords, bar)` / plus the footprint `gload` on the base tensor; through a TLX in-kernel descriptor: the footprint `gload` on its base plus `tma_load` of the box descriptor `box_<eb>B_<dims>` at coordinates 0 (`frontend_ptx.md`, "TMA descriptors") |
+| `cp.async.bulk.tensor.{1-5}d.shared{::cluster}.global.mbarrier::complete_tx::bytes{.multicast::cluster}{.cta_group::2} [dst], [tmap, {c}], [mbar]` (the two modifiers in either order: TLX writes `.cta_group::2.multicast::cluster`) | `tma_load(desc, coords, bar)` / plus the footprint `gload` on the base tensor; through a TLX in-kernel descriptor: the footprint `gload` on its base plus `tma_load` of the box descriptor `box_<eb>B_<dims>` at coordinates 0 (`frontend_ptx.md`, "TMA descriptors"); through a pointer parameter holding a host-encoded tensormap: `tma_load` of the host descriptor named after the parameter (stores and reduces through one: refused) |
 | `cp.async.bulk.tensor.{1-5}d.global.shared.bulk_group [tmap, {c}], [src]` | `tma_store` / footprint `gstore` |
 | `cp.reduce.async.bulk.tensor.{1-5}d.global.shared.<op>.bulk_group` | `tma_reduce` / footprint `gatomic` |
 | `cp.async.bulk.shared{::cluster}.global.mbarrier::complete_tx::bytes [dst], [g], n, [mbar]` | `gload` of the n bytes + `tma_load` of the 1-D descriptor `bulk_<T>_<n>` on mbar |
@@ -193,6 +193,7 @@ load's cycle, whose transaction bytes P0-4 checks).
 | `tensormap.replace.*.global` | refused (a descriptor edited in global memory: its other fields are not known) |
 | `prefetch.tensormap`, commit/wait groups | drop (P1-2: `bulk_commit`, `bulk_wait`, below) |
 | `cp.async.bulk.prefetch.tensor.<d>d.L2.global` | drop (a tile prefetched into L2: no effect on any spec) |
+| `cp.async.bulk.prefetch.L2.global [g], n` | drop (n bytes of global memory prefetched into L2: no effect on any spec) |
 
 Descriptors, coordinates and footprints: `frontend_ptx.md`, "TMA descriptors". PTX lists
 coordinates innermost first. A footprint is exactly the elements the copy moves: element
@@ -319,7 +320,8 @@ Clusters (both families):
 
 P0: `tcgen05.alloc`, `dealloc`, `relinquish_alloc_permit`, `ld`, `st`, `wait::ld/st`,
 `cp`, `shift`, `mma` emit nothing (the P0 specs do not see TMEM); their `.sync.aligned`
-forms need a mask uniform per warp, and tcgen05.ld results are Data. `tcgen05.commit`
+forms need a mask uniform per warp, and tcgen05.ld results are Data
+(`tcgen05.ld.red`'s reduction register too). `tcgen05.commit`
 (`.cta_group::{1,2}.mbarrier::arrive::one`, optionally `.multicast::cluster` with a mask
 m) `[a]` is a `commit_arrive(bar(a))` per issuing thread (it arrives once the issuing
 thread's prior async tcgen05 operations complete), with `cta_mask` m when multicast.
@@ -332,6 +334,7 @@ a TMEM address is absolute or the allocation's address (an `ld.shared.{b,u,s}32`
 | Instruction | P1 event | Issuing |
 |---|---|---|
 | `tcgen05.ld/st.sync.aligned.32x32b.xN [taddr]` | `tmem` ld/st, `data` lanes [L, L+32) x columns [C, C+N) | one per issuing warp: every lane active, taddr the same in all lanes; other shapes (`16x64b`, `16x128b`, `16x256b`, `16x32bx2`): refused (R5) |
+| `tcgen05.ld.red.sync.aligned.32x32b.xN.{min,max}{.abs}.f32 {d}, {r}, [taddr]` (sm_103) | as `tcgen05.ld` (the cells it loads; `r`, the reduction of each thread's N values, is Data) | as `tcgen05.ld` |
 | `tcgen05.cp.cta_group::{1,2}.{128x256b, 128x128b, 64x128b.warpx2::01_23/02_13, 32x128b.warpx4} [taddr], desc` | `tmem` cp, `data` write, lanes [0, 128) x 8 columns (256b) or 4 | one thread of a one-warp role (an elected lane or one fixed thread) |
 | `tcgen05.shift.cta_group::{1,2}.down [taddr]` | as a cp writing lanes [0, 128) x [C, C+8) (an over-approximation) | as cp |
 | `tcgen05.mma.cta_group::{1,2}.kind::* [d], a, b, idesc, ...` | `tmem` mma: `d` write 128 lanes x N columns (N / 2 for M = 128 with cta_group::2); `a` read 8 columns when A is in TMEM (also under `.collector::a::use`/`::lastuse`, which read the copy of A an earlier `::fill` kept: an over-approximation of A's reads); block-scaled kinds: `sf` reads SFA 4 columns, SFB 4 per 128 rows of N | as cp; M and N from the known bits of idesc (N >> 3 at bits 17-22; M >> 4 at bits 24-28, block-scaled M >> 7 at bits 27-28) |
@@ -375,7 +378,7 @@ descriptors"),
 handoff channel, `frontend_ptx.md`, "Handoffs"), `mma.sync` (register MMA), `createpolicy` (an L2 policy only
 `.L2::cache_hint` operands take), `fence.*`, `membar`, `tcgen05.fence`,
 `griddepcontrol`, `setmaxnreg` (no consistency check across a warpgroup: real kernels
-run it at different points per warp), `prefetch`, `cp.async.bulk.prefetch.tensor.*`, `nanosleep` (a scheduling hint), `bar.warp.sync`, the commit/wait
+run it at different points per warp), `prefetch`, `cp.async.bulk.prefetch.tensor.*`, `cp.async.bulk.prefetch.L2.global`, `nanosleep` (a scheduling hint), `bar.warp.sync`, the commit/wait
 groups of `cp.async` and `cp.async.bulk`, `st.param` and `st.param::func` (call
 staging), `trap` (the run is evaluated as if it were not reached: an unguarded trap ends
 its block, which goes on at the other side of the conditional branch that reached it,

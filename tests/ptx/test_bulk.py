@@ -33,7 +33,9 @@ execute (also a lane of such a store), a write under a data
 predicate that may overlap a source, an mbarrier object or tcgen05.alloc's slot inside a
 source, an mbarrier wait by part of a warp, a wait or write under a negated elect.sync or
 under elect.sync and a lane condition, a global store into a buffer holding the tensormaps
-of bulk stores. Pruning keeps a loop whose lets carry values out of it, drops the loops
+of bulk stores. CLC responses in a ring indexed by a strength-reduced pointer beside the loop
+counter: bounded by the basic induction variables (disjoint from a source: no refusal;
+inside one, or the counter's add skippable so it is no induction variable: refused). Pruning keeps a loop whose lets carry values out of it, drops the loops
 left empty and bounds a truncated offset as truncated; a landing whose load binds the
 slot index after it names no slot. The P0 pass unchanged.
 """
@@ -487,6 +489,82 @@ class UnboundedSource(unittest.TestCase):
         self.assertIn(
             "predicate that depends on data may overlap", refusal(p12(pred + store))
         )
+
+
+class ClcResponseRing(unittest.TestCase):
+    # Triton's CLC loop with two responses at smem + 128 + 16 (i % 2): LLVM's pointer p
+    # stepped by 16 beside the counter i, less 32 (i / 2) (no static bounds of its own;
+    # the basic induction variables give them, interp's Translator.iv_bounds), and a bulk
+    # store from smem + {src}
+    BODY = """
+    setp.eq.s32 %p12, %r1, 0;
+    @%p12 mbarrier.init.shared::cta.b64 [%r10+64], 1;
+    mov.b32 %r30, 0;
+    mov.b32 %r35, 0;
+    add.s32 %r40, %r10, 128;
+LOOP:
+    shr.u32 %r41, %r30, 31;
+    add.s32 %r42, %r30, %r41;
+    shr.s32 %r43, %r42, 1;
+    shl.b32 %r44, %r43, 5;
+    sub.s32 %r45, %r40, %r44;
+    @%p12 mbarrier.arrive.expect_tx.shared::cta.b64 _, [%r10+64], 16;
+{
+    .reg .u32 first;
+    .reg .pred pf;
+    .reg .pred pi;
+    mov.u32 first, %cluster_ctaid.x;
+    setp.u32.eq pf, first, 0x0;
+    and.pred pi, %p12, pf;
+    @pi clusterlaunchcontrol.try_cancel.async.shared::cta.mbarrier::complete_tx::bytes.multicast::cluster::all.b128 [%r45], [%r10+64];
+}
+{
+    .reg .pred P1;
+WAIT:
+    mbarrier.try_wait.parity.shared::cta.b64 P1, [%r10+64], %r35;
+    @!P1 bra.uni WAIT;
+}
+    xor.b32 %r35, %r35, 1;
+    mov.u32 %r31, 0;
+{
+    .reg .b128 clc_result;
+    .reg .pred p1;
+    mov.s32 %r31, -1;
+    ld.shared.b128 clc_result, [%r45];
+    clusterlaunchcontrol.query_cancel.is_canceled.pred.b128 p1, clc_result;
+    @p1 clusterlaunchcontrol.query_cancel.get_first_ctaid.v4.b32.b128 {%r31, %r32, %r33, _}, clc_result;
+}
+    setp.ne.s32 %p17, %r31, -1;
+    add.s32 %r30, %r30, 1;
+    add.s32 %r40, %r40, 16;
+    @%p17 bra LOOP;
+    @%p3 cp.async.bulk.global.shared::cta.bulk_group [%rd1], [%r10+{src}], 2048;
+    @%p3 cp.async.bulk.commit_group;
+    @%p3 cp.async.bulk.wait_group.read 0;
+"""
+
+    def test_responses_bounded(self) -> None:
+        f = p12(self.BODY.replace("{src}", "4096"), family="ttgir")
+        self.assertEqual((f.refusals, f.p1), ([], ["P1-2"]))
+        self.assertEqual(kir_errors(f), [])
+        # the responses [128, 160) inside the source [0, 2048)
+        f = p12(self.BODY.replace("{src}", "0"), family="ttgir")
+        self.assertIn("P1-2: a CLC response may overlap a bulk store's shared-memory source",
+                      refusal(f))  # fmt: skip
+
+    def test_refuted_counter(self) -> None:
+        # the counter's add skipped when n == 0: a back edge adds 0, so it is no induction
+        # variable and the pointer is no longer 16 times it (with n == 0 the responses walk
+        # 128 + 16 t, into the source at 4096): no bounds, refused
+        add = "    add.s32 %r30, %r30, 1;\n    add.s32 %r40, %r40, 16;\n"
+        skip = ("    ld.param.u32 %r60, [k_param_1];\n    setp.eq.s32 %p19, %r60, 0;\n"
+                "    @%p19 bra SKIPINC;\n    add.s32 %r30, %r30, 1;\nSKIPINC:\n"
+                "    add.s32 %r40, %r40, 16;\n")  # fmt: skip
+        body = self.BODY.replace("{src}", "4096")
+        self.assertIn(add, body)
+        f = p12(body.replace(add, skip), family="ttgir")
+        self.assertIn("P1-2: a CLC response may overlap a bulk store's shared-memory source",
+                      refusal(f))  # fmt: skip
 
 
 class TwoRoles(unittest.TestCase):

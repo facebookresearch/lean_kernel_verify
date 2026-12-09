@@ -22,8 +22,9 @@ threads before a split; not an arrive, a guarded barrier or a smaller count, a c
 register's value where the barrier reads it), in the alloc's block, with no redefinition of
 the alloc's address register (scalar, vector, pair destination) or a read wider than the
 slot, and in P1-1 passes only, as the shuffle's broadcast (the P0 pass and a P1-2 pass alone
-keep data and lane tables). Refusals R1, R2, R3, R5, R6, R7 and R10, and the P0 pass
-unchanged.
+keep data and lane tables); with a 512-column allocation (address 0) absolute addresses
+mix with relative ones. tcgen05.ld.red: the load's event, its reduction register data.
+Refusals R1, R2, R3, R5, R6, R7 and R10, and the P0 pass unchanged.
 """
 
 import sys
@@ -129,6 +130,23 @@ class LdStWait(unittest.TestCase):
                 self.assertEqual(value(ev["warp"], env), w)
                 self.assertEqual(rects(ev, env), [("data", write, 32 * w, 32, col, n)])
         self.assertEqual(kir_errors(f), [])
+
+    def test_load_with_reduction(self):
+        # tcgen05.ld.red (sm_103): a load of the same cells, plus a reduction of them into
+        # one more register per thread (data)
+        red = self.BODY.replace(
+            "tcgen05.ld.sync.aligned.32x32b.x2.b32 {%r30, %r31}, [%r22];",
+            "tcgen05.ld.red.sync.aligned.32x32b.x2.max.abs.f32 {%r30, %r31}, {%r32}, [%r22];",
+        )
+        self.assertNotEqual(red, self.BODY)
+        f, g = p1(red, threads=128), p1(self.BODY, threads=128)
+        self.assertEqual(f.refusals, [])
+        self.assertEqual(events(f, "tmem"), events(g, "tmem"))
+        # the reduction is data: a branch on it refuses (a write the translator missed
+        # would leave %r32 its old value, 7)
+        branch = "\n    setp.eq.u32 %p13, %r32, 0;\n    @%p13 bra SKIP;\n    bar.sync 1;\nSKIP:"
+        f = p1("    mov.b32 %r32, 7;\n" + red + branch, threads=128)
+        self.assertIn("reaches a branch condition", refusal(f))
 
     def test_one_warp_and_p0(self):
         f = p1(self.BODY)
@@ -381,6 +399,17 @@ class RelativeAddresses(unittest.TestCase):
                 self.check(
                     p1(self.READ, alloc=self.ALLOC128, threads=128, family=family)
                 )
+
+    def test_mixed_with_absolute_under_512_columns(self):
+        # a 512-column allocation's address is 0, so an address relative to it is the
+        # absolute one: both kinds mix (base "zero"); under 512 columns that is R3
+        absolute = "\n    mov.b32 %r25, 0;\n    tcgen05.ld.sync.aligned.32x32b.x1.b32 {%r30}, [%r25];"
+        f = p1(self.READ + absolute, threads=128, family="ttgir")
+        self.assertEqual((f.refusals, f.tmem), ([], {"cols": 512, "base": "zero"}))
+        self.assertEqual(kir_errors(f), [])
+        f = p1(self.READ + absolute, alloc=self.ALLOC128, threads=128, family="ttgir")
+        self.assertIn("R3: absolute and allocation-relative TMEM addresses mixed with a "
+                      "128-column allocation", refusal(f))  # fmt: skip
 
     def test_part_without_the_allocating_warp(self):
         # a thread-0 arrive splits the role: warps 1-3 read the slot after the barrier

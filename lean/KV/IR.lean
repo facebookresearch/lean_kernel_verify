@@ -192,14 +192,15 @@ inductive Event where
   mask) of every warp of the role (P1-2): no lane of a warp leaves it before every lane of
   that warp executed it (PTX ISA, the `.sync` qualifier). -/
   | warp_sync (loc : Loc)
-  /-- The role's value of handoff channel `chan` (a shared-memory word another role reads) is
+  /-- The role's value of element `index` (absent: 0) of handoff channel `chan` (a
+  shared-memory word another role reads; a ring's elements are its words, KIR change 22) is
   now `value` (w=32); each later `arrive` of the role records it for that arrive (KIR change
   17). -/
-  | handoff_put (chan : String) (value : Expr) (loc : Loc)
-  /-- `var` (w=32) := the value of handoff channel `chan` at the putter role's k-th `arrive`
-  on slot s, where s is the slot of this role's last `wait` and that wait its k-th on s (KIR
-  change 17). -/
-  | handoff_get (chan : String) (var : String) (loc : Loc)
+  | handoff_put (chan : String) (value : Expr) (index : Option Expr) (loc : Loc)
+  /-- `var` (w=32) := the value of element `index` (absent: 0) of handoff channel `chan` at
+  the putter role's k-th `arrive` on slot s, where s is the slot of this role's last `wait`
+  and that wait its k-th on s (KIR changes 17, 22). -/
+  | handoff_get (chan : String) (var : String) (index : Option Expr) (loc : Loc)
   /-- A store of `value` (the word's width) to element `index` of sync tensor `tensor` (KIR
   change 18). On a 64-bit word it carries a tag, its high half; `data`: its low half is data,
   not the integer `value`'s (a take of the tag binds nothing). -/

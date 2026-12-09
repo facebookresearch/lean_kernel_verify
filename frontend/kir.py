@@ -101,7 +101,8 @@ Rules of kir.md beyond its field tables, which lean/KV relies on:
   `complete_tx` event (bar, idx, bytes) need a cluster of more than one CTA, "leader" an
   even cluster size.
 * Handoffs (kir.md, change 17): `handoff_put` {"chan": string, "value": w=32 Expr} and
-  `handoff_get` {"chan": string, "var": string, bound at w=32 like a `let`}. The roles
+  `handoff_get` {"chan": string, "var": string, bound at w=32 like a `let`}, each with an
+  optional "index" (w=32 Expr: the element of a ring channel, change 22). The roles
   that put a channel are one role or parts of one (the same role "group", an optional
   string); a role that puts a channel reads none; every read channel has a putter.
 * Global synchronization (kir.md, change 18): a `global` tensor with "sync" {"width": 32|64}
@@ -199,8 +200,8 @@ EVENT_FIELDS = {
     ),
     "tmap_write": ({"base", "addr", "warp"}, set()),
     "warp_sync": (set(), set()),
-    "handoff_put": ({"chan", "value"}, set()),
-    "handoff_get": ({"chan", "var"}, set()),
+    "handoff_put": ({"chan", "value"}, {"index"}),
+    "handoff_get": ({"chan", "var"}, {"index"}),
     "gsig": ({"tensor", "index", "value"}, {"data_lo"}),
     "gwait": ({"tensor", "index", "target"}, {"timeout", "var", "w"}),
     "gclaim": ({"tensor", "index", "value", "var", "w"}, set()),
@@ -733,11 +734,14 @@ class _Checker:
                 self.err(f"{path}.fields", "expected a non-empty object of Exprs")
 
     def handoff_event(self, path, ev, s, scope):
-        """handoff_put / handoff_get (kir.md, change 17)."""
+        """handoff_put / handoff_get (kir.md, change 17; `index`, a ring's element: change
+        23)."""
         if self.string(f"{path}.chan", s["chan"]):
             self.handoffs.append(
                 (self.role_index, ev == "handoff_put", s["chan"], path)
             )
+        if "index" in s:
+            self.expr_w(f"{path}.index", s["index"], scope)
         if ev == "handoff_get":
             self.bind(f"{path}.var", s["var"], 32, scope)
         else:
@@ -1247,9 +1251,20 @@ class _Checker:
     def tensor(self, path, t, host):
         is_desc = isinstance(t, dict) and t.get("kind") == "desc"
         if not self.keys(
-            path, t, TENSOR_FIELDS | ({"box"} if is_desc else set()), {"sync"}
+            path,
+            t,
+            TENSOR_FIELDS | ({"box"} if is_desc else set()),
+            {"sync"} | ({"origin"} if is_desc else set()),
         ):
             return
+        if "origin" in t:  # change 21: a host-encoded tensormap in global memory
+            o = t["origin"]
+            if not (
+                isinstance(o, dict)
+                and set(o) == {"param", "encode"}
+                and all(isinstance(v, str) for v in o.values())
+            ):
+                self.err(f"{path}.origin", 'expected {"param": str, "encode": str}')
         self.string(f"{path}.name", t["name"])
         if t["kind"] not in TENSOR_KINDS:
             self.err(f"{path}.kind", f"must be one of {TENSOR_KINDS}")

@@ -548,11 +548,17 @@ def tmap(st: State, tr, i, dst) -> None:
 
 
 def fixed(st: State, tr, a, nbytes: int, what: str) -> None:
-    """Shared bytes written outside the events (module doc): their static interval."""
+    """Shared bytes written outside the events (module doc): their static interval, also
+    from the basic induction variables where _iv has none (interp's Translator.iv_bounds:
+    a CLC response ring indexed by a strength-reduced pointer beside the loop counter)."""
     sym, off = _shared_offset(tr, tr.cur, a, what)
     act, _elect = _threads(tr, what, [off])
     if act:
-        st.fixed.append((sym, _range(tr, a, nbytes), what, tr.loc()))
+        iv = _range(tr, a, nbytes)
+        if iv is None:
+            fp = tr._footprint(a, nbytes, tr.iv_bounds)
+            iv = (fp[1], fp[2]) if fp is not None and len(fp) == 3 else None
+        st.fixed.append((sym, iv, what, tr.loc()))
 
 
 def store(st: State, tr, i, kind: str, src_op, nbytes: int, tmap_addr=None) -> None:

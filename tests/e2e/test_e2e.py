@@ -159,6 +159,8 @@ EVAL_ERROR_KINDS = {
     ("handoff", "no_value"): "limit",
     ("handoff", "parity_order"): "limit",
     ("handoff_group", "parts_differ"): "limit",
+    ("handoff_ring", "wrap_unordered"): "limit",
+    ("handoff_ring", "wrong_element"): "limit",
 }
 
 
@@ -1145,6 +1147,21 @@ class Unit(unittest.TestCase):
         )
         self.assertEqual(r.returncode, 2)  # an ERROR (usage); 1 would mean a FAIL
         self.assertIn("the CuTe frontend compiles for sm_100 only", r.stderr)
+
+    def test_case_target(self):
+        # a case's "target" is the default of --target (the GPU its kernels need, e.g.
+        # tcgen05.ld.red on sm_103): the CuTe probe with target sm_103 is refused as with
+        # --target sm_103, and a target outside sm_100/sm_103 is a usage error
+        case = json.loads((HERE / "cases/probe_cute.json").read_text())
+        for target, text in (("sm_103", "the CuTe frontend compiles for sm_100 only"),
+                             ("sm_90", "case target 'sm_90': expected sm_100 or sm_103")):  # fmt: skip
+            with self.subTest(target=target), tempfile.TemporaryDirectory() as d:
+                path = Path(d) / "probe_cute.json"
+                path.write_text(json.dumps({**case, "target": target}))
+                r = subprocess.run([sys.executable, "-I", str(LKV), "run", str(path)],
+                                   capture_output=True, text=True)  # fmt: skip
+                self.assertEqual(r.returncode, 2)
+                self.assertIn(text, r.stderr)
 
 
 class EndToEnd(unittest.TestCase):

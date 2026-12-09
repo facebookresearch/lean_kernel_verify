@@ -208,6 +208,9 @@ class Desc:
     packed: str | None = None  # its packed sub-byte CUtensorMap format (_PACKED)
     uses: set = field(default_factory=set)
     msg: list | None = None  # the hardware box when `box` is a block of boxes
+    # A host-encoded tensormap in global memory (_make_global): {param, encode}, its KIR
+    # desc's `origin`.
+    origin: dict | None = None
 
 
 @dataclass
@@ -266,6 +269,9 @@ class Tma:
         # the block sets of the function's natural loops that hold a
         # tensormap.cp_fenceproxy (_kept_in_loops)
         self.fence_loops: list | None = None
+        # the kernel's write set (_writes), once `has_written`
+        self.written: list | None = None
+        self.has_written = False
 
     # -------------------------------------------------------------- addresses
     def symbol(self, name: str, w: int):
@@ -357,7 +363,9 @@ class Tma:
         {, cache-policy}; cp.reduce.async.bulk.tensor.Nd.global.shared::cta.<op>.bulk_group
         likewise."""
         ops_ = i.operands
-        d = self._desc(tr, i, ops_[0])
+        d = self._desc(
+            tr, i, ops_[0]
+        )  # (a host-encoded one is no store's: _make_global)
         coords = self._coords(tr, i, d, ops_[0])
         if (p12 := bulk.of(tr)) is not None:  # P1-2: the store's source
             tmap = tr.operand_value(ops_[0][1], 64) if d.kind == "kernel" else None
@@ -605,6 +613,10 @@ class Tma:
             got[1].open_at(_Ctx.of(tr)) or self._kept_in_loops(tr, i, got)
         ):
             return got[0]
+        # (after the in-kernel lookup: a descriptor this role wrote at a pointer
+        # parameter is what the GPU reads there, whatever the host put there first)
+        if p is not None and p[0][2].startswith("%g:") and E.is_const(p[1], 0):
+            return self._global(tr, i, p[0][2][3:])
         return tr.fail(i, "TMA descriptor address of unknown provenance: neither a "
                           "descriptor parameter nor one this role wrote by "
                           "tensormap.cp_fenceproxy earlier in the iteration")  # fmt: skip
@@ -657,6 +669,88 @@ class Tma:
                 tr.fail(i, f"descriptor parameter {ptx}: {type(e).__name__}: {e}")
             self.host[ptx] = d
         return d
+
+    def _global(self, tr: Translator, i, name: str) -> Desc:
+        """The descriptor a TMA instruction reads through pointer parameter `name`, whose
+        bytes hold a tensormap the host encoded (_make_global)."""
+        d = self.host.get(f"%g:{name}")
+        if d is None:
+            try:
+                d = self._make_global(name)
+            except (launch.LaunchError, KeyError, TypeError) as e:
+                tr.fail(i, f"TMA descriptor address {name}: {e}")
+            self.host[f"%g:{name}"] = d
+        return d
+
+    def _make_global(self, name: str) -> Desc:
+        """A host-encoded tensormap in global memory, read through pointer parameter
+        `name` (Triton's tl._experimental_reinterpret_tensor_descriptor): in every launch
+        the parameter's LaunchRecord entry carries `tensormap`, the record of the
+        cuTensorMapEncodeTiled call whose 128 bytes it points to (frontend_ttgir.md,
+        patches 15 and 16), and the kernel writes no global memory through the parameter
+        nor at an address of unknown origin (_writes: no st/atom/red, bulk or TMA store,
+        tensormap.cp_fenceproxy that may change those bytes; a write through another
+        pointer into their storage is to_kir's check), so the bytes are the host's at
+        every TMA. A host descriptor `<name>.tmap` (apart from a global tensor `<name>`
+        the kernel may also read), of a byte data type (a packed sub-byte one is a gap, as
+        a packed Triton descriptor), dense (no interleave, element strides 1:
+        launch.kir_desc) and 64-byte aligned on the GPU (the tensormap's offset in its
+        storage; CUDA allocations are 512-byte aligned), with the same box and data type in
+        every launch; its shape and strides synthetic params valued per launch from the
+        record (KIR order, in elements), its KIR `origin` the parameter and the host line
+        that encoded it."""
+        k = next(j for j, p in enumerate(self.params)
+                 if p["name"] == name and p["kind"] == "ptr")  # fmt: skip
+        recs = [r["params"][k].get("tensormap") for r in self.records]
+        if not recs or any(r is None for r in recs):
+            raise launch.LaunchError(
+                "not a descriptor parameter, and the pointer parameter holds no tensormap "
+                "the host encoded (cuTensorMapEncodeTiled) in every launch"
+            )
+        written = self._writes()
+        if written is None:
+            raise launch.LaunchError(
+                "a global write of the kernel has a target of unknown origin (e.g. a "
+                "tensormap.cp_fenceproxy into global memory, or a TMA store or reduce "
+                "through a tensormap in global memory): it may rewrite the host-encoded "
+                "tensormap"
+            )
+        if name in written:
+            raise launch.LaunchError(
+                f"the kernel writes global memory through {name}: it may rewrite the "
+                "host-encoded tensormap"
+            )
+        if any(r["elem_bits"] % 8 for r in recs):
+            raise launch.LaunchError("a packed sub-byte tensormap (gap: not supported)")
+        if any(r["at"] % 64 for r in recs):
+            raise launch.LaunchError("its tensormap is not 64-byte aligned on the GPU")
+        eb = recs[0]["elem_bits"] // 8
+        kds = [launch.kir_desc(r, eb) for r in recs]
+        if len({(tuple(kd["box"]), r["dtype"]) for kd, r in zip(kds, recs)}) != 1:
+            raise launch.LaunchError(
+                "launches differ in the tensormap's box or data type"
+            )
+        rank, d = len(kds[0]["box"]), f"{name}.tmap"
+        shape = [self._synthetic(f"{d}.shape.{j}", [kd["shape"][j] for kd in kds])
+                 for j in range(rank)]  # fmt: skip
+        strides = [self._synthetic(f"{d}.stride.{j}", [kd["strides"][j] for kd in kds])
+                   for j in range(rank)]  # fmt: skip
+        return Desc(d, "host", None, eb, kds[0]["box"], shape, strides,
+                    origin={"param": name, "encode": recs[0]["loc"]})  # fmt: skip
+
+    def _writes(self) -> list | None:
+        """The tensors the kernel may write (translate.function_writes, stores of shared
+        memory only ignored), or None if some global write's address has an unknown
+        origin; once per kernel."""
+        if not self.has_written:
+            from . import translate  # (it imports this module)
+
+            self.written = translate.function_writes(
+                self.mem.fn, self.mem.shared, self.params,
+                ignore=translate.shared_only, narrow=True,
+            )  # fmt: skip
+            self.has_written = True
+        return self.written
 
     def _make_host(self, ptx: str) -> Desc:
         k = self.index[ptx]
@@ -1033,6 +1127,8 @@ class Tma:
                                "box": list(d.box), "uses": sorted(d.uses),
                                "shape": [E.to_json(x) for x in d.shape] if d.kind != "bulk" else None,
                                "strides": [E.to_json(x) for x in d.strides] if d.kind != "bulk" else None}  # fmt: skip
+                if d.origin is not None:
+                    out[d.name]["origin"] = dict(d.origin)
         used = set(self.mem.used_params)
         return out, [
             {n: v for n, v in vals.items() if n in used} for vals in self.values

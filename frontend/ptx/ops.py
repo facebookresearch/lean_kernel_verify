@@ -439,6 +439,11 @@ _ROWS = [
             for op in ("ld", "st")
             for shape in ("32x32b", "16x64b", "16x128b", "16x256b", "16x32bx2")
         ]
+        + [
+            f"tcgen05.ld.red.sync.aligned.32x32b.{op}{absolute}"
+            for op in ("min", "max")
+            for absolute in ("", ".abs")
+        ]
         + ["tcgen05.wait::ld.sync.aligned", "tcgen05.wait::st.sync.aligned"]
         + [
             f"tcgen05.cp.{c}.{shape}"
@@ -575,8 +580,15 @@ _FAMILIES = [
     (
         "drop",
         "no effect on any spec (ISA: griddepcontrol, setmaxnreg, prefetch, nanosleep; "
-        "cp.async.bulk.prefetch.tensor: a tensor tile prefetched into L2)",
-        ["griddepcontrol", "setmaxnreg", "prefetch", "nanosleep"]
+        "cp.async.bulk.prefetch.tensor: a tensor tile prefetched into L2; "
+        "cp.async.bulk.prefetch: bytes of global memory prefetched into L2)",
+        [
+            "griddepcontrol",
+            "setmaxnreg",
+            "prefetch",
+            "nanosleep",
+            "cp.async.bulk.prefetch.L2.global",
+        ]
         + [f"cp.async.bulk.prefetch.tensor.{d}d.L2.global" for d in range(1, 6)],
     ),
     (

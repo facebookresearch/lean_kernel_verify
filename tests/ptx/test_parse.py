@@ -458,6 +458,9 @@ class OpsTest(unittest.TestCase):
             "sad.s64 %rd1, %rd1, %rd0, %rd1": "value",
             "cvt.sat.u8.s32 %r1, %r2": "value",
             "prmt.b32.rc16 %r1, %r2, %r3, %r0": "value",
+            # an L2 prefetch of global bytes; tcgen05.ld with a reduction (sm_103)
+            "cp.async.bulk.prefetch.L2.global [%rd1], 256": "drop",
+            "tcgen05.ld.red.sync.aligned.32x32b.x2.max.abs.f32 {%r1, %r2}, {%r3}, [%r0]": "event",
         }
         for stmt, cls in cases.items():
             with self.subTest(stmt=stmt):

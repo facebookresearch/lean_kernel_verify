@@ -19,6 +19,9 @@ Two hooks (both documented in references/frontend_ttgir.md):
   run the config `pre_hook` (e.g. TMA descriptor block shapes), then
   `fn.run(..., **config.all_kwargs())`. Heuristics wrappers run unchanged.
 
+A launch returns None, as JITFunction.run does when no kernel is compiled: host code that
+keeps what a launch returns to launch the same CompiledKernel directly later (a bound
+launcher) keeps None and launches through JITFunction.run again, which records it.
 `warmup` calls (`kernel.warmup(...)`) compile without launching, here as on the GPU: they
 are not recorded as launches and return the compiled kernel, with a stand-in CUfunction
 handle (`Functions`). Host code may set function attributes on that handle through the
@@ -28,6 +31,15 @@ recorded and every later launch of that kernel carries them in its LaunchRecord
 (`attrs.func_attributes`). A launch of a kernel whose handle the host loaded
 (`_init_handles()`) but set no attribute on through `_Libcuda` fails: the handle may have
 reached a driver call the CPU run does not see. Preloads are not recorded.
+
+Host code may also encode a CUtensorMap through `_Libcuda` (cuTensorMapEncodeTiled,
+answered by tensormaps.TensorMaps.encode: checked, recorded, a blob naming the record
+written in its place) and copy it to device memory with a launch of a 1-D copy kernel,
+which `Capture.carry` runs on the CPU when its compiled TTGIR is exactly such a copy and
+the bytes it copies are exactly a recorded blob no launch may have written
+(`Launch.cpu_copy`; dump.py counts no stale write of it). A later launch's pointer argument
+whose bytes hold a recorded blob carries the record (`Launch.tensormaps`, the LaunchRecord
+parameter's `tensormap`).
 
 Arguments are snapshotted at capture time because later pre_hooks mutate the same
 TensorDescriptor objects. The specialization (tt.divisibility of pointers and ints, ints
@@ -54,9 +66,12 @@ data may come from (`Launch.sources`) and the storages its integer arguments poi
 callable is host code and runs tracked; the binder and the argument snapshots run paused.
 """
 
+import contextlib
 import contextvars
 import copy
 import ctypes
+import hashlib
+import json
 import math
 import os
 import re
@@ -73,7 +88,7 @@ from triton.runtime.jit import JITFunction
 from triton.tools.tensor_descriptor import TensorDescriptor
 
 from ..ptx import launch as ptx_launch
-from . import gpu_free
+from . import gpu_free, tensormaps as tmaps
 from .host_reads import HostReads
 
 # Integer tensors up to this many elements are recorded with their contents (metadata).
@@ -103,6 +118,23 @@ class Launch:
     values: tuple  # bound argument values as the launcher reads them (_detached)
     # Function attributes the host set on this kernel before the launch (Functions).
     func_attributes: dict = field(default_factory=dict)
+    # Pointer argument -> the recorded tensormap its bytes hold at the launch (tensormaps.py).
+    tensormaps: dict = field(default_factory=dict)
+    # A launch the capture ran on the CPU (Capture.carry): {src, dst, bytes, tensormap}.
+    cpu_copy: dict | None = None
+    # Its compiled kernel, where the capture compiled it (Capture.carry: a one-program
+    # launch with two pointer parameters), which dump.py takes instead of compiling again.
+    compiled: object = None
+
+    def key(self) -> str:
+        """The specialization's key: a hash of kernel, signature, constexprs, attrs and
+        options (dump.json `specs`)."""
+        blob = json.dumps(
+            [self.kernel, self.signature, self.constexprs, self.attrs, self.options],
+            sort_keys=True,
+            default=str,
+        )
+        return hashlib.sha256(blob.encode()).hexdigest()[:12]
 
     def compile(self, mode, target: str):
         """The compile JITFunction would do for this launch on the target GPU."""
@@ -168,15 +200,34 @@ def _no_launch(*args, **kwargs):
 class _Libcuda:
     """Stand-in for `ctypes.CDLL("libcuda.so.1")` (and `ctypes.cdll.LoadLibrary`) during
     the host run: only `cuFuncSetAttribute` on a handle of `Functions`, for the attributes
-    in REQUIRED_CLUSTER. Any other driver function, attribute or handle raises."""
+    in REQUIRED_CLUSTER, and `cuTensorMapEncodeTiled` (tensormaps.TensorMaps.encode). Any
+    other driver function, attribute or handle raises."""
 
-    def __init__(self, functions: Functions):
+    def __init__(self, functions: Functions, tensormaps: tmaps.TensorMaps):
         self.cuFuncSetAttribute = _CuFuncSetAttribute(functions)
+        self.cuTensorMapEncodeTiled = _DriverFunction(tensormaps.encode)
 
     def __getattr__(self, name):
         raise AttributeError(
-            f"the CPU-only stand-in of libcuda has only cuFuncSetAttribute, not {name}"
+            "the CPU-only stand-in of libcuda has only cuFuncSetAttribute and "
+            f"cuTensorMapEncodeTiled, not {name}"
         )
+
+
+class _DriverFunction:
+    """A stand-in driver function with the attributes host code sets on a ctypes function
+    (`restype`, `argtypes`, `errcheck`). Its arguments are taken as given (Python ints or
+    ctypes objects, which the stand-in reads either way) and it returns the CUresult as an
+    int, what a ctypes function with an integer restype returns; an errcheck is called on
+    it as ctypes calls it."""
+
+    def __init__(self, fn):
+        self._fn = fn
+        self.restype = self.argtypes = self.errcheck = None
+
+    def __call__(self, *args):
+        result = self._fn(*args)
+        return result if self.errcheck is None else self.errcheck(result, self, args)
 
 
 class _CuFuncSetAttribute:
@@ -214,9 +265,12 @@ class _CuFuncSetAttribute:
 class Capture:
     reads: HostReads  # the dump's source tracking (shared by every input of the run)
     target: str  # gpu_free.TARGETS key: what warmups compile for
-    # The run's warmup kernels, shared by its inputs.
+    # The run's warmup kernels and host-encoded tensormaps, shared by its inputs.
     functions: Functions
+    tensormaps: tmaps.TensorMaps
     launches: list = field(default_factory=list)
+    # Launch.key() -> the kernel carry compiled for it (once per specialization).
+    compiled: dict = field(default_factory=dict)
 
     def __enter__(self):
         self._saved = (
@@ -256,17 +310,17 @@ class Capture:
                     "does not see (a libcuda loaded before the host call, cuda-python) "
                     "may have set one"
                 )
-            launch = _record(
-                jit, device_key, signature, constexprs, options, attrs, capture.reads
-            )
+            launch = _record(jit, device_key, signature, constexprs, options, attrs,
+                             capture.reads, capture.tensormaps)  # fmt: skip
             if fn is not None:
                 launch.func_attributes = copy.deepcopy(fn.attributes)
+            capture.carry(launch)
             capture.launches.append(launch)
             return None
 
         def cdll(name, *args, **kwargs):
             if isinstance(name, str) and os.path.basename(name) in LIBCUDA:
-                return _Libcuda(capture.functions)
+                return _Libcuda(capture.functions, capture.tensormaps)
             return orig_cdll(name, *args, **kwargs)
 
         JITFunction.run = run
@@ -287,6 +341,48 @@ class Capture:
             ctypes.cdll,
         ) = self._saved
         return False
+
+    def carry(self, launch: Launch) -> None:
+        """Run `launch` on the CPU if it carries a recorded tensormap into device memory: a
+        one-program launch of a kernel whose parameters are two pointers and constexprs and
+        whose compiled TTGIR is exactly a 1-D copy between them (tensormaps.copy_kernel),
+        when the bytes it copies are 128, lie in the source's storage, are exactly a
+        recorded tensormap's blob, and come from no launch (the source's data has no
+        launched source: HostReads), and the destination bytes lie in its storage, apart
+        from the source's. Then the destination holds what the GPU's holds after the launch
+        (`cpu_copy`). Any other launch is skipped as every launch is. The compiled kernel
+        (once per specialization) stays with the launch (`compiled`)."""
+        ptrs = [n for n, t in launch.signature.items() if t != "constexpr"]
+        if (
+            launch.grid != (1, 1, 1)
+            or len(ptrs) != 2
+            or not all(str(launch.signature[n]).startswith("*") for n in ptrs)
+        ):
+            return
+        kernel = self.compiled.get(launch.key())
+        if kernel is None:
+            with self.reads.paused():
+                kernel = launch.compile(contextlib.nullcontext(), self.target)
+            self.compiled[launch.key()] = kernel
+        launch.compiled = kernel
+        got = tmaps.copy_kernel(kernel.asm["ttgir"])
+        if got is None:
+            return
+        n, eb, si, di = got
+        src, dst, nbytes = launch.args[ptrs[si]], launch.args[ptrs[di]], n * eb
+        if nbytes != tmaps.BLOB_BYTES or launch.sources.get(ptrs[si]):
+            return
+        if not (_holds(src, nbytes) and _holds(dst, nbytes)):
+            return
+        lo, hi = src["data_ptr"], dst["data_ptr"]
+        if lo < hi + nbytes and hi < lo + nbytes:
+            return
+        rec = self.tensormaps.find(ctypes.string_at(lo, nbytes))
+        if rec is None:
+            return
+        tmaps.copy_bytes(lo, hi, nbytes)
+        launch.cpu_copy = {"src": ptrs[si], "dst": ptrs[di], "bytes": nbytes,
+                           "tensormap": rec["index"]}  # fmt: skip
 
     def warmup(self, entry, jit, signature, constexprs, options, attrs):
         """JITFunction.warmup: the compile a launch with these arguments would do, as on
@@ -330,7 +426,14 @@ def _autotuner_run(tuner, *args, **kwargs):
 
 
 def _record(
-    jit, device_key, signature, constexprs, options, attrs, reads: HostReads
+    jit,
+    device_key,
+    signature,
+    constexprs,
+    options,
+    attrs,
+    reads: HostReads,
+    tensormaps: tmaps.TensorMaps,
 ) -> Launch:
     args, kwargs, grid = _CALL.get()
     binder = jit.device_caches[device_key][4]
@@ -350,6 +453,7 @@ def _record(
             bound,
             specialization,
             grid,
+            tensormaps,
         )
 
 
@@ -363,6 +467,7 @@ def _launch(
     bound: dict,
     specialization,
     grid: tuple,
+    tensormaps: tmaps.TensorMaps,
 ) -> Launch:
     names = jit.arg_names
 
@@ -409,7 +514,28 @@ def _launch(
         ),
         hinted=hinted,
         values=tuple(_detached(v) for v in bound.values()),
+        tensormaps={
+            k: tensormaps.at_launch(rec)
+            for k, v in bound.items()
+            if isinstance(v, torch.Tensor)
+            and (rec := tensormaps.find(_head(v, tmaps.BLOB_BYTES))) is not None
+        },
     )
+
+
+def _head(t: torch.Tensor, n: int) -> bytes:
+    """The first bytes (at most n) of host memory from a tensor's data pointer, up to the
+    end of its storage."""
+    storage = t.untyped_storage()
+    end = storage.data_ptr() + storage.nbytes()
+    count = min(n, end - t.data_ptr()) if storage.nbytes() else 0
+    return ctypes.string_at(t.data_ptr(), count) if count > 0 else b""
+
+
+def _holds(rec: dict, nbytes: int) -> bool:
+    """A tensor snapshot's storage holds nbytes from its data pointer."""
+    lo, hi = rec.get("storage", (0, 0)) if rec["kind"] == "tensor" else (0, 0)
+    return lo <= rec.get("data_ptr", -1) and rec["data_ptr"] + nbytes <= hi
 
 
 class _Ptr(int):
@@ -476,6 +602,11 @@ def launch_record(launch: Launch, kernel) -> dict:
             )
     params = _device_params(launch, md, math.prod(launch.grid) * num_ctas)
     _check_params(launch.kernel, md.name, params, ptx_launch.ptx_params(ptx, md.name))
+    for p in params:
+        rec = launch.tensormaps.get(p["name"]) if p["kind"] == "ptr" else None
+        if rec is not None:
+            snap = launch.args[p["name"]]
+            p["tensormap"] = {**rec, "at": snap["data_ptr"] - snap["storage"][0]}
     attrs = {
         "pdl": bool(md.launch_pdl),
         "cooperative": bool(md.launch_cooperative_grid),

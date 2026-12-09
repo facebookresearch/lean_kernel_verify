@@ -151,7 +151,7 @@ def _tcgen05(tr: Translator, i, mn: str) -> None:
         return
     if ".sync.aligned" in mn:
         tr.aligned(mn)
-    for r in R.dests(i):  # tcgen05.ld: TMEM contents
+    for r in R.dests(i):  # tcgen05.ld: TMEM contents (ld.red: and their reduction)
         tr.env[r] = Data(f"{i.opcode} at {tr.loc(i)}")
 
 

@@ -377,11 +377,13 @@ inductive Ev where
   | tmapWrite (warp : Int) (base : String) (lo : Int)
   /-- A full-warp `.sync` instruction of every warp of the role (P1-2, KIR `warp_sync`). -/
   | warpSync
-  /-- The role's value of handoff channel `chan` changed (KIR change 17, `handoff_put`). -/
-  | handoffPut (chan : String)
-  /-- A `handoff_get` of channel `chan`: the value the putter recorded at its `k`-th arrive on
-  slot `s`, the getter's last wait being its `k`-th on `s` (counting from 0). -/
-  | handoff (chan : String) (s : Slot) (k : Nat)
+  /-- The role's value of element `idx` of handoff channel `chan` changed (KIR changes 17
+  and 23, `handoff_put`). -/
+  | handoffPut (chan : String) (idx : Int)
+  /-- A `handoff_get` of element `idx` of channel `chan`: the value the putter recorded at its
+  `k`-th arrive on slot `s`, the getter's last wait being its `k`-th on `s` (counting from
+  0). -/
+  | handoff (chan : String) (idx : Int) (s : Slot) (k : Nat)
   /-- A sync event on element `index` of sync tensor `t`, outside the tensor (a P0-1
   violation); the role stops here. -/
   | syncOob (t : Nat) (index : Int)
@@ -522,9 +524,12 @@ structure Ctx where
   KV/SelfCheck.lean compares the two runs; no verdict uses this. -/
   ref : Bool := false
 
-/-- The handoff records of a CTA (KIR change 17): (channel, slot key, k) -> the channel's
-value at its putter role's k-th `arrive` on the slot (counting from 0). -/
-abbrev Handoffs := Std.HashMap (String × (Nat × Nat × Nat) × Nat) Int
+/-- The handoff records of a CTA (KIR changes 17, 22): ((channel, element), slot key, k) ->
+the element's value at its putter role's k-th `arrive` on the slot (counting from 0). -/
+abbrev Handoffs := Std.HashMap ((String × Int) × (Nat × Nat × Nat) × Nat) Int
+
+/-- A channel element's name in messages: the channel's, with `[index]` but for element 0. -/
+def elemName (c : String × Int) : String := if c.2 == 0 then c.1 else s!"{c.1}[{c.2}]"
 
 structure St where
   env : Std.HashMap String Val
@@ -533,7 +538,7 @@ structure St where
   /-- KIR change 17: the role's values of the handoff channels it puts, its `arrive` and
   `wait` events so far per slot, the slot of its last wait, and the CTA's handoff records
   (carried from role to role, `eval`). -/
-  chans : Std.HashMap String Int := {}
+  chans : Std.HashMap (String × Int) Int := {}
   arrived : Std.HashMap (Nat × Nat × Nat) Nat := {}
   waited : Std.HashMap (Nat × Nat × Nat) Nat := {}
   lastWait : Option Slot := none
@@ -957,7 +962,7 @@ def execEvent : Event → M Unit
     let k := st.arrived.getD s.key 0
     for (c, v) in st.chans.toList do
       if st.records[(c, s.key, k)]?.any (· != v) then
-        throwK loc .limit s!"handoff {c}: its putter roles recorded different values at their arrive {k + 1} on {bar}[{s.idx}] (KIR change 17)"
+        throwK loc .limit s!"handoff {elemName c}: its putter roles recorded different values at their arrive {k + 1} on {bar}[{s.idx}] (KIR change 17)"
     set { st with arrived := st.arrived.insert s.key (k + 1),
                   records := st.chans.fold (init := st.records) fun m c v => m.insert (c, s.key, k) v }
   | .commit_arrive bar idx mask loc => do
@@ -1032,22 +1037,24 @@ def execEvent : Event → M Unit
   | .tmap_write base addr warp loc => do
     emit loc (.tmapWrite (← evalInt loc warp) base (← evalInt loc addr))
   | .warp_sync loc => emit loc .warpSync
-  | .handoff_put chan value loc => do
+  | .handoff_put chan value index loc => do
     let v ← evalInt loc value
-    modify fun st => { st with chans := st.chans.insert chan v }
-    emit loc (.handoffPut chan)
-  | .handoff_get chan var loc => do
+    let i ← (index.mapM (evalInt loc) : M (Option Int))
+    modify fun st => { st with chans := st.chans.insert (chan, i.getD 0) v }
+    emit loc (.handoffPut chan (i.getD 0))
+  | .handoff_get chan var index loc => do
+    let i := (← (index.mapM (evalInt loc) : M (Option Int))).getD 0
     let st ← get
     let some s := st.lastWait
-      | throwK loc .limit s!"handoff {chan}: a read before any wait of the role (KIR change 17)"
+      | throwK loc .limit s!"handoff {elemName (chan, i)}: a read before any wait of the role (KIR change 17)"
     let k := st.waited.getD s.key 0 - 1
-    match st.records[(chan, s.key, k)]? with
+    match st.records[((chan, i), s.key, k)]? with
     | some v =>
       set { st with env := st.env.insert var ⟨32, BitVec.ofInt 32 v⟩ }
-      emit loc (.handoff chan s k)
+      emit loc (.handoff chan i s k)
     | none =>
       let bar := (((← read).host.barriers[s.bar]?).map (·.decl.name)).getD "?"
-      throwK loc .limit s!"handoff {chan}: its putter role recorded no value at its arrive {k + 1} on {bar}[{s.idx}], which this role's wait {k + 1} on that slot pairs with (KIR change 17)"
+      throwK loc .limit s!"handoff {elemName (chan, i)}: its putter role recorded no value at its arrive {k + 1} on {bar}[{s.idx}], which this role's wait {k + 1} on that slot pairs with (KIR change 17)"
   | .gsig tensor idx v data loc => do
     let w ← wordOf loc tensor (← evalInt loc idx)
     let x ← evalInt loc v
@@ -1140,7 +1147,7 @@ def Event.locOf : Event → Loc
   | .named_bar _ _ _ _ l | .nb_open _ _ l | .nb_rep _ _ l
   | .bulk_store _ _ _ _ _ _ _ _ l | .bulk_commit l | .bulk_wait _ l
   | .smem_write _ _ _ _ _ _ _ _ _ l | .tmap_write _ _ _ l | .warp_sync l
-  | .handoff_put _ _ l | .handoff_get _ _ l | .gsig _ _ _ _ l | .gwait _ _ _ _ l
+  | .handoff_put _ _ _ l | .handoff_get _ _ _ l | .gsig _ _ _ _ l | .gwait _ _ _ _ l
   | .gclaim _ _ _ _ _ l | .rput _ _ _ _ l | .rget _ _ _ _ _ l => l
 
 mutual
@@ -1330,8 +1337,8 @@ def Host.clusterOf (h : Host) (pid : Nat × Nat × Nat) : Nat × Nat × Nat :=
 mutual
 /-- The handoff channels a statement puts (`true`) and gets (`false`). -/
 def Stmt.handoffs : Stmt → List (Bool × String)
-  | .event (.handoff_put c _ _) => [(true, c)]
-  | .event (.handoff_get c _ _) => [(false, c)]
+  | .event (.handoff_put c _ _ _) => [(true, c)]
+  | .event (.handoff_get c _ _ _) => [(false, c)]
   | .«for» _ _ _ _ b _ => stmtsHandoffs b
   | .«while» _ b _ _ => stmtsHandoffs b
   | .«if» _ t e _ => stmtsHandoffs t ++ stmtsHandoffs e
@@ -1439,22 +1446,22 @@ def checkHandoffs (k : Kernel) (r : Run) (putters : Std.HashMap String (List Nat
     Except EvalError Unit := do
   for c in r.ctas do
     let reads := c.roles.flatMap fun t => t.events.zipIdx.filterMap fun (e, p) => match e.ev with
-      | .handoff ch s j => some (t, p, ch, s, j)
+      | .handoff ch i s j => some (t, p, (ch, i), s, j)
       | _ => none
     if reads.isEmpty then continue
     let uses := slotUses r c
-    -- (putter role, channel) -> the trace indices of its puts, ascending
-    let mut puts : Std.HashMap (Nat × String) (Array Nat) := {}
+    -- (putter role, channel element) -> the trace indices of its puts, ascending
+    let mut puts : Std.HashMap (Nat × String × Int) (Array Nat) := {}
     for t in c.roles do
       for (e, i) in t.events.zipIdx do
-        if let .handoffPut ch := e.ev then
-          puts := puts.insert (t.role, ch) ((puts.getD (t.role, ch) #[]).push i)
+        if let .handoffPut ch j := e.ev then
+          puts := puts.insert (t.role, ch, j) ((puts.getD (t.role, ch, j) #[]).push i)
     let mut memo : Std.HashMap (Nat × (Nat × Nat × Nat)) (Option (String × Array (Nat × Array (Nat × Nat)))) := {}
     for (t, p, ch, s, j) in reads do
       let fail (why : String) : Except EvalError Unit :=
-        .error { msg := s!"handoff {ch}: {why} (KIR change 17)", loc := (t.events[p]?.map (·.loc)).getD "",
+        .error { msg := s!"handoff {elemName ch}: {why} (KIR change 17)", loc := (t.events[p]?.map (·.loc)).getD "",
                  context := s!"cta {pidStr c.pid}", kind := .limit }
-      let ps := putters.getD ch []
+      let ps := putters.getD ch.1 []
       let pr ← match memo[(t.role, s.key)]? with
         | some x => pure x
         | none => do
@@ -1470,7 +1477,7 @@ def checkHandoffs (k : Kernel) (r : Run) (putters : Std.HashMap String (List Nat
       for q in ps do
         let some P := c.roles.find? (·.role == q) | fail "no trace of a putter role"
         let a := ((arrs.find? (·.1 == q)).map (·.2)).getD 0
-        let some n := (puts.getD (q, ch) #[]).find? (· > a) | continue
+        let some n := (puts.getD (q, ch.1, ch.2) #[]).find? (· > a) | continue
         let mut ordered := false
         for w in [a + 1:n] do
           if let some (.wait d _) := (P.events[w]?.map (·.ev) : Option Ev) then

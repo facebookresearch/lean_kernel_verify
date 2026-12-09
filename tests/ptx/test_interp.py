@@ -25,6 +25,9 @@ kept inside its select arm (R1); special registers; %warpid refused. Review: val
 whose branch holds a loop; a value of the elected lane as an event operand or a branch
 refused; a loop exit under a lane condition nested in a uniform If refused; a masked lane
 table loading on no masked-off lane; select arms' wraps, loads and divisions dead (R1).
+InductionBounds: bounds_with and Translator.iv_bounds (LLVM's x srem 2^j of an x >= 0, the
+truncated remainder a x - a 2^j (x / 2^j), two induction variables of one loop related,
+none across loops or past the signed range) against brute force; mem.Memory.step.
 """
 
 import itertools
@@ -42,7 +45,7 @@ if __package__ in (None, ""):
     sys.modules["lkv_root"] = _root
     __package__ = "lkv_root.tests.ptx"  # noqa: A001
 
-from ...frontend.ptx import expr as E  # noqa: E402
+from ...frontend.ptx import expr as E, interp, mem  # noqa: E402
 from .fixtures.kernels import (  # noqa: E402
     evaluate,
     events,
@@ -1514,6 +1517,86 @@ B:
     add.s64 %rd3, %rd1, %rd2;
     st.global.b32 [%rd3], %r2"""))  # fmt: skip
         self.assertIn("mma.sync", f.refusals[0]["msg"])
+
+
+def _srem(x, j: int, narrowed: bool = False):
+    """LLVM's x srem 2^j: x - ((x + bias) & -2^j), bias = (x >>s 31) >>u (32 - j); a
+    narrowed mask keeps only the low 30 bits of -2^j (before a shift left by 2)."""
+    bias = E.bin("lshr", E.bin("ashr", x, c32(31)), c32(32 - j))
+    mask = -(1 << j) & (0x3FFFFFFF if narrowed else 0xFFFFFFFF)
+    return E.bin("sub", x, E.bin("and", E.bin("add", x, bias), c32(mask)))
+
+
+def _sdiv(x, j: int):
+    """LLVM's x sdiv 2^j: (x + bias) >>s j."""
+    bias = (
+        E.bin("lshr", E.bin("ashr", x, c32(31)), c32(32 - j))
+        if j > 1
+        else E.bin("lshr", x, c32(31))
+    )
+    return E.bin("ashr", E.bin("add", x, bias), c32(j))
+
+
+class InductionBounds(unittest.TestCase):
+    """interp.induction_bounds (Translator.iv_bounds) and bounds_with (handoff rings, P1-2's
+    fixed objects):
+    each bound holds for every value of the variables in their ranges (brute force)."""
+
+    def check(self, e, ranges: dict, got) -> None:
+        self.assertIsNotNone(got)
+        names = sorted(ranges)
+        for vals in itertools.product(*(ranges[n] for n in names)):
+            v = E.subst(e, {n: c32(x) for n, x in zip(names, vals)})
+            self.assertTrue(E.is_const(v), v)
+            self.assertTrue(got[0] <= v[2] <= got[1], (vals, v[2], got))
+
+    def test_srem_of_a_non_negative_value(self) -> None:
+        i = E.var("i", 32)
+        e = E.bin("add", E.bin("shl", _srem(i, 2, narrowed=True), c32(2)), c32(128))
+        self.assertIsNone(interp.bounds(i))
+        got = interp.bounds_with(e, {"i": (0, 1000)})
+        self.assertEqual(got, (128, 140))
+        self.check(e, {"i": range(0, 1000, 7)}, got)
+        # x may be negative: the remainder is in (-4, 4), with the full mask only (the
+        # narrowed one keeps x's two high bits, shifted out: bounds has no rule for it)
+        self.assertIsNone(interp.bounds_with(e, {"i": (-5, 1000)}))
+        full = E.bin("add", E.bin("shl", _srem(i, 2), c32(2)), c32(128))
+        got = interp.bounds_with(full, {"i": (-5, 1000)})
+        self.assertEqual(got, (116, 140))
+        self.check(full, {"i": range(-5, 1000, 3)}, got)
+
+    def test_truncated_remainder(self) -> None:
+        i = E.var("i", 32)
+        e = E.bin("sub", E.bin("mul", i, c32(16)), E.bin("shl", _sdiv(i, 1), c32(5)))
+        got = interp.bounds_with(e, {"i": (0, 65535)})
+        self.assertEqual(got, (0, 16))
+        self.check(e, {"i": range(0, 2000)}, got)
+        self.assertIsNone(interp.bounds_with(e, {"i": (-1, 65535)}))
+
+    def test_correlated_induction_variables(self) -> None:
+        # a CLC response ring: a pointer stepped by 16 beside the counter, less 32 per
+        # two trips (the strength-reduced 230976 + 16 (i srem 2))
+        steps = {"i": (0, 1, 32, "loop", 1 << 16), "v": (0, 16, 32, "loop", 1 << 16)}
+        e = E.bin("sub", E.bin("add", E.var("v", 32), c32(230976)),
+                  E.bin("shl", _sdiv(E.var("i", 32), 1), c32(5)))  # fmt: skip
+        got = interp.induction_bounds(steps, e)
+        self.assertEqual(got, (230976, 230992))
+        self.check(E.subst(e, {"v": E.bin("mul", E.var("i", 32), c32(16))}),
+                   {"i": range(0, 3000)}, got)  # fmt: skip
+        # in different loops, or stepping past the signed range, no relation and no bounds
+        apart = {**steps, "v": (0, 16, 32, "other", 1 << 16)}
+        self.assertIsNone(interp.induction_bounds(apart, e))
+        wraps = {**steps, "i": (0, 1 << 20, 32, "loop", 1 << 16)}
+        self.assertIsNone(interp.induction_bounds(wraps, e))
+
+    def test_step(self) -> None:
+        Memory = mem.Memory
+        v = E.var("s", 32)
+        self.assertEqual(Memory.step(E.bin("add", v, c32(16)), "s"), 16)
+        self.assertEqual(Memory.step(E.bin("add", v, c32(-1)), "s"), -1)
+        self.assertEqual(Memory.step(v, "s"), 0)
+        self.assertIsNone(Memory.step(E.bin("mul", v, c32(2)), "s"))
+        self.assertIsNone(Memory.step(E.bin("add", v, E.var("t", 32)), "s"))
 
 
 if __name__ == "__main__":

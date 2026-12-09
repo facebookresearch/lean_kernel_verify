@@ -304,7 +304,13 @@ it names in `elision_flags` the flags that select a mask-elided fast path.
 1. The compiler output for the analyzed config (lowering below it is not checked):
    the kernel's PTX in the PTX translation (the default), else its IR
    (`--frontend legacy`), produced by the real host code under the
-   frontend's host patches (`frontend_ttgir.md`, `frontend_cute.md`).
+   frontend's host patches (`frontend_ttgir.md`, `frontend_cute.md`). Among them, a
+   CUtensorMap the host encodes itself (`cuTensorMapEncodeTiled`) is recorded, not
+   encoded, after its arguments are checked against cuda.h's requirements, and its copy
+   to the device runs on the CPU only for a launch whose TTGIR is exactly a 1-D copy of a
+   recorded blob no launch wrote (`frontend_ttgir.md` patches 15 and 16): assumed, not
+   checked, that the driver encodes exactly the recorded fields for such arguments and
+   that the host neither changes nor frees the copy's source before the GPU runs it.
 2. The op table: one Lean-facing meaning per op, written from the PTX ISA and
    the TLX/CuTe docs (`references/ir_ops_ptx.md` for the PTX translation, else
    `references/ir_ops.md`, `references/ir_ops_cute.md`), identical for every kernel. In
@@ -319,7 +325,10 @@ it names in `elision_flags` the flags that select a mask-elided fast path.
    through an in-kernel descriptor reads the descriptor its role's
    `tensormap.cp_fenceproxy` wrote: assumed, not checked, that no other role rewrites
    that slot and that its role does not while a load through it is in flight
-   (`frontend_ptx.md`, "TMA descriptors").
+   (`frontend_ptx.md`, "TMA descriptors"). A TMA load through a pointer parameter holding
+   a host-encoded tensormap reads the recorded encoding, checked to be what the kernel
+   reads: no global write of the kernel may reach its bytes (the PTX write set; another
+   pointer into their storage: to_kir) and no launch the CPU run skipped wrote them.
 3. `native_decide`'s trust (Lean compiler; one compiled evaluation per input) for
    whole-trace verdicts, including the Lean runtime's tasks, which run independent parts
    of the evaluation in parallel (`parMap`, whose value is `Array.map`'s).
@@ -417,7 +426,11 @@ it names in `elision_flags` the flags that select a mask-elided fast path.
    arriving group (mbarrier phases; the parts of a role the P1 pass split taken in
    lockstep, as item 4 takes the threads of a role), and the frontend's write set of
    the channels (every shared write that may touch one refused, or assumed to miss
-   it by a KIR `assume`).
+   it by a KIR `assume`). For a ring (kir.md change 22) also its bytes: the static
+   bounds of the putter's offsets, from the basic induction variables (one
+   `add r, r, c` per loop, every back edge checked to add c; the trip budget bounding
+   their values), and each element's own pairing (a put of one element is ordered only
+   against gets of it).
 
 A verdict covers the inputs in the case file, not all shapes. The report says
 so.

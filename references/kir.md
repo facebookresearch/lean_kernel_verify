@@ -223,6 +223,25 @@ follow items 1 to 3, 6 and 8.
     past one shows that every lane passed what precedes it. The PTX translation's P1-2
     pass writes it (frontend_ptx.md "P1-2 pass"); a KIR without it is decided as before
     (a missing `warp_sync` leaves an order out, never adds one).
+21. **Descriptor origin (informational).** A `desc` tensor may carry `origin`
+    {`param`, `encode`} (two strings): the descriptor is a CUtensorMap the host encoded
+    itself and passed in global memory through pointer parameter `param`, encoded at
+    host source line `encode` (frontend_ttgir.md patches 15 and 16, frontend_ptx.md "TMA
+    descriptors"). `frontend/kir.py` rejects an `origin` that is no object of exactly
+    these two string fields; Layer 2 ignores it (`emit_lean.py` emits nothing for it):
+    the descriptor is checked as any other.
+22. **Handoff rings.** `handoff_put` and `handoff_get` may carry `index` (w=32 Expr): the
+    element of the channel they put or get, a channel's elements being words of a ring
+    each with a value of its own (frontend_ptx.md "Handoffs"); absent, it is element 0.
+    Lean keys the putter's current values and the records of its arrives by (channel,
+    element): a get reads the element its index names as recorded at the arrive its last
+    wait pairs with, and change 17's order between a putter's next put and the get
+    concerns puts of that element only. Puts and gets of one channel name its elements
+    alike (the PTX translation: the word's offset from the ring's start / 4, a get after a
+    KIR `assume` that its index is an element). `frontend/kir.py` checks `index` as a
+    w=32 Expr; IR.lean's `handoff_put` and `handoff_get` gained the optional field,
+    which `emit_lean.py` emits as `none` when absent: old KIR stays valid and is decided
+    as before.
 
 ## Top level
 
@@ -277,7 +296,7 @@ follow items 1 to 3, 6 and 8.
   A tensor that a write or reduction event names is `output` or `workspace`.
   - `kind = "desc"`: a TMA descriptor; `shape`/`strides` are the descriptor's
     global extents (the bounds TMA clips at), plus `"box": [int]` and
-    `"elem_bytes"`.
+    `"elem_bytes"`, and optionally `origin` {`param`, `encode`} (change 21).
   - `kind = "global"`: P0-1 takes its elements as the allocation (every
     coordinate inside its extent) when the strides do not overlap, else the
     offset span. Padding between rows is therefore outside the tensor.
@@ -432,8 +451,8 @@ Tagged by `"ev"`; all carry `loc`.
 | `smem_write` (P1-2)            | `sym`, `offsets` TExpr (byte offsets), `mask` null (change 15), `bytes` (positive int: bytes at each offset), `warp`, optional `lane` (as `bulk_store`'s), optional `sync` bool (a warp-synchronizing write of every lane of `warp`, no `lane`), optional `async` bool (the landing of an asynchronous copy issued here), optional `cta` (w=32 Expr: the rank of the CTA whose shared memory it writes, absent: the issuing CTA; a write into another CTA, or each landing of a multicast TMA load, the issuing CTA's included), optional `bar` and `idx` (both or neither, only with `async` and without `cta`: the mbarrier slot the copy completes its bytes on, in the issuing CTA or, with the optional bool `leader`, in its pair leader's (a cta_group::2 load, as `tma_load`'s `leader`); its load is the role's next transaction event on that slot, only `gload`s between)                                                                                              |
 | `tmap_write` (P1-2)            | `base` (global buffer), `addr` (Expr: byte offset), `warp` (w=32 Expr): the 128-byte tensormap written by every lane of `warp` in one warp-synchronizing instruction (`tensormap.cp_fenceproxy`)                                                                                                                                                                                                                                                                                 |
 | `warp_sync` (P1-2)             | (no field) a full-warp `.sync` instruction of every lane of every warp of the role: `bar.warp.sync` or `elect.sync` with the full member mask, which no lane of a warp leaves before every lane of that warp executed it (change 20)                                                                                                                                                                                                                                             |
-| `handoff_put`                  | `chan` (string), `value` (w=32 Expr): the role's new value of handoff channel `chan` (change 17) |
-| `handoff_get`                  | `chan` (string), `var` (string, bound at w=32): the value of `chan` at the putter's arrive that this role's last wait pairs with (change 17) |
+| `handoff_put`                  | `chan` (string), `value` (w=32 Expr), optional `index` (w=32 Expr, default 0): the role's new value of element `index` of handoff channel `chan` (changes 17, 22) |
+| `handoff_get`                  | `chan` (string), `var` (string, bound at w=32), optional `index` (w=32 Expr, default 0): the value of element `index` of `chan` at the putter's arrive that this role's last wait pairs with (changes 17, 22) |
 | `gsig`                         | `tensor` (a sync tensor), `index` (w=32/64 Expr: element offset), `value` (the word's width), `data_lo` (optional bool, 64-bit words): a store of `value` to the word (change 18) |
 | `gwait`                        | `tensor` (a 64-bit sync tensor), `index`, `target` (w=32), optional `var` and `w` (32) together, optional `timeout` bool (the spin has a trap-on-timeout exit, taken to be never taken; for audit, IR.lean omits it): a take, which returns once the word's tag is `target` and binds `var` to the value half of that tag's store (change 18) |
 | `gclaim`                       | `tensor`, `index`, `value` (the add), `var` and `w` (the word's width): a claim, `var` its old value (change 18) |

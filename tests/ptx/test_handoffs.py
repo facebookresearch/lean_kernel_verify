@@ -20,7 +20,13 @@ warp reduction of the rows. A role that puts a channel gets none; a word no othe
 after a wait is no channel; an ld.shared.s32 into a 64-bit register sign-extends the value
 got; a write without static bounds assumes it misses the channel; a write at the zero extension
 of a value that may be negative may overwrite a channel; a channel over an mbarrier array, or
-an error in the second translation, refuses the variant.
+an error in the second translation, refuses the variant. A ring (KIR change 22): partition1
+puts into element i % 4 of 4 words, partition0 reads element j % 4 (`index` on both events, a
+KIR assume that the read's is an element); a counter that is no induction variable widens
+the ring to the remainder's bounds (7 words), element i itself has no static bounds (no
+ring), nor does element i of a counter whose add a back edge may skip (no induction
+variable); a put after the loop at the counter's exit value is one too; another role's write
+into a ring refuses the second translation.
 """
 
 import sys
@@ -112,8 +118,86 @@ MATRIX = {"put": "    stmatrix.sync.aligned.m8n8.x1.shared.b16 [%r72+128], {%r51
                  "    redux.sync.max.s32 %r62, %r63, -1;\n"}  # fmt: skip
 
 
-def run(default: str = "", **hooks: str) -> "T.Facts":
-    body = BODY.format(default=default, **{**WORD, **hooks})
+# A ring (KIR change 22): partition1 puts n, n + 1, then -1 into element i % 4 of a 4-word
+# ring at 128 (LLVM's i srem 4: `step` the counter's increment), partition0 reads element
+# j % 4 after its j-th wait.
+PUTTER = """    mov.u32 %r50, 0;
+$PL:
+    add.s32 %r51, %r20, %r50;
+{put}    mbarrier.arrive.shared::cta.b64 %rd30, [global_smem+72];
+    and.b32 %r52, %r50, 1;
+$PW:
+    mbarrier.try_wait.parity.shared::cta.b64 %p20, [global_smem+80], %r52;
+    @!%p20 bra $PW;
+    add.s32 %r50, %r50, 1;
+    setp.lt.u32 %p21, %r50, 2;
+    @%p21 bra $PL;
+    mov.u32 %r51, -1;
+{put}    mbarrier.arrive.shared::cta.b64 %rd31, [global_smem+72];
+    bra.uni $RET;
+"""
+RING_PUTTER = """    mov.u32 %r50, 0;
+$PL:
+    setp.lt.u32 %p21, %r50, 2;
+    add.s32 %r51, %r20, %r50;
+    selp.b32 %r51, %r51, -1, %p21;
+    shr.s32 %r53, %r50, 31;
+    shr.u32 %r54, %r53, 30;
+    add.s32 %r55, %r50, %r54;
+    and.b32 %r56, %r55, -4;
+    sub.s32 %r57, %r50, %r56;
+    shl.b32 %r58, %r57, 2;
+    add.s32 %r59, %r30, %r58;
+    st.shared.b32 [%r59+128], %r51;
+    mbarrier.arrive.shared::cta.b64 %rd30, [global_smem+72];
+    @!%p21 bra $RET;
+    and.b32 %r52, %r50, 1;
+$PW:
+    mbarrier.try_wait.parity.shared::cta.b64 %p20, [global_smem+80], %r52;
+    @!%p20 bra $PW;
+    add.s32 %r50, %r50, {step};
+    bra.uni $PL;
+"""
+RING_GET = """    shr.s32 %r63, %r60, 31;
+    shr.u32 %r64, %r63, 30;
+    add.s32 %r65, %r60, %r64;
+    and.b32 %r66, %r65, -4;
+    sub.s32 %r67, %r60, %r66;
+    shl.b32 %r68, %r67, 2;
+    add.s32 %r69, %r30, %r68;
+    ld.shared.b32 %r62, [%r69+128];
+"""
+
+
+SREM = """    shr.s32 %r53, %r50, 31;
+    shr.u32 %r54, %r53, 30;
+    add.s32 %r55, %r50, %r54;
+    and.b32 %r56, %r55, -4;
+    sub.s32 %r57, %r50, %r56;
+    shl.b32 %r58, %r57, 2;
+"""
+
+
+def run(
+    default: str = "",
+    ring: str = "",
+    wrap: bool = True,
+    skip: bool = False,
+    **hooks: str,
+) -> "T.Facts":
+    """translate() of BODY; `ring`: partition1's loop is RING_PUTTER with that step (`wrap`
+    false: its element i, not i % 4; `skip`: the counter's add skipped when n == 0)."""
+    putter = RING_PUTTER.replace("{step}", ring)
+    if not wrap:
+        putter = putter.replace(SREM, "    shl.b32 %r58, %r50, 2;\n")
+    if skip:
+        add = f"    add.s32 %r50, %r50, {ring};\n"
+        skipped = "    setp.eq.s32 %p29, %r20, 0;\n    @%p29 bra $SKIPINC;\n" + add
+        putter = putter.replace(add, skipped + "$SKIPINC:\n")
+    tmpl = BODY.replace(PUTTER, putter) if ring else BODY
+    if ring:
+        hooks.setdefault("get", RING_GET)
+    body = tmpl.format(default=default, **{**WORD, **hooks})
     text = f"""
 .version 9.3
 .target sm_100a
@@ -295,6 +379,61 @@ class Handoffs(unittest.TestCase):
         f = run(put="    st.shared.b32 [global_smem+128], %r1;\n")
         self.assertIn("reaches", refusal(f))
         self.assertNotIn("handoff", refusal(f))
+
+    def test_ring(self) -> None:
+        f = run(ring="1")
+        self.assertEqual(f.refusals, [])
+        (put,) = events(f, "handoff_put")["partition1"]
+        (get,) = events(f, "handoff_get")["partition0"]
+        self.assertEqual((put["chan"], get["chan"]), ("%extern+128", "%extern+128"))
+        self.assertIn("index", put)
+        self.assertIn("index", get)
+        (role,) = [r for r in f.roles if r["name"] == "partition0"]
+        self.assertIn("a read of the handoff ring %extern+128 is one of its 4 elements",
+                      [s.get("msg") for s in _exprs(role["body"]) if s.get("op") == "assume"])  # fmt: skip
+        self.assertEqual([e for e in kir.validate(kir_of(f)) if "handoff" in e], [])
+
+    def test_ring_put_after_the_loop(self) -> None:
+        # BODY's putter with its puts into element i % 4: the last (-1) after the loop, at
+        # the counter's exit value (one step past a trip's: still i >= 0)
+        store = (
+            SREM
+            + "    add.s32 %r59, %r30, %r58;\n    st.shared.b32 [%r59+128], %r51;\n"
+        )
+        f = run(put=store, get=RING_GET)
+        self.assertEqual(f.refusals, [])
+        puts = events(f, "handoff_put")["partition1"]
+        self.assertEqual([("index" in p, p["chan"]) for p in puts],
+                         [(True, "%extern+128"), (True, "%extern+128")])  # fmt: skip
+        self.assertEqual([e for e in kir.validate(kir_of(f)) if "handoff" in e], [])
+
+    def test_refuted_counter_makes_no_ring(self) -> None:
+        # element i of a counter stepped by 1 is a ring element (its bounds from the
+        # induction variable); with the counter's add skipped when n == 0 a back edge adds
+        # 0, so it is no induction variable: element i has no static bounds, no ring
+        f = run(ring="1", wrap=False)
+        self.assertEqual(f.refusals, [])
+        self.assertTrue(events(f, "handoff_put")["partition1"])
+        f = run(ring="1", wrap=False, skip=True)
+        self.assertIn("reaches", refusal(f))
+        self.assertNotIn("handoff", refusal(f))
+
+    def test_ring_bounds(self) -> None:
+        # a counter stepped by n, a parameter, is no induction variable: i % 4 may be
+        # negative, so the ring holds the 7 words from 116 (a read at 128 + 4 (j % 4) is
+        # element 3 + j % 4); element i itself has no static bounds and makes no ring
+        f = run(ring="%r20")
+        self.assertEqual(f.refusals, [])
+        (role,) = [r for r in f.roles if r["name"] == "partition0"]
+        self.assertIn("a read of the handoff ring %extern+116 is one of its 7 elements",
+                      [s.get("msg") for s in _exprs(role["body"]) if s.get("op") == "assume"])  # fmt: skip
+        f = run(ring="%r20", wrap=False)
+        self.assertIn("reaches", refusal(f))
+        self.assertNotIn("handoff", refusal(f))
+
+    def test_ring_overwritten_by_another_role_refused(self) -> None:
+        f = run(ring="1", default="    st.shared.b32 [global_smem+136], %r1;\n")
+        self.assertIn("may overwrite the handoff channel %extern+128", refusal(f))
 
     def test_other_write_refused(self) -> None:
         f = run(default="    st.shared.b32 [global_smem+128], %r1;\n")

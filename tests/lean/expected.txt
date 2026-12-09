@@ -319,3 +319,12 @@ handoff                   no_value         UNDECIDED UNDECIDED UNDECIDED UNDECID
 handoff                   parity_order     UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED
 handoff_group             parts            PASS PASS PASS PASS PASS
 handoff_group             parts_differ     UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED
+# handoff_ring (KIR change 22): the elements of a ring are channels of their own: a read gets
+# the element its index names as the putter recorded it at the arrive its wait pairs with
+# (ring); puts of other elements need no order with the read (no_waits); a put of the read
+# element that the read does not surely precede (wrap_unordered: a ring of 2) and a read of
+# an element no arrive recorded (wrong_element) are limits of the model.
+handoff_ring              ring             PASS PASS PASS PASS PASS
+handoff_ring              no_waits         PASS PASS PASS PASS PASS
+handoff_ring              wrap_unordered   UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED
+handoff_ring              wrong_element    UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED

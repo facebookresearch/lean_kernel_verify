@@ -329,3 +329,40 @@ First public release.
   (`shfl.sync`, `vote.sync`, ...) might order stays U2 (`tests/lean/p1_2/warp_syncs`,
   `same_thread` `lane0_sync_lane5`; `tests/ptx/test_bulk.py` `WarpSync`;
   `tests/lean/kir_negative.py`).
+- TLX/Triton dump, host patches 15 and 16 (frontend_ttgir.md): host code that encodes a
+  CUtensorMap itself (`ctypes.CDLL("libcuda.so.1").cuTensorMapEncodeTiled`) gets a stand-in
+  that checks the twelve arguments against cuda.h's documented requirements (any other
+  argument fails the dump), records the encoding and writes a 128-byte blob naming the
+  record; a one-program launch whose compiled TTGIR is exactly a 1-D copy between its two
+  pointer parameters and whose source bytes are a recorded blob no launch wrote runs on the
+  CPU (dump.json `cpu_copies`), and a launch argument holding a recorded blob carries the
+  record (LaunchRecord parameter `tensormap`). Before, such a dump failed (the libcuda
+  stand-in had only `cuFuncSetAttribute`) (`tests/ttgir/test_tensormaps.py`,
+  `tests/ttgir/test_ptx_capture.py` `test_host_encoded_tensormap`).
+- PTX translation, KIR change 21: a TMA load or prefetch through a pointer parameter
+  holding a host-encoded tensormap (`tl._experimental_reinterpret_tensor_descriptor`),
+  where no in-kernel descriptor of the role is at that address and the kernel writes no
+  global memory through the parameter or at an address of unknown origin, is a host
+  descriptor `<param>.tmap`, valued per launch from the record, its KIR `origin` the
+  parameter and the encoding line; to_kir checks its extents against the storage its
+  global address lies in at the launch (a live one) and refuses one an earlier skipped
+  launch may have written or that lies in a written tensor's storage; packed formats
+  and misaligned tensormaps are refused (`tests/ptx/test_tma.py` `GlobalTensormap`,
+  `tests/ttgir/test_tensormaps.py` `GlobalTensormapCheck`).
+- PTX translation, KIR change 22: handoff rings. A uniform 32-bit store at a dynamic
+  offset with static bounds (a queue indexed by a loop counter modulo its length) makes a
+  ring channel of words; its puts and gets carry the element `index`, a get after a KIR
+  `assume` that its index is an element; Lean keys a ring's values and arrive records by
+  element, so a put of one element needs no order with a read of another. Basic induction
+  variables (one `add r, r, imm` per loop, every back edge checked) bound those offsets,
+  with two of one loop related and LLVM's truncated remainders, and also P1-2's objects
+  written outside the events (CLC responses in a ring a strength-reduced pointer indexes,
+  which were refused) (`tests/ptx/test_handoffs.py`, `tests/ptx/test_interp.py`
+  `InductionBounds`, `tests/ptx/test_bulk.py` `ClcResponseRing`,
+  `tests/lean/handoff_ring`).
+- P1-1: with a 512-column allocation (address 0) absolute TMEM addresses may mix with
+  addresses relative to the allocation (was R3) (`tests/ptx/test_tmem.py`).
+- PTX op table: `tcgen05.ld.red` (sm_103: the load's event, its reduction register Data)
+  and `cp.async.bulk.prefetch.L2.global` (drop). A case's optional `target` (`sm_100` or
+  `sm_103`) is the default of `--target` for the dump, `lkv.py run` and run_cases.py
+  (`tests/e2e/test_e2e.py` `test_case_target`).

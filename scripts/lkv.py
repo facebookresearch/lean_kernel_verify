@@ -1615,7 +1615,10 @@ def write_report(report, out):
 def cmd_run(args):
     case_path = Path(args.case).resolve()
     case = json.loads(case_path.read_text())
-    if frontend_of(case) == "cute" and args.target != "sm_100":
+    target = args.target or case.get("target", "sm_100")
+    if target not in ("sm_100", "sm_103"):
+        die(f"lkv: case target {target!r}: expected sm_100 or sm_103")
+    if frontend_of(case) == "cute" and target != "sm_100":
         die("lkv: the CuTe frontend compiles for sm_100 only")
     translation = translation_of(case, args.frontend)
     if translation not in ("legacy", "ptx"):  # from $LKV_FRONTEND
@@ -1637,7 +1640,7 @@ def cmd_run(args):
         "case_file": str(case_path),
         "frontend": frontend_of(case),
         "translation": translation,
-        "target": args.target,
+        "target": target,
         "rev": source_rev(case, root, args.src),
         "src": str(root),
         "out": str(out),
@@ -1648,7 +1651,7 @@ def cmd_run(args):
     }
     try:
         kirs, report["frontend_failures"], report["host_rejected"] = run_frontend(
-            case_path, case, root, out, args.inputs, args.target, args.jobs, args.p1
+            case_path, case, root, out, args.inputs, target, args.jobs, args.p1
         )
         if not args.p1:
             kirs = [k for k in kirs if not k.name.endswith(".p1.json")]
@@ -1699,8 +1702,8 @@ def main():
             p.add_argument(
                 "--target",
                 choices=("sm_100", "sm_103"),
-                default="sm_100",
-                help="GPU the TTGIR frontend compiles for",
+                help="GPU the TTGIR frontend compiles for (default: the case's "
+                "`target`, else sm_100)",
             )
             p.add_argument(
                 "--frontend",

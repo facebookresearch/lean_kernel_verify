@@ -1264,11 +1264,15 @@ def _forks(cfg, start, stop, what):
 # Opcodes whose first operand is read, not written (but barrier.red's is its result).
 _READS_FIRST = ("brx", "bar.", "barrier", "nanosleep", "tcgen05.dealloc")
 _BAR_RED = ("bar.red.", "barrier.red.")
+# Opcodes whose second operand is written too: tcgen05.ld.red's reduction of the loaded
+# values (ISA: tcgen05.ld).
+_SECOND_TOO = ("tcgen05.ld.red.",)
 
 
 def _dests(i):
-    """Registers i may write: those of its first operand. Taking a read for a write
-    only makes a match fail, never succeed. Memoized in a parse.Instr's `memo`."""
+    """Registers i may write: those of its first operand (tcgen05.ld.red: of its second
+    too, the reduction's). Taking a read for a write only makes a match fail, never
+    succeed. Memoized in a parse.Instr's `memo`."""
     memo = getattr(i, "memo", None)
     r = None if memo is None else memo.get("dests")
     if r is None:
@@ -1283,8 +1287,14 @@ def _first_regs(i) -> tuple:
         i.opcode.startswith(_READS_FIRST) and not i.opcode.startswith(_BAR_RED)
     ):
         return ()
-    op = i.operands[0]
-    regs = op[1] if op[0] in ("vec", "list") else op[1:] if op[0] == "pair" else (op,)
+    ops_ = i.operands[:2] if i.opcode.startswith(_SECOND_TOO) else i.operands[:1]
+    regs = [
+        o
+        for op in ops_
+        for o in (
+            op[1] if op[0] in ("vec", "list") else op[1:] if op[0] == "pair" else (op,)
+        )
+    ]
     return tuple(o[1] for o in regs if o[0] == "reg")
 
 

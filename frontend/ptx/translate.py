@@ -16,6 +16,8 @@
     writes(ptx_text, entry, params) -> [tensor] | None
                                                    the tensors a kernel may write, for
                                                    the stale-data checks of a refused one
+    function_writes(fn, shared, params) -> [tensor] | None
+                                                   the same on a parsed function
     guarded(facts, run), role_warps(role, nwarps), split_role(make, tree, w0, nw, ...)
                                                    the driver's parts nbar.py's pass
                                                    shares: refusals, a role's warps, its
@@ -414,24 +416,37 @@ def _translate_gsync(facts, ptx_text, entry, records, pol, handoffs=None,
     )
 
 
-def _channels(cands: dict, loads: dict, extern: set) -> dict:
+def _channels(k: interp.Kernel, extern: set) -> dict:
     """The handoff channels of interp.Kernel.handoff_cands: the bytes one role stores that
     overlap no other candidate's and that another role loads after a wait
-    (Kernel.handoff_loads), by name: `<region>+<offset>`, the region of the .extern
+    (Kernel.handoff_loads; a ring's, Kernel.handoff_rings, also the loads of
+    Kernel.handoff_ring_loads), by name: `<region>+<offset>`, the region of the .extern
     variables (interp._region: their first symbol, `extern` the .extern symbols) named
-    `%extern`, the dynamic shared memory they all start at."""
-    out = {}
+    `%extern`, the dynamic shared memory they all start at -> (region, lo, hi, putter, n),
+    n the elements of a ring (0: one value in every word)."""
+    out, cands = {}, k.handoff_cands
     named = {
         ("%extern" if r in extern else r, lo, hi): (r, lo, hi) for r, lo, hi in cands
     }
     for (name, lo, hi), (region, _lo, _hi) in sorted(named.items()):
         roles = cands[region, lo, hi]
+        ring = (region, lo, hi) in k.handoff_rings
+        loads = [
+            *k.handoff_loads.items(),
+            *(k.handoff_ring_loads.items() if ring else ()),
+        ]
         if len(roles) == 1 and not any(
             r == region and a < hi and lo < b and (a, b) != (lo, hi)
             for r, a, b in cands
         ) and any(r == region and lo <= a and b <= hi and readers - roles
-                  for (r, a, b), readers in loads.items()):  # fmt: skip
-            out[f"{name}+{lo}"] = (region, lo, hi, next(iter(roles)))
+                  for (r, a, b), readers in loads):  # fmt: skip
+            out[f"{name}+{lo}"] = (
+                region,
+                lo,
+                hi,
+                next(iter(roles)),
+                (hi - lo) // 4 if ring else 0,
+            )
     return out
 
 
@@ -531,7 +546,7 @@ def _translate(
         translators += got
     if first is not None:  # (TTGIR partitions: a CuTe role is a range of warps)
         part = pol["roles"] == "partition"
-        channels = _channels(k.handoff_cands, k.handoff_loads, extern) if part else {}
+        channels = _channels(k, extern) if part else {}
         if not channels:
             raise first
         raise _Handoffs(first, channels)
@@ -1021,6 +1036,25 @@ def writes(
     `module`: ptx_text already parsed (it is only read)."""
     module = module or parse.parse(ptx_text)
     fn = module.function(entry)
+    shared = {v.name for v in module.vars + fn.vars if v.space == "shared"}
+    return function_writes(fn, shared, params, ignore, narrow)
+
+
+def shared_only(i) -> bool:
+    """A store-like instruction of shared memory only (its opcode names a shared state
+    space and no global one, e.g. st.async.shared::cluster): it writes no tensor, whether
+    or not the op table has a row for it (`ignore` of writes / function_writes)."""
+    parts = i.opcode.split(".")
+    return (i.base in ("st", "cp", "red", "atom")
+            and any(p.startswith("shared") for p in parts)
+            and not any(p.startswith("global") for p in parts))  # fmt: skip
+
+
+def function_writes(
+    fn, shared: set, params: list, ignore=None, narrow=False
+) -> list | None:
+    """writes() of the parsed function `fn`, `shared` the names of its shared-memory
+    symbols."""
     try:
         for i in fn.instructions():
             if ignore is not None and ignore(i):  # the caller knows it writes no tensor
@@ -1031,7 +1065,6 @@ def writes(
                 return None
     except ops.UnknownInstruction:
         return None
-    shared = {v.name for v in module.vars + fn.vars if v.space == "shared"}
     table = {p["ptx"]: p for p in params}
     bases = _Bases(fn, table, shared, narrow)
     scratch = {p["name"] for p in params if p.get("scratch")}

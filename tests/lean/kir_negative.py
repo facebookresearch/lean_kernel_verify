@@ -405,6 +405,12 @@ MUTATIONS = [
     ),
     (
         "handoff",
+        "a ring element index of width 64 (KIR change 22)",
+        lambda k: put_ev(k).update(index=c(0, 64)),
+        "must have w=32",
+    ),
+    (
+        "handoff",
         "a role group that is not a string",
         lambda k: role(k, "putter").update(group=3),
         "expected a string",
@@ -594,6 +600,14 @@ MUTATIONS = [
     ),
     (
         "pipeline_ok",
+        "a desc origin with another field (KIR change 21)",
+        lambda k: k["tensors"][0].update(
+            origin={"param": "X", "encode": "h.py:1", "base": "x"}
+        ),
+        "origin",
+    ),
+    (
+        "pipeline_ok",
         "input without a param",
         lambda k: k["case"]["inputs"][0]["params"].pop("K_TILES"),
         "missing param 'K_TILES'",
@@ -720,6 +734,16 @@ MUTATIONS = [
 ACCEPTED = [
     ("handoff", "the putters of a channel: the parts of one role group", split_putter),
     ("pipeline_ok", "target sm_103", lambda k: k.update(target="sm_103")),
+    (
+        "pipeline_ok",
+        "a desc read through a pointer parameter (KIR change 21)",
+        lambda k: k["tensors"][0].update(origin={"param": "X", "encode": "h.py:1"}),
+    ),
+    (
+        "handoff",
+        "ring element indices (KIR change 22)",
+        lambda k: (put_ev(k).update(index=c(1)), get_ev(k).update(index=c(1))),
+    ),
     (
         "floor_tile_tail",
         "gstore to a workspace tensor",
