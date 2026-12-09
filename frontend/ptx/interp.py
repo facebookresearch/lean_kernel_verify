@@ -2036,7 +2036,7 @@ class Translator:
         if ev == "wait":
             self.waited.add((sym, a))
         c, rest = self.k.mem.split_offset(a)
-        q = E.div_exact(rest, 8, self.slot_facts)
+        q = E.div_exact(rest, 8, self.arm_facts())
         if q is None:
             self.fail(
                 self.cur,
@@ -2055,6 +2055,37 @@ class Translator:
             self.k.mem.init_key(self) if init is not None else (),
             self._readings(c, rest, a)))  # fmt: skip
         self._emit_under(issued[0], issued[1])
+
+    def arm_facts(self) -> dict:
+        """slot_facts with the trailing zeros the open uniform If arms imply: an arm under
+        `(x & (2^k - 1)) == 0`, or under the negation of `!= 0`, runs only where the
+        variable x is a multiple of 2^k (`if i % 4 == 0: wait(bars + 2 * i)`). A variable
+        keeps its value within the arm: a slot is assigned only on a loop's back and exit
+        edges, which end the arm's iteration."""
+        facts = None
+        for c in self.uconds:
+            neg = c[0] == "bin" and c[2] == "xor" and E.is_const(c[4], 1)
+            c = c[3] if neg else c
+            if (
+                c[0] != "cmp"
+                or c[1] != ("ne" if neg else "eq")
+                or not E.is_const(c[3], 0)
+            ):
+                continue
+            x = c[2]
+            if (
+                x[0] != "bin"
+                or x[2] != "and"
+                or x[3][0] != "var"
+                or not E.is_const(x[4])
+            ):
+                continue
+            m = E._unsigned(x[4][2], x[1])
+            k = (m + 1).bit_length() - 1
+            if k and m == (1 << k) - 1:
+                facts = dict(self.slot_facts) if facts is None else facts
+                facts[x[3][2]] = max(facts.get(x[3][2], 0), k)
+        return self.slot_facts if facts is None else facts
 
     def _readings(self, c: int, rest, a) -> tuple:
         """BarrierUse.readings of the offset a = c + rest: counting the entry constants of
@@ -2088,7 +2119,7 @@ class Translator:
         """(c mod 2^w, rest / 8 as KIR JSON or None for 0) of a reading of an mbarrier
         offset (_readings), or None: the rest not provably a multiple of 8, or not
         expressible without a binding."""
-        q = E.div_exact(rest, 8, self.slot_facts)
+        q = E.div_exact(rest, 8, self.arm_facts())
         if q is None:
             return None
         try:

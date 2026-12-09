@@ -601,3 +601,8 @@ First public release.
   A block that leaves a loop other than through one arm of a conditional branch (a jump
   table) is refused (`tests/ptx/test_cfg.py`, `tests/ptx/test_interp.py`: the code after
   the loop follows the exit taken).
+- PTX translation: an mbarrier offset inside a uniform `if` arm under `(x & (2^k - 1)) == 0`,
+  or under the negation of `!= 0`, knows the variable x as a multiple of 2^k (the arm runs
+  only there: `if i % 4 == 0: wait(bars + 2 * i)`). Such an offset was "not provably a
+  multiple of 8 bytes from its array" and the variant refused (`tests/ptx/test_mem.py`
+  `test_offset_aligned_by_the_arm_condition`).

@@ -24,8 +24,9 @@ cache-hint operand (R2); atom/red (gatomic, exch: gstore), on shared memory
 init/arrive/expect_tx/wait resolved to arrays; runs split by init .loc (Triton) and by
 uses (CuTe policy); the AST name of the init's line; an arrive count; threads_per_issue
 (CuTe gcd) with an arrive counted in a thread loop; a loop-carried slot address keeping
-its constant part (known trailing zeros prove the index exact); a non-constant init and
-an unresolvable offset refused.
+its constant part (known trailing zeros prove the index exact); an offset aligned only
+in the arm of a uniform `i % 4 == 0` test (both spellings, evaluated; `i % 2` and a
+thread-varying test refused); a non-constant init and an unresolvable offset refused.
 """
 
 import itertools
@@ -844,6 +845,54 @@ LOOP:
         self.assertEqual(arrive["bar"], "mbar_64")
         self.assertEqual(arrive["idx"]["o"], "sdiv")  # the slot variable / 8, exact
         self.assertEqual(kir_errors(f), [])
+
+    def test_offset_aligned_by_the_arm_condition(self):
+        # slot 2*i is a multiple of 8 only where i % 4 == 0: the uniform If's arm (either
+        # spelling of the test) is where the arrive runs, so its index (2*i)/8 is exact
+        def body(test, k=3):
+            inits = "".join(
+                f"    @%p12 mbarrier.init.shared::cta.b64 [%r10+{8 * j}], 1;\n"
+                for j in range(4)
+            )
+            return (
+                inits
+                + f"""
+    mov.b32 %r21, 0;
+LOOP:
+    and.b32 %r14, %r21, {k};
+{test}
+    shl.b32 %r15, %r21, 1;
+    add.s32 %r16, %r10, %r15;
+    @%p9 mbarrier.arrive.shared::cta.b64 _, [%r16];
+NEXT:
+    add.s32 %r21, %r21, 1;
+    setp.lt.s32 %p14, %r21, %r2;
+    @%p14 bra LOOP;
+"""
+            )
+
+        skip = "    setp.ne.b32 %p13, %r14, 0;\n    @%p13 bra NEXT;"
+        run_ = (
+            "    setp.eq.b32 %p13, %r14, 0;\n    @%p13 bra DO;\n    bra.uni NEXT;\nDO:"
+        )
+        for test in (skip, run_):
+            with self.subTest(test=test.split(";")[0].strip()):
+                f = bars(body(test))
+                self.assertEqual((f.refusals, kir_errors(f)), ([], []))
+                trace = evaluate(f, {"x": 1, "n": 16})
+                self.assertEqual(
+                    [t[2] for t in trace if t[0] == "arrive"], [0, 1, 2, 3]
+                )
+        # i % 2 == 0 proves a multiple of 4 only; a thread-varying test proves nothing
+        f = bars(body(skip, k=1))
+        self.assertIn("multiple of 8", f.refusals[0]["msg"])
+        f = bars(
+            body(skip).replace(
+                "and.b32 %r14, %r21, 3;",
+                "add.s32 %r14, %r21, %r1;\n    and.b32 %r14, %r14, 3;",
+            )
+        )
+        self.assertIn("multiple of 8", f.refusals[0]["msg"])
 
     def test_refusals(self):
         f = bars("""

@@ -472,7 +472,10 @@ except slots that only constant offsets name and the same roles use alike (the u
 stages of one pipeline stay one array, as P0-2's static-waiter rule expects). A use's
 array is the one holding the constant part of its offset (a loop-carried address keeps
 that constant outside the carried slot), its index `(offset - start) / 8`, exact by
-structure or known trailing zeros (of loop-carried and if-merged variables and lane-table entries too); if the index is not exact the use is refused (an
+structure or known trailing zeros (of loop-carried and if-merged variables and lane-table entries too,
+and, for an mbarrier offset, of a variable x inside an open uniform If arm under
+`(x & (2^k - 1)) == 0` or under the negation of `!= 0`, which runs only where x is a
+multiple of 2^k: `if i % 4 == 0: wait(bars + 2 * i)`); if the index is not exact the use is refused (an
 if-chain over candidate arrays would make unreachable waits static waiters). The constant
 need not lie in the slot's own array: LLVM may fold another array's offset into it
 (`B[i]` at `A + 8 n + 8 i`, A the n slots before B, e.g. TLX's `smem_empty_bars[(c - 1) %
