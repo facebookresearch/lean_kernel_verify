@@ -35,6 +35,21 @@ kernels have: reducible, every natural loop's exit edges leaving to one block, e
 one `ret`. Anything else, like a guarded ret or control falling off the end, is a
 CfgError naming the lines: the variant is refused, not guessed.
 
+Several exit blocks (lower_loop_exits, which build runs first): a natural loop whose exit
+edges leave to n > 1 blocks X_1..X_n (text order), e.g. a `break` on one condition plus
+the loop's own test, is rewritten into one leaving to one block. Every block of a natural
+loop reaches its latch, so a block that leaves it does so through one arm of its
+conditional branch; it gets `mov.u32 %__lx<L>_0, k` (k: the index of the exit block of
+that arm) right before its branch, and that arm goes to `$__lx<L>_1` instead (a
+fall-through arm: the branch's guard negated to `$__lx<L>_1`, then `bra` to the old
+target). The selector chain after the function's last instruction, `$__lx<L>_k:
+setp.eq.u32 %__lx<L>_k, %__lx<L>_0, k; @%__lx<L>_k bra X_k` for k < n and `$__lx<L>_n: bra
+X_n` (L: the header's line; an unlabeled X_k gets the label `$__lx<L>_x<k>`), goes on to
+the exit block of the index set last, which the block that left set: the paths are the
+same. interp.py carries the index out of the loop like any register and translates the
+selector as an `if` on it. The innermost loop is rewritten first; a block that leaves
+otherwise (a jump table) and names already taken are a CfgError.
+
 roles: a kernel with brx.idx, or (Triton family only) with a loop whose header loads the
 state byte as below and branches on comparing it (with at most 3 worker states LLVM
 lowers the switch to a compare chain, no jump table), is a Triton warp-specialized
@@ -272,10 +287,124 @@ def lower_switches(fn) -> dict:
 def build(fn, check_exits=True):
     """The shape-checked CFG of a parsed function; CfgError outside the shape. With
     `check_exits` False the loops' exits are not checked (proto.py finds its regions on
-    that CFG, then the rewritten function is built again with the check)."""
+    that CFG, then the rewritten function is built again with the check); with the check,
+    a loop that leaves to several blocks is first rewritten into one leaving to one
+    (lower_loop_exits: fn changes in place)."""
+    if check_exits:
+        lower_loop_exits(fn)
     cfg = _graph(fn, *_blocks(fn))
     _check_shape(cfg, check_exits)
     return cfg
+
+
+_EXIT_BUDGET = 64  # lower_loop_exits rounds (each rewrites one loop)
+
+
+def lower_loop_exits(fn) -> int:
+    """Rewrite each natural loop of fn whose exit edges leave to several blocks into one
+    whose exit edges all leave to a new block, in place (fn.body, fn.regs; module doc,
+    "Several exit blocks"), the innermost such loop first; the number of loops rewritten.
+    CfgError for an exit the rewrite does not cover (it changes nothing then)."""
+    for done in range(_EXIT_BUDGET):
+        cfg = _graph(fn, *_blocks(fn))
+        order = {b: k for k, b in enumerate(cfg.blocks)}
+        multi = [(len(body), order[h], h) for h, body in cfg.loops.items()
+                 if len(_exit_blocks(cfg, body)) > 1]  # fmt: skip
+        if not multi:
+            return done
+        _lower_exits(fn, cfg, min(multi)[2])
+    raise CfgError(
+        f"{fn.name}: loops with several exit blocks beyond the rewrite budget"
+    )
+
+
+def _exit_blocks(cfg, body) -> list:
+    """The blocks a loop's exit edges leave to, in text order."""
+    outs = {s for u in body for s in cfg.blocks[u].succs if s not in body}
+    return [b for b in cfg.blocks if b in outs]
+
+
+def _lower_exits(fn, cfg, h) -> None:
+    """lower_loop_exits for the loop at h: each block of the loop that leaves it (through
+    one arm of its conditional branch: every block of a natural loop reaches its latch,
+    so it has a successor inside) sets %__lx<L>_0 to the index k of its exit block X_k
+    (1..n in text order) right before its branch and leaves to the selector chain
+    instead, appended after the function's last instruction: `$__lx<L>_k: setp.eq.u32
+    %__lx<L>_k, %__lx<L>_0, k; @%__lx<L>_k bra X_k` for k < n, then `$__lx<L>_n: bra X_n`
+    (L: the header's line). The block that leaves the loop is the last of it to run, so
+    the selector reads the index it set and goes to its exit block: the same paths."""
+    blocks, body = cfg.blocks, cfg.loops[h]
+    exits = _exit_blocks(cfg, body)
+    head = blocks[h].instrs[0].line if blocks[h].instrs else fn.line
+    pre = (f"$__lx{head}_", f"%__lx{head}_")
+    names = set(fn.regs) | {x.name for x in fn.body if isinstance(x, parse.Label)}
+    if any(m.startswith(pre) for m in names):
+        raise CfgError(f"{fn.name}: the loop at {cfg.where(h)}: the names of its exit "
+                       f"selector ({pre[0]}<k>, {pre[1]}<k>) are taken")  # fmt: skip
+    # the selector goes after the last instruction (debug labels may follow it): that
+    # ends its block, or is unreachable (_graph: control does not fall off the end)
+    end = max(k for k, x in enumerate(fn.body) if isinstance(x, parse.Instr))
+    last_item = fn.body[end]
+    index = {x: k for k, x in enumerate(exits, 1)}
+    reg = f"{pre[1]}0"
+    edits = {}
+    for u in (b for b in blocks if b in body):
+        blk = blocks[u]
+        outs = [s for s in blk.succs if s not in body]
+        if not outs:
+            continue
+        last = blk.instrs[-1] if blk.instrs else None
+        if (last is None or last.base != "bra" or last.guard is None
+                or len(blk.succs) != 2 or len(outs) != 1):  # fmt: skip
+            raise CfgError(
+                f"{fn.name}: the loop at {cfg.where(h)} leaves to {len(exits)} blocks, "
+                f"from {cfg.where(u)} other than through one arm of a conditional branch; "
+                "only such exits are rewritten into one exit block"
+            )
+        k = index[outs[0]]
+        at = (last.loc, last.line, last.asm)
+        note = f"// exit {k} of the loop at line {head}: {last.text.strip()}"
+        mov = parse.Instr("mov.u32", (("reg", reg), ("imm", k)), None, *at,
+                          f"mov.u32 {reg}, {k}; {note}")  # fmt: skip
+        new: list[parse.Instr | parse.Label] = [mov]
+        sel = ("sym", f"{pre[0]}1")
+        if blk.succs[0] == outs[0]:  # the branch target leaves
+            g = last.guard
+        else:  # the fall-through leaves: branch out on the negated guard, then to the target
+            g = (last.guard[0], not last.guard[1])
+        new.append(parse.Instr(last.opcode, (sel,), g, *at,
+                               f"@{'!' * g[1]}{g[0]} {last.opcode} {sel[1]}; {note}"))  # fmt: skip
+        if blk.succs[0] != outs[0]:
+            new.append(parse.Label(f"{pre[0]}f{len(edits)}", last.line))
+            new.append(parse.Instr(last.opcode, last.operands, None, *at,
+                                   f"{last.opcode} {last.operands[0][1]}; {note}"))  # fmt: skip
+        edits[id(last)] = new
+    # an unlabeled exit block gets a label for the selector's branch
+    target = {
+        x: x if not x.startswith("@") else f"{pre[0]}x{k}" for x, k in index.items()
+    }
+    first = {id(blocks[x].instrs[0]): target[x] for x in exits if x.startswith("@")}
+    out = []
+    for item in fn.body[: end + 1]:
+        if id(item) in first:
+            out.append(parse.Label(first[id(item)], item.line))
+        out += edits.get(id(item), [item])
+    # the selector stands where the loop is left: the header's source location
+    at = (blocks[h].instrs[0].loc if blocks[h].instrs else None, last_item.line, None)
+    fn.regs[reg] = "b32"
+    for x, k in index.items():
+        out.append(parse.Label(f"{pre[0]}{k}", last_item.line))
+        if k == len(exits):
+            out.append(parse.Instr("bra", (("sym", target[x]),), None, *at,
+                                   f"bra {target[x]}; // exit selector of the loop at line {head}"))  # fmt: skip
+            continue
+        p = f"{pre[1]}{k}"
+        fn.regs[p] = "pred"
+        out.append(parse.Instr("setp.eq.u32", (("reg", p), ("reg", reg), ("imm", k)), None, *at,
+                               f"setp.eq.u32 {p}, {reg}, {k}; // exit selector of the loop at line {head}"))  # fmt: skip
+        out.append(parse.Instr("bra", (("sym", target[x]),), (p, False), *at,
+                               f"@{p} bra {target[x]}; // exit selector of the loop at line {head}"))  # fmt: skip
+    fn.body = out + fn.body[end + 1 :]
 
 
 def _blocks(fn):

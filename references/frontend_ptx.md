@@ -130,8 +130,17 @@ reducible flow, every exit edge of a natural loop leaving to one block, exactly 
 when no case matched); the interpreter requires the index to be provably in range (its
 interval; out of range is undefined in PTX), for a table of one target too, and a kernel
 that already has a register or label named like the chain's (`%__sw<line>_<k>`,
-`$__sw<line>_<k>`) is refused. Anything else (a guarded `ret`, a loop with
-exits to two blocks) is refused naming the lines. An unguarded `trap`
+`$__sw<line>_<k>`) is refused. A natural loop whose exit edges leave to several blocks
+(a `break` on one condition and the loop's own test) is first rewritten into one leaving
+to one block (`cfg.lower_loop_exits`): each block that leaves the loop, through one arm
+of its conditional branch, sets a new register to the index of that arm's exit block right
+before its branch and goes to a selector chain instead (`@(idx == k) bra X_k`, the last
+exit block when no index matched), which goes on to the exit block of the index the
+leaving block set: the same paths. The index is carried out of the loop like any
+register, and the selector is an `if` on it after the loop. A block that leaves a loop
+otherwise (a jump table) and a kernel that already has the selector's names
+(`%__lx<line>_<k>`, `$__lx<line>_<k>`) are refused. Anything else (a guarded `ret`) is
+refused naming the lines. An unguarded `trap`
 ends its block, which goes on at the other successor of its one predecessor, a
 conditional branch, as if the trap were not reached: Triton places a
 `tl.device_assert`'s failing path after the `ret` (`call __assertfail; trap;`, a KIR
@@ -140,7 +149,7 @@ reached otherwise is refused.
 
 `regions.py` builds a tree per role: an if runs from its branch to the immediate
 post-dominator; a loop has a header, one iteration as its body and one exit block (several
-exit edges to it join through an exit flag); a block reached on two paths that meet only
+exit edges to it join through an exit flag; after the rewrite above, the selector); a block reached on two paths that meet only
 later is emitted on each path. `interp.py` translates it:
 
 * An if with a condition uniform over the role is a KIR `if`; registers that differ at the

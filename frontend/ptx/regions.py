@@ -23,7 +23,9 @@ instruction says) becomes a tree of
                             a natural loop: `body` is one iteration from the header and
                             ends on every path in CONTINUE (a back edge) or BREAK (an edge
                             to `exit`, the one block all exit edges go to, cfg.py's shape
-                            rule; several exit edges join there: interp.py's exit flag)
+                            rule; several exit edges join there: interp.py's exit flag; a
+                            loop that left to several blocks leaves to its exit selector,
+                            cfg.lower_loop_exits)
     Delay(header, exit, blocks, loads)
                             a delay loop (_delay; `build(..., delays=True)`, the roles
                             translate.py translates): a natural loop of integer
@@ -299,6 +301,9 @@ class _Scope:
         ins = g.instrs(h)
         site = g.spins.get(ins[0].line) if ins and g.spins else None
         if site is not None:
+            if g.exit[h].startswith("$__lx"):  # (cfg.lower_loop_exits: its index unset)
+                raise RegionError(f"{g.fn.name}: the spin wait at {g.cfg.where(h)} leaves "
+                                  "to several blocks; not modeled")  # fmt: skip
             return GSpin(h, g.exit[h], site, g.loops[h])
         if g.delays and _delay(g, h):
             return Delay(h, g.exit[h], g.loops[h])

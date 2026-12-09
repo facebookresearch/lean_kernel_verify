@@ -17,7 +17,8 @@ its interleavings explored (the reachable outcome vectors), and refused where it
 word's morally strong protocol. The translation reads each CTA's exit from `__proto0` and
 issues the word's footprint. Tagged words: a uniform tag spin is one `gwait` tag_eq binding
 the value half; a tagged store with a data value half is a store of `tag << 32` with
-`data_lo`; an exit condition that reads the value half is refused. A relay ring slot written as
+`data_lo`; an exit condition that reads the value half is refused, and so is a spin that
+also bails out to another block (it would leave to an exit selector). A relay ring slot written as
 `X - ((X + (X lshr 31)) & -2)` (C's `%` by 2) is keyed by X. A work cursor's fetch-add whose
 old value is a work index is a `gclaim` under policy claims "representative", else refused.
 A module the caller parsed (TTGIR to_kir parses a PTX once per task) is read by the census,
@@ -153,9 +154,11 @@ class Region(unittest.TestCase):
 
     def test_rewrite_passes_the_shape_check(self) -> None:
         fn, r = region()
-        with self.assertRaises(C.CfgError):
-            C.build(fn)  # the poll loop has three exits
+        cfg = C.build(fn, check_exits=False)
+        exits = sorted(len(C._exit_blocks(cfg, body)) for body in cfg.loops.values())
+        self.assertGreater(exits[-1], 1)  # the poll loop leaves to several blocks
         fn2 = proto.rewrite(fn, [r])
+        self.assertEqual(C.lower_loop_exits(fn2), 0)  # the rewrite leaves one exit
         C.build(fn2)
         ops = [i.opcode for i in fn2.instructions()]
         self.assertIn("lkv.outcome.u32", ops)
@@ -386,6 +389,22 @@ class Tagged(unittest.TestCase):
         (s,) = events(f, "gsig")
         self.assertEqual(s["value"]["v"], (1 << 32) | 7)
         self.assertEqual(kir_errors(f), [])
+
+    def test_a_spin_leaving_to_two_blocks_is_refused(self) -> None:
+        # a bail-out of the spin: the loop leaves to two blocks (cfg.lower_loop_exits gives
+        # it an exit selector, whose index a gwait would not set)
+        body = TAKE.replace(
+            "    mov.b64 {%r5, t}, d;\n    setp.ne.s32 p, t, %r4;\n",
+            "    mov.b64 {%r5, t}, d;\n    setp.eq.s32 p, %r5, 99;\n    @p bra $BAIL;\n"
+            "    setp.ne.s32 p, t, %r4;\n",
+        ).replace(
+            "$END:\n",
+            "    bra.uni $END;\n$BAIL:\n    st.global.u32 [%rd4], %r1;\n$END:\n",
+        )
+        f = take(body)
+        self.assertEqual(len(f.refusals), 1)
+        self.assertIn("spin wait at XW1", f.refusals[0]["msg"])
+        self.assertIn("leaves to several blocks; not modeled", f.refusals[0]["msg"])
 
     def test_data_value_half(self) -> None:
         body = TAKE.replace(

@@ -18,7 +18,8 @@ a mask; elect.sync and holes H1-H3 (an elect-guarded event issued once per warp,
 elected lane under another lane condition refused, an operand depending on the lane
 refused, an elect symbol carried in a per-thread variable refused, a full-mask shfl on
 part of a warp refused, on a runtime part asserted); shfl/vote; a divergent branch
-merging by select, a uniform one as `if`; a loop as `while` with carried slots; partition
+merging by select, a uniform one as `if`; a loop as `while` with carried slots, one leaving
+to two blocks followed by the exit taken (fixtures evaluate()); partition
 refinement (CuTe roles warps<a>_<b>) against a mask (Triton); a predicated metadata load
 kept inside its select arm (R1); special registers; %warpid refused. Review: values
 (fixtures evaluate()) of an If joining at the loop's back edge and of a uniform If's slot
@@ -783,6 +784,38 @@ LOOP:
         (w,) = [s for s in f.roles[0]["body"] if s["op"] == "while"]
         self.assertEqual(w["max_iters"], 77)
         self.assertEqual(kir_errors(f), [])
+
+    def test_loop_leaving_to_two_blocks(self):
+        # A break (i == n) and the loop's test (i < 10) leave to different blocks, which
+        # store at different offsets: the exit selector after the `while` goes to the
+        # block of the exit taken.
+        f = run(
+            PRE
+            + """
+    mov.b32 %r3, 0;
+    setp.eq.s32 %p8, %r1, 0;
+LOOP:
+    add.s32 %r3, %r3, 1;
+    setp.eq.s32 %p1, %r3, %r2;
+    @%p1 bra BREAK;
+    setp.lt.s32 %p2, %r3, 10;
+    @%p2 bra LOOP;
+    @%p8 st.global.b32 [%rd1+4], %r3;
+    bra.uni END;
+BREAK:
+    @%p8 st.global.b32 [%rd1], %r3;
+END:
+    ret;
+"""
+        )
+        self.assertEqual((f.refusals, kir_errors(f)), ([], []))
+        body = f.roles[0]["body"]
+        ops = [s["op"] for s in body if s["op"] in ("while", "for", "if")]
+        self.assertEqual(ops[:2], ["while", "if"])
+        for n, offset in ((3, 0), (10, 0), (11, 1), (20, 1), (0, 1)):
+            with self.subTest(n=n):
+                stores = [t for t in evaluate(f, {"x": 1, "n": n}) if t[0] == "gstore"]
+                self.assertEqual(stores, [("gstore", "x", [offset])])
 
     def test_counted_loop_is_a_for(self):
         body = (

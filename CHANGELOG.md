@@ -592,3 +592,12 @@ First public release.
   a `bulk_wait` event of each role in the P1 passes, nothing in P0. Before, such a
   kernel was refused ("the exit stores write states [...], not the one state whose target
   is the block holding only ret") (`tests/ptx/test_cfg.py`, `tests/ptx/test_translate.py`).
+- PTX translation: a loop that leaves to several blocks, e.g. a `break` on one condition
+  plus the loop's own test, is translated instead of refused ("only exits to one block are
+  supported"). `cfg.lower_loop_exits` rewrites it, before the shape check, into one leaving
+  to one block: each block that leaves the loop sets an exit index right before its
+  branch and goes to a selector chain that branches to the exit block of that index; the
+  index is carried out of the loop like any register and the selector is an `if` on it.
+  A block that leaves a loop other than through one arm of a conditional branch (a jump
+  table) is refused (`tests/ptx/test_cfg.py`, `tests/ptx/test_interp.py`: the code after
+  the loop follows the exit taken).

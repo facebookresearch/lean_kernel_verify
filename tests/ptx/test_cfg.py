@@ -10,8 +10,10 @@ the Triton warp-specialize dispatch recognizer.
 
 On hand-written kernels: blocks, successors and Cooper-Harvey-Kennedy dominators of a
 loop with an if inside, inline-asm wait loops (both branch forms) as one-exit loops;
-a loop with two exit edges into one block (`while (a && b)`) admitted; refusals of
-irreducible flow, a loop with exits to two blocks, two rets, a guarded ret,
+a loop with two exit edges into one block (`while (a && b)`) admitted; loops leaving to
+several blocks (a break and the loop's test, three exit blocks, nested loops) rewritten
+into one exit block each (lower_loop_exits); refusals of irreducible flow, a loop leaving
+to two blocks through a jump table, two rets, a guarded ret,
 falling off the end and an unknown label. A kernel without brx.idx is one role. The
 recognizer on a warp-specialized kernel in each branch polarity (workers on @!p bra with
 the default falling through and padding states; the default on @p bra with unrelated
@@ -523,13 +525,19 @@ $B:
 $X:
     ret;
 """,
-            "has 2 exit edges": """
+            # a loop leaving to two blocks other than through a conditional branch: a
+            # jump table (a dispatch's: its index from a shared byte)
+            "leaves to 2 blocks, from .* other than through one arm": """
+    mov.b32 %r6, global_smem;
 $L:
+    ld.shared.b8 %r5, [%r6];
+    brx.idx %r5, JT;
+$A:
     add.s32 %r2, %r2, 1;
-    @%p1 bra $X;
-    @%p2 bra $L;
-    add.s32 %r2, %r2, 3;
-$X:
+    bra.uni $J;
+$B:
+    add.s32 %r2, %r2, 2;
+$J:
     ret;
 """,
             "2 ret/exit": "    @%p1 bra $A;\n    ret;\n$A:\n    ret;\n",
@@ -538,8 +546,118 @@ $X:
             "no such label": "    bra.uni $NOWHERE;\n    ret;\n",
         }
         for msg, body in cases.items():
+            if "brx.idx" in body:  # its table: the loop, then the two exits
+                body = "JT:\n    .branchtargets $L, $A, $B;\n" + body
             with self.subTest(msg), self.assertRaisesRegex(cfg.CfgError, msg):
                 build(kernel(body))
+
+    def test_loops_leaving_to_several_blocks(self):
+        # A break on one condition and the loop's own test leave to two blocks: each
+        # block that leaves sets the exit index right before its branch and branches to
+        # the selector instead, which goes on to the exit block of that index.
+        text = kernel("""
+    mov.u32 %r2, 0;
+$L:
+    add.s32 %r2, %r2, 1;
+    @%p1 bra $A;
+    setp.lt.s32 %p2, %r2, 10;
+    @%p2 bra $L;
+    add.s32 %r3, %r2, 3;
+    bra.uni $J;
+$A:
+    add.s32 %r3, %r2, 5;
+$J:
+    ret;
+""")
+        fn = parse.parse(text).function("k")
+        g = cfg.build(fn)
+        ((h, body),) = g.loops.items()
+        self.assertEqual(h, "$L")
+        outs = {x for u in body for x in g.blocks[u].succs if x not in body}
+        self.assertEqual(outs, {f"$__lx{g.blocks[h].instrs[0].line}_1"})
+        (sel,) = outs
+        fall = [b for b in g.blocks if b.startswith("$__lx") and b.endswith("_x1")]
+        # exit 1 is the fall-through (an unlabeled block, now labeled), exit 2 is $A
+        self.assertEqual(len(fall), 1)
+        last = sel[: -len("1")] + "2"
+        self.assertEqual(g.blocks[sel].succs, (fall[0], last))
+        self.assertEqual(g.blocks[last].succs, ("$A",))
+        self.assertEqual(
+            [i.opcode for i in g.blocks[fall[0]].instrs], ["add.s32", "bra.uni"]
+        )
+        # the blocks that leave set the index right before their branch
+        idx = f"%__lx{g.blocks[h].instrs[0].line}_0"
+        movs = {u: [i.operands[1][1] for i in g.blocks[u].instrs if i.opcode == "mov.u32" and i.operands[0][1] == idx]
+                for u in body}  # fmt: skip
+        self.assertEqual(sorted(v for vs in movs.values() for v in vs), [1, 2])
+        for u, vs in movs.items():
+            if vs:
+                self.assertEqual(g.blocks[u].instrs[-2].opcode, "mov.u32")
+                self.assertIn(sel, g.blocks[u].succs)
+        # exit edges into one block are left as they are
+        one = kernel("""
+$L:
+    add.s32 %r2, %r2, 1;
+    @%p1 bra $X;
+    add.s32 %r2, %r2, 3;
+    @%p2 bra $L;
+$X:
+    ret;
+""")
+        fn = parse.parse(one).function("k")
+        self.assertEqual(cfg.lower_loop_exits(fn), 0)
+        # three exit blocks: a chain of two tests; nested: the inner loop leaves to the
+        # outer one's latch and out of both, the outer loop is rewritten after it
+        three = kernel("""
+$L:
+    add.s32 %r2, %r2, 1;
+    @%p1 bra $A;
+    @%p3 bra $B;
+    @%p2 bra $L;
+    add.s32 %r3, %r2, 1;
+    bra.uni $J;
+$A:
+    add.s32 %r3, %r2, 2;
+    bra.uni $J;
+$B:
+    add.s32 %r3, %r2, 3;
+$J:
+    ret;
+""")
+        fn = parse.parse(three).function("k")
+        self.assertEqual(cfg.lower_loop_exits(fn), 1)
+        g = cfg.build(fn)
+        tests = [
+            i for b in g.blocks.values() for i in b.instrs if i.opcode == "setp.eq.u32"
+        ]
+        self.assertEqual([i.operands[2][1] for i in tests], [1, 2])
+        nested = kernel("""
+$O:
+    add.s32 %r4, %r4, 1;
+$I:
+    add.s32 %r2, %r2, 1;
+    @%p1 bra $X;
+    @%p2 bra $I;
+    @%p3 bra $O;
+    add.s32 %r3, %r2, 1;
+    bra.uni $J;
+$X:
+    add.s32 %r3, %r2, 2;
+$J:
+    ret;
+""")
+        fn = parse.parse(nested).function("k")
+        self.assertEqual(cfg.lower_loop_exits(fn), 2)
+        g = cfg.build(fn)
+        for h, body in g.loops.items():
+            outs = {x for u in body for x in g.blocks[u].succs if x not in body}
+            self.assertEqual(len(outs), 1, h)
+        # names the selector would take are refused (a label after the loop, so that the
+        # header keeps its line)
+        hl = cfg.build(parse.parse(text).function("k")).blocks["$L"].instrs[0].line
+        taken = text.replace("$J:\n", f"$J:\n$__lx{hl}_9:\n")
+        with self.assertRaisesRegex(cfg.CfgError, "names of its exit selector"):
+            cfg.build(parse.parse(taken).function("k"))
 
     def test_one_role_without_brx(self):
         g = build(kernel("    mov.u32 %r1, %tid.x;\n    ret;\n"))
