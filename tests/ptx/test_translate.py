@@ -974,6 +974,32 @@ class Switches(unittest.TestCase):
                       f.refusals[0]["msg"] if f.refusals else "")  # fmt: skip
         self.assertEqual(run(body.replace("%__swL_0", "%__sw0_0")).refusals, [])
 
+    def test_exit_waits_are_run_by_every_role(self):
+        # The exit target holds `cp.async.bulk.wait_group.read 0` before ret (a stage
+        # hook's): the P0 pass drops it; a P1 pass ends every role with it, and a padding
+        # role whose only event it is (a wait that completes nothing) is still no role.
+        store = (  # partition0 (warp 6) stores 16 bytes of shared memory, unwaited
+            "$P0:\n    barrier.sync 1;\n    ld.param.u64 %rd4, [k_param_0];\n"
+            "    elect.sync %r40|%p9, -1;\n"
+            "    @%p9 cp.async.bulk.global.shared::cta.bulk_group [%rd4], [%r6], 16;\n"
+            "    cp.async.bulk.commit_group;\n"
+        )
+        base = WS.replace("$P0:\n    barrier.sync 1;\n", store)
+        text = base.replace("$RET:\n", "$RET:\n    cp.async.bulk.wait_group.read 0;\n")
+        self.assertEqual(ws_facts(text).roles, ws_facts(base).roles)
+        f, g = ws_facts(text, p1=["P1-2"]), ws_facts(base, p1=["P1-2"])
+        self.assertEqual((f.refusals, f.p1), ([], ["P1-2"]))
+        self.assertEqual(kir_errors(f), [])
+        # every role, padding included, ends in the wait; nothing else changes
+        self.assertEqual([(r["name"], r["warps"]) for r in f.roles],
+                         [(r["name"], r["warps"]) for r in g.roles])  # fmt: skip
+        for r, r0 in zip(f.roles, g.roles):
+            evs = [s for s in statements(r["body"]) if s["op"] == "event"]
+            evs0 = [s for s in statements(r0["body"]) if s["op"] == "event"]
+            self.assertEqual(evs[:-1], evs0, r["name"])
+            self.assertEqual((evs[-1]["ev"], evs[-1]["n"], evs[-1]["read"]),
+                             ("bulk_wait", 0, True), r["name"])  # fmt: skip
+
     def test_dispatch_is_not_lowered(self):
         # WS's brx.idx indexes by the state byte: still the dispatch (two roles)
         self.assertEqual(

@@ -60,10 +60,11 @@ a matcher reading cmp would get it wrong.
            merges adjacent ones, `st.shared.v2.b32 [..], {imm, imm}`) write the state of
            every worker warp w (byte smem + K + w, D <= w < nwarps) before its first fork
            barrier
-  exit     ... and the exit state E, the target holding only `ret`, to every worker
-           after its second and before its fourth (last) fork barrier; both rounds run
-           on every path of the default, no other st.shared to smem + constant touches
-           those bytes, and no worker starts in state E
+  exit     ... and the exit state E, the target holding only `ret` (after bulk async-
+           group waits, `cp.async.bulk.wait_group{.read} N`: every role runs them
+           last), to every worker after its second and before its fourth (last) fork
+           barrier; both rounds run on every path of the default, no other st.shared to
+           smem + constant touches those bytes, and no worker starts in state E
   forks    the count of fork barriers (barrier.sync 1, no count) never depends on the
            path: none before the header, 1 in it, 2 in each used state's region, 4 in
            the default
@@ -830,13 +831,14 @@ def _state_map(cfg, smem, K, D, nwarps, arms, default, dflt, ret, gate=None):
         set(exit_.values()) != {E}
         or E not in arms
         or arms[E][1] != ret
-        or [i.base for i in cfg.blocks[ret].instrs] != ["ret"]
+        or not _exit_block(cfg.blocks[ret])
     ):
         raise _no(
             cfg,
             "exit",
             f"the exit stores write states {sorted(set(exit_.values()))},"
-            " not the one state whose target is the block holding only ret",
+            " not the one state whose target is the block holding only ret (after "
+            "bulk async-group waits)",
         )
     warps = {w: table[K + w] for w in range(D, nwarps)}
     bad = {w: s for w, s in warps.items() if s not in arms or s == E}
@@ -1212,6 +1214,30 @@ def _nforks(cfg, b):
                 raise _no(cfg, "forks", f"guarded fork barrier at line {i.line}")
             n += 1
     return n
+
+
+def _exit_block(blk) -> bool:
+    """The exit state's target (item exit): `ret`, after only bulk async-group waits
+    (`cp.async.bulk.wait_group{.read} N`, N an immediate, unguarded). Every role ends
+    there (the workers' back edges into the header are redirected to it, Role.succs), so
+    each runs the waits last, as on the GPU, where the workers reach it through the
+    header's second pass and the default after its last fork barrier: a wait completes
+    the role's own bulk groups (bulk.py: a `bulk_wait` event of the P1 passes; the P0
+    pass drops it)."""
+    *waits, last = blk.instrs or [None]
+    return (
+        last is not None
+        and last.base == "ret"
+        and last.guard is None
+        and all(
+            i.guard is None
+            and i.opcode
+            in ("cp.async.bulk.wait_group", "cp.async.bulk.wait_group.read")
+            and len(i.operands) == 1
+            and i.operands[0][0] == "imm"
+            for i in waits
+        )
+    )
 
 
 def _syncs_only(i):

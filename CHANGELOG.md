@@ -585,3 +585,10 @@ First public release.
   `host_queries`, report.json `host_queries`). Before, such a host failed the dump at the
   query or the launch. A placement request by device index (`device=0`) is a CUDA one,
   as in torch (`tests/ttgir/test_driver_launch.py`).
+- PTX translation: the exit state of a Triton warp-specialize dispatch may target a `ret`
+  block that also holds bulk async-group waits (`cp.async.bulk.wait_group{.read} N`, as a
+  compile-stage hook puts before the `ret` so that the epilogue's bulk stores finish
+  reading shared memory before the CTA exits). Every role runs them last, as on the GPU:
+  a `bulk_wait` event of each role in the P1 passes, nothing in P0. Before, such a
+  kernel was refused ("the exit stores write states [...], not the one state whose target
+  is the block holding only ret") (`tests/ptx/test_cfg.py`, `tests/ptx/test_translate.py`).

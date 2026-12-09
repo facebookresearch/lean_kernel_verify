@@ -590,6 +590,23 @@ class WarpSpecialize(unittest.TestCase):
         )
         self.assertEqual(cfg.roles(build(text))[1].padding, (1, 2))
 
+    def test_exit_target_with_bulk_waits(self):
+        # A compile-stage hook may put `cp.async.bulk.wait_group.read 0` before the ret,
+        # which is the exit state's target: every role, the workers through their back
+        # edges, runs the ret block, so each runs the waits last.
+        for waits in (
+            "    cp.async.bulk.wait_group.read 0;\n",
+            "    cp.async.bulk.wait_group 0;\n    cp.async.bulk.wait_group.read 1;\n",
+        ):
+            with self.subTest(waits=waits):
+                g = build(WS_FALL.replace("$RET:\n", "$RET:\n" + waits))
+                rs, d = cfg.roles(g)
+                self.assertEqual((d.exit_state, d.padding), (3, (1, 2)))
+                for r in rs:
+                    self.assertIn("$RET", r.succs, r.name)
+                    self.assertEqual(r.succs["$RET"], ())
+                self.assertEqual([i.opcode for i in g.blocks["$RET"].instrs][-1], "ret")
+
     def test_taken_polarity_preamble_and_loops(self):
         g = build(WS_TAKEN)
         rs, d = cfg.roles(g)
@@ -987,6 +1004,21 @@ class WarpSpecialize(unittest.TestCase):
                 ),
             ),
             ("exit", "not the one state", WS_FALL.replace("50529027", "33686018")),
+            # the exit target holds ret after bulk async-group waits only
+            *(
+                (
+                    "exit",
+                    "holding only ret",
+                    WS_FALL.replace("$RET:\n", "$RET:\n" + extra),
+                )
+                for extra in (
+                    "    add.s32 %r2, %r2, 1;\n",
+                    "    @%p1 cp.async.bulk.wait_group.read 0;\n",
+                    "    cp.async.bulk.wait_group.read %r2;\n",
+                    "    cp.async.bulk.commit_group;\n",
+                    "    cp.async.wait_group 0;\n",
+                )
+            ),
             # forks
             (
                 "forks",

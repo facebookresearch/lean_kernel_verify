@@ -220,7 +220,12 @@ variant must have the same block and cluster.
   state bytes and refuses neither). Each worker runs the switch loop twice, into its
   state and into exit, so state k's role `partition<k>` is the code before the dispatch,
   one pass of the loop header and the region from target k back to the header, then
-  `ret`; `default` is warps 0..D-1. A state whose region only synchronizes (padding)
+  `ret`; `default` is warps 0..D-1. The exit state's target is the block of the `ret`,
+  holding nothing else but bulk async-group waits (`cp.async.bulk.wait_group{.read} N`,
+  N an immediate: a compile-stage hook may put one before the `ret` so that the bulk
+  stores finish reading shared memory before the CTA exits); every role runs them last,
+  as on the GPU: a `bulk_wait` of each role in the P1 passes (P1-2 completes the role's
+  bulk groups with it), nothing in P0. A state whose region only synchronizes (padding)
   has a role only if its translation emits an event (a cluster kernel's padding warps
   arrive on the cluster barrier, "Clusters, tcgen05, CLC"). A failing item refuses the
   kernel and names the item. A branch on the warp inside a role is a mask.
