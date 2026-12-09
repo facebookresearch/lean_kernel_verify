@@ -121,10 +121,13 @@ any event (`Bounds.EventOk`):
   segment owned by the issuing work item;
 - an `overflow` event: an `addr` add/sub/mul/shl whose signed result wraps, or
   an `addr` trunc that changes the value, at the node's width (any width; the
-  frontends set `addr` only on address paths, which are i32 or i64), including
-  lanes a later mask disables, but not an operand that a scalar `select` does
-  not choose (it is not evaluated). Host-side Exprs record no events, so a wrap
-  in a grid, extent, stride or barrier Expr is not reported (Limits).
+  frontends set `addr` only on address paths, which are i32 or i64), on a lane
+  whose value is used: not on a lane of a global access's offsets that its mask
+  turns off, nor in the scalar operand of a `splat` none of whose lanes the
+  access uses, nor in an operand of a `select` on the lanes that do not choose
+  it (a scalar `select` does not evaluate it; Eval.lean `evalTExprC`). A wrap in
+  a `let` counts on every lane. Host-side Exprs record no events, so a wrap in a
+  grid, extent, stride or barrier Expr is not reported (Limits).
 
 UNDECIDED (a `not decided` line, Bounds.lean `undecided`): the wrap of an `addr`
 shift by a constant k (`shl`, or `mul` by `2^k`) at width w whose operand adds
@@ -133,7 +136,13 @@ select operands, when the operand less `j·2^(w-k)` for some j up to their numbe
 shifts without a wrap (on every lane that wraps). LLVM writes a negative constant
 whose high bits no use demands that way (`x - 512` before `* 256` at i32 as
 `x + 16776704`): the PTX cannot tell it from the constant as written, which would
-wrap (Eval.lean, "Shrunk constants").
+wrap (Eval.lean, "Shrunk constants"). Also a lossy `addr` trunc to width w of a value
+that adds zero extensions from w bits, through add and select operands, when the value
+less `j·2^w` for some j up to their number fits in w bits (on every lane that loses
+bits): LLVM widens a term with `zext` where every use reads only the low w bits, and the
+wide value then carries `2^w` for each negative such term (a 64-bit induction variable
+plus `zext(base)` for the source's 32-bit `base + i`; Eval.lean, "Zero-extended
+terms").
 
 FAIL, on every input (elided or not): a metadata `load` whose index lies outside
 the tensor's extents (an out-of-bounds global read), with its loc and index. The
@@ -1674,9 +1683,16 @@ with at least one note, whatever their outcome (a PASS can have notes).
   double write).
 - Overflow is detected only on `addr`-marked add/sub/mul/shl/trunc, as signed
   wrap or a changed value at the node's width (any width; the frontends mark
-  only address paths), including lanes that a later mask disables (a shift whose
-  operand adds a constant LLVM may have shrunk to the bits the shift keeps is not
-  decided, P0-1), and only in
+  only address paths), and only on the lanes whose value is used: in the offsets
+  of a global access, a lane its mask turns off counts no overflow, nor does the
+  scalar operand of a `splat` none of whose lanes the access uses (Eval.lean
+  `evalTExprC`); a wrap in a `let` counts on every lane. A shift whose operand
+  adds a constant LLVM may have shrunk to the bits the shift keeps is not decided
+  (P0-1), and so is a lossy trunc of a value that adds zero-extended terms of the
+  trunc's width when, with one of those terms read as signed, the value fits
+  (LLVM widens a term with `zext` where every use reads only the low bits: a
+  64-bit induction variable plus `zext(base)` for the source's 32-bit `base + i`).
+  Overflow is detected only in
   role code: host-side Exprs (grid, extents, strides, barrier count and num)
   wrap the same way but record no events (`KV.hostInts`), so a wrap there is not
   reported and the wrapped value is used. An `addr` trunc reads its result as
@@ -1685,8 +1701,8 @@ with at least one note, whatever their outcome (a PASS can have notes).
   scalar `select` does not choose is not evaluated (its wraps and metadata loads
   are dead; a masked scalar load,
   `select(mask, load(T, [select(mask, off, 0)]), other)`, reads nothing where
-  the mask is false), while a tensor `select` evaluates both operands on every
-  lane.
+  the mask is false); a tensor `select` evaluates both operands on every lane, and
+  an operand's overflow counts only on the lanes that choose it.
 - Elements are memory offsets: views that alias the same memory count as one
   element.
 - P1-1 cost: the ledger dominates; an attention backward's P1 KIR (2 CTAs x 7

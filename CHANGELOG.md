@@ -483,3 +483,14 @@ First public release.
   is data, so such a loop's exit refused the variant (slice soundness). Its registers are Data
   after it; it is trusted to end (SKILL.md trust item 2). Any other loop reading a timer is
   translated as before (`tests/ptx/test_interp.py` `DelayLoops`).
+- P0-1: an address overflow (an `addr` wrap or lossy trunc) counts only on the lanes whose value
+  is used. In a global access's offsets, a lane the mask turns off counts no overflow, nor does
+  the scalar operand of a `splat` none of whose lanes the access uses, nor a tensor `select`
+  operand on the lanes that do not choose it (Eval.lean `evalTExprC`, `Ctx.quiet`). Before, a
+  lane whose load was predicated off made a certain FAIL: Triton computes every lane's address
+  and masks the load. A lossy trunc of a value that adds zero-extended terms of the trunc's
+  width is not decided when, with such a term read as signed, the value fits. LLVM widens a
+  32-bit term that way where every use reads only its low bits: a 64-bit induction variable
+  plus `zext(base)` for the source's `base + i` with `base` negative. A wrap in a `let`, or a
+  trunc on a used lane that fits no representative, stays a certain FAIL
+  (`tests/lean/masked_overflow`).

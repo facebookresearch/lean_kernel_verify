@@ -17,8 +17,10 @@ extracted model, whatever the data values:
   never leaves the descriptor and only its in-extent rows count;
 * `overflow` events: an `addr` add/sub/mul/shl wrapped or an `addr` trunc lost bits (one
   that is not `sure`, a shift whose operand adds constants LLVM may have shrunk to the bits
-  the shift keeps, Eval.lean "Shrunk constants", is a `not decided` line, `undecided`: the
-  spec is refuted without a certain counterexample);
+  the shift keeps, Eval.lean "Shrunk constants", or a trunc of a value that adds
+  zero-extended terms of its width, "Zero-extended terms", is a `not decided` line,
+  `undecided`: the spec is refuted without a certain counterexample). Only the lanes of a
+  global access's offsets that its mask turns on count (Eval.lean `evalTExprC`);
 * `metaOob` events: a metadata `load` outside the tensor's extents (its role stops there,
   Eval.lean).
 
@@ -188,11 +190,15 @@ def oobIssues (h : Host) (e : TEvent) : Array String :=
 
 /-- The `not decided` line of a wrap that is not certain (`Ev.overflow` not `sure`): a shift of
 an operand that adds constants LLVM may have shrunk to the bits the shift keeps (Eval.lean,
-"Shrunk constants"). -/
+"Shrunk constants"), or a trunc of a value that adds zero-extended terms of its width
+("Zero-extended terms"). -/
 def eventUndecided (_h : Host) (e : TEvent) : Array String :=
   match e.ev with
   | .overflow what r w false =>
-    #[s!"not decided on this input: i{w} wrap in address arithmetic: {what} = {r}, but the shifted operand adds a constant whose bits above those the shift keeps are clear, as LLVM writes a negative constant whose high bits no use demands, and with it negative the shift does not wrap; an overflow only if the source adds that constant as written; the lines of this spec that are not `not decided` lines are certain counterexamples"]
+    if what.startsWith "trunc(" then
+      #[s!"not decided on this input: i{w} wrap in address arithmetic: {what} = {r}, but the truncated value adds a zero-extended i{w} term, as LLVM widens a term whose high bits no use demands, and with that term read as signed the value fits in i{w}; an overflow only if the source's value is the wide one; the lines of this spec that are not `not decided` lines are certain counterexamples"]
+    else
+      #[s!"not decided on this input: i{w} wrap in address arithmetic: {what} = {r}, but the shifted operand adds a constant whose bits above those the shift keeps are clear, as LLVM writes a negative constant whose high bits no use demands, and with it negative the shift does not wrap; an overflow only if the source adds that constant as written; the lines of this spec that are not `not decided` lines are certain counterexamples"]
   | _ => #[]
 
 /-- Why `EventsOk r` fails, but for the wraps that are not certain (`eventsUndecided`). -/

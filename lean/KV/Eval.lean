@@ -12,7 +12,10 @@ and returns one event trace per (CTA, role).
 * Integer semantics are exact `BitVec` semantics at the node width. A node marked `addr`
   whose result differs from the result on unbounded integers records an `overflow` event:
   a `bin` add/sub/mul/shl that wraps (signed reading) or a lossy `trunc`; for tensor
-  expressions one event per node evaluation (first offending lane).
+  expressions one event per node evaluation (first offending lane). In the offsets of a
+  masked global access only the lanes whose value the access uses count (`evalTExprC`): a
+  lane the mask turns off, a lane of a `select` arm its condition does not choose, and the
+  scalar operand of a `splat` none of whose lanes count (`Ctx.quiet`).
 * A metadata `load` whose index lies outside the tensor's extents records a `metaOob`
   event (a P0-1 violation) and stops its role: its later events depend on the unknown value
   read. The other roles and CTAs run to completion (roles share no values). An `assume`
@@ -206,6 +209,51 @@ def tShrunkIn (d : Nat) : TExpr → Nat
   | .bin .add a b _ _ _ | .bin .sub a b _ _ _ => tShrunkIn d a + tShrunkIn d b
   | .select _ a b _ _ => max (tShrunkIn d a) (tShrunkIn d b)
   | _ => 0
+
+/-! ## Zero-extended terms (P0-1 lossy trunc)
+
+Where every use of a value reads only its low `w` bits (LLVM truncates it to `w` bits), LLVM
+may widen a `w`-bit term of it with a zero extension although the source's term is signed: the
+wide value then carries `2^w` for each such term that is negative, and the truncation drops
+exactly that, so it is lossy where the source computes in `w` bits without a wrap (a 64-bit
+induction variable plus `zext(base)` for the source's 32-bit `base + i`, `base` negative). A
+lossy truncation of such a value is not certain if one of the representatives `x - j 2^w`
+that its zero-extended terms allow fits in `w` bits. -/
+
+/-- The width of an expression's value. -/
+def Expr.wd : Expr → Nat
+  | .const _ w | .var _ w | .pid _ w | .nprog _ w | .bin _ _ _ w _ | .cmp _ _ _ w
+  | .select _ _ _ w | .ext _ _ w | .trunc _ w _ | .load _ _ w => w
+
+/-- The width of a tensor expression's lanes. -/
+def TExpr.wd : TExpr → Nat
+  | .range _ _ _ w | .splat _ _ w | .bcast _ _ _ w | .expand _ _ _ w | .bin _ _ _ _ w _
+  | .cmp _ _ _ _ w | .select _ _ _ _ w | .full _ _ w | .ext _ _ _ w | .trunc _ _ w _ => w
+
+/-- The most zero extensions from `w` bits that an evaluation of `e` adds into its value,
+through `add` and the chosen operand of a `select`. -/
+def zextIn (w : Nat) : Expr → Nat
+  | .ext false a _ => if a.wd = w then 1 else 0
+  | .bin .add a b _ _ => zextIn w a + zextIn w b
+  | .select _ a b _ => max (zextIn w a) (zextIn w b)
+  | _ => 0
+
+/-- `zextIn` of a tensor expression (its shape operations are transparent). -/
+def tZextIn (w : Nat) : TExpr → Nat
+  | .ext false a _ _ => if a.wd = w then 1 else 0
+  | .splat a _ _ => zextIn w a
+  | .bcast a _ _ _ | .expand a _ _ _ => tZextIn w a
+  | .bin .add a b _ _ _ => tZextIn w a + tZextIn w b
+  | .select _ a b _ _ => max (tZextIn w a) (tZextIn w b)
+  | _ => 0
+
+/-- A lossy truncation to `w` bits of the value `x` (signed reading) that adds `n` zero-extended
+`w`-bit terms (`zextIn w`): some representative `x - j 2^w`, `1 ≤ j ≤ n`, fits in `w` bits, so
+the source's value may. -/
+def zextFits (w n : Nat) (x : Int) : Bool :=
+  (List.range n).any fun j =>
+    let r := x - (j + 1) * 2 ^ w
+    decide (r + 2 ^ (w - 1) ≥ 0) && decide (r < 2 ^ (w - 1))
 
 /-- The shift `k` (`0 < k < w`) of `shl(a, k)` or `mul` by `2^k` with a constant operand, and
 whether the shifted operand is the left one. -/
@@ -626,6 +674,9 @@ structure Ctx where
   fast versions replace (`mapBinRef`, the zipped comparison, `bcastDataRef`, the zipped filter):
   KV/SelfCheck.lean compares the two runs; no verdict uses this. -/
   ref : Bool := false
+  /-- Record no `overflow` events: the scalar operand of a `splat` none of whose lanes an
+  access uses (`evalTExprC`). -/
+  quiet : Bool := false
 
 /-- The handoff records of a CTA (KIR changes 17, 22): ((channel, element), slot key, k) ->
 the element's value at its putter role's k-th `arrive` on the slot (counting from 0). -/
@@ -778,7 +829,7 @@ def evalExpr (loc : Loc) : Expr → M Val
     match binBV o x y with
     | none => throwK loc .limit s!"division by zero: {o.name}({x.toInt}, 0)"
     | some r =>
-      if addr && wraps o x y r then
+      if addr && !(← read).quiet && wraps o x y r then
         let sure := match shiftOf o b.constOf a.constOf w with
           | some (k, left) =>
             let n := shrunkIn (w - k) (if left then a else b)
@@ -807,7 +858,9 @@ def evalExpr (loc : Loc) : Expr → M Val
     let x ← evalExpr loc a
     unless w < x.w do throwAt loc s!"trunc from i{x.w} to i{w}"
     let r := BV.trunc w x.bv
-    if addr && truncLoses x.bv r then emit loc (.overflow s!"trunc({x.int})" (bvInt r) w true)
+    if addr && !(← read).quiet && truncLoses x.bv r then
+      let n := zextIn w a
+      emit loc (.overflow s!"trunc({x.int})" (bvInt r) w !(0 < n && zextFits w n x.int))
     pure ⟨w, r⟩
   | .load t index w => do
     tick
@@ -935,37 +988,65 @@ def bcastData {α : Type} [Inhabited α] (xs : Array α) (axis : Nat) (shape : L
   termination_by total - j
   go 0 (Array.emptyWithCapacity total)
 
-def evalTExpr (loc : Loc) : TExpr → M TVal
+/-- The lanes of the operand of `bcast a axis shape` (extent 1 along `axis`) whose value some
+lane of the result in `care` reads. -/
+def bcastCare (care : Array Bool) (axis : Nat) (shape : List Nat) : Array Bool :=
+  let n := shape.getD axis 1
+  let inner := numel (shape.drop (axis + 1))
+  (Array.range (numel (shape.take axis) * inner)).map fun j =>
+    (List.range n).any fun k => care[((j / inner) * n + k) * inner + j % inner]!
+
+/-- `care` and `cs` lane-wise (`neg`: and not `cs`): the lanes of a `select` arm whose value the
+select passes on. -/
+def selectCare (care : Option (Array Bool)) (cs : Array (BitVec 1)) (neg : Bool) : Array Bool :=
+  (Array.range cs.size).map fun i => care.all (·[i]!) && ((cs[i]! = 1) != neg)
+
+/-- A tensor expression's value. `care`: the lanes whose value is used, all of them when `none`;
+an addr node's `overflow` (a wrap, a lossy trunc) counts only on those lanes (`globalAccess`
+passes the access's mask: the offset of a lane the access does not run is never an address). A
+`select` arm's lanes are those its condition chooses among them (as a scalar `select` evaluates
+only its chosen operand), and the scalar operand of a `splat` with no such lane records no
+overflow (`Ctx.quiet`). -/
+def evalTExprC (loc : Loc) (care : Option (Array Bool)) : TExpr → M TVal
   | .range s e shape w =>
     pure ⟨w, shape, (Array.range (e - s).toNat).map fun i => BV.ofInt w (s + Int.ofNat i)⟩
   | .splat a shape w => do
-    let b ← asW loc (← evalExpr loc a) w
+    let v ← if care.any (fun c => !c.any id) then
+        withReader (fun c => { c with quiet := true }) (evalExpr loc a)
+      else evalExpr loc a
+    let b ← asW loc v w
     pure ⟨w, shape, Array.replicate (numel shape) b⟩
   | .bcast a axis shape w => do
-    let x ← evalTExpr loc a
+    let x ← evalTExprC loc (care.map (bcastCare · axis shape)) a
     let d ← dataW loc x w
     unless x.shape.getD axis 0 = 1 && x.shape.length = shape.length do
       throwAt loc s!"bcast of shape {x.shape} along axis {axis} to {shape}"
     pure ⟨w, shape, if (← read).ref then bcastDataRef d axis shape else bcastData d axis shape⟩
   | .expand a _ shape w => do
-    let x ← evalTExpr loc a
+    let x ← evalTExprC loc care a
     let d ← dataW loc x w
     unless numel x.shape = numel shape do throwAt loc s!"expand of shape {x.shape} to {shape}"
     pure ⟨w, shape, d⟩
   | .bin o a b shape w addr => do
-    let x ← dataW loc (← evalTExpr loc a) w
-    let y ← dataW loc (← evalTExpr loc b) w
+    let x ← dataW loc (← evalTExprC loc care a) w
+    let y ← dataW loc (← evalTExprC loc care b) w
     unless x.size = numel shape && y.size = numel shape do throwAt loc s!"bin operand shapes differ from {shape}"
     match (if (← read).ref then mapBinRef o addr x y else mapBin o addr x y) with
     | none => throwK loc .limit s!"division by zero in tensor {o.name}"
     | some (r, wrap) =>
-      if let some (p, q, z) := wrap then
+      let used (i : Nat) : Bool := care.all (·[i]!)
+      -- the first wrapping lane among the used ones (all lanes: `wrap`)
+      let first := if care.isNone then wrap else
+        (wrap.bind fun _ => (List.range r.size).find? fun i => used i && wraps o x[i]! y[i]! r[i]!).map
+          fun i => (x[i]!, y[i]!, r[i]!)
+      if let some (p, q, z) := first then
+        unless (← read).quiet do
         -- a shift of an operand with shrunk constants: certain only on a lane none of whose
         -- representatives shifts without a wrap (`shrunkFits`)
         match shiftOf o b.constOf a.constOf w with
         | some (k, left) =>
           let n := tShrunkIn (w - k) (if left then a else b)
-          let sureAt (i : Nat) : Bool :=
+          let sureAt (i : Nat) : Bool := used i &&
             wraps o x[i]! y[i]! r[i]! && !(0 < n && shrunkFits w k n (if left then x[i]! else y[i]!).toInt)
           match (List.range r.size).find? sureAt with
           | some i => emit loc (.overflow s!"{o.name}({x[i]!.toInt}, {y[i]!.toInt})" r[i]!.toInt w true)
@@ -974,31 +1055,38 @@ def evalTExpr (loc : Loc) : TExpr → M TVal
       pure ⟨w, shape, r⟩
   | .cmp o a b shape w => do
     unless w = 1 do throwAt loc "cmp result must be i1"
-    let x ← evalTExpr loc a
-    let y ← dataW loc (← evalTExpr loc b) x.w
+    let x ← evalTExprC loc care a
+    let y ← dataW loc (← evalTExprC loc care b) x.w
     unless x.data.size = numel shape && y.size = numel shape do throwAt loc s!"cmp operand shapes differ from {shape}"
     pure ⟨1, shape, if (← read).ref then (x.data.zip y).map (fun (p, q) => ofBool (cmpBV o p q))
       else cmpLanes o x.data y⟩
   | .select c a b shape w => do
-    let cs ← dataW loc (← evalTExpr loc c) 1
-    let x ← dataW loc (← evalTExpr loc a) w
-    let y ← dataW loc (← evalTExpr loc b) w
+    let cs ← dataW loc (← evalTExprC loc care c) 1
+    let x ← dataW loc (← evalTExprC loc (some (selectCare care cs false)) a) w
+    let y ← dataW loc (← evalTExprC loc (some (selectCare care cs true)) b) w
     let n := numel shape
     unless cs.size = n && x.size = n && y.size = n do throwAt loc s!"select operand shapes differ from {shape}"
     pure ⟨w, shape, select3 cs x y⟩
   | .full v shape w => pure ⟨w, shape, Array.replicate (numel shape) (BV.ofInt w v)⟩
   | .ext signed a shape w => do
-    let x ← evalTExpr loc a
+    let x ← evalTExprC loc care a
     unless x.w < w && x.data.size = numel shape do throwAt loc s!"ext of i{x.w} {x.shape} to i{w} {shape}"
     pure ⟨w, shape, x.data.map fun b => if signed then BV.signExtend w b else b.setWidth w⟩
   | .trunc a shape w addr => do
-    let x ← evalTExpr loc a
+    let x ← evalTExprC loc care a
     unless w < x.w && x.data.size = numel shape do throwAt loc s!"trunc of i{x.w} {x.shape} to i{w} {shape}"
     let r := x.data.map (BV.trunc w ·)
-    if addr then
-      if let some i := (Array.range r.size).find? fun i => truncLoses x.data[i]! r[i]! then
-        emit loc (.overflow s!"trunc({bvInt x.data[i]!})" (bvInt r[i]!) w true)
+    if addr && !(← read).quiet then
+      let lossy (i : Nat) : Bool := care.all (·[i]!) && truncLoses x.data[i]! r[i]!
+      if let some i := (Array.range r.size).find? lossy then
+        -- certain only on a lane none of whose representatives fits (`zextFits`)
+        let n := tZextIn w a
+        match (Array.range r.size).find? fun j => lossy j && !(0 < n && zextFits w n (bvInt x.data[j]!)) with
+        | some j => emit loc (.overflow s!"trunc({bvInt x.data[j]!})" (bvInt r[j]!) w true)
+        | none => emit loc (.overflow s!"trunc({bvInt x.data[i]!})" (bvInt r[i]!) w false)
     pure ⟨w, shape, r⟩
+
+def evalTExpr (loc : Loc) (e : TExpr) : M TVal := evalTExprC loc none e
 
 /-! ## Events and statements -/
 
@@ -1098,10 +1186,12 @@ def globalAccess (loc : Loc) (tensor : String) (offsets : TExpr) (mask : Option 
     M (Nat × Array Int) := do
   let (t, info) ← tensorOf loc tensor
   unless info.decl.kind = .global do throwAt loc s!"pointer access to non-global tensor {tensor}"
-  let offs ← evalTExpr loc offsets
   let m ← match mask with
     | none => pure none
     | some e => some <$> evalTExpr loc e
+  -- an address overflow counts only on the lanes the access runs on (`evalTExprC`)
+  let care ← m.mapM fun v => return (← dataW loc v 1).map (· == 1)
+  let offs ← evalTExprC loc care offsets
   return (t, ← activeOffsets loc offs m)
 
 def tmaAccess (loc : Loc) (desc : String) (coords : List Expr) : M (Nat × TensorInfo × Array Int) := do
