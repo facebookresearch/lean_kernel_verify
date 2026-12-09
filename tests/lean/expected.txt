@@ -319,6 +319,22 @@ handoff                   no_value         UNDECIDED UNDECIDED UNDECIDED UNDECID
 handoff                   parity_order     UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED
 handoff_group             parts            PASS PASS PASS PASS PASS
 handoff_group             parts_differ     UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED
+# double_wait: a consumer that waits twice on one phase of `full` (the second a re-check)
+# while the producer's next arrive needs both consumers' release of the phase: the other
+# consumer's later releases cannot stand in for the first's (a least fixpoint of what may
+# precede the second wait), so the next phase cannot complete before it (no stale wait).
+double_wait               one_block        PASS PASS PASS PASS PASS
+double_wait               two_blocks       PASS PASS PASS PASS PASS
+double_wait               three_blocks     PASS PASS PASS PASS PASS
+# ledger_chain: a stale repeated parity that only a least fixpoint of several rounds shows: c
+# waits twice with parity 0 on s (count 1); p arrives once, x after its wait on a, which y's
+# arrive completes after y's wait on b, which z's arrive completes. chain: one round over the
+# roles in order advances only p and z, so x's arrival counts from the third round: phase 2
+# may complete before c's second wait (stale). no_z: without z's arrive neither y nor x
+# arrives, so the second wait re-checks phase 1 (P0-4 PASS; the hangs are P0-2's). P0-2 FAILs
+# in both: p and x each complete a phase of s alone (no per-role shares).
+ledger_chain              chain            PASS FAIL PASS FAIL PASS
+ledger_chain              no_z             PASS FAIL PASS PASS PASS
 # handoff_ring (KIR change 22): the elements of a ring are channels of their own: a read gets
 # the element its index names as the putter recorded it at the arrive its wait pairs with
 # (ring); puts of other elements need no order with the read (no_waits); a put of the read

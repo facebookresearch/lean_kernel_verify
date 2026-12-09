@@ -34,7 +34,12 @@ per tile) or not.
 
 Happens-before. "Cannot complete before" (`arrivalsMayPrecede`) and "surely completed
 before" (`saturate`, `completedIn`) are arguments over the CTA's role traces that treat
-each role as one thread of control (its threads run in lockstep). Phase k surely completed
+each role as one thread of control (its threads run in lockstep). Phase k cannot complete
+before an event if the arrivals that may precede it number fewer than k x count: the
+event's own role's arrivals before it, and every other role's up to where it can run, from
+its start past each wait whose phase bound the arrivals so far can complete (a least
+fixpoint: roles that each wait for an arrival the other issues only after its wait, e.g.
+two consumers whose next release needs both, stop at those waits). Phase k surely completed
 before an event if a wait on the slot for phase k or later surely returned before it or,
 on a slot whose phases complete by arrivals alone (no transaction bytes, no commit
 arrivals), k x count arrivals surely precede it. Arrivals are necessary for a phase to
@@ -93,9 +98,8 @@ phases), at most 0 for k < K. A wait that returned for phase k saw `k x count` a
 that precede its return, and an arrival of role o can precede it only if o issues it
 before `returnCuts`' cut of o: the first position from which o's events surely follow the
 return (o's events after a wait of o that cannot return first, because the arrivals that
-may precede the return cannot complete its phase bound; the fixpoint of
-`arrivalsMayPrecede`'s cuts, which only move down, each move sound given the cuts before
-it). So role r issued at least `k x count` minus the other roles' arrivals before their
+may precede the return cannot complete its phase bound; a fixpoint of cuts that only move
+down, each move sound given the cuts before it). So role r issued at least `k x count` minus the other roles' arrivals before their
 cuts (`SlotLedger.needsWith`, `mayBeforeReturn`): in a pipeline, exactly its share. These
 needs are as sound as the run-total ones and at least as large; the classification uses
 them too (more laps and skips proved). Each wait also gets `lockPhase`, its phase lower
@@ -530,25 +534,40 @@ def bump (L : Array SlotLedger) (i : Nat) (loc : Loc) (role : Nat) (f : RoleSlot
 abbrev WaitPos := Nat × Nat × Int
 
 /-- Arrivals on ledger slot `slot` that may happen before the event at position `pos` of
-role `role`, or some number below `need` once that is established. Per role, `cuts` is
-the first position from which every event is definitely after that event: initially the
-role's own suffix; a wait joins (with the rest of its role) when the arrivals on its slot
-before the cuts cannot complete its phase. An arrival counts at the event that issues it,
-which is not later than the arrival itself. Each round lowers some cut to a wait position,
-so `waits + 1` rounds reach the fixpoint. -/
+role `role`, or some number at least `need` once that is established. Per role, `cuts` is
+the first position from which every event is definitely after that event: `role`'s own
+position, and for every other role how far it can run (a least fixpoint, from its start):
+past each of its waits whose phase bound the arrivals before the cuts can complete (the
+other roles' runs so far and `role`'s events before `pos`), up to the first it cannot pass.
+In an execution in which the event happens, every other role is at most at its cut when it
+does (each wait a role passed returned on arrivals issued before it, so before the cuts,
+by induction over the execution), so the arrivals before the cuts bound those that may
+precede the event; an arrival counts at the event that issues it, which is not later than
+the arrival itself. A role that waits on a phase only arrivals after its own cut complete
+(two roles each waiting for the other's later arrivals) stops there. Each round advances
+some cut past a wait, so `waits + roles + 1` rounds reach the fixpoint. -/
 def arrivalsMayPrecede (L : Array SlotLedger) (waits : Array (Array WaitPos)) (sizes : Array Nat)
     (role pos slot : Nat) (need : Int) : Int := Id.run do
-  let mut cuts := sizes.modify role fun _ => pos
-  for _ in [0:waits.foldl (· + ·.size) 1] do
-    if L[slot]!.arrivedBefore cuts < need then break
+  let mut cuts := (Array.replicate sizes.size 0).modify role fun _ => pos
+  let mut next := Array.replicate waits.size 0  -- per role, the first wait not yet passed
+  for _ in [0:waits.foldl (· + ·.size) (sizes.size + 1)] do
     let mut changed := false
     for r in [0:waits.size] do
-      for (p, s, k) in waits[r]! do
-        if p ≥ cuts[r]! then break
-        if 0 < k && L[s]!.arrivedBefore cuts < k * L[s]!.count then
-          cuts := cuts.modify r fun _ => p
-          changed := true
-          break
+      if r == role then continue
+      let ws := waits[r]!
+      let mut j := next[r]!
+      let mut c := cuts[r]!
+      while j < ws.size do
+        let (p, s, k) := ws[j]!
+        c := max c p
+        if 0 < k && L[s]!.arrivedBefore (cuts.modify r fun _ => c) < k * L[s]!.count then break
+        j := j + 1
+      if j == ws.size then c := max c sizes[r]!
+      if c != cuts[r]! || j != next[r]! then
+        cuts := cuts.modify r fun _ => c
+        next := next.modify r fun _ => j
+        changed := true
+    if need ≤ L[slot]!.arrivedBefore cuts then break
     if !changed then break
   return L[slot]!.arrivedBefore cuts
 

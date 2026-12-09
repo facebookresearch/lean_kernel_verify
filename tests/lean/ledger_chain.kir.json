@@ -1,0 +1,316 @@
+{
+ "kir_version": 1,
+ "kernel": "ledger_chain",
+ "source": "tests/lean/ledger_chain.kir.json",
+ "ir": "ptx",
+ "grid": [
+  {
+   "e": "const",
+   "v": 1,
+   "w": 32
+  },
+  {
+   "e": "const",
+   "v": 1,
+   "w": 32
+  },
+  {
+   "e": "const",
+   "v": 1,
+   "w": 32
+  }
+ ],
+ "params": [
+  {
+   "name": "Z",
+   "type": "i32"
+  }
+ ],
+ "tensors": [],
+ "barriers": [
+  {
+   "name": "s",
+   "count": {
+    "e": "const",
+    "v": 1,
+    "w": 32
+   },
+   "num": {
+    "e": "const",
+    "v": 1,
+    "w": 32
+   }
+  },
+  {
+   "name": "a",
+   "count": {
+    "e": "const",
+    "v": 1,
+    "w": 32
+   },
+   "num": {
+    "e": "const",
+    "v": 1,
+    "w": 32
+   }
+  },
+  {
+   "name": "b",
+   "count": {
+    "e": "const",
+    "v": 1,
+    "w": 32
+   },
+   "num": {
+    "e": "const",
+    "v": 1,
+    "w": 32
+   }
+  }
+ ],
+ "roles": [
+  {
+   "name": "init",
+   "warps": 1,
+   "threads_per_issue": 1,
+   "body": [
+    {
+     "op": "event",
+     "ev": "bar_init",
+     "loc": "ledger_chain.py:1",
+     "bar": "s",
+     "idx": {
+      "e": "const",
+      "v": 0,
+      "w": 32
+     },
+     "count": {
+      "e": "const",
+      "v": 1,
+      "w": 32
+     }
+    },
+    {
+     "op": "event",
+     "ev": "bar_init",
+     "loc": "ledger_chain.py:2",
+     "bar": "a",
+     "idx": {
+      "e": "const",
+      "v": 0,
+      "w": 32
+     },
+     "count": {
+      "e": "const",
+      "v": 1,
+      "w": 32
+     }
+    },
+    {
+     "op": "event",
+     "ev": "bar_init",
+     "loc": "ledger_chain.py:3",
+     "bar": "b",
+     "idx": {
+      "e": "const",
+      "v": 0,
+      "w": 32
+     },
+     "count": {
+      "e": "const",
+      "v": 1,
+      "w": 32
+     }
+    }
+   ]
+  },
+  {
+   "name": "c",
+   "warps": 1,
+   "threads_per_issue": 1,
+   "body": [
+    {
+     "op": "event",
+     "ev": "wait",
+     "loc": "ledger_chain.py:4",
+     "bar": "s",
+     "idx": {
+      "e": "const",
+      "v": 0,
+      "w": 32
+     },
+     "parity": {
+      "e": "const",
+      "v": 0,
+      "w": 32
+     }
+    },
+    {
+     "op": "event",
+     "ev": "wait",
+     "loc": "ledger_chain.py:5",
+     "bar": "s",
+     "idx": {
+      "e": "const",
+      "v": 0,
+      "w": 32
+     },
+     "parity": {
+      "e": "const",
+      "v": 0,
+      "w": 32
+     }
+    }
+   ]
+  },
+  {
+   "name": "p",
+   "warps": 1,
+   "threads_per_issue": 1,
+   "body": [
+    {
+     "op": "event",
+     "ev": "arrive",
+     "loc": "ledger_chain.py:6",
+     "bar": "s",
+     "idx": {
+      "e": "const",
+      "v": 0,
+      "w": 32
+     },
+     "n": 1
+    }
+   ]
+  },
+  {
+   "name": "x",
+   "warps": 1,
+   "threads_per_issue": 1,
+   "body": [
+    {
+     "op": "event",
+     "ev": "wait",
+     "loc": "ledger_chain.py:7",
+     "bar": "a",
+     "idx": {
+      "e": "const",
+      "v": 0,
+      "w": 32
+     },
+     "parity": {
+      "e": "const",
+      "v": 0,
+      "w": 32
+     }
+    },
+    {
+     "op": "event",
+     "ev": "arrive",
+     "loc": "ledger_chain.py:8",
+     "bar": "s",
+     "idx": {
+      "e": "const",
+      "v": 0,
+      "w": 32
+     },
+     "n": 1
+    }
+   ]
+  },
+  {
+   "name": "y",
+   "warps": 1,
+   "threads_per_issue": 1,
+   "body": [
+    {
+     "op": "event",
+     "ev": "wait",
+     "loc": "ledger_chain.py:9",
+     "bar": "b",
+     "idx": {
+      "e": "const",
+      "v": 0,
+      "w": 32
+     },
+     "parity": {
+      "e": "const",
+      "v": 0,
+      "w": 32
+     }
+    },
+    {
+     "op": "event",
+     "ev": "arrive",
+     "loc": "ledger_chain.py:10",
+     "bar": "a",
+     "idx": {
+      "e": "const",
+      "v": 0,
+      "w": 32
+     },
+     "n": 1
+    }
+   ]
+  },
+  {
+   "name": "z",
+   "warps": 1,
+   "threads_per_issue": 1,
+   "body": [
+    {
+     "op": "if",
+     "cond": {
+      "e": "cmp",
+      "o": "eq",
+      "a": {
+       "e": "var",
+       "name": "Z",
+       "w": 32
+      },
+      "b": {
+       "e": "const",
+       "v": 1,
+       "w": 32
+      },
+      "w": 1
+     },
+     "then": [
+      {
+       "op": "event",
+       "ev": "arrive",
+       "loc": "ledger_chain.py:11",
+       "bar": "b",
+       "idx": {
+        "e": "const",
+        "v": 0,
+        "w": 32
+       },
+       "n": 1
+      }
+     ],
+     "else": [],
+     "loc": "ledger_chain.py:11"
+    }
+   ]
+  }
+ ],
+ "case": {
+  "name": "ledger_chain",
+  "inputs": [
+   {
+    "name": "chain",
+    "params": {
+     "Z": 1
+    },
+    "intended_writes": {}
+   },
+   {
+    "name": "no_z",
+    "params": {
+     "Z": 0
+    },
+    "intended_writes": {}
+   }
+  ]
+ }
+}

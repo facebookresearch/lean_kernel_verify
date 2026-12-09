@@ -1,0 +1,362 @@
+{
+ "kir_version": 1,
+ "kernel": "double_wait",
+ "source": "tests/lean/double_wait.kir.json",
+ "ir": "ptx",
+ "grid": [
+  {
+   "e": "const",
+   "v": 1,
+   "w": 32
+  },
+  {
+   "e": "const",
+   "v": 1,
+   "w": 32
+  },
+  {
+   "e": "const",
+   "v": 1,
+   "w": 32
+  }
+ ],
+ "params": [
+  {
+   "name": "K",
+   "type": "i32"
+  }
+ ],
+ "tensors": [],
+ "barriers": [
+  {
+   "name": "full",
+   "count": {
+    "e": "const",
+    "v": 1,
+    "w": 32
+   },
+   "num": {
+    "e": "const",
+    "v": 1,
+    "w": 32
+   }
+  },
+  {
+   "name": "free",
+   "count": {
+    "e": "const",
+    "v": 2,
+    "w": 32
+   },
+   "num": {
+    "e": "const",
+    "v": 1,
+    "w": 32
+   }
+  }
+ ],
+ "roles": [
+  {
+   "name": "default",
+   "warps": 1,
+   "threads_per_issue": 1,
+   "body": [
+    {
+     "op": "event",
+     "ev": "bar_init",
+     "loc": "double_wait.py:2",
+     "bar": "full",
+     "idx": {
+      "e": "const",
+      "v": 0,
+      "w": 32
+     },
+     "count": {
+      "e": "const",
+      "v": 1,
+      "w": 32
+     }
+    },
+    {
+     "op": "event",
+     "ev": "bar_init",
+     "loc": "double_wait.py:3",
+     "bar": "free",
+     "idx": {
+      "e": "const",
+      "v": 0,
+      "w": 32
+     },
+     "count": {
+      "e": "const",
+      "v": 2,
+      "w": 32
+     }
+    }
+   ]
+  },
+  {
+   "name": "mma",
+   "warps": 1,
+   "threads_per_issue": 1,
+   "body": [
+    {
+     "op": "for",
+     "var": "i",
+     "lb": {
+      "e": "const",
+      "v": 0,
+      "w": 32
+     },
+     "ub": {
+      "e": "var",
+      "name": "K",
+      "w": 32
+     },
+     "step": {
+      "e": "const",
+      "v": 1,
+      "w": 32
+     },
+     "loc": "double_wait.py:4",
+     "body": [
+      {
+       "op": "event",
+       "ev": "wait",
+       "loc": "double_wait.py:5",
+       "bar": "free",
+       "idx": {
+        "e": "const",
+        "v": 0,
+        "w": 32
+       },
+       "parity": {
+        "e": "bin",
+        "o": "xor",
+        "a": {
+         "e": "bin",
+         "o": "and",
+         "a": {
+          "e": "var",
+          "name": "i",
+          "w": 32
+         },
+         "b": {
+          "e": "const",
+          "v": 1,
+          "w": 32
+         },
+         "w": 32
+        },
+        "b": {
+         "e": "const",
+         "v": 1,
+         "w": 32
+        },
+        "w": 32
+       }
+      },
+      {
+       "op": "event",
+       "ev": "arrive",
+       "loc": "double_wait.py:6",
+       "bar": "full",
+       "idx": {
+        "e": "const",
+        "v": 0,
+        "w": 32
+       },
+       "n": 1
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "name": "e0",
+   "warps": 1,
+   "threads_per_issue": 1,
+   "body": [
+    {
+     "op": "for",
+     "var": "j",
+     "lb": {
+      "e": "const",
+      "v": 0,
+      "w": 32
+     },
+     "ub": {
+      "e": "var",
+      "name": "K",
+      "w": 32
+     },
+     "step": {
+      "e": "const",
+      "v": 1,
+      "w": 32
+     },
+     "loc": "double_wait.py:7",
+     "body": [
+      {
+       "op": "event",
+       "ev": "wait",
+       "loc": "double_wait.py:8",
+       "bar": "full",
+       "idx": {
+        "e": "const",
+        "v": 0,
+        "w": 32
+       },
+       "parity": {
+        "e": "bin",
+        "o": "and",
+        "a": {
+         "e": "var",
+         "name": "j",
+         "w": 32
+        },
+        "b": {
+         "e": "const",
+         "v": 1,
+         "w": 32
+        },
+        "w": 32
+       }
+      },
+      {
+       "op": "event",
+       "ev": "wait",
+       "loc": "double_wait.py:9",
+       "bar": "full",
+       "idx": {
+        "e": "const",
+        "v": 0,
+        "w": 32
+       },
+       "parity": {
+        "e": "bin",
+        "o": "and",
+        "a": {
+         "e": "var",
+         "name": "j",
+         "w": 32
+        },
+        "b": {
+         "e": "const",
+         "v": 1,
+         "w": 32
+        },
+        "w": 32
+       }
+      },
+      {
+       "op": "event",
+       "ev": "arrive",
+       "loc": "double_wait.py:10",
+       "bar": "free",
+       "idx": {
+        "e": "const",
+        "v": 0,
+        "w": 32
+       },
+       "n": 1
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "name": "e1",
+   "warps": 1,
+   "threads_per_issue": 1,
+   "body": [
+    {
+     "op": "for",
+     "var": "q",
+     "lb": {
+      "e": "const",
+      "v": 0,
+      "w": 32
+     },
+     "ub": {
+      "e": "var",
+      "name": "K",
+      "w": 32
+     },
+     "step": {
+      "e": "const",
+      "v": 1,
+      "w": 32
+     },
+     "loc": "double_wait.py:11",
+     "body": [
+      {
+       "op": "event",
+       "ev": "wait",
+       "loc": "double_wait.py:12",
+       "bar": "full",
+       "idx": {
+        "e": "const",
+        "v": 0,
+        "w": 32
+       },
+       "parity": {
+        "e": "bin",
+        "o": "and",
+        "a": {
+         "e": "var",
+         "name": "q",
+         "w": 32
+        },
+        "b": {
+         "e": "const",
+         "v": 1,
+         "w": 32
+        },
+        "w": 32
+       }
+      },
+      {
+       "op": "event",
+       "ev": "arrive",
+       "loc": "double_wait.py:13",
+       "bar": "free",
+       "idx": {
+        "e": "const",
+        "v": 0,
+        "w": 32
+       },
+       "n": 1
+      }
+     ]
+    }
+   ]
+  }
+ ],
+ "case": {
+  "name": "double_wait",
+  "inputs": [
+   {
+    "name": "one_block",
+    "params": {
+     "K": 1
+    },
+    "intended_writes": {}
+   },
+   {
+    "name": "two_blocks",
+    "params": {
+     "K": 2
+    },
+    "intended_writes": {}
+   },
+   {
+    "name": "three_blocks",
+    "params": {
+     "K": 3
+    },
+    "intended_writes": {}
+   }
+  ]
+ }
+}

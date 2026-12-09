@@ -366,3 +366,11 @@ First public release.
   and `cp.async.bulk.prefetch.L2.global` (drop). A case's optional `target` (`sm_100` or
   `sm_103`) is the default of `--target` for the dump, `lkv.py run` and run_cases.py
   (`tests/e2e/test_e2e.py` `test_case_target`).
+- P0-2/P0-4: what may precede a repeated parity's wait (`arrivalsMayPrecede`) is a least
+  fixpoint: every other role runs from its start past each wait whose phase bound the
+  arrivals so far can complete. The greatest fixpoint before (cuts lowered from the
+  traces' ends) let two roles justify each other's later arrivals: a consumer that waits
+  twice on one phase, while the producer's next arrive needs the release of both
+  consumers, was stale (P0-4 FAIL) because the other consumer's next release, which needs
+  that very next arrive, counted as possibly before the second wait. Such a re-check is
+  now proved (`tests/lean/double_wait`).
