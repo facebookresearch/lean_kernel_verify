@@ -154,7 +154,7 @@ value.
 | the wait pseudo-instruction | `wait(bar(a), parity)` | once per role |
 | `mbarrier.arrive(.expect_tx).shared::cluster`, `mbarrier.complete_tx` | "Thread barriers and clusters" | |
 | `mbarrier.try_wait`, `mbarrier.test_wait` (any other use) | refused | they may return false spuriously; only the whole loop waits |
-| `mbarrier.inval.shared [a]` | the events of the private synchronous cycle it ends are removed | below; else refused |
+| `mbarrier.inval.shared [a]` | the events of the private synchronous cycle it ends are removed, else `inval` (kir.md change 26) | below; a dynamic slot or a runtime condition: refused |
 | `mbarrier.arrive.relaxed`, `cp.async.mbarrier.arrive.noinc` | refused | not modeled |
 
 `bar(a)`: `a` must peel to a shared symbol plus a byte offset that is the same for every
@@ -175,8 +175,11 @@ each iteration): since the slot's last init, of a constant count n, arrivals of 
 issuing CTA (arrive, commit_arrive, each issued once or by statically known threads)
 adding up to exactly n, then one wait of parity 0, all of them and the inval in one KIR
 statement list (no branch or loop between them, a counted loop included). Any other
-event on that slot in the kernel, a P1 pass, or anything else is refused (e.g. a TMA
-load's cycle, whose transaction bytes P0-4 checks).
+event on that slot in the kernel, or a P1 pass, is refused. Any other inval of a constant
+slot with no runtime condition is an `inval` event (kir.md change 26), which Lean decides
+(P0-4 and the evaluation: a TMA load's cycle, Triton's pipelined `tl.dot` loops waiting for
+their last MMAs after the loop, a barrier used after its inval); a dynamic slot or a runtime
+condition is refused.
 
 ## TMA and bulk copies
 

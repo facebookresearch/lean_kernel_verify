@@ -21,13 +21,15 @@ and returns one event trace per (CTA, role).
   trace records why it stopped (`StopWhy`).
 * Verdict errors (evaluation stops: every spec's theorem is refuted), each of a kind
   (`ErrKind`, references/specs.md "Evaluation errors"). `kernel`, a certain error of the
-  kernel or its host on the input, so every spec FAILs: a failed device `assert`, a barrier
+  kernel or its host on the input, so every spec FAILs: a failed device `assert`, an mbarrier
+  event of a role on a slot it invalidated or a second `inval` of it (KIR change 26), a barrier
   index out of range (with a `place`, KIR change 25: whose address no mbarrier array of the
   symbol holds; one that another array holds is that array's slot, `slotOf`), a `for` that
   starts below its upper bound with a step that is not
   positive (it never ends; with no trips it runs nothing), a negative grid dimension, a
   grid the cluster dims do not divide, an event naming a CTA outside the cluster.
-  `limit`, a known limit of the model, so no spec is decided and it is not an error:
+  `limit`, a known limit of the model, so no spec is decided and it is not an error: a
+  `bar_init` of a slot the role invalidated (a second lifetime, KIR change 26);
   division or remainder by zero (in a tensor expression on any lane, masked or not; the
   GPU computes an unspecified value, which the kernel may never use). `unexpected`, the
   case or LKV needs a fix, so no spec is decided and it is an ERROR: `while` exceeding
@@ -329,6 +331,8 @@ structure Who where
 multiplied by the issuing thread count; memory offsets keep masked-in lanes only. -/
 inductive Ev where
   | barInit (s : Slot) (count : Int)
+  /-- KIR change 26: `mbarrier.inval` of the slot: its lifetime ends. -/
+  | inval (s : Slot)
   /-- `async`: the arrival happens when the issuing role's prior async MMAs complete
   (`commit_arrive`), at some time after the event; `every` (KIR change 24, P1-3 only): every
   thread of the role issues the arrive (its KIR `every`). -/
@@ -595,6 +599,9 @@ structure St where
   /-- KIR change 25: the barrier indexes the role resolved by their address (`slotOf`), once
   per loc: the loc and what it addressed (`RoleTrace`). -/
   placed : Array (Loc × String) := #[]
+  /-- KIR change 26: the slots of the issuing CTA the role invalidated (`mbarrier.inval`), with
+  the loc of the inval. -/
+  invalid : Std.HashMap (Nat × Nat × Nat) Loc := {}
   /-- Variables of `rget`s of slots no role wrote, or of takes whose store is data: reading one
   is a model limit, with its message (in a witness KIR, KIR change 23, also claims of words
   left out of the schedule: reading one stops the role). -/
@@ -947,7 +954,7 @@ def Host.placeSlot (h : Host) (b : Nat) (i : Int) : Option (Nat × Nat) := do
       else none
     | none => none
 
-def slotOf (loc : Loc) (bar : String) (idx : Expr) (cta : Nat) : M Slot := do
+def slotAt (loc : Loc) (bar : String) (idx : Expr) (cta : Nat) : M Slot := do
   let h := (← read).host
   let i ← evalInt loc idx
   match h.barIdx[bar]? with
@@ -965,6 +972,15 @@ def slotOf (loc : Loc) (bar : String) (idx : Expr) (cta : Nat) : M Slot := do
           | some (s, o) => s!", at {s}+{(o : Int) + 8 * i}, which no mbarrier array holds"
           | none => ""
         throwK loc .kernel s!"barrier index {bar}[{i}] out of range (num {num}){where_}"
+
+/-- The slot an event names (`slotAt`); an event on a slot the role invalidated (KIR change 26)
+is a kernel error: an mbarrier operation other than init on an invalidated object is undefined
+in PTX. -/
+def slotOf (loc : Loc) (bar : String) (idx : Expr) (cta : Nat) : M Slot := do
+  let s ← slotAt loc bar idx cta
+  if let some l := (← get).invalid[s.key]? then
+    throwK loc .kernel s!"mbarrier event on {bar}[{s.idx}] after its mbarrier.inval at {l} (no bar_init since; undefined in PTX)"
+  pure s
 
 /-- The ranks of a CTA mask (`none`: the issuing CTA), ascending. A bit at or above the
 cluster size is a kernel error. -/
@@ -1026,7 +1042,17 @@ def txBytes (loc : Loc) (what : String) (e : Expr) : M Int := do
   return n
 
 def execEvent : Event → M Unit
-  | .bar_init bar idx count loc => do emit loc (.barInit (← slotOf loc bar idx (← read).rank) (← evalInt loc count))
+  | .bar_init bar idx count loc => do
+    let s ← slotAt loc bar idx (← read).rank
+    if (← get).invalid.contains s.key then
+      throwK loc .limit s!"bar_init of {bar}[{s.idx}] after its mbarrier.inval: a second lifetime of the slot, which the model does not track (KIR change 26)"
+    emit loc (.barInit s (← evalInt loc count))
+  | .inval bar idx loc => do
+    let s ← slotAt loc bar idx (← read).rank
+    if let some l := (← get).invalid[s.key]? then
+      throwK loc .kernel s!"mbarrier.inval of {bar}[{s.idx}], already invalidated at {l} (undefined in PTX)"
+    emit loc (.inval s)
+    modify fun st => { st with invalid := st.invalid.insert s.key loc }
   | .arrive bar idx n perWarp cta every loc => do
     let s ← slotOf loc bar idx (← ctaOf loc "arrive" cta)
     let r := (← read).role
@@ -1281,7 +1307,7 @@ def setVar (x : String) (v : Val) : M Unit :=
 
 /-- The loc of an event (the last field of every constructor). -/
 def Event.locOf : Event → Loc
-  | .bar_init _ _ _ l | .arrive _ _ _ _ _ _ l | .commit_arrive _ _ _ l | .expect_tx _ _ _ _ l
+  | .bar_init _ _ _ l | .inval _ _ l | .arrive _ _ _ _ _ _ l | .commit_arrive _ _ _ l | .expect_tx _ _ _ _ l
   | .wait _ _ _ _ l | .tma_load _ _ _ _ _ _ l | .complete_tx _ _ _ _ l | .tma_store _ _ l
   | .tma_reduce _ _ l | .gload _ _ _ l | .gstore _ _ _ l | .gatomic _ _ _ l
   | .work _ l | .tmem _ _ _ _ _ l | .tmem_wait _ l

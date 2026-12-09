@@ -116,6 +116,10 @@ its rank in the cluster (`none`: the issuing CTA), `cta_mask` a set of ranks (bi
 `none`: the issuing CTA). -/
 inductive Event where
   | bar_init (bar : String) (idx count : Expr) (loc : Loc)
+  /-- KIR change 26: `mbarrier.inval` of the slot of the issuing CTA, once per role: the slot's
+  lifetime ends (a later event of the role on it is a kernel error; a `bar_init` would start a
+  second lifetime, which the model does not track: a model limit). -/
+  | inval (bar : String) (idx : Expr) (loc : Loc)
   /-- `every` (KIR change 24, P1-3 only): when its arrivals happen, every thread of the role
   passed the role's events before it (every thread issues it, or one lane of each warp right
   after a warp sync of the role). -/

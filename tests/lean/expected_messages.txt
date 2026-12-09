@@ -162,3 +162,8 @@ barrier_place_waiter barrier_place_waiter.py:4: cta (0,0,0) slot b[1]: not decid
 barrier_place note: barrier_place.py:4: cta (0,0,0) role prod: barrier index a[2] (num 2) is b[0], by its address (KIR change 25)
 cross_role_arming cross_role_arming.py:4: cta (0,0,0) slot full[0]: phase 1: expect_tx 4096 bytes != tma_load 2048 bytes landing in it
 cross_role_arming cross_role_arming.py:4: cta (0,0,0) slot full[0]: not decided on this input: role(s) loader land transaction bytes on the slot without arriving or expecting bytes there
+inval_lifetime inval_lifetime.py:4: cta (0,0,0) slot done[0]: the commit_arrive arrives in phase 2 when its MMAs complete, but the waits on the slot observe phases up to 1 before its mbarrier.inval at inval_lifetime.py:8
+inval_lifetime inval_lifetime.py:9: cta (0,0,0) role mma: mbarrier event on done[0] after its mbarrier.inval at inval_lifetime.py:8 (no bar_init since; undefined in PTX)
+inval_lifetime inval_lifetime.py:10: cta (0,0,0) role mma: mbarrier.inval of done[0], already invalidated at inval_lifetime.py:8 (undefined in PTX)
+inval_lifetime inval_lifetime.py:11: cta (0,0,0) role mma: bar_init of done[0] after its mbarrier.inval: a second lifetime of the slot, which the model does not track (KIR change 26)
+inval_lifetime inval_lifetime.py:8: cta (0,0,0) slot done[0]: not decided on this input: role mma invalidates the slot (mbarrier.inval), which role(s) other also use

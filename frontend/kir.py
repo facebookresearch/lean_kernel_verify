@@ -194,6 +194,7 @@ STMT_FIELDS = {
 }
 EVENT_FIELDS = {
     "bar_init": ({"bar", "idx", "count"}, set()),
+    "inval": ({"bar", "idx"}, set()),
     "arrive": ({"bar", "idx"}, {"n", "per_warp", "cta", "every"}),
     "commit_arrive": ({"bar", "idx"}, {"cta_mask"}),
     "expect_tx": ({"bar", "idx", "bytes"}, {"cta"}),

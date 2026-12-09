@@ -38,7 +38,8 @@ reference for what each verdict means. The Lean definitions are the authority; e
   an `assume` that does not hold ("Undecided specs"), P0-2 and P0-4 with nothing
   certain outside a cluster whose barrier ledger does not converge, P0-4 with
   nothing certain outside a slot whose bytes from another CTA balance only if a
-  landing completes a later phase than its issue order shows (P0-4), P0-6 with
+  landing completes a later phase than its issue order shows (P0-4) or a slot an
+  `mbarrier.inval` ends while other roles use it (P0-4), P0-6 with
   only `nb_open`s not marked certain or a pairing it cannot decide (one that
   depends on timing, or on repeated regions; P0-6), P1-1 with only U1 pairs, U2
   pairs (unordered, one access after a wait the P1 ledger finds blocked) or F1 pairs
@@ -252,9 +253,18 @@ Per cluster (a CTA without clusters; with complete role traces) and slot (`Barri
   `arrive.expect_tx` before the copies), or bytes that cannot be attributed to a
   phase. A lander (a role whose only events on the slot are landings, of
   another CTA or of the slot's own: shared notions) issues no `expect_tx`: its
-  bytes need not be covered, the role that arms the slot expects them.
+  bytes need not be covered, the role that arms the slot expects them;
+- on a slot an `mbarrier.inval` ends (kir.md change 26) that only the
+  invalidating role uses: a `commit_arrive` in a phase none of its waits
+  observes (they all precede the inval, `SlotLedger.InvalOk`): its MMAs may
+  complete after the inval, undefined in PTX (an mbarrier must have no pending
+  arrival when it is invalidated). Its TMA bytes fall under the unwaited-phase
+  clause above, and a later event of the role on the slot, or a second inval,
+  is a kernel error ("Evaluation errors"). Another role using the slot leaves
+  P0-4 not decided there (`Barrier.invalUndecided`): the order of its events and
+  the inval is not modeled.
 
-The last three clauses (`SlotLedger.TxOk`) are judged on the bytes of a phase
+The transaction clauses (`SlotLedger.TxOk`) are judged on the bytes of a phase
 (shared notions): they fail only if they fail under every fitting share
 assignment tried, because the lockstep model admits each of them.
 
@@ -1351,7 +1361,8 @@ no counterexample is listed. The error's kind (`Eval.lean` `ErrKind`, printed as
 `evaluation error (<kind>): ...`) says what that means:
 
 - `kernel error`: the kernel or its host certainly fails on the input, so every
-  spec FAILs: a failed device `assert`, a barrier index out of range (of an array with a
+  spec FAILs: a failed device `assert`, an mbarrier event of a role on a slot it
+  invalidated, or a second `inval` of it (kir.md change 26), a barrier index out of range (of an array with a
   `place`, kir.md change 25: whose address no mbarrier array of the symbol holds; an index
   whose address another array holds is that array's slot), a `for`
   that starts below its upper bound with a step that is not positive (it never
@@ -1360,7 +1371,9 @@ no counterexample is listed. The error's kind (`Eval.lean` `ErrKind`, printed as
   fails), an event naming a CTA outside the cluster (a `cta` rank, or a `cta_mask`
   bit, at or above the cluster size).
 - `model limit`: the model cannot evaluate the input, so no spec is decided and
-  it is not an error (UNDECIDED): division or remainder by zero (in a tensor
+  it is not an error (UNDECIDED): a `bar_init` of a slot its role invalidated (a
+  second lifetime of the slot, kir.md change 26, which the ledger does not track);
+  division or remainder by zero (in a tensor
   expression on any lane, including lanes a mask disables: tensor expressions
   evaluate every lane; the GPU computes an unspecified value, which the kernel
   may never use); a handoff through shared memory the run does not show (kir.md

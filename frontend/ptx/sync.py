@@ -90,9 +90,13 @@ nothing is pending when the slot is invalidated: the cycle only orders the role 
 its own arrivals, which no P0 spec sees (P0 has no TMEM), and its events are removed.
 finish() refuses a kernel in which any other event names that slot (another role's, or
 this role's outside such a cycle: an inval does not make a later use valid). The P1
-pass refuses mbarrier.inval (its cycles order the tcgen05 ops P1 checks). Anything else
-is refused, e.g. a TMA load's cycle (Triton's synchronous descriptor load), whose
-transaction bytes P0-4 checks.
+pass refuses mbarrier.inval (its cycles order the tcgen05 ops P1 checks). Any other inval
+of a constant slot, with no runtime condition, is an `inval` event (KIR change 26, once
+per role): the slot's lifetime ends, and Lean decides it (P0-4: a slot only its own role
+uses, whose asynchronous arrivals and TMA bytes its waits observe before the inval; a
+later event of the role on the slot is a kernel error, a bar_init a second lifetime, a
+model limit), e.g. Triton's pipelined `tl.dot` loops, which wait for their last MMAs
+after the loop and invalidate the barrier at the end.
 
 Cluster scope: barrier.cluster.*, mbarrier.arrive(.expect_tx).shared::cluster (a remote
 arrive) and mbarrier.complete_tx go to cluster.py.
@@ -263,7 +267,7 @@ _ARRIVALS = ("arrive", "commit_arrive")
 
 def _inval(tr: Translator, i) -> None:
     """mbarrier.inval [a]: the end of a private synchronous cycle on a's slot, whose
-    events are removed (module doc); else refused."""
+    events are removed, else an `inval` event (KIR change 26; module doc)."""
     if tr.k.p1 is not None:
         tr.fail(i, "mbarrier.inval in the P1 pass (gap: its cycle orders tcgen05 ops)")
     sym, off = tr.k.mem._smem(tr, i, i.operands[0])
@@ -278,10 +282,9 @@ def _inval(tr: Translator, i) -> None:
     )
     cycle = mine[start:] if start is not None else []
     tops = [_top(tr.stmts, u.event) for u in cycle]
-    why = _cycle_fault(cycle, tops)
-    if why:
-        tr.fail(i, f"mbarrier.inval of {sym}+{c[2]} ends no private synchronous cycle "
-                   f"of the role (init, arrivals, one wait of parity 0): {why}")  # fmt: skip
+    if _cycle_fault(cycle, tops):
+        tr.barrier_event("inval", sym, off, "once")
+        return
     gone = {id(u) for u in cycle}
     tr.barriers[:] = [u for u in tr.barriers if id(u) not in gone]
     drop = {id(t[0]) for t in tops if t is not None}

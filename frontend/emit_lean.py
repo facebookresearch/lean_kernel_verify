@@ -227,6 +227,8 @@ def event(s):
     ev, loc = s["ev"], lstr(s["loc"])
     if ev == "bar_init":
         return ctor(ev, lstr(s["bar"]), expr(s["idx"]), expr(s["count"]), loc)
+    if ev == "inval":  # KIR change 26
+        return ctor(ev, lstr(s["bar"]), expr(s["idx"]), loc)
     if ev == "arrive":
         return ctor(
             ev,

@@ -458,8 +458,9 @@ holds, e.g. a data buffer's, is a kernel error there); a symbol without an array
 use.
 
 Counts must be host values. A private synchronous cycle that `mbarrier.inval` ends (TLX's `tlx.async_dot`
-without mBarriers) is removed from the KIR; any other inval is refused (`ir_ops_ptx.md`,
-"mbarriers").
+without mBarriers) is removed from the KIR; any other inval of a constant slot with no
+runtime condition is an `inval` event (`kir.md` change 26), decided in Lean, and one at a
+dynamic slot or under a runtime condition is refused (`ir_ops_ptx.md`, "mbarriers").
 
 ## TMA descriptors
 
@@ -1165,7 +1166,7 @@ parser cannot read, an internal error): ERROR. Common reasons:
 | `irreducible control flow`, `the loop at ... exit edges`, `N ret/exit`, `guarded ret`, `trap at line N is not reached by one conditional branch` | a control-flow shape outside the supported ones |
 | `warp-specialize dispatch (<item>): ...` | a TLX dispatch that does not match the protocol (a Triton change of its lowering) |
 | `a generic write of shared memory in a warp-specialized kernel`, `atom.shared... in a warp-specialized kernel` | a TLX kernel with a switch-loop dispatch (state bytes) that writes shared memory through `cvta.shared` or a shared atomic (a direct dispatch refuses neither) |
-| `mbarrier.inval of ... ends no private synchronous cycle ...` | an inval whose slot's events since its init are not exact arrivals and one wait of parity 0 in one statement list |
+| `mbarrier.inval of a slot that is not a constant offset, or under a condition ...` | an inval at a dynamic slot, or under a runtime condition (any other is an `inval` event, kir.md change 26) |
 | `no op table row for ...` (error) | an instruction without a row: `ir_ops_ptx.md` and `ops.py` need one |
 | `... that several lanes of a warp may execute, compiled by ptxas X for sm_N: its issuing is measured for ...` | a multi-lane TMA or bulk copy from a compiler or target whose issuing was not measured |
 | `a global access whose address has no tensor provenance` | an address from a loaded pointer or an integer (through an unnamed pointer parameter, whose value is Data: the slice soundness message; through a parameter's own address: `a global access through the address of the parameter ... (only ld.param reads it)`; through a descriptor's or the scratch's: `a global access through ... (only TMA instructions)`) |
@@ -1228,8 +1229,8 @@ the all-preferred geometry.
   barrier (P1-1, "P1-1 pass"), multicast bulk copies, multicast or cta_group::2 TMA loads
   and shared::cluster bulk copies and reduces that several lanes of a warp may execute
   (issuing not measured, `ir_ops_ptx.md`), im2col TMA, packed sub-byte TLX descriptors,
-  descriptors edited in global memory, `mbarrier.inval` outside a private synchronous
-  cycle (in the P1 pass, any), carry-flag instructions under a predicate, generic writes
+  descriptors edited in global memory, `mbarrier.inval` at a dynamic slot or under a
+  runtime condition (in the P1 pass, any), carry-flag instructions under a predicate, generic writes
   of shared memory and shared atomics in TLX kernels with a switch-loop dispatch, CLC
   with a preferred cluster geometry (the all-preferred KIRs), the control-flow shapes
   above, and anything whose value would have to come from Data.

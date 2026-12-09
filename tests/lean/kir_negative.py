@@ -447,6 +447,22 @@ def split_putter(k):  # handoff: the putter as two parts of one role group
 
 MUTATIONS = [
     (
+        "inval_lifetime",
+        "an inval without its index (KIR change 26)",
+        lambda k: next(e for e in k["roles"][0]["body"] if e.get("ev") == "inval").pop(
+            "idx"
+        ),
+        "missing field 'idx'",
+    ),
+    (
+        "inval_lifetime",
+        "an inval of an unknown barrier",
+        lambda k: next(
+            e for e in k["roles"][0]["body"] if e.get("ev") == "inval"
+        ).update(bar="nope"),
+        "unknown barrier 'nope'",
+    ),
+    (
         "barrier_place",
         "a barrier place that is no object (KIR change 25)",
         lambda k: k["barriers"][0].update(place="smem"),

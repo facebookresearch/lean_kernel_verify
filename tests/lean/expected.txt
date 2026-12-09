@@ -150,6 +150,17 @@ cross_role_arming         ordered          PASS PASS PASS PASS PASS
 cross_role_arming         short_load       PASS PASS PASS FAIL PASS
 cross_role_arming         unordered        PASS PASS PASS UNDECIDED PASS
 cluster_multicast_arming  t3               PASS PASS PASS PASS PASS
+# mbarrier.inval (KIR change 26): a role's commits all observed before its inval PASS; the last
+# commit unobserved P0-4 FAIL; an event or a second inval after it a kernel error; a bar_init
+# after it a second lifetime (model limit); another role using the slot P0-4 not decided; a
+# synchronous arrive after the last wait (nothing pending) PASS.
+inval_lifetime            observed         PASS PASS PASS PASS PASS
+inval_lifetime            last_unwaited    PASS PASS PASS FAIL PASS
+inval_lifetime            wait_after       FAIL FAIL FAIL FAIL FAIL
+inval_lifetime            inval_twice      FAIL FAIL FAIL FAIL FAIL
+inval_lifetime            reinit           UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED
+inval_lifetime            other_role       PASS PASS PASS UNDECIDED PASS
+inval_lifetime            sync_arrive_after PASS PASS PASS PASS PASS
 # A wait that never returns in the optimistic progress pass (cross-role cycle).
 empty_parity_deadlock     correct_parity   PASS PASS PASS PASS PASS
 empty_parity_deadlock     wrong_parity     PASS FAIL PASS PASS PASS

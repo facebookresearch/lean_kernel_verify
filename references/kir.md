@@ -329,6 +329,19 @@ follow items 1 to 3, 6 and 8.
     same in the PTX.
     IR.lean's `Barrier` gained `place`, which `emit_lean.py` emits as `none` where absent:
     old KIR stays valid and is decided as before.
+26. **mbarrier invalidation.** A new event `inval` {`bar`, `idx`}: `mbarrier.inval` of the
+    slot in the issuing CTA, once per role (like `bar_init`). The slot's lifetime ends there:
+    a later event of the role on the slot is a kernel error (an mbarrier operation other
+    than init on an invalidated object is undefined in PTX), and so is a second `inval`; a
+    `bar_init` after it would start a second lifetime, which the model does not track (a
+    model limit: no spec is decided on the input). P0-4 decides the inval of a slot that only
+    the invalidating role uses: every `commit_arrive` of it must arrive in a phase its waits
+    observe (they all precede the inval), else the MMAs may complete after the inval (FAIL);
+    its TMA bytes fall under the rule for bytes in a phase nobody waits for. Another role
+    using the slot leaves P0-4 not decided there (`Barrier.invalUndecided`). The PTX
+    translation emits it for an `mbarrier.inval` of a constant slot, with no runtime
+    condition, that ends no private synchronous cycle (`ir_ops_ptx.md`, "mbarriers"; those
+    are still elided); the P1 pass still refuses it.
 
 ## Top level
 
@@ -526,6 +539,7 @@ Tagged by `"ev"`; all carry `loc`.
 
 | ev                             | fields                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
 | ------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `inval`                        | `bar`, `idx` (change 26: `mbarrier.inval` of the issuing CTA's slot, once per role: its lifetime ends) |
 | `bar_init`                     | `bar`, `idx`, `count`                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | `arrive`                       | `bar`, `idx`, `n` (arrivals per issuing thread, default 1), `per_warp` (default false), `cta` (optional w=32 Expr: the slot's CTA, by rank; a remote arrive), `every` (optional bool, P1-3 only, change 24: when its arrivals happen every thread of the role passed the role's events before it) |
 | `commit_arrive`                | `bar`, `idx` (completion of the issuing role's prior async MMAs arrives once, asynchronously: some time after the event), `cta_mask` (optional w=32 Expr: arrives once on the slot of every CTA in the mask, bit r = rank r)                                                                                                                                                                                                                                                       |

@@ -446,3 +446,14 @@ First public release.
   barrier after it, at the loop's last address or its entry address; that offset was "not
   provably a multiple of 8 bytes from its array" and the variant refused
   (`tests/ptx/test_sync.py` `test_index_after_a_guarded_loop`).
+- KIR change 26, `inval`: `mbarrier.inval` of a slot of the issuing CTA, once per role. The PTX
+  translation emits it for an inval of a constant slot with no runtime condition that ends no
+  private synchronous cycle (those are still elided); it refused them before. The slot's
+  lifetime ends there: a later event of the role on it, or a second inval, is a kernel error;
+  a `bar_init` after it (a second lifetime) is a model limit. P0-4 decides the inval of a slot
+  only its own role uses: each `commit_arrive` must arrive in a phase its waits observe, else
+  the MMAs may complete after the inval (FAIL); another role using the slot leaves P0-4 not
+  decided there. E.g. Triton's software-pipelined `tl.dot` loops: the MMA barrier is
+  initialized before the loop, committed and waited per iteration, waited once more after it
+  and invalidated (`tests/lean/inval_lifetime`, `tests/ptx/test_sync.py`
+  `test_other_invals_are_events`).

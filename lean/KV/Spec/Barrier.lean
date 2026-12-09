@@ -23,7 +23,12 @@ certain in the extracted model:
   in a phase up to K + 1);
 * a tma_load of a role that arrives or expects on the slot not covered by earlier expect_tx
   bytes of its role in its phase (or by no expect_tx of its role at all), or transaction
-  bytes whose phase is unknown (Ledger.lean, lockstep phase contents).
+  bytes whose phase is unknown (Ledger.lean, lockstep phase contents);
+* KIR change 26, on a slot an `mbarrier.inval` ends and only the invalidating role uses: a
+  `commit_arrive` in a phase none of its waits observes (all precede the inval), so its
+  MMAs may complete after the inval. Its TMA bytes are covered by the clauses above (none
+  may land in a phase nobody waits for), and an event after the inval is a kernel error
+  (Eval.lean). A slot other roles use too is not decided (`invalUndecided`).
 
 The transaction clauses (the last three, `SlotLedger.TxOk`) fail only if they fail under
 every share assignment that fits the lockstep contents (Ledger.lean; the counterexamples
@@ -64,9 +69,10 @@ def RoleOk (L : SlotLedger) (rs : RoleSlot) : Prop :=
 
 /-- The waits are well formed and the transaction bytes, attributed under the first fitting
 share assignment that explains them (Ledger.lean), satisfy the transaction clauses. -/
-def SlotOk (L : SlotLedger) : Prop := L.converged ∧ (∀ rs ∈ L.roles, RoleOk L rs) ∧ L.TxOk
+def SlotOk (L : SlotLedger) : Prop := L.converged ∧ (∀ rs ∈ L.roles, RoleOk L rs) ∧ L.TxOk ∧ L.InvalOk
 
-instance (L : SlotLedger) : Decidable (SlotOk L) := by unfold SlotOk RoleOk WaitOk; infer_instance
+instance (L : SlotLedger) : Decidable (SlotOk L) := by
+  unfold SlotOk RoleOk WaitOk SlotLedger.InvalOk; infer_instance
 
 def HoldsWith (Ls : Ledgers) : Prop := ∀ c ∈ Ls, ∀ L ∈ c.2, SlotOk L
 
@@ -118,6 +124,10 @@ def slotIssues (h : Host) (pid : Nat × Nat × Nat) (L : SlotLedger) : Array Iss
                       msg := s!"{L.tmaBytes} TMA bytes land on the slot, but nobody waits on it: no wait synchronizes with the loads" }
   for u in L.uncovered do
     out := out.push { loc := u.loc, context := ctx h pid L u.role, msg := uncoveredMsg u }
+  if let some (_, _, iloc) := L.invals[0]? then
+    for (c, loc) in L.unobservedCommits do
+      out := out.push { loc, context := ctx h pid L none,
+                        msg := s!"the commit_arrive arrives in phase {(c + L.count - 1) / L.count} when its MMAs complete, but the waits on the slot observe phases up to {L.waited} before its mbarrier.inval at {iloc}: the MMAs may complete after the inval (an mbarrier invalidated with a pending arrival: undefined in PTX)" }
   if let some (r, loc) := L.unattributed[0]? then
     let why := if L.contents.isNone then "the arriving roles have no lockstep contents (P0-2)"
       else "the role does not arrive on the slot in every waited phase (an expect_tx and the arrive of its phase must be in the same role)"
@@ -166,8 +176,19 @@ def placedNotes (r : Run) : Array Issue := Id.run do
                             msg := s!"barrier index {what}, by its address (KIR change 25): intended where the compiler folds one barrier array's offset into another's (e.g. strength-reduced induction variables), a bug of the kernel if its source indexes the array out of range" }
   return out
 
-/-- `not decided` lines of P0-4 on the ledgers `Ls` (`undecidedSlot`). -/
-def undecided (h : Host) (Ls : Ledgers) : Array Issue := forSlots Ls (undecidedSlot h)
+/-- KIR change 26: the `not decided` line of a slot an `mbarrier.inval` ends while other roles
+use it: the order of their events and the inval is not modeled. -/
+def invalUndecided (h : Host) (pid : Nat × Nat × Nat) (L : SlotLedger) : Array Issue :=
+  match L.invals[0]?, L.invalOthers.isEmpty with
+  | some (r, _, loc), false =>
+    let who := ", ".intercalate (L.invalOthers.map (h.gRoleName pid ·)).toList
+    #[{ loc, context := ctx h pid L none,
+        msg := s!"not decided on this input: role {h.gRoleName pid r} invalidates the slot (mbarrier.inval), which role(s) {who} also use: the order of their events and the inval is not modeled (KIR change 26 decides an inval of a slot only its own role uses); the lines of this spec that are not `not decided` lines are certain counterexamples" }]
+  | _, _ => #[]
+
+/-- `not decided` lines of P0-4 on the ledgers `Ls` (`undecidedSlot`, `invalUndecided`). -/
+def undecided (h : Host) (Ls : Ledgers) : Array Issue :=
+  forSlots Ls fun pid L => undecidedSlot h pid L ++ invalUndecided h pid L
 
 /-- Counterexamples of P0-4 on the ledgers `Ls` of a run on host `h`. -/
 def issues (h : Host) (Ls : Ledgers) : Array Issue := forSlots Ls (slotIssues h)

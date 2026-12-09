@@ -21,7 +21,8 @@ on its mbarrier, an unpredicated get_first_ctaid) and of CuTe CLC. Named barrier
 fences and griddepcontrol emit nothing; the cluster-scope forms are in test_cluster.py;
 relaxed arrive is refused; mbarrier.inval
 ends a private synchronous cycle (init, commit, wait, inval in each loop iteration),
-which is removed, and is refused otherwise; parts of a CuTe role that emit nothing are
+which is removed, else it is an `inval` event (KIR change 26), refused only at a dynamic
+offset; parts of a CuTe role that emit nothing are
 merged. Pipelines: a
 wait in a loop with stage and phase slots, the LSR form of `fulls[blk % 2]` (also an
 integer slot whose entry holds the array's start: an induction variable), a barrier
@@ -338,38 +339,48 @@ class Inval(unittest.TestCase):
         )
         self.assertEqual([b["name"] for b in f.barriers], ["mbar_0"])
 
-    def test_refusals(self):
+    def test_other_invals_are_events(self):
+        # No private synchronous cycle: the events stay and the inval is an `inval` event
+        # (KIR change 26), which Lean decides (tests/lean/inval_lifetime), e.g. too few
+        # arrivals (the wait hangs: P0-2), an arrival after the wait (a pending commit at
+        # the inval: P0-4), a slot initialized once before the loop (used after its inval:
+        # a kernel error), arrivals in a counted loop.
         init = "    @%p12 mbarrier.init.shared::cta.b64 [%r10+8], 1;\n"
         commit = "    @%p12 tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%r10+8];\n"
-        cases = {
-            # too few arrivals: the wait would hang (a finding, not a cycle to drop)
-            "1 arrivals before the wait for a count of 2": CYCLE.replace("[%r10+8], 1;", "[%r10+8], 2;"),
-            "2 arrivals before the wait for a count of 1": CYCLE.replace(commit, commit * 2),
-            # a TMA load's bytes: P0-4 checks them
-            "a expect_tx event on the slot": CYCLE.replace(
-                commit, "    @%p12 mbarrier.arrive.expect_tx.shared::cta.b64 _, [%r10+8], 16;\n"),
-            # initialized once before the loop: re-used after the inval
-            "in another branch, loop or thread loop": init + CYCLE.replace(init, ""),
-            "does not end in one wait": CYCLE.replace("    @!P1 bra.uni WAITP;\n", "    @!P1 bra.uni WAITP;\n" + commit),
-            # the slot used again after the loop: no longer a private cycle's
-            "events outside a private synchronous cycle use": CYCLE + init
-            + "    @%p12 mbarrier.arrive.shared::cta.b64 _, [%r10+8];\n",
-        }  # fmt: skip
-        for msg, body in cases.items():
-            with self.subTest(msg):
-                self.assertIn(msg, refusal(sync(body)))
-        # arrivals in a counted loop, not a thread loop: 2 commits (i = 0, 2) for a
-        # count of 4, 4 arrives for a count of 1 (the wait of parity 0 waits on phase 4):
-        # both waits hang, P0-2's finding
         arrive = "    @%p12 mbarrier.arrive.shared::cta.b64 _, [%r10+8];\n"
-        for count, ev, step in ((4, commit, 2), (1, arrive, 1)):
-            loop = f"    mov.b32 %r50, 0;\nCL:\n{ev}    add.s32 %r50, %r50, {step};\n" \
-                "    setp.lt.s32 %p20, %r50, 4;\n    @%p20 bra CL;\n"  # fmt: skip
-            body = CYCLE.replace(commit, loop).replace("+8], 1;", f"+8], {count};")
-            with self.subTest(count=count):
-                self.assertIn(
-                    "in another branch, loop or thread loop", refusal(sync(body))
+        counted = [
+            CYCLE.replace(commit, f"    mov.b32 %r50, 0;\nCL:\n{ev}    add.s32 %r50, %r50, {step};\n"
+                          "    setp.lt.s32 %p20, %r50, 4;\n    @%p20 bra CL;\n").replace("+8], 1;", f"+8], {n};")
+            for n, ev, step in ((4, commit, 2), (1, arrive, 1))
+        ]  # fmt: skip
+        cases = [
+            CYCLE.replace("[%r10+8], 1;", "[%r10+8], 2;"),
+            CYCLE.replace(commit, commit * 2),
+            CYCLE.replace(commit, "    @%p12 mbarrier.arrive.expect_tx.shared::cta.b64 _, [%r10+8], 16;\n"),
+            init + CYCLE.replace(init, ""),
+            CYCLE.replace("    @!P1 bra.uni WAITP;\n", "    @!P1 bra.uni WAITP;\n" + commit),
+            *counted,
+        ]  # fmt: skip
+        for k, body in enumerate(cases):
+            with self.subTest(k):
+                f = sync(body)
+                self.assertEqual(f.refusals, [])
+                self.assertEqual(
+                    [e["ev"] for e in events(f) if e["ev"] in ("bar_init", "inval")][
+                        -1:
+                    ],
+                    ["inval"],
                 )
+                self.assertEqual(kir_errors(f), [])
+        # the trace: init, commit, wait, inval of mbar_8[0] once per trip
+        f = sync(init + CYCLE.replace(init, ""))
+        trace = [t[:3] for t in evaluate(f, {"n": 2}) if t[0] != "gstore"]
+        self.assertEqual(trace[:4], [("bar_init", "mbar_8", 0), ("commit_arrive", "mbar_8", 0),
+                                     ("wait", "mbar_8", 0), ("inval", "mbar_8", 0)])  # fmt: skip
+        # the slot used again after an elided cycle: refused (an inval does not make a
+        # later use valid)
+        f = sync(CYCLE + init + arrive)
+        self.assertIn("events outside a private synchronous cycle use", refusal(f))
         self.assertIn("in the P1 pass", refusal(sync(CYCLE, family="cute", p1=True)))
 
 
@@ -411,8 +422,8 @@ class Barriers(unittest.TestCase):
                 "relaxed arrive",
             ),
             (
-                "@%p12 mbarrier.inval.shared::cta.b64 [%r10];",
-                "ends no private synchronous cycle",
+                "add.s32 %r60, %r10, %r2;\n    @%p12 mbarrier.inval.shared::cta.b64 [%r60];",
+                "not a constant offset",
             ),
         ]:
             f = sync(init + "    " + stmt)

@@ -289,6 +289,9 @@ structure RoleSlot where
   firstCommit : Option Nat
   /-- The role runs in another CTA of the cluster than the one holding the slot. -/
   remote : Bool := false
+  /-- KIR change 26: this role's `commit_arrive`s on the slot: its arrivals so far after each
+  (as in `arrivals`), and its loc. -/
+  commits : Array (Int × Loc) := #[]
   deriving Inhabited
 
 def RoleSlot.firstParity (rs : RoleSlot) : Int := (rs.waits[0]?.map (·.parity)).getD 0
@@ -365,6 +368,8 @@ structure SlotLedger where
   used : Bool
   firstLoc : Loc
   inits : Array (Int × Loc)
+  /-- KIR change 26: the `mbarrier.inval`s of the slot: role, position in its trace, loc. -/
+  invals : Array (Nat × Nat × Loc) := #[]
   arrivals : Int
   /-- Some arrival is a `commit_arrive` (asynchronous). -/
   async : Bool
@@ -414,6 +419,28 @@ def SlotLedger.touches (L : SlotLedger) (role : Nat) : Bool :=
 /-- Some role waits on the slot (P0-2: a static waiter that misses it may then be one of
 several roles that split the array's slots between them by design). -/
 def SlotLedger.waitedOn (L : SlotLedger) : Bool := L.roles.any (!·.waits.isEmpty)
+
+/-- KIR change 26: the roles other than the one that invalidates the slot (its first
+`mbarrier.inval`) that wait, arrive or issue transaction bytes on it. -/
+def SlotLedger.invalOthers (L : SlotLedger) : Array Nat :=
+  match L.invals[0]? with
+  | none => #[]
+  | some (r, _, _) => (L.roles.filter fun rs => rs.role != r && L.touches rs.role).map (·.role)
+
+/-- KIR change 26: on a slot an `mbarrier.inval` ends and only the invalidating role uses, its
+`commit_arrive`s whose phase none of its waits observes (all of them precede the inval: an
+event after it is a kernel error, Eval.lean): their MMAs may complete after the inval. With
+one arriving role, the commit with `c` arrivals so far arrives in phase ⌈c / count⌉. -/
+def SlotLedger.unobservedCommits (L : SlotLedger) : Array (Int × Loc) :=
+  if L.invals.isEmpty || !L.invalOthers.isEmpty || L.count ≤ 0 then #[] else
+  L.roles.foldl (init := #[]) fun acc rs =>
+    acc ++ rs.commits.filter fun (c, _) => (c + L.count - 1) / L.count > L.waited
+
+/-- KIR change 26: no `mbarrier.inval` ends the slot, or only the invalidating role uses it and
+each of its asynchronous arrivals is observed before the inval (its TMA bytes are by `TxOk`:
+none lands in a phase no wait observes). -/
+def SlotLedger.InvalOk (L : SlotLedger) : Prop :=
+  L.invals.size = 0 ∨ (L.invalOthers.size = 0 ∧ L.unobservedCommits.size = 0)
 
 /-- Arrivals on the slot at trace positions before `cuts[role]`, over all roles. -/
 def SlotLedger.arrivedBefore (L : SlotLedger) (cuts : Array Nat) : Int :=
@@ -1132,10 +1159,12 @@ def ledger (h : Host) (c : ClusterTrace) (precise : Bool := false) : Array SlotL
     for (e, pos) in rt.events.zipIdx do
       match e.ev with
       | .barInit s n => L := bump L (slot s) e.loc r id fun l => { l with inits := l.inits.push (n, e.loc) }
+      | .inval s => L := bump L (slot s) e.loc r id fun l => { l with invals := l.invals.push (r, pos, e.loc) }
       | .arrive s n async _ =>
         L := bump L (slot s) e.loc r
           (fun rs => { rs with arrivals := rs.arrivals.push (pos, rs.total + n),
-                               firstCommit := rs.firstCommit.orElse fun _ => if async then some rs.arrivals.size else none })
+                               firstCommit := rs.firstCommit.orElse fun _ => if async then some rs.arrivals.size else none,
+                               commits := if async then rs.commits.push (rs.total + n, e.loc) else rs.commits })
           fun l => { l with arrivals := l.arrivals + n, async := l.async || async }
       | .expectTx s n =>
         L := bump L (slot s) e.loc r (tx false n e.loc pos) fun l => { l with expectBytes := l.expectBytes + n }
