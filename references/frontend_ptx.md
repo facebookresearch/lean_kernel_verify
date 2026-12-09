@@ -163,6 +163,16 @@ later is emitted on each path. `interp.py` translates it:
   (`ir_ops_ptx.md`, "Values").
 * The blocking wait loop around `mbarrier.try_wait.parity` is one `wait`
   (`ir_ops_ptx.md`, "mbarriers").
+* A delay loop is translated as nothing (`regions.Delay`): a natural loop that reads a
+  timer special register (`%clock`, `%clock_hi`, `%clock64`, `%globaltimer`,
+  `%globaltimer_lo`, `%globaltimer_hi`), holds only branches, `nanosleep` and integer value
+  rows (no memory access, event or warp collective), and in which every register written
+  and every branch condition derives from a timer read in it, so nothing but the time
+  changes from one trip to the next (TLX's staggered starts, `while clock64() - t0 < d:
+  pass`). The model has no time and the loop no other effect; its registers are Data after
+  it, and it is trusted to end (its exits compare the advancing timer with values from
+  before it). Any other loop that reads a timer is a loop as above, where the timer value
+  is data (a branch on it refuses the variant).
 
 ## Threads and roles
 

@@ -532,7 +532,7 @@ def _translate(
     for role in roles:
         try:
             warps = role_warps(role, facts.block[0] // 32)
-            tree = R.build(cfg, role, spins)
+            tree = R.build(cfg, role, spins, delays=True)
             got = _role(k, tree, role.name, warps[0], len(warps), pol, role.gate)
         except interp.DataRoot as e:
             if handoffs is not None:

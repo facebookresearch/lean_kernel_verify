@@ -346,7 +346,10 @@ it names in `elision_flags` the flags that select a mask-elided fast path.
    ptxas lowers it, measured on hardware for every compiler in `tma.ISSUE_PTXAS` (other
    compilers and targets are refused; `ir_ops_ptx.md`, "Issuing threads";
    `tests/ptx/test_gpu_tma_issue.py`), and two rows are no ISA facts: the Triton
-   warp-specialize dispatch protocol and the cta_group::2 peer-bit address pattern. The
+   warp-specialize dispatch protocol and the cta_group::2 peer-bit address pattern. A
+   delay loop of the PTX translation (integer computation in which every register derives
+   from a timer it reads) is translated as nothing, assumed to end
+   (`frontend_ptx.md`, "Control flow"). The
    legacy CuTe table's rows for TMA stores follow the waterfall loop ptxas emits, and
    those for TMA loads and reduces the `elect.sync` the DSL emits (`ir_ops_cute.md`,
    "Issuing threads"; `tests/cute` checks the PTX). A TMA load

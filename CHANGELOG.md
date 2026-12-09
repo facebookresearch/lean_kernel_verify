@@ -476,3 +476,10 @@ First public release.
   global store whose byte offset went through either was "not provably a multiple of its
   elements" and the variant refused (`tests/ptx/test_mem.py`
   `test_offsets_through_a_right_shift_and_a_lane_table`).
+- PTX translation: a delay loop is translated as nothing: a natural loop that reads a timer
+  special register (`%clock*`, `%globaltimer*`), holds only branches, `nanosleep` and integer
+  value rows, and in which every register written and every branch condition derives from a
+  timer read in it (TLX's staggered starts, `while clock64() - t0 < d: pass`). The timer value
+  is data, so such a loop's exit refused the variant (slice soundness). Its registers are Data
+  after it; it is trusted to end (SKILL.md trust item 2). Any other loop reading a timer is
+  translated as before (`tests/ptx/test_interp.py` `DelayLoops`).

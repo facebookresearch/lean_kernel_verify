@@ -303,7 +303,9 @@ A verdict depends on exactly these items (`design.md`, "Trust base"):
    issuing rules are measured on hardware per compiler version), else `ir_ops.md` /
    `ir_ops_cute.md`: one meaning per op, the same for every kernel. Unknown ops are
    hard errors, and so are data values that reach an address, a mask or a barrier
-   operand (slice soundness). Issue counts follow what ptxas emits: a CuTe TMA store
+   operand (slice soundness). A delay loop (integer computation in which every register
+   derives from a timer it reads, `while clock64() - t0 < d: pass`) is translated as
+   nothing: assumed, not checked, to end. Issue counts follow what ptxas emits: a CuTe TMA store
    executed by a whole warp is one write per distinct (coordinates, shared-memory
    source) among its lanes (ptxas issues it in a waterfall loop; DSL 4.4.2 compiles
    with its embedded ptxas 12.9.83); a TMA load or reduce is one per executing lane,

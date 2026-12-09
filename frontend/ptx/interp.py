@@ -892,6 +892,10 @@ class Translator:
 
                 self.flush()
                 gsev.spin(self, node)
+            elif isinstance(node, R.Delay):
+                head = self.k.mem.first_instr(node.header)
+                for r in self.tree.defs[node.header]:
+                    self.env[r] = Data(f"{r} after the delay loop at {self.loc(head)}")
             elif node in (R.CONTINUE, R.BREAK):
                 self.flush()
                 self.end_iteration(node == R.BREAK)
@@ -3730,7 +3734,7 @@ def _starts(node, block: str) -> bool:
         return node.name == block
     if isinstance(node, R.If):
         return node.block == block
-    return isinstance(node, (R.Loop, R.Wait)) and node.header == block
+    return isinstance(node, (R.Loop, R.Wait, R.Delay)) and node.header == block
 
 
 def _effects(seq) -> bool:

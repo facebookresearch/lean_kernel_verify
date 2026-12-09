@@ -276,6 +276,62 @@ class SetInstruction(unittest.TestCase):
         self.assertEqual(self.offset(body, 2), [12])  # 0 < 2
 
 
+class DelayLoops(unittest.TestCase):
+    """A loop of integer computation whose every register derives from a timer read in it
+    (`while clock64() - t0 < d: pass`, a TLX staggered start) has no effect in the model:
+    it is translated as nothing, its registers Data after it."""
+
+    DELAY = """
+    mov.u64 %rd6, %clock64;
+    mul.wide.u32 %rd7, %r2, 1000;
+DELAY:
+    mov.u64 %rd32, %clock64;
+    sub.s64 %rd33, %rd32, %rd6;
+    setp.lt.s64 %p8, %rd33, %rd7;
+    @%p8 bra DELAY;
+"""
+    STORE = """
+    setp.eq.s32 %p1, %r1, 0;
+    @%p1 st.global.b32 [%rd1+8], %r2;
+    ret;
+"""
+
+    def test_delay_loop_is_nothing(self):
+        for timer in ("%clock64", "%globaltimer"):
+            body = self.DELAY.replace("%clock64", timer)
+            f = run(PRE + body + "    nanosleep.u32 20;\n" + self.STORE)
+            self.assertEqual((f.refusals, kir_errors(f)), ([], []))
+            ops = [s["op"] for r in f.roles for s in statements(r["body"])]
+            self.assertNotIn("while", ops)
+            self.assertEqual(
+                [t for t in evaluate(f, {"n": 3}) if t[0] == "gstore"],
+                [("gstore", "x", [2])],
+            )
+        # its registers are Data after it
+        f = run(PRE + self.DELAY + "    cvt.u32.u64 %r3, %rd33;\n"
+                + self.STORE.replace("%r1, 0", "%r3, 0"))  # fmt: skip
+        self.assertIn("reaches the predicate of an event", f.refusals[0]["msg"])
+
+    def test_other_timed_loops_stay_loops(self):
+        # a load or a counter of its own: a loop as before, whose timed exit is data
+        # (slice soundness); an exit the timer does not decide: a loop on that condition
+        pre = PRE + "    mov.b32 %r9, 0;\n    setp.eq.s32 %p9, %r2, 1;\n"
+        other = {
+            "load": "    ld.global.b32 %r9, [%rd1];\n    @%p8 bra DELAY;\n",
+            "counter": "    add.s32 %r9, %r9, 1;\n    @%p8 bra DELAY;\n",
+        }
+        for what, b in other.items():
+            with self.subTest(what):
+                f = run(
+                    pre + self.DELAY.replace("    @%p8 bra DELAY;\n", b) + self.STORE
+                )
+                self.assertIn("reaches a branch condition", f.refusals[0]["msg"])
+        f = run(pre + self.DELAY.replace("@%p8 bra", "@%p9 bra") + self.STORE)
+        self.assertEqual(f.refusals, [])
+        ops = [s["op"] for r in f.roles for s in statements(r["body"])]
+        self.assertIn("while", ops)
+
+
 class ShrunkConstants(unittest.TestCase):
     def test_shift_takes_the_constant_closest_to_zero(self):
         # LLVM writes (n - 2 - i) << 7 as (n + 0x1FFFFFE - i) << 7 (a 2-CTA forward

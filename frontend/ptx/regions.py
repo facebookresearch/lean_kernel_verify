@@ -24,6 +24,16 @@ instruction says) becomes a tree of
                             ends on every path in CONTINUE (a back edge) or BREAK (an edge
                             to `exit`, the one block all exit edges go to, cfg.py's shape
                             rule; several exit edges join there: interp.py's exit flag)
+    Delay(header, exit, blocks)
+                            a delay loop (_delay; `build(..., delays=True)`, the roles
+                            translate.py translates): a natural loop of integer
+                            computation in which every register written derives from a
+                            timer special register (`%clock`, `%clock64`, `%globaltimer`
+                            ...), such as `while clock64() - t0 < d: pass`; no memory
+                            access, event or warp collective. interp.py translates it as
+                            nothing: the model has no time, the loop has no effect but its
+                            registers (Data after it), and it ends once its timer passes
+                            the bound (trusted)
     Wait(instr, header)     the blocking wait pseudo-instruction (_wait): a loop
                             that is exactly `L: try_wait.parity p, [a], ph(, hint); @!p bra
                             L` or `L: try_wait...; @p bra D; bra L; D:`, its predicate p
@@ -75,6 +85,13 @@ class Loop:
 
 
 @dataclass
+class Delay:
+    header: str
+    exit: str
+    blocks: frozenset
+
+
+@dataclass
 class Wait:
     instr: parse.Instr  # mbarrier.try_wait.parity p, [addr], parity(, hint)
     header: str
@@ -103,11 +120,13 @@ class RegionError(Exception):
     """Control flow the region builder cannot structure: refuse the role."""
 
 
-def build(cfg, role, spins=None):
+def build(cfg, role, spins=None, delays=False):
     """The region tree of `role` (a cfg.Role) of the shape-checked `cfg`; `spins` (policy
-    gsync): census wait sites by their loop header's first PTX line, whose loops are GSpin."""
+    gsync): census wait sites by their loop header's first PTX line, whose loops are GSpin;
+    `delays`: delay loops are Delay."""
     g = _Graph(cfg, role)
     g.spins = spins or {}
+    g.delays = delays
     body = _Scope(g, None).seq(role.entry, EXIT)
     defs = {
         h: frozenset(r for b in blk for r in g.writes(b)) for h, blk in g.loops.items()
@@ -277,7 +296,52 @@ class _Scope:
         site = g.spins.get(ins[0].line) if ins and g.spins else None
         if site is not None:
             return GSpin(h, g.exit[h], site, g.loops[h])
+        if g.delays and _delay(g, h):
+            return Delay(h, g.exit[h], g.loops[h])
         return Loop(h, _Scope(g, h).seq(h, EXIT), g.exit[h], g.loops[h])
+
+
+TIMERS = ("%clock", "%clock_hi", "%clock64", "%globaltimer", "%globaltimer_lo",
+          "%globaltimer_hi")  # fmt: skip
+_COLLECTIVES = ("elect", "shfl", "vote", "redux")
+
+
+def _delay(g, h) -> bool:
+    """The loop at h is a delay loop: it reads a timer, every instruction is a branch,
+    `nanosleep` or an integer value row (no warp collective), and every register it
+    writes derives from a timer read in it, so nothing but the time changes from one trip
+    to the next and its exits are decided by the time alone."""
+    instrs = [i for b in g.loops[h] for i in g.instrs(b)]
+    timed, timer = set(), False
+    for i in instrs:
+        if i.base == "bra":
+            continue
+        try:
+            cls = ops.classify(i)[0]
+        except ops.UnknownInstruction:
+            return False
+        mn = ops.mnemonic(i.opcode)
+        if mn == "nanosleep":
+            continue
+        if cls != "value" or mn.split(".")[0] in _COLLECTIVES:
+            return False
+        timer = timer or any(op[0] == "sreg" and op[1] in TIMERS for op in i.operands)
+    changed = True
+    while changed:  # the registers that derive from a timer read in the loop
+        changed = False
+        for i in instrs:
+            ds = dests(i)
+            if i.base == "bra" or not ds or set(ds) <= timed:
+                continue
+            if (
+                any(op[0] == "sreg" and op[1] in TIMERS for op in i.operands)
+                or (reads_of(i) - set(ds)) & timed
+            ):
+                timed.update(ds)
+                changed = True
+    written = {r for i in instrs for r in dests(i)}
+    guards = {i.guard[0] for i in instrs if i.base == "bra" and i.guard is not None}
+    return timer and bool(guards) and (written | guards) <= timed
 
 
 def _wait(g, h):
