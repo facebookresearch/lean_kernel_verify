@@ -6,6 +6,9 @@
 """emit_lean.py's shared terms (run by run_all.sh): an Expr whose Lean text is longer than
 SHARE_MIN is one `def sx<n>`, emitted before its first use and named at every use; emits from
 several threads at once (scripts/lkv.py checks KIRs in a thread pool) equal the serial ones.
+Deep expressions: a gload whose offsets are an add chain far deeper than Python's default
+recursion limit validates (frontend/kir.py) and emits, also in a worker thread, and the
+explicit-stack emission gives the text of a plain recursive one.
 
     python3 -I tests/lean/emit_shared.py      exit 0 iff every check passes
 """
@@ -22,6 +25,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.join(HERE, "..", "..", "frontend"))
 import emit_lean  # noqa: E402
+import kir  # noqa: E402
 
 
 def fixture(name):
@@ -43,8 +47,108 @@ def big(depth):
     return e
 
 
+def deep_offsets(depth):
+    """A TExpr range + 0 + 0 ... (depth adds) plus the splat of a scalar chain N - N + N - N
+    ... of the same depth (masked_overflow's param N; every value stays small)."""
+    t = {"t": "range", "start": 0, "end": 4, "shape": [4], "w": 32}
+    for _ in range(depth):
+        t = {"t": "bin", "o": "add", "a": t, "shape": [4], "w": 32,
+             "b": {"t": "full", "v": 0, "shape": [4], "w": 32}}  # fmt: skip
+    e = {"e": "const", "v": 0, "w": 32}
+    for i in range(depth):
+        e = {"e": "bin", "o": "sub" if i % 2 else "add", "a": e, "w": 32,
+             "b": {"e": "var", "name": "N", "w": 32}}  # fmt: skip
+    return {"t": "bin", "o": "add", "a": t, "shape": [4], "w": 32,
+            "b": {"t": "splat", "a": e, "shape": [4], "w": 32}}  # fmt: skip
+
+
+def reference(n):
+    """The Lean text of an Expr or TExpr by plain recursion (emit_lean before its explicit stack),
+    shared terms through emit_lean._shared."""
+
+    def go(n):
+        if "e" in n:
+            k, w = n["e"], str(n["w"])
+            if k == "const":
+                return emit_lean._shared(
+                    emit_lean.ctor("const", emit_lean.lint(n["v"]), w), "KV.Expr"
+                )
+            if k == "var":
+                return emit_lean._shared(
+                    emit_lean.ctor("var", emit_lean.lstr(n["name"]), w), "KV.Expr"
+                )
+            a, b = go(n["a"]), go(n["b"])
+            return emit_lean._shared(
+                emit_lean.ctor("bin", "." + n["o"], a, b, w, emit_lean.lbool(False)),
+                "KV.Expr",
+            )
+        k, shape, w = n["t"], emit_lean.llist(map(str, n["shape"])), str(n["w"])
+        if k == "range":
+            text = emit_lean.ctor(
+                "range", emit_lean.lint(n["start"]), emit_lean.lint(n["end"]), shape, w
+            )
+        elif k == "full":
+            text = emit_lean.ctor("full", emit_lean.lint(n["v"]), shape, w)
+        elif k == "splat":
+            text = emit_lean.ctor("splat", go(n["a"]), shape, w)
+        else:
+            a, b = go(n["a"]), go(n["b"])
+            text = emit_lean.ctor(
+                "bin", "." + n["o"], a, b, shape, w, emit_lean.lbool(False)
+            )
+        return emit_lean._shared(text, "KV.TExpr")
+
+    limit = sys.getrecursionlimit()
+    sys.setrecursionlimit(max(limit, 100000))
+    return go(n)
+
+
+def check_deep(bad):
+    # the emission alone, at the default recursion limit (nothing raised it yet)
+    try:
+        emit_lean.texpr(deep_offsets(20000))
+    except RecursionError:
+        bad.append("a depth-20000 TExpr does not emit at the default recursion limit")
+    k = fixture("masked_overflow")
+    for depth in (3000, 20000):
+        x = copy.deepcopy(k)
+        x["roles"][0]["body"] = [{"op": "event", "ev": "gload", "loc": "deep.py:1", "tensor": "x",
+                                  "offsets": deep_offsets(depth), "mask": None}]  # fmt: skip
+
+        def check(x=x):  # what scripts/lkv.py does per KIR, in a worker thread as there
+            return kir.validate(x), emit_lean.emit(x, "deep")
+
+        try:
+            with concurrent.futures.ThreadPoolExecutor(1) as pool:
+                errors, text = pool.submit(check).result()
+        except RecursionError:
+            bad.append(
+                f"a depth-{depth} offset does not validate and emit (RecursionError)"
+            )
+            continue
+        if errors:
+            bad.append(f"the depth-{depth} KIR is invalid: {errors[0][-200:]}")
+        if "gload" not in text:
+            bad.append(f"the depth-{depth} gload is missing from the Lean text")
+    # the explicit stack gives the recursive emission's text (shared definitions included)
+    t = deep_offsets(600)
+    emit_lean._SHARED.stack = [emit_lean.Shared(type("C", (), {"pending": []})())]
+    try:
+        got, ref_defs = (
+            emit_lean.texpr(t),
+            list(emit_lean._SHARED.stack[-1].chunks.pending),
+        )
+        emit_lean._SHARED.stack = [emit_lean.Shared(type("C", (), {"pending": []})())]
+        want, defs = reference(t), list(emit_lean._SHARED.stack[-1].chunks.pending)
+    finally:
+        emit_lean._SHARED.stack = []
+    if (got, ref_defs) != (want, defs):
+        bad.append("the explicit-stack emission differs from the recursive one")
+
+
 def main():
     bad = []
+    check_deep(bad)
     k = fixture("eval_semantics")
     role = k["roles"][0]
     e = big(12)

@@ -494,3 +494,9 @@ First public release.
   plus `zext(base)` for the source's `base + i` with `base` negative. A wrap in a `let`, or a
   trunc on a used lane that fits no representative, stays a certain FAIL
   (`tests/lean/masked_overflow`).
+- `frontend/emit_lean.py` emits expressions with an explicit stack instead of recursion (the
+  same text and shared definitions), and `frontend/kir.py` raises Python's recursion limit to
+  what the KIR's nesting needs before validating it (never lowering it). A KIR with an
+  expression deeper than about 500 levels (a lane's add or select chain) stopped `lkv.py check`
+  with "maximum recursion depth exceeded"; such KIRs now check up to the nesting Python's JSON
+  decoder reads, about 9000 levels (`tests/lean/emit_shared.py`).

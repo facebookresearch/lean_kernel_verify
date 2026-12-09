@@ -1668,9 +1668,35 @@ def labels(k):
     return P0_LABELS + (GLOBAL_LABELS if sync else [])
 
 
+def nesting(obj) -> int:
+    """The deepest nesting of dicts and lists in obj, counted without recursion."""
+    depth, stack = 0, [(obj, 1)]
+    while stack:
+        x, d = stack.pop()
+        if isinstance(x, dict):
+            x = x.values()
+        elif not isinstance(x, list):
+            continue
+        depth = max(depth, d)
+        stack.extend((y, d + 1) for y in x if isinstance(y, (dict, list)))
+    return depth
+
+
+def deep_enough(obj) -> None:
+    """Raise Python's recursion limit (never lower it: checkers and emitters may run in several
+    threads, and the limit is the interpreter's) so that a recursive walk of obj fits: the
+    checker recurses about twice per Expr level, and KIR expressions can be thousands of
+    levels deep (a lane's select or add chain). Python frames do not use the C stack, so a
+    higher limit costs only memory for the frames a walk actually makes."""
+    need = 4 * nesting(obj) + 1000
+    if need > sys.getrecursionlimit():
+        sys.setrecursionlimit(need)
+
+
 def validate(obj):
     """Return the list of KIR contract violations in obj (empty iff valid)."""
     errors = []
+    deep_enough(obj)
     _Checker(errors).kernel(obj)
     return errors
 

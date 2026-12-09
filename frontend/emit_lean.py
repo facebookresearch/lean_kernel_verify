@@ -127,6 +127,67 @@ def texpr(t):
 
 
 def _expr(e):
+    """The Lean text of an Expr, its operands through `_shared` (not itself)."""
+    return _emit(e, False)
+
+
+def _texpr(t):
+    """The Lean text of a TExpr, its operands through `_shared` (not itself)."""
+    return _emit(t, True)
+
+
+def _operands(n, tensor: bool) -> list:
+    """The operands of an Expr (tensor False) or TExpr node, each with whether it is a TExpr,
+    in the order its Lean constructor takes them."""
+    if not tensor:
+        k = n["e"]
+        if k in ("bin", "cmp"):
+            return [(n["a"], False), (n["b"], False)]
+        if k == "select":
+            return [(n["c"], False), (n["a"], False), (n["b"], False)]
+        if k in ("ext", "trunc"):
+            return [(n["a"], False)]
+        if k == "load":
+            return [(x, False) for x in n["index"]]
+        return []
+    k = n["t"]
+    if k == "splat":
+        return [(n["a"], False)]
+    if k in ("bcast", "expand", "ext", "trunc"):
+        return [(n["a"], True)]
+    if k in ("bin", "cmp"):
+        return [(n["a"], True), (n["b"], True)]
+    if k == "select":
+        return [(n["c"], True), (n["a"], True), (n["b"], True)]
+    return []
+
+
+def _emit(root, tensor: bool) -> str:
+    """`_expr` / `_texpr` with an explicit stack instead of recursion: KIR expressions can be
+    thousands of nodes deep (a lane's select or add chain), deeper than Python's recursion
+    limit. Operands are emitted in constructor order and each passes through `_shared` when it
+    is complete, as the recursive form did, so the text and the shared definitions' order are
+    the same."""
+    texts: list = []
+    stack = [(root, tensor, False)]
+    while stack:
+        n, t, ready = stack.pop()
+        ops = _operands(n, t)
+        if not ready:
+            stack.append((n, t, True))
+            stack.extend((c, ct, False) for c, ct in reversed(ops))
+            continue
+        args = texts[len(texts) - len(ops) :]
+        del texts[len(texts) - len(ops) :]
+        text = _texpr_text(n, args) if t else _expr_text(n, args)
+        texts.append(
+            text if not stack else _shared(text, "KV.TExpr" if t else "KV.Expr")
+        )
+    return texts[0]
+
+
+def _expr_text(e, args):
+    """The Lean text of Expr node `e` given its operands' texts (`_operands` order)."""
     k, w = e["e"], str(e["w"])
     if k == "const":
         return ctor("const", lint(e["v"]), w)
@@ -136,54 +197,44 @@ def _expr(e):
         return ctor(k, str(e["axis"]), w)
     if k == "bin":
         return ctor(
-            "bin",
-            "." + e["o"],
-            expr(e["a"]),
-            expr(e["b"]),
-            w,
-            lbool(e.get("addr", False)),
+            "bin", "." + e["o"], args[0], args[1], w, lbool(e.get("addr", False))
         )
     if k == "cmp":
-        return ctor("cmp", "." + e["o"], expr(e["a"]), expr(e["b"]), w)
+        return ctor("cmp", "." + e["o"], args[0], args[1], w)
     if k == "select":
-        return ctor("select", expr(e["c"]), expr(e["a"]), expr(e["b"]), w)
+        return ctor("select", args[0], args[1], args[2], w)
     if k == "ext":
-        return ctor("ext", lbool(e["signed"]), expr(e["a"]), w)
+        return ctor("ext", lbool(e["signed"]), args[0], w)
     if k == "trunc":
-        return ctor("trunc", expr(e["a"]), w, lbool(e.get("addr", False)))
+        return ctor("trunc", args[0], w, lbool(e.get("addr", False)))
     if k == "load":
-        return ctor("load", lstr(e["tensor"]), llist(map(expr, e["index"])), w)
+        return ctor("load", lstr(e["tensor"]), llist(args), w)
     raise AssertionError(k)  # unreachable after kir.validate
 
 
-def _texpr(t):
+def _texpr_text(t, args):
+    """The Lean text of TExpr node `t` given its operands' texts (`_operands` order)."""
     k, shape, w = t["t"], llist(map(str, t["shape"])), str(t["w"])
     if k == "range":
         return ctor("range", lint(t["start"]), lint(t["end"]), shape, w)
     if k == "splat":
-        return ctor("splat", expr(t["a"]), shape, w)
+        return ctor("splat", args[0], shape, w)
     if k in ("bcast", "expand"):
-        return ctor(k, texpr(t["a"]), str(t["axis"]), shape, w)
+        return ctor(k, args[0], str(t["axis"]), shape, w)
     if k == "bin":
         return ctor(
-            "bin",
-            "." + t["o"],
-            texpr(t["a"]),
-            texpr(t["b"]),
-            shape,
-            w,
-            lbool(t.get("addr", False)),
+            "bin", "." + t["o"], args[0], args[1], shape, w, lbool(t.get("addr", False))
         )
     if k == "cmp":
-        return ctor("cmp", "." + t["o"], texpr(t["a"]), texpr(t["b"]), shape, w)
+        return ctor("cmp", "." + t["o"], args[0], args[1], shape, w)
     if k == "select":
-        return ctor("select", texpr(t["c"]), texpr(t["a"]), texpr(t["b"]), shape, w)
+        return ctor("select", args[0], args[1], args[2], shape, w)
     if k == "full":
         return ctor("full", lint(t["v"]), shape, w)
     if k == "ext":
-        return ctor("ext", lbool(t["signed"]), texpr(t["a"]), shape, w)
+        return ctor("ext", lbool(t["signed"]), args[0], shape, w)
     if k == "trunc":
-        return ctor("trunc", texpr(t["a"]), shape, w, lbool(t.get("addr", False)))
+        return ctor("trunc", args[0], shape, w, lbool(t.get("addr", False)))
     raise AssertionError(k)
 
 
