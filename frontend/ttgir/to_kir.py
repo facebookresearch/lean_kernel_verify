@@ -57,7 +57,7 @@ kir/report.json: {variant, kernel, inputs (those with a launch of the specializa
 the P0 translation's "kir" or "error" and "kind" (none for a geometry the legacy P0
 translation does not check), "nb": {status, kir | error} (P0-6), "p1": [{status, kir |
 error, specs}] (one entry per result of the P1 pass, each P1 spec in one: the P1 KIR and
-the specs it decides first; both specs not_checked in the legacy translation)}. It is
+the specs it decides first; every spec not_checked in the legacy translation)}. It is
 written before the first task, every result still to come an error (to_kir stopped before
 it), and again as each line is logged, so a to_kir that stops leaves every result it
 logged.
@@ -1962,7 +1962,7 @@ class Done(NamedTuple):
     kind "gap" or "error" (failure_kind) with its message in `text` and the exception's
     class in `exc` (_loaded gives it back). A P1 pass's `others`: (spec, kind, text) of
     each P1 spec its KIR does not decide (translate_p1's results: "none", "gap",
-    "error"); without them a failure of the P1 pass is both specs'."""
+    "error"); without them a failure of the P1 pass is every spec's."""
 
     kind: str
     text: str = ""
@@ -2119,7 +2119,7 @@ def _plan(dump: dict, passes: tuple) -> tuple[list, list]:
 # The P1 result of a variant of the legacy translation, which has no P1 pass.
 LEGACY_P1 = Done(
     "not_checked",
-    "P1-1 and P1-2 not checked: the legacy TTGIR translation has no P1 pass",
+    "P1-1, P1-2 and P1-3 not checked: the legacy TTGIR translation has no P1 pass",
 )
 
 
@@ -2127,7 +2127,7 @@ def p1_entries(kir: str, r: Done) -> list:
     """report.json's "p1" of a P1 pass's result (p1specs.entries): the P1 KIR (`kir`) and
     the specs it decides, if any, then one entry per (status, why) of the specs it does not
     decide; a result without `others` (a failure of the whole pass, the legacy translation,
-    to_kir stopped) is both specs'."""
+    to_kir stopped) is every spec's."""
     if r.kind == "kir":
         checked = {"status": "checked", "kir": kir, "specs": list(r.p1)}
         return p1specs.entries(checked, r.others)

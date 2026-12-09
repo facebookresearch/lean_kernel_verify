@@ -1121,7 +1121,7 @@ def ledger (h : Host) (c : ClusterTrace) (precise : Bool := false) : Array SlotL
     for (e, pos) in rt.events.zipIdx do
       match e.ev with
       | .barInit s n => L := bump L (slot s) e.loc r id fun l => { l with inits := l.inits.push (n, e.loc) }
-      | .arrive s n async =>
+      | .arrive s n async _ =>
         L := bump L (slot s) e.loc r
           (fun rs => { rs with arrivals := rs.arrivals.push (pos, rs.total + n),
                                firstCommit := rs.firstCommit.orElse fun _ => if async then some rs.arrivals.size else none })

@@ -29,7 +29,9 @@
 #    p1/expected_messages.txt and p1/report_checks.txt, and for every
 #    tests/lean/p1_2 fixture (P1-2 async store sources reuse ordered; written by
 #    p1_2/make_fixtures.py into $LKV_TEST_OUT/gen/p1_2) against p1_2/expected.txt (one P1-2
-#    column) and its message files.
+#    column) and its message files, and for every tests/lean/p1_3 fixture (P1-3 async-proxy
+#    shared-memory accesses ordered; written by p1_3/make_fixtures.py into
+#    $LKV_TEST_OUT/gen/p1_3) against p1_3/expected.txt (one P1-3 column) and its message files.
 # 4. The same for every tests/lean/nb fixture (P0-6 KIR, named barriers convergent; written
 #    by nb/make_fixtures.py into $LKV_TEST_OUT/gen/nb) against nb/expected.txt (one P0-6
 #    column), nb/expected_messages.txt and nb/report_checks.txt.
@@ -45,7 +47,8 @@
 #    the one computed from scratch, and in every cluster of a P1 KIR the pair searches find
 #    the pairs of a search that tries every pair, in the same order (TmemReuse.pairs, the window
 #    search, on every input of a p1 fixture, StoreReuse.pairs, the cursor search, on every input
-#    of a p1_2 fixture, and each wherever the KIR names its spec); one `SELFCHECK <input> OK`
+#    of a p1_2 fixture, ProxyFence.pairs on every input of a p1_3 fixture, and each wherever the
+#    KIR names its spec); one `SELFCHECK <input> OK`
 #    line per input. The fixtures of NO_SELFCHECK below have none. emit_shared.py: the
 #    emitted Lean's shared terms (`sx<n>`) are defined before their uses and emits from
 #    several threads equal the serial ones.
@@ -80,7 +83,8 @@ check_theorems() {
 }
 
 # check_self NAME LEAN OUT [SEARCH]: one `SELFCHECK <input> OK` line in OUT per self-check of
-# LEAN (emit_lean.py --with-selfcheck), no DIFF line, and with SEARCH (TmemReuse, StoreReuse)
+# LEAN (emit_lean.py --with-selfcheck), no DIFF line, and with SEARCH (TmemReuse, StoreReuse,
+# ProxyFence)
 # every one of them compared SEARCH.pairs with its reference search (lean/KV/SelfCheck.lean 3.).
 nself=0
 npairs=0
@@ -97,7 +101,7 @@ check_self() {
     (( n == got )) || bad "$1: $4.pairs not compared with its reference search on $((got - n)) of $got inputs (output in $3)"
   fi
   nself=$((nself + want))
-  npairs=$((npairs + $(grep '^SELFCHECK .* OK' "$3" | grep -o 'Reuse\.pairs (' | wc -l)))
+  npairs=$((npairs + $(grep '^SELFCHECK .* OK' "$3" | grep -oE '(Reuse|Fence)\.pairs \(' | wc -l)))
 }
 
 # Fixtures emitted without the self-checks: p1/s2t_drain_scale, 13998 TMEM accesses in one CTA
@@ -121,7 +125,7 @@ check_fixtures() {
   shift 2
   local dir="$T${sub:+/$sub}" labels="$*" re f n name lean out status want got fx line self search
   re="(${labels// /|})"
-  case "$sub" in p1) search=TmemReuse ;; p1_2) search=StoreReuse ;; *) search= ;; esac
+  case "$sub" in p1) search=TmemReuse ;; p1_2) search=StoreReuse ;; p1_3) search=ProxyFence ;; *) search= ;; esac
   local checks=("$dir/expected_messages.txt")
   [[ -f "$dir/report_checks.txt" ]] && checks+=("$dir/report_checks.txt")
   for f in "$kirs"/*.kir.json; do
@@ -169,7 +173,7 @@ check_fixtures() {
   done
 }
 
-for sub in p1 p1_2 nb gsync; do
+for sub in p1 p1_2 p1_3 nb gsync; do
   python3 -I "$T/$sub/make_fixtures.py" "$OUT/gen/$sub" || bad "$sub/make_fixtures.py"
 done
 check_fixtures "" "$T" P0-1 P0-2 P0-3 P0-4 P0-5
@@ -179,6 +183,9 @@ check_fixtures p1 "$OUT/gen/p1" P1-1
 # P1-2 fixtures: one P1-2 verdict per input (#lkv_check_p1, theorem KV.Holds .storeReuse); every
 # self-check compares StoreReuse.pairs with its reference search.
 check_fixtures p1_2 "$OUT/gen/p1_2" P1-2
+# P1-3 fixtures: one P1-3 verdict per input (#lkv_check_p1, theorem KV.Holds .proxyFence); every
+# self-check compares ProxyFence.pairs with its reference search.
+check_fixtures p1_3 "$OUT/gen/p1_3" P1-3
 # P0-6 fixtures: one P0-6 verdict per input (#lkv_check_nb, theorem KV.Holds .namedBarriers).
 check_fixtures nb "$OUT/gen/nb" P0-6
 
@@ -194,4 +201,4 @@ if (( failures )); then
   echo "run_all: $failures check(s) failed ($nfix fixtures, outputs in $OUT)"
   exit 1
 fi
-echo "run_all: OK: $nfix fixtures, $nverdicts (input, spec) verdicts as expected, theorems match, counterexample, note and report-check texts as expected; $nself self-checked inputs, the pair searches (TmemReuse.pairs, StoreReuse.pairs) on $npairs"
+echo "run_all: OK: $nfix fixtures, $nverdicts (input, spec) verdicts as expected, theorems match, counterexample, note and report-check texts as expected; $nself self-checked inputs, the pair searches (TmemReuse.pairs, StoreReuse.pairs, ProxyFence.pairs) on $npairs"

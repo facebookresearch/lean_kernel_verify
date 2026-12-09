@@ -1,0 +1,54 @@
+{
+ "name": "proxy_fence_clc_tlx",
+ "description": "P1-3 on a CLC response (tests/e2e/kernels/lkv_e2e_proxy_fence_tlx.py `clc_tiles`): a persistent CLC loop, each CTA storing out[t] = t + 1 for the tiles it runs; the try_cancel response lands in shared memory through the async proxy, the CTA reads it with a generic load and releases it for the next try_cancel. 9 tiles on 2 SMs, 64 KB of shared memory per CTA: 6 CTAs are resident, so under the round_robin and greedy schedules running CTAs cancel the 3 pending ones and issue another try_cancel after reading a response. fenced: tlx.fence_async_shared after the read, before the release, as tlx.clc_consumer does (PASS); unfenced: no fence, compiled with disable_all_nv_fence_insertion (P1-3 FAIL under round_robin and greedy; PASS under `none`, where every try_cancel fails and none follows a read); one_tile: a single CTA, one try_cancel (PASS without the fence).",
+ "src_root": "../kernels",
+ "source": "tests/e2e/kernels/lkv_e2e_proxy_fence_tlx.py",
+ "module": "lkv_e2e_proxy_fence_tlx",
+ "entry": "run_clc_tiles",
+ "kernel": "clc_tiles",
+ "num_sms": 2,
+ "intended_writes": {
+  "out_ptr": "all"
+ },
+ "inputs": [
+  {
+   "name": "fenced_nine_tiles",
+   "args": {
+    "out": {
+     "dtype": "int32",
+     "shape": [
+      9
+     ]
+    },
+    "fence": 1,
+    "insert": false
+   }
+  },
+  {
+   "name": "unfenced_nine_tiles",
+   "args": {
+    "out": {
+     "dtype": "int32",
+     "shape": [
+      9
+     ]
+    },
+    "fence": 0,
+    "insert": false
+   }
+  },
+  {
+   "name": "unfenced_one_tile",
+   "args": {
+    "out": {
+     "dtype": "int32",
+     "shape": [
+      1
+     ]
+    },
+    "fence": 0,
+    "insert": false
+   }
+  }
+ ]
+}

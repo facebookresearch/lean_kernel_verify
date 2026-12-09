@@ -24,16 +24,16 @@ Entry points.
   whose transaction bytes break it only through another CTA's landings that may complete
   a later phase than their issue order shows (Ledger.lean, "Landers"), for P0-6 on an
   `nb_open` not marked certain or a pairing it cannot decide (NamedBarriers.lean), or for
-  P1-1 and P1-2 pairs that only the lockstep reading, named barriers used with two counts
+  P1-1..P1-3 pairs that only the lockstep reading, named barriers used with two counts
   in no fixed per-phase pattern or another round of a ledger that does not converge might
-  order, P1-1 and P1-2 pairs after a wait the P1 ledger finds blocked, P1-2's other
-  undecided pairs and its stores whose bytes meet shared bytes written outside its events
-  (KIR change 19; TmemReuse.lean, StoreReuse.lean). The evaluation-error line names the
-  kind (Eval.lean `ErrKind`).
+  order, P1-1..P1-3 pairs after a wait the P1 ledger finds blocked, P1-2's and P1-3's other
+  undecided pairs and P1-2's stores whose bytes meet shared bytes written outside its events
+  (KIR change 19; TmemReuse.lean, StoreReuse.lean, ProxyFence.lean). The evaluation-error
+  line names the kind (Eval.lean `ErrKind`).
 * A role that loads metadata outside the tensor stops there (Eval.lean): P0-1 fails with
-  that load, and P0-2..P0-6, P1-1 and P1-2 hold only on runs where every role trace is
+  that load, and P0-2..P0-6 and P1-1..P1-3 hold only on runs where every role trace is
   complete. On other runs they are false, listed with the counterexamples that are
-  certain anyway: P0-2/P0-4 (P1-1/P1-2) on the clusters whose roles all completed,
+  certain anyway: P0-2/P0-4 (P1-1..P1-3) on the clusters whose roles all completed,
   P0-3/P0-5 on the events evaluated (no coverage holes), P0-6 on the CTAs whose roles all
   completed and the single events that ran. A spec without such a counterexample is
   undecided. A role whose `assume` does not hold (KIR change 16) stops the same way,
@@ -53,6 +53,7 @@ import KV.Spec.MaskElision
 import KV.Spec.TmemReuse
 import KV.Spec.NamedBarriers
 import KV.Spec.StoreReuse
+import KV.Spec.ProxyFence
 import KV.Spec.Global
 
 namespace KV
@@ -66,6 +67,7 @@ def SpecId.Holds : SpecId → Run → Prop
   | .namedBarriers, r => r.complete ∧ NamedBarriers.Holds r
   | .tmemReuse, r => r.complete ∧ TmemReuse.Holds r
   | .storeReuse, r => r.complete ∧ StoreReuse.Holds r
+  | .proxyFence, r => r.complete ∧ ProxyFence.Holds r
   | .gwait, r => Global.Holds r = true
 
 /-- The decision of `s.Holds r`, by an `if` chain: only the asked spec runs (a `match` on the
@@ -80,6 +82,7 @@ def SpecId.holdsB (s : SpecId) (r : Run) : Bool :=
   else if s matches .namedBarriers then r.complete && decide (NamedBarriers.Holds r)
   else if s matches .tmemReuse then r.complete && decide (TmemReuse.Holds r)
   else if s matches .storeReuse then r.complete && decide (StoreReuse.Holds r)
+  else if s matches .proxyFence then r.complete && decide (ProxyFence.Holds r)
   else Global.Holds r
 
 instance (s : SpecId) (r : Run) : Decidable (s.Holds r) :=
@@ -103,7 +106,7 @@ instance (s : SpecId) (k : Kernel) (i : Input) : Decidable (Holds s k i) :=
 each is computed when first read, at most once (before, the report and every decision computed
 their own: three barrier-ledger computations per P0 input, two P1-ledger computations per P1
 spec, P0-1's, P0-3's and P0-5's decisions twice and P0-3's targets three times, P0-6's analysis,
-P1-1's and P1-2's pair searches twice, and a P0 input with sync tensors its barrier ledgers once
+P1-1's, P1-2's and P1-3's pair searches twice, and a P0 input with sync tensors its barrier ledgers once
 more and P0-7's analysis twice). -/
 structure Shared where
   ledgers : Thunk Ledgers
@@ -120,6 +123,8 @@ structure Shared where
   tensormap pairs of two clusters). -/
   tmem : Thunk (Array (TmemReuse.P1Cta × Array (Nat × Nat × TmemReuse.PairKind)))
   store : Thunk StoreReuse.ClusterPairs
+  /-- The P1-3 contexts with their conflicting pairs. -/
+  proxy : Thunk ProxyFence.ClusterPairs
   /-- P0-7's analysis (`Global.analyze` with the barrier ledgers). -/
   global : Thunk Global.Outcome
 
@@ -137,6 +142,7 @@ def Shared.ofLedgers (r : Run) (Ls : Thunk Ledgers) (L1 : Thunk Ledgers := Thunk
     named := Thunk.mk fun _ => NamedBarriers.analyze r,
     tmem := Thunk.mk fun _ => TmemReuse.withPairs (TmemReuse.cols r) (TmemReuse.p1Ctas r L1.get),
     store := Thunk.mk fun _ => StoreReuse.withPairs (StoreReuse.ctxs r L1.get),
+    proxy := Thunk.mk fun _ => ProxyFence.withPairs (ProxyFence.ctxs r L1.get),
     global := Thunk.mk fun _ => Global.analyze r Ls.get }
 
 def Shared.of (r : Run) : Shared := Shared.ofLedgers r (Thunk.mk fun _ => r.ledgersPar)
@@ -160,6 +166,7 @@ def SpecId.holdsWith (s : SpecId) (r : Run) (sh : Shared) : Bool :=
   else if s matches .namedBarriers then r.complete && sh.named.get.ok
   else if s matches .tmemReuse then r.complete && TmemReuse.holdsB (TmemReuse.cols r) sh.tmem.get
   else if s matches .storeReuse then r.complete && StoreReuse.holdsOnB sh.store.get
+  else if s matches .proxyFence then r.complete && ProxyFence.holdsOnB sh.proxy.get
   else r.complete && sh.global.get.ok
 
 theorem NamedBarriers.decide_holds (r : Run) :
@@ -180,13 +187,16 @@ theorem holdsWith_of (s : SpecId) (r : Run) : s.holdsWith r (Shared.of r) = s.ho
   have hs : StoreReuse.holdsOnB (Shared.of r).store.get = decide (StoreReuse.Holds r) := by
     show StoreReuse.holdsOnB (StoreReuse.withPairs (StoreReuse.ctxs r r.ledgersP1Par)) = _
     rw [Run.ledgersP1Par_eq]; exact StoreReuse.holdsOnB_eq _
+  have hp : ProxyFence.holdsOnB (Shared.of r).proxy.get = decide (ProxyFence.Holds r) := by
+    show ProxyFence.holdsOnB (ProxyFence.withPairs (ProxyFence.ctxs r r.ledgersP1Par)) = _
+    rw [Run.ledgersP1Par_eq]; exact ProxyFence.holdsOnB_eq _
   have hl : (Shared.of r).ledgers.get = r.ledgers := Run.ledgersPar_eq r
   have hn : (Shared.of r).named.get = NamedBarriers.analyze r := rfl
   have hg : (Shared.of r).global.get = Global.analyze r r.ledgers := by
     show Global.analyze r r.ledgersPar = _
     rw [Run.ledgersPar_eq]
   cases s <;> cases h : r.complete <;>
-    simp [SpecId.holdsWith, SpecId.holdsB, h, hb, hc, hm, ht, hs, hl, hn, hg, TripCount.Holds,
+    simp [SpecId.holdsWith, SpecId.holdsB, h, hb, hc, hm, ht, hs, hp, hl, hn, hg, TripCount.Holds,
       Barrier.Holds, NamedBarriers.decide_holds, Global.Holds]
 
 theorem decide_holds (s : SpecId) (r : Run) : decide (s.Holds r) = s.holdsB r := by
@@ -239,8 +249,9 @@ theorem Run.certainPart_eq_self (r : Run) (h : r.assumeStopped = false) : r.cert
 
 /-- Spec `s`'s result with verdict `holds` and its part of the P1 summary line (P1-1: accesses,
 conflicting pairs, those after a blocked wait if any, named barriers, blocked waits; P1-2: bulk
-stores, writes, unordered pairs), from one analysis of the shared pair searches `sh` (`s` is
-`.tmemReuse` or `.storeReuse`). -/
+stores, writes, unordered pairs; P1-3: generic and async-proxy accesses, proxy fences, unordered
+pairs), from one analysis of the shared pair searches `sh` (`s` is `.tmemReuse`, `.storeReuse`
+or `.proxyFence`). -/
 def SpecId.p1Part (s : SpecId) (r : Run) (sh : Shared) (holds : Bool) : SpecResult × String :=
   let slots (named : Nat) (incons : Array Int) (blocked : Nat) : String :=
     s!"{named} named-barrier slot(s)" ++
@@ -251,11 +262,18 @@ def SpecId.p1Part (s : SpecId) (r : Run) (sh : Shared) (holds : Bool) : SpecResu
      s!"{o.accesses} TMEM accesses, {o.pairs} conflicting pair(s) classified ({o.lockOnly} ordered only under the lockstep contents" ++
        (if o.afterBlocked == 0 then "" else s!", {o.afterBlocked} unordered after a blocked wait") ++ "), " ++
        slots o.named o.inconsistent o.blocked)
-  else
+  else if s matches .storeReuse then
     let o := StoreReuse.analyze.analyzeWith r sh.store.get
     ({ spec := s, holds, issues := o.issues, notes := o.notes, certain := o.certain },
      s!"P1-2: {o.stores} bulk store(s){if o.met = 0 then "" else s!" ({o.met} meeting shared bytes written outside the events)"}, " ++
        s!"{o.writes} write(s), {o.pairs} unordered conflicting pair(s) ({o.undecided} undecided), " ++
+       slots o.named o.inconsistent o.blocked)
+  else
+    let o := ProxyFence.analyze.analyzeWith r sh.proxy.get
+    ({ spec := s, holds, issues := o.issues, notes := o.notes, certain := o.certain },
+     s!"P1-3: {o.gens} generic and {o.asys} async-proxy shared-memory access(es) ({o.landings} landing(s)" ++
+       (if o.met = 0 then "" else s!", {o.met} meeting shared bytes accessed outside the events") ++ "), " ++
+       s!"{o.fences} proxy fence(s), {o.pairs} unordered conflicting pair(s) ({o.undecided} undecided), " ++
        slots o.named o.inconsistent o.blocked)
 
 /-- Verdict, counterexamples and notes of spec `s` on run `r` from the shared analyses `sh`
@@ -299,7 +317,7 @@ def SpecId.resultWith (s : SpecId) (r : Run) (sh : Shared) : SpecResult :=
   | .namedBarriers =>
     let o := sh.named.get
     { spec := s, holds, issues := un ++ o.certain ++ o.undecided, notes := #[], certain := !o.certain.isEmpty }
-  | .tmemReuse | .storeReuse => (s.p1Part r sh holds).1
+  | .tmemReuse | .storeReuse | .proxyFence => (s.p1Part r sh holds).1
   | .gwait =>
     let o := sh.global.get
     { spec := s, holds, issues := o.issues, notes := #[], certain := o.certain }
@@ -324,7 +342,7 @@ CTAs and the roles, then
 * P0: the events, the role traces that stop (blocked forever at a take, `Run.hangs`), the
   elision flags the input sets, and with sync tensors the stores, takes and claims
   (`Global.summary`);
-* P1 (references/specs.md, "P1-1", "P1-2"): the events, per P1 spec its counts (`SpecId.p1Part`),
+* P1 (references/specs.md, "P1-1", "P1-2", "P1-3"): the events, per P1 spec its counts (`SpecId.p1Part`),
   the role traces that stop;
 * P0-6 (references/specs.md, "P0-6"): named barrier operations, `nb_open` events, `nb_rep` regions
   reached, the arrivals the warp-ahead reading holds. -/

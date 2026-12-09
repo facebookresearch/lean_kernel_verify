@@ -86,11 +86,11 @@ theorem not_holds_of_verdicts {ss : List SpecId} {k : Kernel} {i : Input} {bs : 
 def SpecId.ctorName : SpecId → String
   | .bounds => "bounds" | .tripCount => "tripCount" | .coverage => "coverage"
   | .barrier => "barrier" | .maskElision => "maskElision" | .namedBarriers => "namedBarriers"
-  | .tmemReuse => "tmemReuse" | .storeReuse => "storeReuse" | .gwait => "gwait"
+  | .tmemReuse => "tmemReuse" | .storeReuse => "storeReuse" | .proxyFence => "proxyFence" | .gwait => "gwait"
 
 def SpecId.every : List SpecId :=
   [.bounds, .tripCount, .coverage, .barrier, .maskElision, .namedBarriers, .tmemReuse, .storeReuse,
-   .gwait]
+   .proxyFence, .gwait]
 
 open Lean Elab Command Meta
 

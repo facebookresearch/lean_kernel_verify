@@ -40,8 +40,8 @@ dump.json: per compiled kernel its PTX; per launch a LaunchRecord (grid, block, 
   |   cfg.py       basic blocks, the shape check, roles (the Triton warp-specialize dispatch)
   |   regions.py   region tree: ifs, loops, the blocking mbarrier wait
   |   interp.py    thread model, slicing, partition refinement: KIR statements per role
-  |   ops.py       op table; event rules in mem.py, tma.py, sync.py, cluster.py, tmem.py (P1)
-  |                and bulk.py (P1-2)
+  |   ops.py       op table; event rules in mem.py, tma.py, sync.py, cluster.py, tmem.py (P1),
+  |                bulk.py (P1-2, P1-3) and proxy.py (P1-3)
   |   anchors.py   the case's work anchors
   |   p1specs.py   the P1 specs, why one has nothing to check, report.json's statuses and "p1"
   |                entries: shared by both frontends' to_kir, their legacy translations too
@@ -50,7 +50,7 @@ Facts (or the refusal that stopped the variant)
   | frontend/ttgir/to_kir.py build_ptx | frontend/cute/to_kir.py PtxVariant.assemble
   v
 KIR, `ir` "ptx", written only if frontend/kir.py accepts it; a P1 KIR from a second pass
-(P1-1 and P1-2, both families); the P0-6 KIR from a pass of its own (nbar.py, both
+(P1-1, P1-2 and P1-3, both families); the P0-6 KIR from a pass of its own (nbar.py, both
 families, either translation); each again for a TLX launch's all-preferred geometry
 ```
 
@@ -551,7 +551,7 @@ Coordinates, footprints, transaction bytes, issuing threads, sub-byte formats:
   P0-3 counts writes over the whole grid and holds for a mix only if every aligned group
   of CTAs writes the same elements in both geometries, which is not checked
   ("Limitations"). There is a P1 KIR per geometry too (`<spec>@cluster<dims>.p1.json`,
-  P1-1 and P1-2); both specs decide each cluster on its own except a tensormap that one
+  P1-1..P1-3); the P1 specs decide each cluster on its own except a tensormap that one
   cluster's stores read and another cluster writes (P1-2's F2 across clusters), so they
   hold for every mix if they hold in both, except that cross-cluster check, which pairs
   only clusters of one geometry ("Limitations"). With CLC the all-preferred P0 and P1
@@ -615,7 +615,7 @@ condition that is uniform per warp sets them (the work item is the role's).
 ## P1 pass (both families)
 
 In the PTX translation (LKV_FRONTEND=ptx, the default) both frontends translate a
-variant's PTX a second time with the P1 rules into one P1 KIR for P1-1 and P1-2
+variant's PTX a second time with the P1 rules into one P1 KIR for P1-1, P1-2 and P1-3
 (TLX/Triton: every specialization and geometry, also where its P0 translation is refused;
 CuTe: every variant its P0 pass translates, its P0 KIR valid or not, unless the provenance
 check refuses its inputs: `to_kir.run`, `frontend_cute.md` report.json `p1`): CuTe
@@ -626,17 +626,22 @@ decides: for P1-1 `tmem` and `tmem_wait` events and the top-level `tmem` (`kir.m
 change 10; `frontend/ptx/tmem.py`, `ir_ops_ptx.md`, "tcgen05"), for P1-2 the bulk store,
 group, write and warp-sync events below and the top-level `p1` and `cta_threads`, the
 block's threads (`kir.md` changes 15 and 20; `frontend/ptx/bulk.py`, `ir_ops_ptx.md`,
-"P1-2"). The top-level `p1` names the specs the KIR decides; a KIR with `tmem` and no
+"P1-2"), for P1-3 the same writes, landings, stores and warp syncs with the reads and
+proxy fences below (`kir.md` change 24; `frontend/ptx/proxy.py`, "P1-3 pass"). The
+top-level `p1` names the specs the KIR decides; a KIR with `tmem` and no
 `p1` decides P1-1 alone (so a CuTe P1 KIR without a bulk store is the one the CuTe pass
 always made).
 
-One pass decides both specs (`translate.translate_p1`), and one spec's refusal never
-takes the other's verdict: a refusal tagged by one spec's rules (R1-R3, R5, R6 and R10
-below for P1-1, `P1-2: ...` for P1-2) leaves that spec refused and the pass runs again
-for the other; one that neither spec's rules make (R7, `mbarrier.inval`, a branch on
-data, the P0 rules) runs each spec alone. A variant without tcgen05 instructions has no
-P1-1, one without a bulk store no P1-2 (`not_applicable`), both seen in its parsed PTX
-before anything is translated (also where the translation would be refused). The
+One pass decides every spec (`translate.translate_p1`), and one spec's refusal never
+takes another's verdict: a refusal tagged by one spec's rules (R1-R3, R5, R6 and R10
+below for P1-1, `P1-2: ...` for P1-2, `P1-3: ...` for P1-3) leaves that spec refused and
+the pass runs again for the others; one that no spec's rules make (R7, `mbarrier.inval`, a
+branch on data, the P0 rules, and a refusal of an event both P1-2 and P1-3 read while both
+are decided) runs each spec alone. A variant without tcgen05 instructions has no P1-1, one
+without a bulk store no P1-2, one without an async-proxy access of shared memory (a TMA or
+bulk copy into it, a bulk store, a CLC `try_cancel`) no P1-3 (`not_applicable`), each seen
+in its parsed PTX before anything is translated (also where the translation would be
+refused). The
 frontend's report.json `p1` lists one entry per outcome, each naming its `specs`: the KIR
 (`checked`) first, then the specs refused (`refused`), failed (`error`, an internal
 failure) or not applicable, with their reasons (the TLX/Triton `to_kir` also logs them,
@@ -657,7 +662,7 @@ the P1 specs read only events, so a dead `let` matters only where it fails on it
 (P0-1). A CuTe role's `threads_per_issue` is here the gcd of the threads that issue its
 arrives ("Family conventions"), so that P1-2 can tell an arrive every thread of the role
 issues (`specs.md` "P1-2"; a TLX/Triton role's is 1: P1-2 takes none of its arrives as
-every thread's).
+every thread's). P1-3 reads the arrive's own `every` instead (P1-3 pass).
 
 ### P1-1 pass
 
@@ -794,6 +799,72 @@ barrier reached by part of the role, a named-barrier id or count that is not con
 an mbarrier wait, arrive or commit under a runtime lane condition in a role of several
 warps. Untagged, so both specs': `mbarrier.inval` (`mbarrier.inval in the P1 pass`: its
 cycle orders the tcgen05 ops P1-1 checks).
+
+### P1-3 pass
+
+Events (`kir.md` change 24; `proxy.py`, and `bulk.py` for what P1-2 reads too). The
+async-proxy accesses are bulk.py's: a TMA or bulk g2s load's landing, a shared::cluster
+bulk copy's landing in another CTA, and a CLC response (`clusterlaunchcontrol.try_cancel`,
+16 bytes, TLX/Triton only: an `smem_write` naming the mbarrier of the CLC `tma_load`; with
+`.multicast::cluster::all` one per CTA of the cluster) are `smem_write`s with `async` and
+`proxy` `"async"`; a bulk store's source is its `bulk_store`. A multicast TMA load's landing
+names its destination CTA's slot (`bar`/`idx` with `cta`), the slot each destination's
+bytes complete on, where its load has a CTA mask and no `leader`; a shared::cluster bulk
+copy's landing names the slot of its `complete_tx` (its load) in the destination CTA. A TMA
+or bulk load whose destination is a shared::cluster address of the issuing CTA (a mapa to its
+own rank; the P0 rule refuses another destination) names its load's slot: in a cluster of one
+CTA as a local landing does, for P1-2 too, and in a cluster of several CTAs as the slot in
+that CTA (`bar`/`idx` with `cta`, P1-3 only). The landings of `cp.async`,
+`st.async` and `red.async` are generic-proxy writes (no `proxy`; PTX ISA: those copies
+access memory through the generic proxy), as are bulk.py's plain writes of shared memory.
+Generic reads of shared memory are `smem_read`s: `ld.shared` and a generic `ld` of a shared
+address (the vector width times the element size), `ldmatrix` (m8n8 .x1/.x2/.x4, m16n16
+.x1/.x2: each of the first 8 or 16 rows' lanes gives the address of a 16-byte row, ISA
+`ldmatrix`), one event of the threads of the role that execute the instruction, its offsets
+a tensor over the role's threads (the `%t` axis of `interp.mem_event`) with a `mask` of the
+executing ones (absent: every thread), or one per executing thread (`warp`, `lane`; absent:
+the elected lane) where one thread executes it or no tensor expression carries its offset.
+A read through a mapa address names that CTA (`cta`); `ld.shared::cluster` has no op-table
+row, so every pass refuses it. A bi-directional `fence.proxy.async` with no state space,
+`.shared::cta` or `.shared::cluster` (and `membar.proxy.async`, its synonym) is a
+`proxy_fence`: of the whole role (no `warp`) where every thread of the role executes it, else
+per executing thread; `cluster` for no state space and `.shared::cluster`.
+`fence.proxy.async.global`, `fence.proxy.alias`, `fence.proxy.tensormap`, `fence.{sc,acq_rel}`
+and `fence.mbarrier_init` order no async-proxy shared-memory access and are no event (the P0
+pass drops every fence). An arrive is `every` (`tmem.P1.every`) where every thread of the
+role issues it (TLX's `alloc_warp_barrier` release), or one lane of each warp right after a
+`warp_sync` of the role (TLX's per-warp arrive: `bar.warp.sync -1` then lane 0's arrive):
+P1-3 then takes the arrive as one every thread of its role passed.
+
+Pruning. An `smem_read` that cannot meet an async-proxy landing of its symbol is dropped (a
+read conflicts only with a write; a bulk store's source read is a read); a generic write is
+kept where it may meet a landing or a store source, a landing where it may meet a generic
+access (and, as before, a write where it may meet a store source for P1-2). The fixed
+objects (mbarrier objects, tensormap staging buffers, tcgen05.alloc's slot; a CLC response is
+an event, not a fixed object, in a P1-3 pass) and the reads and writes under a data predicate
+(no events) must not meet an async-proxy access, as for P1-2's store sources: checked
+statically against an access with static bounds (refused where they may meet it), and on
+each input against one without (a TMA or bulk load whose destination offset comes from a
+loop-carried slot or a parameter, e.g. a bulk copy into the stage of a ring buffer): its
+`smem_write` (`bulk_store`) lists those bytes of its symbol in `misses` (`kir.md` change 24;
+a store's as P1-2's, change 19), one run per stretch naming what accesses them (a landing's
+also the data-predicated reads), and on an input where the access meets a run, P1-3 is
+undecided there (U5, `specs.md` "P1-3").
+
+Refusals (`P1-3: ...`; P0, P1-1 and P1-2 are unaffected): a read at an address that is no
+shared symbol plus an offset, of no known size, or through a pair's peer address; an
+ldmatrix shape other than the above; a read under a predicate that depends on data that may
+meet an async-proxy landing with static bounds, and so a write any async-proxy access (above:
+against one without, a run of its `misses`; dropped where it can meet none); a proxy fence under a
+predicate that depends on data or a lane condition that depends on runtime values; a
+uni-directional proxy fence (`fence.proxy.async::generic.{release,acquire}.sync_restrict`,
+`membar.proxy.async::...`: not modeled); a fixed object that may meet an async-proxy access
+with static bounds, or one without static bounds itself.
+bulk.py's refusals of events both specs read (a bulk copy of unknown size, a write into
+another CTA at an address that is no shared symbol plus an offset, a stmatrix shape, a
+multicast mask that is not a constant or names a CTA outside the cluster, an mbarrier wait
+of part of a warp) are tagged with the one spec decided, and untagged where both are, so that
+each runs alone (`translate.translate_p1`).
 
 ## The P0-6 barrier pass (both families)
 
@@ -1105,8 +1176,8 @@ adjacent accesses of one source line merge into one multi-lane event, and the Cu
 assembly rerolls LLVM's unrolled blocks into `for` loops (the same trace).
 
 Each variant gives Lean more than one KIR, each checked on its own: the P0 KIR, the P0-6
-barrier pass's (both families, whatever the translation), the P1 pass's (P1-1 and P1-2,
-both families) and, for a TLX launch with a preferred cluster, each of them again in
+barrier pass's (both families, whatever the translation), the P1 pass's (P1-1, P1-2 and
+P1-3, both families) and, for a TLX launch with a preferred cluster, each of them again in
 the all-preferred geometry.
 
 ## Limitations
@@ -1120,8 +1191,9 @@ the all-preferred geometry.
 * Shared memory, TMEM, MMA math, named barriers and fences are outside the P0 slice:
   named barriers are P0-6's (its own pass, both families) and `named_bar` events of the
   P1 pass (with policy `gsync`, of the P0 KIR too, for P0-7); TMEM accesses and
-  `tcgen05.wait` are P1-1 events and shared-memory writes and bulk stores P1-2 events
-  (the P1 pass, both families); fences and TMEM lifetime are not checked.
+  `tcgen05.wait` are P1-1 events, shared-memory writes and bulk stores P1-2 events, and
+  shared-memory reads, async-proxy landings and proxy fences P1-3 events (the P1 pass,
+  both families); the other fences and TMEM lifetime are not checked.
 * Preferred cluster geometries (TLX/Triton) are checked all-preferred and all-regular (P0-6
   and the P1 KIR too); P0-3 of a launch that mixes them is covered only where both geometries
   write the same elements per preferred-size group of CTAs, which is not checked, and

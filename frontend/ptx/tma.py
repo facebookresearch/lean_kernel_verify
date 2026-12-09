@@ -309,7 +309,9 @@ class Tma:
             return self._cp_fenceproxy(tr, i, mn)
         if mn.startswith(("cp.async.bulk.shared::cluster.shared",
                           "cp.reduce.async.bulk.shared::cluster.shared")):  # fmt: skip
-            return cluster.bulk_s2cluster(tr, i)  # into another CTA
+            uses = len(tr.barriers)  # (_landed_on: P1-3's destination slot)
+            cluster.bulk_s2cluster(tr, i)  # into another CTA
+            return self._landed_on(tr, i, uses)
         if "multicast" in mn and not mn.startswith("cp.async.bulk.tensor"):
             tr.fail(i, f"{mn} (gap: a multicast bulk copy, as in the CuTe frontend)")
         if ".global.mbarrier" in mn:  # a load: into the issuing CTA (cluster.py)
@@ -1087,8 +1089,9 @@ class Tma:
 
     @staticmethod
     def _landed_on(tr: Translator, i, nb: int) -> None:
-        """P1-2: the mbarrier use of the one tma_load emitted for the load at i since the
-        role had `nb` uses, for its landing's events (bulk.landed_on)."""
+        """P1-2: the mbarrier use of the one tma_load (a shared::cluster bulk copy's
+        complete_tx) emitted for the copy at i since the role had `nb` uses, for its
+        landing's events (bulk.landed_on)."""
         p12 = bulk.of(tr)
         if p12 is not None and len(tr.barriers) == nb + 1:
             bulk.landed_on(p12, i, tr.barriers[-1])

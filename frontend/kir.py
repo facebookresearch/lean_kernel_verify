@@ -93,6 +93,17 @@ Rules of kir.md beyond its field tables, which lean/KV relies on:
   may give
   "cta_threads", the CTA's thread count (a positive multiple of 32, at least the roles'
   threads).
+* P1-3 (kir.md, change 24): "p1" may name "P1-3"; a KIR naming P1-2 or P1-3 may carry the
+  P1-2 events and "cta_threads". Only a KIR naming P1-3 has the P1-3 events `smem_read`
+  (`sym` a string, `offsets` a TExpr of byte offsets, `bytes` a positive int, optional `mask`
+  (null or a w=1 TExpr of the offsets' shape), optional w=32 `warp` (absent: some threads of
+  the role), optional w=32 `lane` (only with `warp`), optional `cta`) and `proxy_fence`
+  (optional w=32 `warp` (absent: every thread of the role) and `lane` (only with `warp`),
+  optional boolean `cluster`), an arrive's optional boolean `every` (every thread of the role
+  passed the role's events before it), and an smem_write's optional `proxy`
+  ("async", only with `async`: an async-proxy landing); an smem_write with `proxy` may name
+  `bar` and `idx` with `cta` (no `leader`): the mbarrier slot in that CTA, and carry `misses`
+  (as a bulk_store's, change 19: the byte runs it must not meet).
 * Clusters (kir.md, change 11): an optional top-level "cluster" [x, y, z] of positive ints
   (default [1, 1, 1]). Barrier events may name another CTA of the cluster: "cta" (arrive,
   expect_tx, wait, complete_tx) is a w=32 Expr, its rank in the cluster; "cta_mask"
@@ -180,7 +191,7 @@ STMT_FIELDS = {
 }
 EVENT_FIELDS = {
     "bar_init": ({"bar", "idx", "count"}, set()),
-    "arrive": ({"bar", "idx"}, {"n", "per_warp", "cta"}),
+    "arrive": ({"bar", "idx"}, {"n", "per_warp", "cta", "every"}),
     "commit_arrive": ({"bar", "idx"}, {"cta_mask"}),
     "expect_tx": ({"bar", "idx", "bytes"}, {"cta"}),
     "wait": ({"bar", "idx", "parity"}, {"cta"}),
@@ -202,8 +213,10 @@ EVENT_FIELDS = {
     "bulk_wait": ({"n", "read"}, set()),
     "smem_write": (
         {"sym", "offsets", "mask", "bytes", "warp"},
-        {"lane", "sync", "async", "cta", "bar", "idx", "leader"},
+        {"lane", "sync", "async", "cta", "bar", "idx", "leader", "proxy", "misses"},
     ),
+    "smem_read": ({"sym", "offsets", "bytes"}, {"mask", "warp", "lane", "cta"}),
+    "proxy_fence": (set(), {"warp", "lane", "cluster"}),
     "tmap_write": ({"base", "addr", "warp"}, set()),
     "warp_sync": (set(), set()),
     "handoff_put": ({"chan", "value"}, {"index"}),
@@ -233,6 +246,10 @@ P1_2_EVENTS = (
     "tmap_write",
     "warp_sync",
 )
+# P1-3 "async-proxy shared-memory accesses ordered" events (kir.md, change 24); P1-3 also reads
+# the P1-2 events (smem_write, bulk_store, warp_sync), which a KIR naming either spec may carry
+P1_3_EVENTS = ("smem_read", "proxy_fence")
+SMEM_EVENTS = P1_2_EVENTS + P1_3_EVENTS
 BULK_KINDS = ("tensor", "tensor_reduce", "bulk", "bulk_reduce")
 # The specs (references/specs.md), in report order: label -> (Lean `KV.SpecId`, title).
 SPECS = {
@@ -245,12 +262,13 @@ SPECS = {
     "P0-7": ("gwait", "global waits reached, co-residency"),
     "P1-1": ("tmemReuse", "TMEM reuse ordered"),
     "P1-2": ("storeReuse", "async store sources reuse ordered"),
+    "P1-3": ("proxyFence", "async-proxy shared-memory accesses ordered"),
 }
 P0_LABELS = ["P0-1", "P0-2", "P0-3", "P0-4", "P0-5"]
 NB_LABELS = ["P0-6"]
 # P0-7: decided after the P0 specs on a P0 KIR with sync tensors (change 18)
 GLOBAL_LABELS = ["P0-7"]
-P1_LABELS = ("P1-1", "P1-2")
+P1_LABELS = ("P1-1", "P1-2", "P1-3")
 TMEM_INSTS = ("ld", "st", "cp", "mma")
 RECT_USES = ("data", "d", "a", "sf")
 RECT_FIELDS = {"use", "write", "lane", "nlanes", "col", "ncols"}
@@ -316,6 +334,7 @@ class _Checker:
         self.p1_events = 0  # tmem, tmem_wait and named_bar events seen
         self.tmem_events = 0  # tmem and tmem_wait events seen (P1-1)
         self.p1_2_events = 0  # P1-2 events seen
+        self.p1_3_marks = []  # (path, what): P1-3 events and fields (change 24) seen
         self.named_bars = 0  # named_bar events seen
         self.role_warps = None  # warps of the role being checked
         self.role_tpi = None  # threads_per_issue of the role being checked
@@ -676,22 +695,17 @@ class _Checker:
         self.string(f"{path}.loc", s["loc"])
         if "bar" in s and not (isinstance(s["bar"], str) and s["bar"] in self.barriers):
             self.err(f"{path}.bar", f"unknown barrier {s['bar']!r}")
-        if ev in P1_2_EVENTS:
-            self.p1_2_event(path, ev, s, scope)
+        if ev in SMEM_EVENTS:
+            (self.p1_2_event if ev in P1_2_EVENTS else self.p1_3_event)(
+                path, ev, s, scope
+            )
             return
         for f in ("idx", "count", "bytes", "parity"):
             if f in s:
                 self.expr(f"{path}.{f}", s[f], scope)
         self._check_cluster_fields(path, ev, s, scope)
-        if "n" in s:
-            self.int_field(f"{path}.n", s["n"], 1)
-        if "per_warp" in s:
-            self.bool_field(f"{path}.per_warp", s["per_warp"])
-        if ev == "arrive" and is_int(self.role_warps) and self.role_warps > 1:
-            n, per = s.get("n", 1), s.get("per_warp", False)
-            mult = self.role_warps if per is True else self.role_tpi
-            if is_int(n) and is_int(mult) and n * mult < self.role_warps:
-                self.few_arrivals.append((path, n * mult, self.role_warps))
+        if ev == "arrive":
+            self._arrive_fields(path, s)
         if ev in WRITE_EVENTS:
             name = s.get("desc", s.get("tensor"))
             t = self.tensors.get(name) if isinstance(name, str) else None
@@ -747,6 +761,23 @@ class _Checker:
                     self.work_fields.add(k)
             else:
                 self.err(f"{path}.fields", "expected a non-empty object of Exprs")
+
+    def _arrive_fields(self, path: str, s: dict) -> None:
+        """An arrive's optional `n`, `per_warp` and `every` (P1-3, change 24); in a role of
+        several warps, an arrive whose arrivals per issue are fewer than the role's warps
+        (few_arrivals)."""
+        if "n" in s:
+            self.int_field(f"{path}.n", s["n"], 1)
+        if "per_warp" in s:
+            self.bool_field(f"{path}.per_warp", s["per_warp"])
+        if "every" in s:
+            self.bool_field(f"{path}.every", s["every"])
+            self.p1_3_marks.append((f"{path}.every", "an arrive's every"))
+        if is_int(self.role_warps) and self.role_warps > 1:
+            n, per = s.get("n", 1), s.get("per_warp", False)
+            mult = self.role_warps if per is True else self.role_tpi
+            if is_int(n) and is_int(mult) and n * mult < self.role_warps:
+                self.few_arrivals.append((path, n * mult, self.role_warps))
 
     def handoff_event(self, path, ev, s, scope):
         """handoff_put / handoff_get (kir.md, change 17; `index`, a ring's element: change
@@ -999,22 +1030,7 @@ class _Checker:
             self.misses(path, s)
             return
         self._check_cluster_fields(path, ev, s, scope)
-        if "async" in s:
-            self.bool_field(f"{path}.async", s["async"])
-        if "bar" in s or "idx" in s or "leader" in s:
-            # the mbarrier slot of a landing, in the issuing CTA or its pair leader's
-            if (
-                not ("bar" in s and "idx" in s)
-                or s.get("async") is not True
-                or "cta" in s
-            ):
-                self.err(
-                    path,
-                    "bar and idx name the mbarrier of an async landing in the issuing CTA or "
-                    "(leader) its pair leader's (both, async, no cta)",
-                )
-            else:
-                self.expr_w(f"{path}.idx", s["idx"], scope)
+        self._landing_fields(path, s, scope)
         if "sync" in s:
             self.bool_field(f"{path}.sync", s["sync"])
             if s["sync"] is True and "lane" in s:
@@ -1025,8 +1041,75 @@ class _Checker:
         if s["mask"] is not None:
             self.err(f"{path}.mask", "must be null (Layer 2 reads no smem_write mask)")
 
+    def _landing_fields(self, path: str, s: dict, scope: dict) -> None:
+        """An smem_write's optional `async`, `proxy` (change 24: "async", an async-proxy
+        landing) and mbarrier slot (`bar` and `idx`, optional `leader`)."""
+        if "async" in s:
+            self.bool_field(f"{path}.async", s["async"])
+        if "proxy" in s:
+            self.p1_3_marks.append((f"{path}.proxy", "an smem_write's proxy"))
+            if s["proxy"] != "async" or s.get("async") is not True:
+                self.err(f"{path}.proxy", 'must be "async", on an async landing')
+        if "misses" in s:  # an async-proxy landing's (change 24), as a bulk_store's
+            self.p1_3_marks.append((f"{path}.misses", "an smem_write's misses"))
+            if "proxy" not in s:
+                self.err(f"{path}.misses", "only on an async-proxy landing (proxy)")
+            self.misses(path, s)
+        if "bar" not in s and "idx" not in s and "leader" not in s:
+            return
+        # the mbarrier slot of a landing, in the issuing CTA or its pair leader's, or with
+        # `cta` in that CTA (an async-proxy landing of a multicast, change 24)
+        if (
+            not ("bar" in s and "idx" in s)
+            or s.get("async") is not True
+            or ("cta" in s and ("proxy" not in s or "leader" in s))
+        ):
+            self.err(
+                path,
+                "bar and idx name the mbarrier of an async landing in the issuing CTA or "
+                "(leader) its pair leader's (both, async, no cta), or with cta and proxy "
+                "that CTA's (no leader)",
+            )
+        else:
+            self.expr_w(f"{path}.idx", s["idx"], scope)
+
+    def p1_3_event(self, path: str, ev: str, s: dict, scope: dict) -> None:
+        """smem_read / proxy_fence (kir.md, change 24): an optional w=32 `warp` and `lane`
+        (`lane` only with `warp`); smem_read's `sym`, `bytes` and `offsets` as smem_write's and
+        an optional `cta`; proxy_fence's optional boolean `cluster`."""
+        self.p1_3_marks.append((path, ev))
+        self._who(path, s, scope)
+        if "lane" in s and "warp" not in s:
+            self.err(f"{path}.lane", "a lane needs a warp")
+        if ev == "proxy_fence":
+            if "cluster" in s:
+                self.bool_field(f"{path}.cluster", s["cluster"])
+            return
+        self._check_cluster_fields(path, ev, s, scope)
+        self.string(f"{path}.sym", s["sym"])
+        self.int_field(f"{path}.bytes", s["bytes"], 1)
+        off = self.texpr(f"{path}.offsets", s["offsets"], scope)
+        if off is not None and off[1] not in (32, 64):
+            self.err(f"{path}.offsets", "byte offsets must have w=32 or 64")
+        if s.get("mask") is not None:
+            m = self.texpr(f"{path}.mask", s["mask"], scope)
+            if m is not None and m[1] != 1:
+                self.err(f"{path}.mask", "mask must have w=1")
+            if m is not None and off is not None and m[0] != off[0]:
+                self.err(f"{path}.mask", f"mask shape {m[0]} != offsets shape {off[0]}")
+
+    def _smem_specs_named(self, specs: list, smem: bool) -> None:
+        """The P1-2 events need a `p1` naming P1-2 or P1-3 (`smem`), the P1-3 events and
+        fields one naming P1-3 (change 24)."""
+        if self.p1_2_events and not smem:
+            self.err("$", "P1-2 events in a KIR whose 'p1' names neither P1-2 nor P1-3")
+        if "P1-3" not in specs:
+            for path, what in self.p1_3_marks:
+                self.err(path, f"{what} in a KIR whose 'p1' does not name P1-3")
+
     def misses(self, path: str, s: dict) -> None:
-        """The optional `misses` of bulk_store s (kir.md, change 19): a non-empty list of byte
+        """The optional `misses` of bulk_store s (kir.md, change 19) or of an async-proxy smem_write
+        (change 24): a non-empty list of byte
         runs {"lo", "hi", "what"}, lo < hi integers, `what` a string."""
         if "misses" not in s:
             return
@@ -1109,15 +1192,15 @@ class _Checker:
 
     def tmem_top(self, k):
         specs = self.p1_specs(k)
-        if self.p1_2_events and "P1-2" not in specs:
-            self.err("$", "P1-2 events in a KIR whose 'p1' does not name P1-2")
+        smem = "P1-2" in specs or "P1-3" in specs  # the specs that read the P1-2 events
+        self._smem_specs_named(specs, smem)
         if "cta_threads" in k:
             n = k["cta_threads"]
             roles = sum(
                 r.get("warps", 0) for r in k.get("roles", []) if is_int(r.get("warps"))
             )
-            if "P1-2" not in specs:
-                self.err("$.cta_threads", "only in a KIR whose 'p1' names P1-2")
+            if not smem:
+                self.err("$.cta_threads", "only in a KIR whose 'p1' names P1-2 or P1-3")
             elif not (is_int(n) and n > 0 and n % 32 == 0 and n >= 32 * roles):
                 self.err(
                     "$.cta_threads",

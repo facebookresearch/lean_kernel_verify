@@ -46,10 +46,11 @@ export write fbsource PATHs at REV under OUT_DIR with read-only `sl files`/`sl c
        itself by its full path).
        OUT_DIR/LKV_EXPORT.json records the revision; `run --src OUT_DIR` reports it.
 
-P1 specs: P1-1 (TMEM reuse ordered) and P1-2 (async store sources reuse ordered), both
-for both families in the PTX translation (the legacy translations: P1-1 of CuTe kernels
-only). Both frontends also write a P1 KIR per variant that allocates TMEM or has a bulk
-async store (CuTe `<kernel>__<digest>.p1.json`, TTGIR `<spec>.p1.json` and for a
+P1 specs: P1-1 (TMEM reuse ordered), P1-2 (async store sources reuse ordered) and P1-3
+(async-proxy shared-memory accesses ordered), each for both families in the PTX
+translation (the legacy translations: P1-1 of CuTe kernels only). Both frontends also
+write a P1 KIR per variant that allocates TMEM, has a bulk async store or another
+async-proxy access of shared memory (CuTe `<kernel>__<digest>.p1.json`, TTGIR `<spec>.p1.json` and for a
 preferred cluster geometry `<spec>@cluster<dims>.p1.json`, as P0), deciding the P1 specs
 that translate (its top-level "p1", or P1-1 alone for one with a "tmem" and no "p1"); run
 checks it like a P0 KIR (unless --no-p1, with which the frontends skip their P1 pass: run
@@ -105,7 +106,10 @@ A verdict is per (KIR variant, input, spec), and it has one of four outcomes:
              order the KIR does not pin down might order, that involve a load's landing
              not known to complete before the store is issued, or that follow a wait
              that never returns in the lockstep model, and P1-2 stores whose bytes meet
-             shared bytes written outside its events (KIR `misses`)), or the variant is
+             shared bytes written outside its events (KIR `misses`), or P1-3 pairs of a
+             generic and an async-proxy access that only the lockstep reading or a lane
+             identity the KIR does not pin down orders, with a landing not shown
+             complete, or after a wait that never returns in the lockstep model), or the variant is
              a construct the frontend refuses by design (every spec of its inputs).
 Notes are findings that are not certain violations (references/specs.md); they are listed
 per spec and source line and never change a verdict. Verdicts cover only the case's
@@ -1532,6 +1536,23 @@ P1_TEXT = {
             "happens-before vacuous.",
         ],
     ),
+    "P1-3": (
+        "PTX translation",
+        [
+            "Decided on the P1 KIR (`.p1.json`) of each variant: every generic-proxy access",
+            "of shared memory (ld/st.shared, ldmatrix, stmatrix, shared atomics) and every",
+            "async-proxy access of the same bytes (a TMA, bulk copy or CLC response landing,",
+            "a bulk store's source read), one of them a write, must be ordered: the landing",
+            "complete before the generic access, or the generic access before the async one",
+            "with a fence.proxy.async on a happens-before path between them (references/",
+            'specs.md, "P1-3"). A FAIL is a pair with no fence on any path even under the most',
+            "generous reading (F1), or a landing and a generic access unordered both ways (F2);",
+            "an UNDECIDED input has pairs only the lockstep reading, or a thread identity the",
+            "KIR does not pin down, orders, a landing not shown complete, or pairs after a",
+            "wait that never returns in the lockstep model.",
+        ],
+        ["N1 a blocked wait makes happens-before vacuous."],
+    ),
 }
 
 
@@ -1903,8 +1924,8 @@ def main():
                 dest="p1",
                 action="store_true",
                 default=True,
-                help="also check the P1 KIRs (default; P1-1 and P1-2, in the legacy "
-                "translations P1-1 of CuTe kernels only)",
+                help="also check the P1 KIRs (default; P1-1, P1-2 and P1-3, in the "
+                "legacy translations P1-1 of CuTe kernels only)",
             )
             p.add_argument(
                 "--no-p1",

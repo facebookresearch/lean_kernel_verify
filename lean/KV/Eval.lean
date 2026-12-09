@@ -328,8 +328,9 @@ multiplied by the issuing thread count; memory offsets keep masked-in lanes only
 inductive Ev where
   | barInit (s : Slot) (count : Int)
   /-- `async`: the arrival happens when the issuing role's prior async MMAs complete
-  (`commit_arrive`), at some time after the event. -/
-  | arrive (s : Slot) (arrivals : Int) (async : Bool)
+  (`commit_arrive`), at some time after the event; `every` (KIR change 24, P1-3 only): every
+  thread of the role issues the arrive (its KIR `every`). -/
+  | arrive (s : Slot) (arrivals : Int) (async : Bool) (every : Bool)
   | expectTx (s : Slot) (bytes : Int)
   | wait (s : Slot) (parity : Int)
   | tmaLoad (t : Nat) (coords : Array Int) (s : Slot) (bytes : Int)
@@ -373,12 +374,24 @@ inductive Ev where
   | bulkCommit
   /-- cp.async.bulk.wait_group{.read} `n` of every thread of the role. -/
   | bulkWait (n : Int)
-  /-- A shared-memory write (P1-2) by `who` (with `sync`: every lane of `who.warp`, one
+  /-- A shared-memory write (P1-2, P1-3) by `who` (with `sync`: every lane of `who.warp`, one
   warp-synchronizing instruction) of the byte ranges `[lo, hi)` of symbol `sym` in the
   CTA of rank `cta` of the cluster; `async`: an asynchronous copy's landing, `slot` the
-  mbarrier slot the copy completes its bytes on, if known. -/
+  mbarrier slot the copy completes its bytes on, if known, in the issuing CTA (or its pair
+  leader); `aproxy` (KIR change 24): an async-proxy write (P1-3); `dslot` (KIR change 24): the
+  slot of a landing in another CTA, a multicast load's or a shared::cluster bulk copy's (P1-3
+  only; P1-2 reads `slot`);
+  `misses` (KIR change 24): the byte runs an async-proxy landing must not meet (P1-3, U5). -/
   | smemWrite (who : Who) (sync : Bool) (async : Bool) (cta : Nat) (sym : String)
-      (ranges : Array (Int × Int)) (slot : Option Slot)
+      (ranges : Array (Int × Int)) (slot : Option Slot) (aproxy : Bool) (dslot : Option Slot)
+      (misses : List ByteRun)
+  /-- A generic-proxy read of shared memory (P1-3, KIR change 24) of the byte ranges `[lo, hi)`
+  of symbol `sym` in the CTA of rank `cta` of the cluster, by thread `who` (`none`: some threads
+  of the role). -/
+  | smemRead (who : Option Who) (cta : Nat) (sym : String) (ranges : Array (Int × Int))
+  /-- A bi-directional async proxy fence (P1-3, KIR change 24) of thread `who` (`none`: every
+  thread of the role); `cluster`: it also orders the cluster's other CTAs' shared memory. -/
+  | proxyFence (who : Option Who) (cluster : Bool)
   /-- A tensormap write (P1-2) by every lane of warp `warp` (tensormap.cp_fenceproxy): the
   128 bytes from byte offset `lo` of global buffer `base`. -/
   | tmapWrite (warp : Int) (base : String) (lo : Int)
@@ -981,10 +994,10 @@ def txBytes (loc : Loc) (what : String) (e : Expr) : M Int := do
 
 def execEvent : Event → M Unit
   | .bar_init bar idx count loc => do emit loc (.barInit (← slotOf loc bar idx (← read).rank) (← evalInt loc count))
-  | .arrive bar idx n perWarp cta loc => do
+  | .arrive bar idx n perWarp cta every loc => do
     let s ← slotOf loc bar idx (← ctaOf loc "arrive" cta)
     let r := (← read).role
-    emit loc (.arrive s (n * (if perWarp then r.warps else r.threads_per_issue)) false)
+    emit loc (.arrive s (n * (if perWarp then r.warps else r.threads_per_issue)) false every)
     let st ← get
     let k := st.arrived.getD s.key 0
     for (c, v) in st.chans.toList do
@@ -994,7 +1007,7 @@ def execEvent : Event → M Unit
                   records := st.chans.fold (init := st.records) fun m c v => m.insert (c, s.key, k) v }
   | .commit_arrive bar idx mask loc => do
     for c in ← ctasOf loc "commit_arrive" mask do
-      emit loc (.arrive (← slotOf loc bar idx c) 1 true)
+      emit loc (.arrive (← slotOf loc bar idx c) 1 true false)
   | .expect_tx bar idx bytes cta loc => do
     emit loc (.expectTx (← slotOf loc bar idx (← ctaOf loc "expect_tx" cta)) (← txBytes loc "expect_tx" bytes))
   | .wait bar idx parity cta loc => do
@@ -1053,14 +1066,26 @@ def execEvent : Event → M Unit
     emit loc (.bulkStore kind who sym lo (lo + bytes) tm misses)
   | .bulk_commit loc => emit loc .bulkCommit
   | .bulk_wait n loc => emit loc (.bulkWait n)
-  | .smem_write sym offsets bytes warp lane sync async cta slot loc => do
+  | .smem_write sym offsets bytes warp lane sync async cta slot aproxy misses loc => do
     let who : Who := { warp := ← evalInt loc warp, lane := ← lane.mapM (evalInt loc) }
     let offs ← evalTExpr loc offsets
     let os ← activeOffsets loc offs none
     let rank := (← read).rank
-    let sl ← slot.mapM fun (b, i, leader) => slotOf loc b i (if leader then rank - rank % 2 else rank)
-    emit loc (.smemWrite who sync async (← ctaOf loc "smem_write" cta) sym
-      (os.map fun o => (o, o + bytes)) sl)
+    let dst ← ctaOf loc "smem_write" cta
+    -- a slot with `cta` (KIR change 24) is the destination CTA's (a multicast or peer landing): P1-3's
+    -- `dslot`, never P1-2's `slot` (P1-2 orders such a landing only by its issue)
+    let sl ← if cta.isSome then pure none
+      else slot.mapM fun (b, i, leader) => slotOf loc b i (if leader then rank - rank % 2 else rank)
+    let dsl ← if cta.isNone then pure none else slot.mapM fun (b, i, _) => slotOf loc b i dst
+    emit loc (.smemWrite who sync async dst sym (os.map fun o => (o, o + bytes)) sl aproxy dsl misses)
+  | .smem_read sym offsets bytes mask warp lane cta loc => do
+    let who ← warp.mapM fun w => do pure ({ warp := ← evalInt loc w, lane := ← lane.mapM (evalInt loc) } : Who)
+    let offs ← evalTExpr loc offsets
+    let os ← activeOffsets loc offs (← mask.mapM (evalTExpr loc))
+    emit loc (.smemRead who (← ctaOf loc "smem_read" cta) sym (os.map fun o => (o, o + bytes)))
+  | .proxy_fence warp lane cluster loc => do
+    let who ← warp.mapM fun w => do pure ({ warp := ← evalInt loc w, lane := ← lane.mapM (evalInt loc) } : Who)
+    emit loc (.proxyFence who cluster)
   | .tmap_write base addr warp loc => do
     emit loc (.tmapWrite (← evalInt loc warp) base (← evalInt loc addr))
   | .warp_sync loc => emit loc .warpSync
@@ -1223,13 +1248,14 @@ def setVar (x : String) (v : Val) : M Unit :=
 
 /-- The loc of an event (the last field of every constructor). -/
 def Event.locOf : Event → Loc
-  | .bar_init _ _ _ l | .arrive _ _ _ _ _ l | .commit_arrive _ _ _ l | .expect_tx _ _ _ _ l
+  | .bar_init _ _ _ l | .arrive _ _ _ _ _ _ l | .commit_arrive _ _ _ l | .expect_tx _ _ _ _ l
   | .wait _ _ _ _ l | .tma_load _ _ _ _ _ _ l | .complete_tx _ _ _ _ l | .tma_store _ _ l
   | .tma_reduce _ _ l | .gload _ _ _ l | .gstore _ _ _ l | .gatomic _ _ _ l
   | .work _ l | .tmem _ _ _ _ _ l | .tmem_wait _ l
   | .named_bar _ _ _ _ l | .nb_open _ _ l | .nb_rep _ _ l
   | .bulk_store _ _ _ _ _ _ _ _ l | .bulk_commit l | .bulk_wait _ l
-  | .smem_write _ _ _ _ _ _ _ _ _ l | .tmap_write _ _ _ l | .warp_sync l
+  | .smem_write _ _ _ _ _ _ _ _ _ _ _ l | .smem_read _ _ _ _ _ _ _ l | .proxy_fence _ _ _ l
+  | .tmap_write _ _ _ l | .warp_sync l
   | .handoff_put _ _ _ l | .handoff_get _ _ _ l | .gsig _ _ _ _ l | .gwait _ _ _ _ l
   | .gclaim _ _ _ _ _ l | .rput _ _ _ _ l | .rget _ _ _ _ _ l | .gtake _ _ _ _ _ l | .gdirty _ _ l
   | .unknown _ _ _ l => l
@@ -1486,11 +1512,11 @@ def slotUses (r : Run) (c : CtaTrace) : Std.HashMap (Nat × Nat × Nat) SlotUse 
     for t in c'.roles do
       for (e, p) in t.events.zipIdx do
         let (s, f) : Option Slot × (SlotUse → SlotUse) := match e.ev with
-          | .arrive s n false =>
+          | .arrive s n false _ =>
             (some s, if c'.pid == c.pid then fun u => { u with arrives := u.arrives.push (t.role, p, n) }
                      else fun u => { u with other := true })
           | .barInit s n => (some s, fun u => { u with init := some n, other := u.other || u.init.any (· != n) })
-          | .arrive s _ true | .expectTx s _ | .landTx s _ | .tmaLoad _ _ s _ =>
+          | .arrive s _ true _ | .expectTx s _ | .landTx s _ | .tmaLoad _ _ s _ =>
             (some s, fun u => { u with other := true })
           | _ => (none, id)
         if let some s := s then

@@ -13,10 +13,11 @@ their legacy translations too, which is why this module imports nothing of the c
     entries(checked, others)    report.json's "p1" entries of a variant
 """
 
-SPECS = ("P1-1", "P1-2")
+SPECS = ("P1-1", "P1-2", "P1-3")
 NONE = {
     "P1-1": "the kernel allocates and accesses no tensor memory",
     "P1-2": "the kernel has no bulk async store",
+    "P1-3": "the kernel has no async-proxy access of shared memory (TMA, bulk copy, CLC)",
 }
 STATUS = {"kir": "checked", "none": "not_applicable", "gap": "refused", "error": "error",
           "not_checked": "not_checked"}  # fmt: skip

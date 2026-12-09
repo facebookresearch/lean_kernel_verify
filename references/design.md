@@ -1,4 +1,4 @@
-# Design: kernel IR -> Lean program -> P0 specs (+ P1-1, P1-2)
+# Design: kernel IR -> Lean program -> P0 specs (+ P1-1, P1-2, P1-3)
 
 Two layers, no hand-written per-kernel model anywhere. This document is the
 architecture; the other references detail its pieces, and SKILL.md "References" maps
@@ -37,7 +37,8 @@ division by zero, an out-of-bounds metadata load or a model assumption (KIR
 cluster), a barrier ledger that does not converge, another CTA's TMA bytes whose phases
 only lower bounds give, a named barrier P0-6 cannot count or pair for certain, a
 P1 pair only the lockstep reading orders (P1-2: also its other undecided pairs and its
-stores whose source meets shared bytes written outside its events));
+stores whose source meets shared bytes written outside its events; P1-3: also its other
+undecided pairs));
 then the FAIL, ERROR and UNDECIDED findings and the notes, grouped by spec and
 source line, the P0-6 sections (variants that rest on the warp-ahead reading, barrier
 sites not counted) and a section per P1 spec. `lkv.py export` exports sources at a
@@ -91,7 +92,7 @@ one to one as the constructors of `lean/KV/IR.lean`. In short:
   kernel arguments), `tensors` (global tensors and TMA descriptors, with segments,
   role and metadata flag), `barriers`, `roles`, and `case` (the concrete inputs and
   the `elision_flags`); a P1 KIR adds `tmem` where it decides P1-1 and `p1` and
-  `cta_threads` where it decides P1-2, a P0-6 KIR `nbar`, a P0 KIR whose claims take
+  `cta_threads` where it decides P1-2 or P1-3, a P0-6 KIR `nbar`, a P0 KIR whose claims take
   the representative schedule `representative` (change 18).
 - `Role = {name, warps, threads_per_issue, body}` (optional `group`: the role a part
   belongs to, change 17); statements are `let`, `for`, `while` (with a `max_iters`
@@ -109,13 +110,15 @@ one to one as the constructors of `lean/KV/IR.lean`. In short:
   tensors, `gsig`, `gwait`, `gclaim`, `rput`, `rget` and `named_bar` (change 18).
 - Every statement and event keeps the IR `loc` for reporting.
 - A P1 KIR (`.p1.json`) comes from a second translation pass, so P0 KIRs do not
-  change; in the PTX translation either frontend's decides P1-1 and P1-2 together.
+  change; in the PTX translation either frontend's decides P1-1, P1-2 and P1-3 together.
   For P1-1 it adds the TMEM events `tmem` (ld/st/cp/mma with exact lane x column
   rectangles), `tmem_wait` and `named_bar`, and the top-level `tmem` allocation
   (`kir.md` change 10); for P1-2 `bulk_store`, `bulk_commit`, `bulk_wait`,
   `smem_write`, `tmap_write` and `named_bar`, and the top-level `p1` and
-  `cta_threads` (change 15), and `warp_sync` (change 20). The legacy CuTe translation's
-  decides P1-1 only.
+  `cta_threads` (change 15), and `warp_sync` (change 20); for P1-3 those writes,
+  landings (an async-proxy landing with `proxy`), stores and warp syncs, `smem_read`,
+  `proxy_fence` and an arrive's `every` (change 24). The legacy CuTe translation's decides
+  P1-1 only.
 - A P0-6 KIR (`.nb.json`, from every variant's PTX whatever the translation) has the
   events `named_bar`, `nb_open` and `nb_rep` and the top-level `nbar` (change 14).
 - Host-selected flags (constexprs such as FULL_TILES) are resolved at compile
@@ -147,7 +150,7 @@ UNDECIDED; an instruction without a row of the PTX op table is an error, ERROR).
   `addr` add/sub/mul/shl that wraps or `addr` trunc that loses bits) is itself
   recorded as an event, and so is a metadata `load` outside its tensor, after
   which that role stops (later events depend on the unknown value; P0-1 fails,
-  P0-2..P0-6, P1-1 and P1-2 are undecided and list only their certain
+  P0-2..P0-6 and P1-1..P1-3 are undecided and list only their certain
   counterexamples, P0-7 is undecided); a false `assume` stops its role the same way,
   without a P0-1 finding, and leaves P0-1 undecided too, with no counterexample from
   its cluster (its other roles may have used a value the assumption made wrong). A
@@ -172,14 +175,14 @@ UNDECIDED; an instruction without a row of the PTX op table is an error, ERROR).
   against the loops they replace by `tests/lean/fast_paths.lean` and the self-check
   below); the analyses the report and the decisions share (the run's barrier ledgers and
   P1 ledgers, P0-1's, P0-3's and P0-5's decisions, P0-3's targets and plain-store ledgers,
-  P0-6's analysis, P1-1's and P1-2's pair searches, P0-7's analysis) computed once per input
+  P0-6's analysis, P1-1's, P1-2's and P1-3's pair searches, P0-7's analysis) computed once per input
   (`Check.lean` `Shared`; `checkAll_snd` proves the decisions are the specs' decisions); P0-1's
   decision computes a tensor's span and the segment of the work item once per access, not
   per lane (`Bounds.eventOkB_eq`), and P0-3's reads only the offsets a store writes
   (`Coverage.writeOkB_iff`, `Coverage.okB_eq`); independent CTAs (with sync tensors, the CTAs
   of one pass: they read only the previous pass's stores and claimers; the passes run one after
   another), cluster ledgers, P0-1's
-  and P0-3's per-CTA checks and lines and the per-CTA (P1-1) or per-cluster (P1-2) pair
+  and P0-3's per-CTA checks and lines and the per-CTA (P1-1) or per-cluster (P1-2, P1-3) pair
   searches in parallel Lean tasks (`parMap`, proved equal to `Array.map`;
   `scripts/run_lean_check.sh` gives lean `LKV_LEAN_THREADS` threads, which `lkv.py` sets to
   its CPUs divided by `--jobs`, at least 2). `lean/KV/SelfCheck.lean` (`emit_lean.py
@@ -188,8 +191,9 @@ UNDECIDED; an instruction without a row of the PTX op table is an error, ERROR).
   handoff records, relay slots, passes and checks), event by event,
   every spec's result in the report (verdict, every line) with the one computed from
   scratch, as before the shared analyses, and the pairs of the P1 specs' searches (P1-1's
-  window search `TmemReuse.pairs`, P1-2's cursor search `StoreReuse.pairs`) with those of
-  the references that try every pair (`tmemPairsRef`, `storePairsRef`) on every cluster:
+  window search `TmemReuse.pairs`, P1-2's cursor search `StoreReuse.pairs`, P1-3's bucketed
+  search `ProxyFence.pairs`) with those of the references that try every pair
+  (`tmemPairsRef`, `storePairsRef`, `proxyPairsRef`) on every cluster:
   the same pairs in the same order (`p1/s2t_drain_scale`, sized for the window search's
   cost, runs without self-checks: the references are quadratic); `lean/KV/Profile.lean`
   (debug only, `emit_lean.py --profile LOG[:N]`) times the phases of one evaluation, or
@@ -227,7 +231,9 @@ UNDECIDED; an instruction without a row of the PTX op table is an error, ERROR).
   the P1 ledger finds blocked (U2), and P1-2 with only pairs it cannot decide (U1-U4,
   and F pairs in a cluster with such a named barrier or a ledger that does not
   converge) or stores whose source meets shared bytes written outside its events
-  (U5; `specs.md` "P1-2"). `lkv.py` reports it as UNDECIDED (a known limit),
+  (U5; `specs.md` "P1-2"), and P1-3 with only pairs it cannot decide (U1-U4, and such F
+  pairs) or async-proxy accesses that meet shared bytes accessed outside its events (U5;
+  `specs.md` "P1-3"). `lkv.py` reports it as UNDECIDED (a known limit),
   or as an ERROR when the evaluation error is unexpected (`Eval.lean` `ErrKind`: the
   case or LKV needs a fix).
 
@@ -292,6 +298,28 @@ issuer order the KIR does not pin down orders it, for a load's landing its mbarr
 bytes do not order and after a blocked wait, and (U5) for a store whose source meets
 such bytes; notes for a store its issuer never waits for and for blocked
 waits (`specs.md`, "P1-2"). Reported apart, like P1-1.
+
+**P1-3 async-proxy shared-memory accesses ordered** (`lean/KV/Spec/ProxyFence.lean`, P1
+KIR whose `p1` names it: the PTX translation of either family writes one per variant with
+an async-proxy access of shared memory, a TMA or bulk copy into it, a bulk store or a CLC
+response): holds iff every generic-proxy access of shared memory (`smem_read`, a generic
+`smem_write`) and every async-proxy access of overlapping bytes (a landing with `proxy`
+`"async"`, a bulk store's source read), one of them a write, are ordered: the landing
+complete before the generic access by its mbarrier's bytes (P1-2's landing test, with the
+return cuts computed from below), or the generic access before the async one is issued
+with a bi-directional `fence.proxy.async` of the right scope on a happens-before path
+between them (P1-2's happens-before, `StoreReuse.Core`, plus the arrives a KIR `every`
+marks as every thread's). A generic write before a bulk store needs the fence (P1-3); a
+store's read before the write, or a pair unordered both ways, stays P1-2's. The Prop is
+stated over the bucketed pair search (`ProxyFence.pairs`), argued and tested as P1-2's
+(trust item 10). FAIL F1 (unfenced: the generic access happens before, no fence on any
+path even in the lockstep reading) and F2 (a landing and a generic access unordered both
+ways even there); undecided U1 (only the lockstep reading orders), U2 (a lane identity the
+KIR does not pin down), U3 (a landing, or a generic copy that lands later, not shown
+complete), U4 (after a blocked wait) and U5 (an access without static bounds that meets on
+the input the bytes accessed outside the events its KIR `misses` lists); notes for blocked
+waits (`specs.md`, "P1-3").
+Reported apart, like P1-1.
 
 All specs are checked on every input of the case file. The case file picks the shapes
 and conditions the kernel's callers produce (partial last tiles, more work items than
@@ -450,6 +478,25 @@ it names in `elision_flags` the flags that select a mask-elided fast path.
     PASS on it is reported UNDECIDED, a FAIL is witnessed by it); the occupancy model
     behind `capacity`; and for protocol regions the single-transaction warp accesses of
     proto.py's automata.
+11. For P1-3 only (`specs.md`, "P1-3"): item 8's happens-before (the P1 ledger, role
+    splitting, `elect.sync`, the `.sync` order, the named-barrier participants) and its
+    landing test, with the positions that surely follow a wait's return computed as a
+    least fixpoint (`ProxyFence.returnCutsLeast`); the pair search (the bucketed search,
+    tested against the all-pairs reference); the PTX ISA's proxy rules as read in
+    `specs.md` "P1-3" (TMA and bulk copies and the CLC response are async-proxy accesses,
+    `cp.async`, `st.async` and `red.async` generic ones; a bi-directional
+    `fence.proxy.async` on a happens-before path orders a generic access before an
+    async-proxy one, `.shared::cta` only in its CTA; a completion observed through an
+    mbarrier needs no fence); the access sets of the P1-3 pass (every generic read or
+    write of shared memory that may meet an async-proxy access is an event or refused,
+    every async-proxy access of shared memory the translation supports is an event, every
+    bi-directional proxy fence an event and every other proxy fence no event or refused; the
+   shared bytes accessed outside the events disjoint from every async-proxy access with
+   static bounds and listed in the `misses` of those without, U5 where they meet;
+    `frontend_ptx.md`, "P1-3 pass"); and a KIR `every` meaning that every thread of the
+    role passed what precedes the arrive (the P1 pass: every thread issues it, or one lane
+    per warp right after a role-wide warp sync). Not covered: the shared-memory operands of
+    `tcgen05.mma`, `tcgen05.cp` and `wgmma` (no event).
 
 A verdict covers the inputs in the case file, not all shapes. The report says
 so.

@@ -1,0 +1,780 @@
+/-
+Copyright (c) Meta Platforms, Inc. and affiliates.
+
+This source code is licensed under the MIT license found in the
+LICENSE file in the root directory of this source tree.
+-/
+
+/-
+P1-3: async-proxy shared-memory accesses ordered (references/specs.md, "P1-3"), decided on a P1
+KIR whose `p1` names it, per cluster (a CTA without clusters) whose role traces are all complete.
+
+Model (PTX ISA, "Memory Consistency Model", "Proxies" and "Proxy-preserved base causality
+order"; "cp.async.bulk"; "fence.proxy"). Memory accesses through different proxies to the same
+location need a cross-proxy fence to be ordered: the async proxy's (bulk asynchronous copies,
+TMA, `clusterlaunchcontrol.try_cancel`'s response write) are ordered with a generic-proxy access
+of the same shared memory only through `fence.proxy.async` on a path between them. A generic
+access G (`smem_read`; an `smem_write` that is not an async-proxy write: `st.shared`,
+`stmatrix`, a shared atomic, also the generic-proxy landings of `cp.async`, `st.async` and
+`red.async`) and a later async-proxy access A of overlapping bytes of the same CTA's shared
+memory, at least one a write, conflict (A: an async-proxy landing, KIR `smem_write` with
+`proxy` "async"; or a bulk store's source read, `bulk_store`). The pair is ordered if:
+
+- A's landing completed before G (the reverse direction, which needs no fence: the completion
+  of a bulk copy observed through its mbarrier is followed by an implicit generic-async proxy
+  fence): P1-2's landing test toward G's point (`landedAt`: the bytes of A's mbarrier slot
+  show A's load complete before a wait that surely returned before G, every such wait tried),
+  with the events that surely follow that wait's return computed from below
+  (`returnCutsLeast`), or
+- G happens before A is issued (`genBefore`) with a proxy fence F such that G happens before F
+  and F before A (`fenced`), F ordering the shared memory of G's CTA (`.shared::cta` in that
+  CTA; `.shared::cluster` or no state space anywhere in the cluster). F is a fence of every
+  thread of its role or of one thread (`Fence.who`), and is found in three places: in G's
+  threads after G (reader side: the fix that puts `fence.proxy.async` before the release
+  arrive), its every thread passing F before A is issued (or F and A in one thread, or a warp
+  sync of the warp between them); in A's issuing thread before A (issuer side: the fence after
+  the wait, before the copy), G happening before F in that thread; or in any role, G happening
+  before F in every thread of F's role and F happening before A (every thread's F before A, or
+  for a fence of every thread of its role, some thread's).
+
+A bulk store whose source G writes is P1-3's only when G surely happens before the store is
+issued (then the pair needs the fence); an unordered pair, or the store's read before G, is
+P1-2's (the store's completion through `cp.async.bulk.wait_group.read`), so no pair is
+reported twice.
+
+Happens-before is P1-2's (StoreReuse.lean, module doc; `Core`): per role the trace prefix some
+thread surely passed (`done`) and the one every thread surely passed (`all`), from the P1
+ledger's waits, the exact named barriers and the warp syncs; an mbarrier arrival raises its
+role's `all` only if every thread of the role issues the arrive event that holds it. P1-3 takes
+that from the KIR's `every` on the arrive (KIR change 24: every thread of the role passed the
+role's events before it, as when every thread issues it, TLX's `alloc_warp_barrier` releases, or
+one lane of each warp issues it right after a warp sync, TLX's per-warp arrive) as well as from
+P1-2's role-wide rule (`everyAt`). Within a
+role: G's thread's program order orders G before a later point of that thread (a
+warp-synchronizing write of a warp: before a later point of a lane of that warp, P1-2's trust
+item on `.sync`), and a warp sync orders the accesses of a warp's lanes before the warp's later
+points. An `smem_read` without `warp` is some threads' of its role: only an order of every
+thread of the role (`all`) orders it with a point, and only a fence of every thread of its role
+is in each of its threads. A generic write that lands later (`async` without `proxy`) is never
+shown performed before a point.
+
+Lock reading (FAIL vs undecided), as P1-2's: waits at `lockPhase`, every credited arrival taken
+as every thread's of its role, bytes carry order.
+
+Decision. P1-3 holds iff every conflicting pair is ordered in the sound reading. FAIL:
+F1 (unfenced) G happens before A is issued (in the sound reading, or for a landing at least in
+the lock reading, A's landing not preceding G even there) and no proxy fence lies on a path
+between them even in the lock reading; F2 (race) a landing and G unordered both ways even in the
+lock reading. Undecided: U1 a pair ordered only in the lock reading; U2 a pair that would be
+ordered if G were executed by A's issuing thread (an elected lane and a fixed lane of one warp,
+or another lane, which a warp-synchronizing instruction the KIR does not keep, such as
+`shfl.sync`, may order as a warp sync does); U3 a landing issued before G (sound or lock
+reading) that is not shown complete before it (its mbarrier's bytes do not show it, or it names
+no slot), or a generic write that lands later issued before A; U4 a pair unordered even in the
+lock reading whose G or A follows a wait the P1 ledger finds blocked (`firstBlocked`); U5 an
+async-proxy access whose bytes meet on the input a run of its KIR `misses` (a landing's, change
+21, or a store's, change 19: shared bytes accessed outside the P1-3 events, such as an mbarrier
+object, that the frontend could not keep off an access without static bounds), whose order with
+it is not modeled; an F pair in a cluster with a named barrier used with two counts that is not
+chunk-exact or whose ledger does not converge; a stopped role trace. Notes: N1 waits the P1
+ledger finds blocked.
+-/
+import KV.Spec.StoreReuse
+
+namespace KV.ProxyFence
+
+open TmemReuse (locAt ctxName groupPairs twoCounts failsUndecided blockedNote withUndecided)
+open StoreReuse (Hb Core everyThread kindName whoName overlaps)
+
+/-- A generic-proxy access of shared memory: an `smem_read`, or an `smem_write` that is not an
+async-proxy write. -/
+structure Gen where
+  role : Nat
+  pos : Nat
+  /-- The executing thread (with `sync`: every lane of its warp); `none`: some threads of the
+  role (an `smem_read` without `warp`). -/
+  who : Option Who
+  /-- Every lane of `who.warp` in one warp-synchronizing instruction. -/
+  sync : Bool
+  write : Bool
+  /-- A write that lands later (a `cp.async`, `st.async` or `red.async` issued at `pos`). -/
+  timed : Bool
+  /-- Rank of the CTA whose shared memory it accesses. -/
+  cta : Nat
+  sym : String
+  ranges : Array (Int × Int)
+  loc : Loc
+  deriving Inhabited
+
+/-- An async-proxy access of shared memory: a landing (an `smem_write` with `aproxy`) or a bulk
+store's source read. -/
+structure Asy where
+  role : Nat
+  pos : Nat
+  /-- The issuing thread. -/
+  who : Who
+  /-- A landing: an async-proxy write issued at `pos` that lands later; else a store's read. -/
+  landing : Bool
+  /-- The store's kind (a source read). -/
+  kind : BulkKind
+  /-- Rank of the CTA whose shared memory it accesses. -/
+  cta : Nat
+  sym : String
+  ranges : Array (Int × Int)
+  /-- A landing's mbarrier slot (`smem_write`'s `slot`, or a landing's in another CTA, `dslot`). -/
+  slot : Option Slot
+  /-- `slot` is a landing's in another CTA (`dslot`: a multicast load's, or a shared::cluster
+  bulk copy's, whose load is its `landTx` there): the other destinations' landings and the
+  load's other transaction events may lie between the landing and its load. -/
+  multicast : Bool
+  /-- The runs of the KIR's `misses` (a landing's, change 24; a store's, change 19) that its
+  bytes meet on this input (U5). -/
+  meets : List ByteRun := []
+  /-- A landing's waits that show it complete: per role, its first wait on the landing's slot
+  that does (`shownBy`, filled in by `withShown`; `landedAt`). -/
+  shown : Array (Nat × Nat) := #[]
+  loc : Loc
+  deriving Inhabited
+
+/-- A proxy fence of every thread of its role (`who = none`) or of one thread. -/
+structure Fence where
+  role : Nat
+  pos : Nat
+  who : Option Who
+  /-- It also orders the cluster's other CTAs' shared memory. -/
+  cluster : Bool
+  loc : Loc
+  deriving Inhabited
+
+/-- The generic and async-proxy accesses and the proxy fences of a cluster's roles; role `g`
+runs in the CTA of rank `g / nr`. -/
+def accessesOf (croles : Array RoleTrace) (nr : Nat) : Array Gen × Array Asy × Array Fence := Id.run do
+  let mut gens : Array Gen := #[]
+  let mut asys : Array Asy := #[]
+  let mut fences : Array Fence := #[]
+  for rt in croles do
+    let r := rt.role
+    for (e, pos) in rt.events.zipIdx do
+      match e.ev with
+      | .smemRead who cta sym ranges =>
+        gens := gens.push { role := r, pos, who, sync := false, write := false, timed := false, cta, sym, ranges,
+                            loc := e.loc }
+      | .smemWrite who sync async cta sym ranges slot aproxy dslot misses =>
+        if aproxy then
+          let meets := misses.filter fun m => ranges.any fun (lo, hi) => max lo m.lo < min hi m.hi
+          asys := asys.push { role := r, pos, who, landing := true, kind := .bulk, cta, sym, ranges,
+                              slot := slot <|> dslot, multicast := slot.isNone && dslot.isSome, meets,
+                              loc := e.loc }
+        else
+          gens := gens.push { role := r, pos, who := some who, sync, write := true, timed := async, cta, sym, ranges,
+                              loc := e.loc }
+      | .bulkStore kind who sym lo hi _ misses =>
+        asys := asys.push { role := r, pos, who, landing := false, kind, cta := r / nr, sym, ranges := #[(lo, hi)],
+                            slot := none, multicast := false, meets := StoreReuse.metRuns lo hi misses,
+                            loc := e.loc }
+      | .proxyFence who cluster => fences := fences.push { role := r, pos, who, cluster, loc := e.loc }
+      | _ => pure ()
+  return (gens, asys, fences)
+
+/-- Every thread of role `r` issues its arrive at trace position `p`: the arrive's KIR `every`
+(change 24), or every arrive of the role (`every`, P1-2's `everyThread`). -/
+def everyAt (croles : Array RoleTrace) (every : Array Bool) (r p : Nat) : Bool :=
+  every[r]! || match croles[r]? with
+    | some rt => match rt.events[p]? with
+      | some e => match e.ev with
+        | Ev.arrive _ _ _ ev => ev
+        | _ => false
+      | none => false
+    | none => false
+
+structure Ctx extends Core where
+  gens : Array Gen
+  asys : Array Asy
+  fences : Array Fence
+  /-- Per role, the indices of its fences in `fences`, in program order. -/
+  byRole : Array (Array Nat)
+  /-- Per role, its warps. -/
+  warps : Array Nat
+  /-- Roles per CTA. -/
+  nr : Nat
+  /-- Per role, its mbarrier waits in program order with their sound phase bounds (position,
+  ledger slot, bound; `returnCutsLeast`). -/
+  mwaits : Array (Array WaitPos)
+  deriving Inhabited
+
+/-- The P1-3 view of cluster `cl` with its P1 ledger `L` (`kroles`: the kernel's roles): the
+closures are computed for the roles with an access or a fence, only if the cluster has both a
+generic and an async-proxy access. -/
+def build (cl : ClusterTrace) (L : Array SlotLedger) (kroles : Array Role) (ctaThreads : Option Nat) : Ctx :=
+  let nr := max 1 kroles.size
+  let croles := cl.roles nr
+  let n := croles.size
+  let every := (Array.range n).map fun g => (kroles[g % nr]?.map everyThread).getD false
+  let anyEvery := (Array.range n).map fun r => every[r]! ||
+    ((croles[r]?.map fun rt => rt.events.any fun e => match e.ev with | Ev.arrive _ _ _ ev => ev | _ => false).getD false)
+  let (gens, asys, fences) := accessesOf croles nr
+  let both := !gens.isEmpty && !asys.isEmpty
+  let wanted := (Array.range n).map fun r =>
+    both && (gens.any (·.role == r) || asys.any (·.role == r) || fences.any (·.role == r))
+  -- the arrivals that may precede a return also where a role whose arrives are every thread's
+  -- arrives alone (`saturate`)
+  let core := Core.build cl croles L kroles ctaThreads (everyAt croles every)
+    (fun l => l.roles.any fun rs => !rs.arrivals.isEmpty && anyEvery[rs.role]!) wanted
+  let byRole := (Array.range n).map fun r => (fences.zipIdx.filter (·.1.role == r)).map (·.2)
+  let warps := (Array.range n).map fun g => (kroles[g % nr]?.map (·.warps)).getD 0
+  let mwaits := waitBounds L n (·.minPhase)
+  { core with gens, asys, fences, byRole, warps, nr, mwaits }
+
+/-! ## Order -/
+
+/-- Every thread executing `g` lies in warp `w` of its role. -/
+def Gen.inWarp (C : Ctx) (g : Gen) (w : Int) : Bool :=
+  match g.who with
+  | some a => a.warp == w
+  | none => C.warps[g.role]! == 1
+
+/-- `g` is executed by thread `w` alone. -/
+def Gen.isThread (g : Gen) (w : Who) : Bool := !g.sync && g.who == some w
+
+/-- `g` is issued before the point at position `q` of role `r` in thread `w` (`none`: in every
+thread of `r`) under the closures `H`: every thread of `g`'s role passed it before the point,
+or within the role `w`'s program order (`g` `w`'s own, or a warp-synchronizing write of `w`'s
+warp) or a warp sync of `w`'s warp between them (`g` in that warp). -/
+def genIssuedBefore (C : Ctx) (H : Array (Array Hb)) (g : Gen) (r q : Nat) (w : Option Who) : Bool :=
+  (C.before H r q).all[g.role]! > g.pos ||
+    (g.role == r && g.pos < q && match w with
+      | some b => g.isThread b || (g.sync && g.who.any (·.warp == b.warp)) ||
+          (g.inWarp C b.warp && C.warpSyncBetween r g.pos q)
+      | none => false)
+
+/-- `g` is performed before that point: issued before it, and not a write that lands later. -/
+def genBefore (C : Ctx) (H : Array (Array Hb)) (g : Gen) (r q : Nat) (w : Option Who) : Bool :=
+  !g.timed && genIssuedBefore C H g r q w
+
+/-- `a` is issued before `g` in some thread executing `g` (U3 vs F2: a maybe-order counts):
+every thread of `a`'s role passed it before `g`, or `g` follows it in `a`'s role and may be
+executed in `a`'s warp (some threads of the role: maybe `a`'s). -/
+def asyIssuedBefore (C : Ctx) (H : Array (Array Hb)) (a : Asy) (g : Gen) : Bool :=
+  (C.before H g.role g.pos).all[a.role]! > a.pos ||
+    (a.role == g.role && a.pos < g.pos && (g.who.isNone || g.inWarp C a.who.warp))
+
+/-- `f` orders the shared memory of the CTA of rank `cta`. -/
+def Fence.covers (C : Ctx) (f : Fence) (cta : Nat) : Bool := f.cluster || f.role / C.nr == cta
+
+/-- `f` is executed by thread `w`. -/
+def Fence.runsIn (f : Fence) (w : Who) : Bool := f.who.isNone || f.who == some w
+
+/-- Some proxy fence that orders `g`'s shared memory lies on a happens-before path from `g` to
+the issue of `a` under the closures `H` (module doc): the first fence of `g`'s threads after `g`
+(reader side), the last of `a`'s thread before `a` (issuer side), or per role the last fence
+before what surely happened before `a` (any role). Each is the best of its place: the closure
+before a point grows with the point, and so does the prefix of warp syncs before it. -/
+def fenced (C : Ctx) (H : Array (Array Hb)) (g : Gen) (a : Asy) : Bool := Id.run do
+  let ba := C.before H a.role a.pos
+  -- reader side: the first fence of g's role after g that every thread executing g executes
+  let fs := C.byRole[g.role]!
+  let single := !g.sync && g.who.isSome
+  for k in [searchFirst fs (fun k => C.fences[k]!.pos > g.pos):fs.size] do
+    let f := C.fences[fs[k]!]!
+    if !f.covers C g.cta || !(f.who.isNone || (single && f.who == g.who)) then continue
+    if ba.all[g.role]! > f.pos then return true
+    if a.role == g.role && f.pos < a.pos then
+      if single && g.who == some a.who then return true
+      if g.inWarp C a.who.warp && C.warpSyncBetween a.role f.pos a.pos then return true
+    break
+  -- issuer side: the last fence of a's thread before a
+  let fa := C.byRole[a.role]!
+  let mut k := searchFirst fa (fun k => C.fences[k]!.pos ≥ a.pos)
+  while k > 0 do
+    k := k - 1
+    let f := C.fences[fa[k]!]!
+    if !f.covers C g.cta || !f.runsIn a.who then continue
+    if genBefore C H g a.role f.pos (some a.who) then return true
+    break
+  -- any role: g before every thread's fence, a fence before a
+  for rf in [0:C.byRole.size] do
+    let fr := C.byRole[rf]!
+    if fr.isEmpty then continue
+    -- the last fence of every thread of rf before `done`, and the last fence before `all`
+    let mut k1 := searchFirst fr (fun k => C.fences[k]!.pos ≥ ba.done[rf]!)
+    while k1 > 0 do
+      k1 := k1 - 1
+      let f := C.fences[fr[k1]!]!
+      if f.who.isSome || !f.covers C g.cta then continue
+      if genBefore C H g rf f.pos none then return true
+      break
+    let mut k2 := searchFirst fr (fun k => C.fences[k]!.pos ≥ ba.all[rf]!)
+    while k2 > 0 do
+      k2 := k2 - 1
+      let f := C.fences[fr[k2]!]!
+      if !f.covers C g.cta then continue
+      if genBefore C H g rf f.pos none then return true
+      break
+  return false
+
+/-- Per role, the first trace position from which every event surely follows the return of the
+wait at position `pos` of `role` (as `returnCuts`), computed from below: each other role's cut
+starts at its first mbarrier wait (`mw`: per role its waits in program order, with their phase
+bounds) and moves to its next wait while the arrivals on the wait's slot before the cuts can
+complete the wait's phase bound, until every cut is at a wait those arrivals cannot complete
+(or at its role's end). Sound by induction over time: were the first of those waits to return
+before the given one to return, every role would still be before its cut, so its phase would
+lack arrivals. It is never above `returnCuts`' cuts (their greatest fixpoint), and lower where
+roles wait on each other in a cycle (a producer whose release needs two CTAs' consumers, each
+waiting for the producer's next tile). Each round but the last moves some cut by one wait, so
+`waits + 1` rounds reach it. -/
+def returnCutsLeast (L : Array SlotLedger) (mw : Array (Array WaitPos)) (sizes : Array Nat) (role pos : Nat) :
+    Array Nat := Id.run do
+  let n := sizes.size
+  let cutsOf (at_ : Array Nat) : Array Nat := (Array.range n).map fun r =>
+    if r == role then pos else match mw[r]![at_[r]!]? with
+      | some (p, _, _) => p
+      | none => sizes[r]!
+  let mut at_ : Array Nat := Array.replicate n 0
+  for _ in [0:mw.foldl (fun k ws => k + ws.size) 1] do
+    let cuts := cutsOf at_
+    let mut changed := false
+    for r in [0:n] do
+      if r == role then continue
+      let mut i := at_[r]!
+      while i < mw[r]!.size do
+        let (_, s, k) := mw[r]![i]!
+        if 0 < k && L[s]!.arrivedBefore cuts < k * L[s]!.count then break
+        i := i + 1
+      if i != at_[r]! then
+        at_ := at_.set! r i
+        changed := true
+    if !changed then break
+  return cutsOf at_
+
+/-- P1-2's `Core.landingWait` with the cuts from below (`returnCutsLeast`): the wait at position
+`p` of role `r` on ledger slot `si`, with phase bound `k`, shows the loads that may land before
+its return complete. -/
+def landingWait (C : Ctx) (si r p : Nat) (k : Int) : Array Nat × Bool :=
+  let L := C.ledger[si]!
+  let cuts := returnCutsLeast C.ledger C.mwaits C.sizes r p
+  (cuts, 0 < k && L.landedBefore C.ix[si]! cuts ≤ StoreReuse.bytesIn L C.ix[si]! k)
+
+/-- `a`'s landing (load `load`) completed before `g` under `H`: some wait on its slot that surely
+returned before `g` shows it complete (`landingWait`: its load before the return's cuts, and the
+loads that may land before that return bring no more bytes than its phase bound surely needs).
+Every such wait is tried, not only each role's last (P1-2's `landedAt`), so the test holds at
+every later point of `g`'s role once it holds (`pairs`' landing cut, `landCut`). -/
+def landedAt (C : Ctx) (H : Array (Array Hb)) (g : Gen) (a : Asy) (load : Option (Nat × Nat)) : Bool :=
+  -- a wait shows the landing complete independently of `H`, and a role's later waits surely
+  -- returned before `g` only if its first such wait did (`Asy.shown`)
+  load.isSome && (let hb := C.before H g.role g.pos; a.shown.any fun (r', p) => p < hb.done[r']!)
+
+/-- The load of landing `a` (`Core.landingLoad`; a landing's in another CTA may follow the
+other destinations' landings and its other transaction events). -/
+def landingLoadOf (C : Ctx) (a : Asy) : Option (Nat × Nat) :=
+  if !a.landing then none
+  else if a.multicast then
+    C.toCore.landingLoad a.role a.pos a.slot fun e => match e with
+      | .gload _ _ | .smemWrite .. | .tmaLoad .. | .landTx .. => true
+      | _ => false
+  else C.toCore.landingLoad a.role a.pos a.slot
+
+/-- `g` and `a` are ordered under the closures `H` (module doc): `a`'s landing (load `load`)
+completed before `g`, or `g` happens before `a` is issued with a proxy fence between them. -/
+def ordered (C : Ctx) (H : Array (Array Hb)) (g : Gen) (a : Asy) (load : Option (Nat × Nat)) : Bool :=
+  (a.landing && landedAt C H g a load) ||
+    (genBefore C H g a.role a.pos (some a.who) && fenced C H g a)
+
+/-- `g` happens before `a` is issued with a proxy fence between them under `H`. -/
+def fencedBefore (C : Ctx) (H : Array (Array Hb)) (g : Gen) (a : Asy) : Bool :=
+  genBefore C H g a.role a.pos (some a.who) && fenced C H g a
+
+/-- `g` and `a` would be ordered by a fenced order in the lock reading if a thread the KIR does
+not pin down were another (U2): `g` executed by `a`'s issuing thread (`g`'s threads in `a`'s
+warp), or by the thread of a fence of one thread of `g`'s role after it (in `g`'s warp; any
+warp for some threads of the role), or `a` issued by the thread of a fence of one thread of its
+warp before it (an elected lane and a fixed lane of one warp may be one thread; another lane may
+be ordered by a warp-synchronizing instruction the KIR does not keep, such as `shfl.sync`, as a
+warp sync does). -/
+def maybeOrdered (C : Ctx) (g : Gen) (a : Asy) : Bool :=
+  let L := C.lock.get
+  let asA : Array Who :=
+    if g.role == a.role && g.pos < a.pos && g.inWarp C a.who.warp && !g.isThread a.who then #[a.who] else #[]
+  let asFence : Array Who := C.byRole[g.role]!.filterMap fun k =>
+    let f := C.fences[k]!
+    match f.who with
+    | some w => if f.pos > g.pos && g.who.all (·.warp == w.warp) && !g.isThread w then some w else none
+    | none => none
+  let aAs : Array Who := C.byRole[a.role]!.filterMap fun k =>
+    let f := C.fences[k]!
+    match f.who with
+    | some w => if f.pos < a.pos && w.warp == a.who.warp && w != a.who then some w else none
+    | none => none
+  (asA ++ asFence).any (fun w => fencedBefore C L { g with who := some w, sync := false } a) ||
+    aAs.any fun w => fencedBefore C L g { a with who := w }
+
+inductive PairKind where
+  /-- F1: no proxy fence on any path from the generic access to the async one, which it
+  precedes, even in the lock reading. -/
+  | unfenced
+  /-- F2: a landing and a generic access unordered both ways, even in the lock reading. -/
+  | race
+  /-- U1: ordered only in the lock reading. -/
+  | lockOnly
+  /-- U2: ordered if the generic access were the async access's issuing thread's. -/
+  | maybeSame
+  /-- U3: a landing issued before the generic access not shown complete before it, or a
+  generic write that lands later issued before the async access. -/
+  | landing
+  /-- U4: unordered in the lock reading after a wait the ledger finds blocked. -/
+  | blocked
+  deriving BEq, Inhabited
+
+/-- The kind of an unordered conflicting pair once neither the sound landing test nor a
+fenced order holds (`soundBefore`: `g` happens before `a` is issued in the sound reading). -/
+def pairKind (C : Ctx) (g : Gen) (a : Asy) (load : Option (Nat × Nat)) (soundBefore : Bool) : PairKind :=
+  let L := C.lock.get
+  let blocked := g.pos > C.firstBlocked[g.role]! || a.pos > C.firstBlocked[a.role]!
+  if soundBefore then
+    if fenced C L g a then .lockOnly
+    else if maybeOrdered C g a then .maybeSame
+    else if blocked then .blocked
+    else .unfenced
+  else if asyIssuedBefore C C.sound a g || (g.timed && genIssuedBefore C C.sound g a.role a.pos (some a.who)) then
+    .landing
+  else if ordered C L g a load then .lockOnly
+  else if asyIssuedBefore C L a g || (g.timed && genIssuedBefore C L g a.role a.pos (some a.who)) then .landing
+  else if maybeOrdered C g a then .maybeSame
+  else if blocked then .blocked
+  else if genBefore C L g a.role a.pos (some a.who) then .unfenced
+  else .race
+
+/-- `g` and `a` conflict: overlapping bytes of one CTA's shared memory, one of them a write. -/
+def conflicts (g : Gen) (a : Asy) : Bool :=
+  (g.write || a.landing) && g.cta == a.cta && g.sym == a.sym && a.ranges.any fun (lo, hi) => overlaps lo hi g.ranges
+
+/-- The P1-3 kind of the conflicting pair `g`, `a` whose landing (if `a` is one) is not shown
+complete before `g` in the sound reading (`load`: `a`'s, `landingLoadOf`): none if a fenced
+order holds in the sound reading or it is a bulk store's pair that is P1-2's (module doc). -/
+def classifyRest (C : Ctx) (g : Gen) (a : Asy) (load : Option (Nat × Nat)) : Option PairKind :=
+  let before := genBefore C C.sound g a.role a.pos (some a.who)
+  if before && fenced C C.sound g a then none
+  else if !a.landing && !before then none
+  else some (pairKind C g a load before)
+
+/-- The P1-3 kind of the conflicting pair `g`, `a`: none if it is ordered in the sound reading
+(`a`'s landing complete before `g`, `landedAt`; else `classifyRest`). -/
+def classify (C : Ctx) (g : Gen) (a : Asy) (load : Option (Nat × Nat)) : Option PairKind :=
+  if a.landing && landedAt C C.sound g a load then none
+  else classifyRest C g a load
+
+/-- The byte hull `[lo, hi)` of `rs` (`(0, 0)` if empty). -/
+def hull (rs : Array (Int × Int)) : Int × Int :=
+  match rs[0]? with
+  | none => (0, 0)
+  | some (a, b) => rs.foldl (init := (a, b)) fun (lo, hi) (x, y) => (min lo x, max hi y)
+
+/-- The position of the last proxy fence of every thread of role `r` (no `who`) that orders the
+shared memory of CTA `cta` and that every thread of `r` passed before the point whose closure is
+`hb` (below `hb.all[r]`), or 0. An access of `r` to that CTA before it that lands no later (not
+`timed`) happens before the point with that fence between (`fenced`'s reader side), so it is
+ordered with an async access issued there (`pairs`' fence cut). -/
+def fenceCut (C : Ctx) (hb : Hb) (r cta : Nat) : Nat := Id.run do
+  let fs := C.byRole[r]!
+  let mut k := searchFirst fs fun k => C.fences[k]!.pos ≥ hb.all[r]!
+  while k > 0 do
+    k := k - 1
+    let f := C.fences[fs[k]!]!
+    if f.who.isNone && f.covers C cta then
+      return f.pos
+  return 0
+
+/-- Per role `r'`, the position of its first wait on slot `si` that shows the landing of the
+load at position `t` of role `ar` complete (`landingWait`), the waits' results memoized in
+`memo`. -/
+def shownBy (C : Ctx) (si t ar : Nat) (memo : Std.HashMap (Nat × Nat) (Array Nat × Bool)) :
+    Array (Nat × Nat) × Std.HashMap (Nat × Nat) (Array Nat × Bool) := Id.run do
+  let mut memo := memo
+  let mut out := #[]
+  for r' in [0:C.ws.size] do
+    for (s', xs) in C.ws[r']! do
+      if s' != si then continue
+      for (p, k) in xs do
+        let w ← match memo.get? (r', p) with
+          | some w => pure w
+          | none =>
+            let w := landingWait C si r' p k
+            memo := memo.insert (r', p) w
+            pure w
+        if t < w.1[ar]! && w.2 then
+          out := out.push (r', p)
+          break
+  return (out, memo)
+
+/-- The first trace position of role `r` from which a landing is shown complete (`landedAt`),
+given per role the first wait that shows it (`shown`, `shownBy`): the position of the `k`-th
+wait of `r` (an access after it lies past `k` waits), `k` the least closure index of `r` whose
+`done` passes one of them (0: every access of `r`); none if no closure of `r` does. -/
+def landCut (C : Ctx) (r : Nat) (shown : Array (Nat × Nat)) : Option Nat := Id.run do
+  let hs := C.sound[r]!
+  let mut best : Option Nat := none
+  for (r', p) in shown do
+    let k := searchFirst hs fun h => h.done[r']! > p
+    if k < hs.size then
+      best := some (match best with | some b => min b k | none => k)
+  return best.map fun k => if k == 0 then 0 else (C.waits[r]!)[k - 1]!.1
+
+/-- The conflicting pairs not ordered in the sound reading, (generic access, async access,
+kind), by async access then generic access: those `classify` gives a kind (the reference
+search tries every pair, `KV.SelfCheck.proxyPairsRef`). Per async access `a` and role `r`, the
+generic accesses of `a`'s CTA and symbol in `r` (in program order, byte hulls meeting `a`'s),
+within a window of `r`'s trace whose outside `classify` orders: below the fence cut
+(`fenceCut`: before a fence of every thread of `r` that surely precedes `a`'s issue, and so
+before `a` with a fence between, unless the access lands later, `timed`, which is checked
+anyway); for a bulk store from the point on where an access is no longer issued before `a`
+(`all`; for `a`'s own role also `a`'s position: its thread's program order), whose pairs are
+P1-2's; for a landing from the landing cut on (`landCut`: shown complete by a wait, the waits'
+results shared over all pairs). Inside, `classifyRest` (a landing is not shown complete there).
+The windows are about one tile of the trace, where the hull search they replace tried every
+access of the symbol (all tiles) for every async access. -/
+def pairs (C : Ctx) : Array (Nat × Nat × PairKind) := Id.run do
+  if C.gens.isEmpty || C.asys.isEmpty then return #[]
+  let n := C.roles.size
+  -- the generic accesses by (CTA, symbol), per role in program order: (index, position, hull);
+  -- those that land later (`timed`) also on their own
+  let mut keys : Array (Nat × String) := #[]
+  let mut buckets : Array (Array (Array (Nat × Nat × Int × Int))) := #[]
+  let mut timed : Array (Array (Array (Nat × Nat × Int × Int))) := #[]
+  for (g, j) in C.gens.zipIdx do
+    let (lo, hi) := hull g.ranges
+    let b ← match keys.findIdx? (· == (g.cta, g.sym)) with
+      | some b => pure b
+      | none =>
+        keys := keys.push (g.cta, g.sym)
+        buckets := buckets.push (Array.replicate n #[])
+        timed := timed.push (Array.replicate n #[])
+        pure (keys.size - 1)
+    buckets := buckets.modify b fun rs => rs.modify g.role (·.push (j, g.pos, lo, hi))
+    if g.timed then
+      timed := timed.modify b fun rs => rs.modify g.role (·.push (j, g.pos, lo, hi))
+  let mut out : Array (Nat × Nat × PairKind) := #[]
+  for (a, i) in C.asys.zipIdx do
+    let some b := keys.findIdx? (· == (a.cta, a.sym)) | continue
+    let (alo, ahi) := hull a.ranges
+    let load := landingLoadOf C a
+    let ba := C.before C.sound a.role a.pos
+    let shown := a.shown
+    let mut found : Array (Nat × Nat × PairKind) := #[]
+    for r in [0:n] do
+      let gs := buckets[b]![r]!
+      if gs.isEmpty then continue
+      let lo := fenceCut C ba r a.cta
+      let hi := if a.landing then (landCut C r shown).getD (C.sizes[r]! + 1)
+        else if r == a.role then max ba.all[r]! a.pos else ba.all[r]!
+      -- below the fence cut only the accesses that land later (a landing's pairs), then the window
+      let ts := if a.landing then timed[b]![r]! else #[]
+      let nt := searchFirst ts fun (_, p, _, _) => p ≥ lo
+      let start := searchFirst gs fun (_, p, _, _) => p ≥ lo
+      for k in [0:nt + (gs.size - start)] do
+        let (j, p, glo, ghi) := if k < nt then ts[k]! else gs[start + (k - nt)]!
+        if p ≥ hi then break
+        if max glo alo ≥ min ghi ahi then continue
+        let g := C.gens[j]!
+        if !conflicts g a then continue
+        if let some kd := classifyRest C g a load then
+          found := found.push (j, i, kd)
+    out := out ++ found.qsort fun x y => x.1 < y.1
+  return out
+
+/-! ## Decision -/
+
+/-- `C` with each landing's `shown` (`shownBy`), the waits' results shared over the landings. -/
+def withShown (C : Ctx) : Ctx := Id.run do
+  let mut memo : Std.HashMap (Nat × Nat) (Array Nat × Bool) := {}
+  let mut asys := #[]
+  for a in C.asys do
+    match landingLoadOf C a with
+    | some (si, t) =>
+      let (sw, memo') := shownBy C si t a.role memo
+      memo := memo'
+      asys := asys.push { a with shown := sw }
+    | none => asys := asys.push a
+  return { C with asys }
+
+def ctxs (r : Run) (Ls : Ledgers) : Array Ctx :=
+  let kroles := r.host.kernel.roles.toArray
+  (r.clusters.zip Ls).map fun (c, (_, L)) => withShown (build c L kroles r.host.kernel.cta_threads)
+
+/-- In every cluster of `Cs` every conflicting pair is ordered in the sound reading and no
+async-proxy access meets a run of its `misses` (U5). -/
+def HoldsOn (Cs : Array Ctx) : Prop :=
+  ∀ c ∈ Cs, (pairs c).isEmpty = true ∧ c.asys.all (·.meets.isEmpty) = true
+
+instance (Cs : Array Ctx) : Decidable (HoldsOn Cs) := by unfold HoldsOn; infer_instance
+
+/-- P1-3 on one run, over its complete clusters and P1 ledgers. -/
+def Holds (r : Run) : Prop := HoldsOn (ctxs r r.ledgersP1)
+
+instance (r : Run) : Decidable (Holds r) := by unfold Holds; infer_instance
+
+/-- The clusters with their conflicting pairs. -/
+abbrev ClusterPairs := Array (Ctx × Array (Nat × Nat × PairKind))
+
+/-- Every cluster with its conflicting pairs, the clusters in parallel; the decision and the
+report (`analyzeWith`) share them (`holdsOnB_eq`). -/
+def withPairs (Cs : Array Ctx) : ClusterPairs := parMap (fun C => (C, pairs C)) Cs
+
+/-- `decide (HoldsOn Cs)` from `withPairs Cs` (`holdsOnB_eq`). -/
+def holdsOnB (cps : ClusterPairs) : Bool :=
+  cps.all fun (C, ps) => ps.isEmpty && C.asys.all (·.meets.isEmpty)
+
+theorem holdsOnB_eq (Cs : Array Ctx) : holdsOnB (withPairs Cs) = decide (HoldsOn Cs) := by
+  rw [Bool.eq_iff_iff, decide_eq_true_iff]
+  unfold holdsOnB withPairs HoldsOn
+  simp only [parMap_eq, Array.all_map, Function.comp_def, Array.all_eq_true', Bool.and_eq_true]
+
+/-! ## Counterexamples and notes -/
+
+/-- The distinct byte ranges `rs` of `sym` (the first two, and their count), as a report
+names them (threads that read the same bytes give one range). -/
+def rangesText (sym : String) (rs0 : Array (Int × Int)) : String := Id.run do
+  let mut seen : Std.HashSet (Int × Int) := {}
+  let mut rs : Array (Int × Int) := #[]
+  for r in rs0 do
+    if !seen.contains r then
+      seen := seen.insert r
+      rs := rs.push r
+  let shown := (rs.toList.take 2).map fun (a, b) => s!"[{a}, {b})"
+  return s!"{sym} {" ".intercalate shown}{if rs.size > 2 then s!" ... ({rs.size} ranges)" else ""}"
+
+def Gen.describe (h : Host) (C : Ctx) (g : Gen) : String :=
+  let who := match g.who with
+    | some w => if g.sync then s!"every lane of warp {w.warp}" else whoName w
+    | none => "threads of the role"
+  let what := if !g.write then "reads" else if g.timed then "writes (landing later)" else "writes"
+  s!"the generic {if g.write then "write" else "read"} at {g.loc} (role {h.gRoleName C.pid g.role}, {who}) {what} {rangesText g.sym g.ranges}"
+
+def Asy.describe (h : Host) (C : Ctx) (a : Asy) : String :=
+  let role := h.gRoleName C.pid a.role
+  if a.landing then
+    s!"the async-proxy copy issued at {a.loc} (role {role}, {whoName a.who}) landing in {rangesText a.sym a.ranges}"
+  else s!"the {kindName a.kind} at {a.loc} (role {role}, {whoName a.who}) reading {rangesText a.sym a.ranges}"
+
+/-- The latest event of `g`'s role surely before `a` is issued in every thread, under `H`. -/
+def priorText (C : Ctx) (h : Host) (H : Array (Array Hb)) (g : Gen) (a : Asy) : String :=
+  let n := (C.before H a.role a.pos).all[g.role]!
+  let prior := if n = 0 then "none" else s!"at {locAt C.roles g.role (n - 1)}"
+  s!"the latest event of role {h.gRoleName C.pid g.role} surely before the async access in every thread is {prior}"
+
+def pairIssue (h : Host) (C : Ctx) (j i : Nat) (k : PairKind) (extra : Nat) : Issue :=
+  let g := C.gens[j]!
+  let a := C.asys[i]!
+  let both := s!"{g.describe h C} and {a.describe h C}"
+  let more := if extra = 0 then "" else s!" ({extra} more pair(s) at these two lines in this {if h.csize ≤ 1 then "CTA" else "cluster"})"
+  let effect := if a.landing then "the copy may overwrite the bytes before the generic access is performed"
+    else "the store may read the bytes before the generic write reaches the async proxy"
+  let msg := match k with
+    | .unfenced => s!"F1: {both}: the generic access happens before the async one is issued, but no fence.proxy.async on any happens-before path orders them, even under the lockstep reading: {effect}"
+    | .race => s!"F2: {both}: unordered in both directions, even under the lockstep reading ({priorText C h C.lock.get g a})"
+    | .lockOnly => s!"{both}: ordered (the landing complete before the generic access, or a proxy fence between them) only under the lockstep reading, not by sound happens-before ({priorText C h C.sound g a})"
+    | .maybeSame => s!"{both}: ordered only if the async access's issuing thread itself executes the generic access in program order, or a warp-synchronizing instruction the KIR does not keep (such as shfl.sync; it keeps bar.warp.sync and elect.sync) orders them"
+    | .landing => if g.timed then
+        s!"{both}: the generic write is a copy that lands at some time after its issue (cp.async, st.async or red.async), and nothing shows it landed before the async access"
+      else s!"{both}: the asynchronous write is issued before the other access but may land after it (its mbarrier's bytes do not show it complete before it)"
+    | .blocked => s!"{both}: unordered even under the lockstep reading, but {if a.pos > C.firstBlocked[a.role]! then "the async access" else "the generic access"} follows a wait the P1 ledger finds blocked (it never returns in the lockstep model: P0-2), so the pair may never run"
+  let tag := if k == .unfenced || k == .race then "" else "not decided on this input: "
+  { loc := g.loc, context := s!"{ctxName h C.pid} roles {h.gRoleName C.pid g.role} / {h.gRoleName C.pid a.role}",
+    msg := tag ++ msg ++ more }
+
+/-- Pairs of kind `k`, one line per distinct (generic access line, async access line) with a
+count. -/
+def pairIssues (h : Host) (C : Ctx) (ps : Array (Nat × Nat × PairKind)) (k : PairKind) : Array Issue :=
+  groupPairs ps k (fun j i => (C.gens[j]!.loc, C.asys[i]!.loc)) fun j i e => pairIssue h C j i k e
+
+/-- U5: one `not decided` line per (async access line, run) of the async-proxy accesses of `C`
+whose bytes meet a run of their KIR `misses` (`Asy.meets`), with the number of the others. -/
+def metIssues (h : Host) (C : Ctx) : Array Issue := Id.run do
+  -- (access line, run, the first such access, the others)
+  let mut keys : Array (Loc × ByteRun × Nat × Nat) := #[]
+  for (a, i) in C.asys.zipIdx do
+    for m in a.meets do
+      match keys.findIdx? fun (l, m', _, _) => l == a.loc && m' == m with
+      | some t => keys := keys.modify t fun (l, m', i', e) => (l, m', i', e + 1)
+      | none => keys := keys.push (a.loc, m, i, 0)
+  return keys.map fun (_, m, i, e) =>
+    let a := C.asys[i]!
+    let more := if e = 0 then "" else s!" ({e} more at this line in this {if h.csize ≤ 1 then "CTA" else "cluster"})"
+    { loc := a.loc, context := s!"{ctxName h C.pid} role {h.gRoleName C.pid a.role}",
+      msg := s!"not decided on this input: {a.describe h C} meets {a.sym} [{m.lo}, {m.hi}), bytes accessed outside the P1-3 events ({m.what}): their order with it is not modeled{more}" }
+
+structure P3Out where
+  issues : Array Issue
+  notes : Array Issue
+  /-- Some issue is a certain counterexample. -/
+  certain : Bool
+  gens : Nat
+  asys : Nat
+  landings : Nat
+  fences : Nat
+  pairs : Nat
+  undecided : Nat
+  /-- Async-proxy accesses whose bytes meet a run of their `misses` (U5). -/
+  met : Nat
+  named : Nat
+  inconsistent : Array Int
+  blocked : Nat
+
+/-- P1-3's verdict lines and notes on run `r` with its P1 ledgers `Ls` (module doc): a
+stopped-trace line, then per cluster its certain F1/F2 lines (or, with a named barrier used
+with two counts that is not chunk-exact or a ledger that does not converge, a `not decided`
+line and them), then the U1-U5 lines (each a `not decided` line), after a `not decided` head
+line if nothing is certain. -/
+def analyze (r : Run) (Ls : Ledgers) : P3Out :=
+  let Cs := ctxs r Ls
+  analyzeWith r (Cs.map fun C => (C, pairs C))
+where
+  /-- `analyze` from the clusters with their conflicting pairs (`withPairs`, shared with the
+  decision). -/
+  analyzeWith (r : Run) (cps : ClusterPairs) : P3Out := Id.run do
+  let h := r.host
+  let mut issues : Array Issue := #[]
+  let mut certain := false
+  let mut undec : Array Issue := #[]
+  let mut nund := 0
+  let mut notes : Array Issue := #[]
+  let mut ng := 0
+  let mut na := 0
+  let mut nl := 0
+  let mut nf := 0
+  let mut npairs := 0
+  let mut nmet := 0
+  let mut nnamed := 0
+  let mut incons : Array Int := #[]
+  let mut nblocked := 0
+  for (C, ps) in cps do
+    let fails := pairIssues h C ps .unfenced ++ pairIssues h C ps .race
+    let (why, und) := failsUndecided h C.pid C.named C.exact C.ledger fails
+      "the lockstep reading the pairs below are judged under is one round's, not a fixpoint's"
+    certain := certain || (why.isNone && !fails.isEmpty)
+    issues := issues ++ und ++ fails
+    undec := undec ++ pairIssues h C ps .lockOnly ++ pairIssues h C ps .maybeSame ++ pairIssues h C ps .landing ++
+      pairIssues h C ps .blocked ++ metIssues h C
+    nund := nund + (ps.filter fun (_, _, k) => k != .unfenced && k != .race).size
+    nmet := nmet + (C.asys.filter (!·.meets.isEmpty)).size
+    notes := notes ++ blockedNote h C.pid C.blocked "P1-3"
+    ng := ng + C.gens.size
+    na := na + C.asys.size
+    nl := nl + (C.asys.filter (·.landing)).size
+    nf := nf + C.fences.size
+    npairs := npairs + ps.size
+    nnamed := nnamed + C.named.size
+    incons := incons ++ twoCounts C.named C.exact
+    nblocked := nblocked + C.blocked.size
+  let unordered := s!"{nund} conflicting pair(s) of a generic-proxy and an async-proxy access of shared memory are ordered only under the lockstep reading, by a same-thread order the KIR does not pin down, or after a landing not shown complete"
+  let metMsg := s!"{nmet} async-proxy access(es) meet shared bytes accessed outside the P1-3 events, in an order with those accesses the KIR does not give"
+  let proof := "sound happens-before orders every pair, with a proxy fence where the generic access comes first"
+  issues := withUndecided issues certain undec <|
+    if nmet = 0 then s!"{unordered}; P1-3 is proved only if {proof}"
+    else if nund = 0 then s!"{metMsg}; P1-3 is proved only if no such access meets those bytes"
+    else s!"{unordered}; {metMsg}; P1-3 is proved only if {proof} and no such access meets those bytes"
+  return { issues := undecided r ++ issues, notes, certain, gens := ng, asys := na, landings := nl, fences := nf,
+           pairs := npairs, undecided := nund, met := nmet, named := nnamed, inconsistent := incons,
+           blocked := nblocked }
+
+end KV.ProxyFence

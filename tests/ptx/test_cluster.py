@@ -603,6 +603,34 @@ class BulkS2Cluster(unittest.TestCase):
         )
         self.assertEqual(kir_errors(f), [])
 
+    def test_p1_3_landing_names_the_destination_slot(self):
+        # in a P1-3 pass the copy is an async-proxy landing in the peer CTA naming its
+        # complete_tx's slot there (bar and idx with cta: KIR change 24), kept since every
+        # thread reads its bytes
+        read = "    ld.shared.u32 %r40, [%r6];\n"
+        f = run(PRE + S2C.format(bar_rank="%r5", bar="%r12") + read, p1=["P1-3"])
+        self.assertEqual(f.refusals, [])
+        (w,) = [s for s in events(f, "smem_write") if s.get("proxy")]
+        self.assertEqual(
+            (w["bar"], w["idx"], resolved(f, w["cta"])), ("mbar_0", const(0), PEER)
+        )
+
+    def test_p1_3_own_cta_cluster_address_landing(self):
+        # a TMA load into the issuing CTA through a shared::cluster address of it (mapa to its
+        # own rank) in a 2-CTA cluster: in a P1-3 pass its landing names its tma_load's slot
+        # in that CTA (bar and idx with cta, KIR change 24)
+        own = TMA.replace(
+            "add.s32 %r6, %r2, 1024;",
+            "add.s32 %r8, %r2, 1024;\n    mapa.shared::cluster.u32 %r6, %r8, %r4;",
+        )
+        read = "    ld.shared.u32 %r40, [%r2+1024];\n"
+        f = run(PRE + own + load() + read, tmap=True, p1=["P1-3"])
+        self.assertEqual(f.refusals, [])
+        (w,) = [s for s in events(f, "smem_write") if s.get("proxy")]
+        (t,) = events(f, "tma_load")
+        self.assertEqual((w["bar"], w["idx"]), (t["bar"], t["idx"]))
+        self.assertIn("cta", w)
+
     def test_reduce(self):
         # cp.reduce.async.bulk .shared::cluster: complete-tx of the size, as the copy
         red = S2C.replace(

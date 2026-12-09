@@ -116,7 +116,10 @@ its rank in the cluster (`none`: the issuing CTA), `cta_mask` a set of ranks (bi
 `none`: the issuing CTA). -/
 inductive Event where
   | bar_init (bar : String) (idx count : Expr) (loc : Loc)
-  | arrive (bar : String) (idx : Expr) (n : Nat) (per_warp : Bool) (cta : Option Expr) (loc : Loc)
+  /-- `every` (KIR change 24, P1-3 only): when its arrivals happen, every thread of the role
+  passed the role's events before it (every thread issues it, or one lane of each warp right
+  after a warp sync of the role). -/
+  | arrive (bar : String) (idx : Expr) (n : Nat) (per_warp : Bool) (cta : Option Expr) (every : Bool) (loc : Loc)
   /-- The completion of the role's prior async MMAs arrives once on the slot of every CTA in
   `cta_mask` (tcgen05.commit, multicast with a mask). -/
   | commit_arrive (bar : String) (idx : Expr) (cta_mask : Option Expr) (loc : Loc)
@@ -172,7 +175,7 @@ inductive Event where
   /-- cp.async.bulk.wait_group{.read} `n` of every thread of the role (P1-2, which takes a
   `.read` wait and a plain one alike: the KIR's `read` is not here). -/
   | bulk_wait (n : Nat) (loc : Loc)
-  /-- A write of shared memory (P1-2) by one thread (lane `lane` of warp `warp`, `none`: the
+  /-- A write of shared memory (P1-2, P1-3) by one thread (lane `lane` of warp `warp`, `none`: the
   elected lane), or with `sync` by every lane of warp `warp` in one warp-synchronizing
   instruction (`.sync.aligned`): `bytes` bytes at each byte offset of `offsets` (the KIR's
   `mask` is null) in
@@ -180,10 +183,30 @@ inductive Event where
   `async`: the landing of an asynchronous copy issued here (it may land later); `slot`: the
   mbarrier (array, index, leader) that the copy completes its bytes on, in the issuing CTA or
   with `leader` in its pair leader's (the even rank of its pair, a cta_group::2 load), its load
-  the role's next transaction event on that slot (only global accesses between). -/
+  the role's next transaction event on that slot (only global accesses between); with `cta`
+  (KIR change 24: a landing in another CTA, a multicast load's or a shared::cluster bulk
+  copy's, which only P1-3 orders through its slot) the slot at the same offset in that CTA.
+  `aproxy` (KIR change 24, the KIR's `proxy` "async"): a write of the async proxy (the
+  landing of a TMA, bulk or DSMEM copy, a CLC response), which only P1-3 reads;
+  `misses` (KIR change 24, only with `aproxy`, the frontend's for a landing without static
+  bounds): byte runs of `sym` accessed outside the P1-3 events that the landing must not meet
+  (P1-3 is undecided, U5, on an input where it does). -/
   | smem_write (sym : String) (offsets : TExpr) (bytes : Nat) (warp : Expr)
       (lane : Option Expr) (sync : Bool) (async : Bool) (cta : Option Expr)
-      (slot : Option (String × Expr × Bool)) (loc : Loc)
+      (slot : Option (String × Expr × Bool)) (aproxy : Bool) (misses : List ByteRun) (loc : Loc)
+  /-- A generic-proxy read of shared memory (P1-3, KIR change 24): `bytes` bytes at each byte
+  offset of `offsets` where `mask` holds (`none`: every offset) in symbol `sym`, in the shared
+  memory of CTA `cta` (`none`: the issuing CTA), by lane `lane` of warp `warp` (`lane = none`:
+  the elected lane), or with `warp = none` by some threads of the role (each reading its
+  offsets among them; which threads is not said, so only an order of every thread of the role
+  orders it). -/
+  | smem_read (sym : String) (offsets : TExpr) (bytes : Nat) (mask : Option TExpr) (warp : Option Expr)
+      (lane : Option Expr) (cta : Option Expr) (loc : Loc)
+  /-- A bi-directional async proxy fence (`fence.proxy.async`, P1-3, KIR change 24) of every
+  thread of the role (`warp = none`), or of lane `lane` of warp `warp` (`lane = none`: the
+  elected lane); `cluster`: it also orders the shared memory of the cluster's other CTAs
+  (`.shared::cluster` or no state space), else only its CTA's (`.shared::cta`). -/
+  | proxy_fence (warp : Option Expr) (lane : Option Expr) (cluster : Bool) (loc : Loc)
   /-- A write of the 128-byte tensormap at byte offset `addr` of global buffer `base` by
   every lane of warp `warp` in one warp-synchronizing instruction (`tensormap.cp_fenceproxy`,
   P1-2). -/

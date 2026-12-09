@@ -60,8 +60,8 @@ only by its issue: a store issued after it may read before it lands, which P1-2 
 undecided). A write of another CTA's shared memory
 (st.async, red.async, a shared::cluster bulk copy or reduce through a mapa address) is such
 an `async` smem_write with `cta`, the destination's rank; so is each landing of a multicast
-TMA load, one per CTA its constant CTA mask names, at the same offset (no mbarrier slot:
-ordered only by its issue). tensormap.cp_fenceproxy is a `tmap_write` of every warp
+TMA load, one per CTA its constant CTA mask names, at the same offset (no mbarrier slot for
+P1-2: ordered only by its issue; a P1-3 pass names the destination's, `_slot_of`). tensormap.cp_fenceproxy is a `tmap_write` of every warp
 executing it (`.sync.aligned`). A `bar.warp.sync` or `elect.sync` with the full member mask
 (-1) that every lane of every warp of the role executes is a `warp_sync` of the role (the
 P0 pass drops bar.warp.sync; elect.sync is no event there): trust item, the PTX ISA's `.sync`
@@ -86,13 +86,22 @@ tensormap.cp_fenceproxy is a tensormap write); a multicast TMA load whose CTA ma
 constant or names a CTA outside the cluster.
 
 Unbounded sources: a store source without static bounds (an offset from a loop-carried
-slot, a parameter) must still miss those bytes, which only P1-2 checks, per input: such a
+slot, a parameter) must still miss those bytes, which P1-2 (and P1-3) checks per input: such a
 `bulk_store` lists them in `misses` (kir.md change 19), one run per stretch of adjacent
 bytes of its symbol, naming what writes them; on an input where the bytes the store reads
 (its source read signed, as every offset) meet a run, P1-2 is undecided (StoreReuse.lean,
 U5; never a pass). The role's trace goes on (no KIR `assume`), so P1-1, decided on the same
 P1 KIR, is unaffected. A write under a data predicate whose bytes only such sources could
 meet is in those runs and is no event.
+
+P1-3 (kir.md change 24; proxy.py adds the generic reads and the proxy fences): a TMA or bulk
+copy's landing and a CLC response (`_clc`) are async-proxy writes (`proxy`), a shared::cluster
+bulk copy's naming its complete_tx's slot in the destination CTA. In a P1-3 pass the bytes
+written outside the events and the reads and writes under a data predicate must miss every
+async-proxy access, a landing or a store source: refused where they may meet one with static
+bounds, else runs of the `misses` of the landings and store sources without (U5 on an input
+where one meets a run; `_check_fixed`, `_maybe`); a write stays if it may meet an
+async-proxy access, a landing if it may meet a generic access (`_keeps`).
 
 Pruning: a `smem_write` whose bytes are statically disjoint from every store source of its
 symbol is dropped (no pair can involve it); the static intervals are computed over the
@@ -110,8 +119,8 @@ _COMMIT = "cp.async.bulk.commit_group"
 _WAIT = "cp.async.bulk.wait_group"
 # the full-warp `.sync` instructions a `warp_sync` stands for: the operand of the member mask
 WARP_SYNC = {"bar.warp.sync": 0, "elect.sync": 1}
-# the events a warp_sync orders (StoreReuse): a role without them needs none
-_ACCESSES = ("bulk_store", "smem_write", "tmap_write")
+# the events a warp_sync orders (StoreReuse, ProxyFence): a role without them needs none
+_ACCESSES = ("bulk_store", "smem_write", "tmap_write", "smem_read", "proxy_fence")
 # The kinds of shared-memory writes (interp.shared_write) P1-2 reads elsewhere: a TMA
 # tensor load's landing and a tensormap staging buffer (tensormap.replace) in tma.py,
 # mbarrier objects in finish; mbarrier.inval is refused in a P1 pass (sync.py)
@@ -127,9 +136,11 @@ class _Role:
 
 
 class State:
-    def __init__(self):
+    def __init__(self, p12: bool = True, p13: bool = False):
+        self.p12, self.p13 = p12, p13  # the P1 specs that read the events: P1-2, P1-3
         self._roles: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
-        # shared bytes written outside the events: (symbol, (lo, hi) or None, what, loc)
+        # shared bytes written outside the events: (symbol, (lo, hi) or None, what, loc,
+        # whether P1-3 checks them too)
         self.fixed: list = []
         # id(instruction) -> the holder of its load's mbarrier use, for its latest landing
         self.holders: dict = {}
@@ -142,8 +153,16 @@ class State:
 
 
 def of(tr) -> State | None:
-    """The P1-2 state of tr's kernel (tmem.P1.bulk), None outside a P1-2 pass."""
+    """The P1-2 state of tr's kernel (tmem.P1.bulk), None outside a P1 pass of P1-2 or
+    P1-3."""
     return None if tr.k.p1 is None else tr.k.p1.bulk
+
+
+def tag(st: State, p13: bool = True) -> str:
+    """The tag of a refusal of what P1-2 reads and, with `p13`, P1-3 too: the one such spec
+    of the pass's, none if both are (translate.translate_p1 then translates each alone)."""
+    specs = [x for x, on in (("P1-2", st.p12), ("P1-3", st.p13 and p13)) if on]
+    return f"{specs[0]}: " if len(specs) == 1 else ""
 
 
 # ------------------------------------------------------------------ dispatch
@@ -151,6 +170,8 @@ def of(tr) -> State | None:
 
 def execute(st: State, tr, i, mn: str, maybe: bool = False) -> None:
     if mn == _COMMIT or mn.startswith(_WAIT):
+        if not st.p12:  # (P1-3 reads no group)
+            return None
         if maybe:
             tr.fail(i, f"P1-2: {mn} under a predicate that depends on data")
         return _group(st, tr, i, mn)
@@ -158,52 +179,88 @@ def execute(st: State, tr, i, mn: str, maybe: bool = False) -> None:
         ("cp.async.bulk.global.shared", "cp.reduce.async.bulk.global.shared")
     ):
         kind = "bulk_reduce" if mn.startswith("cp.reduce") else "bulk"
-        return store(st, tr, i, kind, i.operands[1], _size(tr, i, 2))
-    kind, what = interp.shared_write(mn), mn.split(".")[0]
+        return store(st, tr, i, kind, i.operands[1], _size(st, tr, i, 2))
+    kind = interp.shared_write(mn)
     if kind in ("st.async", "bulk.cluster"):  # into another CTA, or the issuing one
-        nbytes = (
-            _size(tr, i, 2) if kind == "bulk.cluster" else interp.write_bytes(i.opcode)
-        )
-        return _write(st, tr, i, i.operands[0], nbytes, what, async_=True)
+        return _into_cta(st, tr, i, mn, kind)
     if kind == "bulk.load":
-        return landing(st, tr, i, i.operands[0], _size(tr, i, 2))
-    if kind == "cp.async":
+        return landing(st, tr, i, i.operands[0], _size(st, tr, i, 2), proxy=True)
+    if kind == "cp.async":  # (the generic proxy, PTX ISA cp.async)
         n = i.operands[2]
         if n[0] != "imm":
             tr.fail(i, f"{mn} with a non-constant copy size", "error")
-        return landing(st, tr, i, i.operands[0], n[1])
+        return landing(st, tr, i, i.operands[0], n[1], proxy=False)
     if kind == "clc":
-        return fixed(st, tr, tr.k.mem.address(tr, i.operands[0]), 16, "a CLC response")
+        return _clc(st, tr, i, mn)
     if kind == "tcgen05.alloc":
-        return fixed(
-            st,
-            tr,
-            tr.k.mem.address(tr, i.operands[0]),
-            4,
-            "tcgen05.alloc's address slot",
-        )
+        a = tr.k.mem.address(tr, i.operands[0])
+        return fixed(st, tr, a, 4, "tcgen05.alloc's address slot")
     if kind == "stmatrix":
         return _stmatrix(st, tr, i, mn, maybe)
     if kind in ("st.shared", "atom.shared", "generic"):
-        op = i.operands[1 if mn.startswith("atom") else 0]
-        if kind == "st.shared":
-            what = mn
-        elif kind == "generic":  # at a shared address
-            p = _peel(tr.k.mem.address(tr, op))
-            if p is None or p[0][2][:3] not in ("%s:", "%S:"):
-                return None
-            what = f"generic {what}"
-        return _write(st, tr, i, op, interp.write_bytes(i.opcode), what, maybe=maybe)
+        return _plain_write(st, tr, i, mn, kind, maybe)
     return None
 
 
-def _size(tr, i, k: int) -> int:
+def _into_cta(st: State, tr, i, mn: str, kind: str) -> None:
+    """st.async / red.async (`st.async`, generic-proxy writes) and a shared::cluster bulk
+    copy or reduce (`bulk.cluster`, which lands through the async proxy; PTX ISA): a write
+    into another CTA of the cluster, or the issuing one."""
+    cluster_copy = kind == "bulk.cluster"
+    nbytes = _size(st, tr, i, 2) if cluster_copy else interp.write_bytes(i.opcode)
+    holder = None
+    if cluster_copy and st.p13:  # (P1-3: the destination CTA's slot, `_slot_of`)
+        st.holders[id(i)] = holder = {}
+    return _write(st, tr, i, i.operands[0], nbytes, mn.split(".")[0], async_=True,
+                  slot=holder, proxy=cluster_copy)  # fmt: skip
+
+
+def _clc(st: State, tr, i, mn: str) -> None:
+    """clusterlaunchcontrol.try_cancel: its 16-byte response, bytes written outside the
+    events for P1-2 (`fixed`) and an async-proxy write for P1-3 (PTX ISA
+    clusterlaunchcontrol.try_cancel: "weak async-proxy writes"), landing in every CTA of the
+    cluster with `.multicast::cluster::all`."""
+    if st.p12:
+        a = tr.k.mem.address(tr, i.operands[0])
+        fixed(st, tr, a, 16, "a CLC response", False)
+    if st.p13:
+        n = tr.k.ncta
+        multi = n > 1 and ".multicast::cluster::all" in mn
+        mask = E.const((1 << n) - 1, 32) if multi else None
+        landing(st, tr, i, i.operands[0], 16, mask, proxy=True, what="a CLC response")
+
+
+def clc_landed(tr, i, issued: int) -> None:
+    """After sync.py emitted the CLC `tma_load` of the try_cancel at i (`issued`: the
+    translator's mbarrier uses before it): in a P1 pass of P1-2 or P1-3, that use names the
+    response landing's slot (landed_on), if the try_cancel made exactly one."""
+    st = of(tr)
+    if st is not None and len(tr.barriers) == issued + 1:
+        landed_on(st, i, tr.barriers[-1])
+
+
+def _plain_write(st: State, tr, i, mn: str, kind: str, maybe: bool) -> None:
+    """st.shared, atom/red on shared memory and a generic st/atom/red at a shared address:
+    a generic-proxy write of shared memory (a generic one at another address: none)."""
+    op = i.operands[1 if mn.startswith("atom") else 0]
+    what = mn
+    if kind != "st.shared":
+        what = mn.split(".")[0]
+    if kind == "generic":  # at a shared address
+        p = _peel(tr.k.mem.address(tr, op))
+        if p is None or p[0][2][:3] not in ("%s:", "%S:"):
+            return None
+        what = f"generic {what}"
+    return _write(st, tr, i, op, interp.write_bytes(i.opcode), what, maybe=maybe)
+
+
+def _size(st: State, tr, i, k: int) -> int:
     """The constant byte size operand k of a bulk copy (Translator.copy_size), else
     refused."""
     n = tr.copy_size(i, k)
     if n is None:
         tr.as_int(tr.operand(i, k, 32), "the bulk copy size")  # data: slice soundness
-        tr.fail(i, "P1-2: a bulk copy of a size that is not a positive constant")
+        tr.fail(i, f"{tag(st)}a bulk copy of a size that is not a positive constant")
     return n
 
 
@@ -213,34 +270,34 @@ def _peel(a):
     return None if isinstance(a, interp.Data) or a is None else peel(a)
 
 
-def _threads(tr, what: str, operands=()):
+def _threads(tr, what: str, operands=(), tag_: str = "P1-2: "):
     """(threads() indices of the executing threads, issued by the elected lane?). Which
     lane elect.sync elects is unspecified, so nothing may depend on it:
     interp._check_elected (H1) over the mask and `operands`, and no negated elect.sync
-    (the other lanes)."""
+    (the other lanes). `tag_`: the refusals' tag."""
     _uni, var = tr.split_mask()
     tr._check_elected(var, list(operands))
     cs = interp._conjuncts(var)
     if any(interp._bare_elect(c) and not E.is_elect(c) for c in cs):
-        tr.fail(tr.cur, f"P1-2: {what} under the negation of elect.sync (its executing "
+        tr.fail(tr.cur, f"{tag_}{what} under the negation of elect.sync (its executing "
                         "lanes depend on which lane is elected)")  # fmt: skip
     act = tr.active(var)
     if act is None:
         tr.fail(
             tr.cur,
-            f"P1-2: {what} under a lane condition that depends on runtime values",
+            f"{tag_}{what} under a lane condition that depends on runtime values",
         )
     return act, any(map(E.is_elect, cs))
 
 
-def _shared_offset(tr, i, a, what: str):
-    """(symbol, i32 offset) of a shared address (window or generic), else refused; the
-    symbol of a .extern variable is its region's (interp._region)."""
+def _shared_offset(tr, i, a, what: str, tag_: str = "P1-2: "):
+    """(symbol, i32 offset) of a shared address (window or generic), else refused (`tag_`:
+    the refusal's); the symbol of a .extern variable is its region's (interp._region)."""
     p = _peel(a)
     if p is None or p[0][2][:3] not in ("%s:", "%S:"):
         tr.fail(
             i,
-            f"P1-2: {what} at an address that is no shared-memory symbol plus an offset",
+            f"{tag_}{what} at an address that is no shared-memory symbol plus an offset",
         )
     return tr._region(p[0][2][3:]), E.resize(p[1], 32, False)
 
@@ -402,15 +459,17 @@ def _splat(x: dict) -> dict:
 
 
 def _write(st: State, tr, i, op, nbytes: int, what: str, sync=False, async_=False, maybe=False,
-           addr=None, cta=None, slot=None) -> None:  # fmt: skip
+           addr=None, cta=None, slot=None, proxy=False) -> None:  # fmt: skip
     """A smem_write per executing thread (module doc); `addr`: the address, else op's;
     `cta`: the rank of the CTA whose shared memory it writes (another CTA's); `slot`: a
-    landing's holder of its load's mbarrier use (`landing`)."""
+    landing's holder of its load's mbarrier use (`landing`); `proxy`: an async-proxy write
+    (in a P1-3 pass the event's `proxy` "async")."""
     a = addr if addr is not None else cluster._address(tr, op)
     if isinstance(a, cluster.Remote):
-        return _remote_write(st, tr, i, a, nbytes, what)
-    sym, off = _shared_offset(tr, i, a, what)
-    act, elect = _threads(tr, what, [off])
+        return _remote_write(st, tr, i, a, nbytes, what, proxy, slot)
+    t = tag(st)
+    sym, off = _shared_offset(tr, i, a, what, t)
+    act, elect = _threads(tr, what, [off], t)
     if not act:
         return
     iv = _range(tr, a, nbytes)
@@ -427,7 +486,7 @@ def _write(st: State, tr, i, op, nbytes: int, what: str, sync=False, async_=Fals
     def build(v, j):
         e = {"op": "event", "ev": "smem_write", "sym": sym, "offsets": _splat(j(v[k])),
              "mask": None, "bytes": nbytes, "warp": j(v[0]), "loc": loc,
-             "_p1_2": (sym, iv, maybe, what)}  # fmt: skip
+             "_p1_2": (sym, iv, maybe, what, proxy)}  # fmt: skip
         if lanes:
             e["lane"] = j(v[1])
         if cta is not None:
@@ -436,21 +495,27 @@ def _write(st: State, tr, i, op, nbytes: int, what: str, sync=False, async_=Fals
             e["sync"] = True
         if async_:
             e["async"] = True
-        if slot is not None and cta is None:
+        if proxy and st.p13:
+            e["proxy"] = "async"
+        if slot is not None:
             e["_slot"] = slot
         return e
 
     tr.thread_event(ops, build, tag="p1_2")
 
 
-def _remote_write(st: State, tr, i, a, nbytes: int, what: str) -> None:
+def _remote_write(
+    st: State, tr, i, a, nbytes: int, what: str, proxy: bool, slot=None
+) -> None:
     """A write of another CTA's shared memory (a Remote, cluster.py): a `smem_write` with
     `cta`, the destination's rank, and `async` (st.async and the shared::cluster copies
-    complete through the destination's mbarrier); in a cluster of one CTA the rank is 0,
-    the issuing CTA's own (no `cta`)."""
+    complete through the destination's mbarrier, `slot`: a landing's holder, _slot_of); in
+    a cluster of one CTA the rank is 0, the issuing CTA's own (no `cta`: a TMA or bulk load
+    whose destination is a shared::cluster address of the issuing CTA names its load's
+    mbarrier as a local landing does)."""
     p = _peel(a.addr)
     if p is None or p[0][2][:3] != "%s:":
-        tr.fail(i, f"P1-2: {what} into another CTA at an address that is no shared symbol "
+        tr.fail(i, f"{tag(st)}{what} into another CTA at an address that is no shared symbol "
                    "plus an offset")  # fmt: skip
     one = tr.k.ncta <= 1
     _write(
@@ -463,6 +528,8 @@ def _remote_write(st: State, tr, i, a, nbytes: int, what: str) -> None:
         async_=True,
         addr=a.addr,
         cta=None if one else a.cta,
+        slot=slot,
+        proxy=proxy,
     )
 
 
@@ -471,7 +538,9 @@ def _stmatrix(st: State, tr, i, mn: str, maybe: bool) -> None:
     each give the address of one 16-byte row (ISA stmatrix)."""
     parts = i.opcode.split(".")  # (the mnemonic drops the .x1/.x2/.x4 count)
     if "m8n8" not in parts or not any(p in ("x1", "x2", "x4") for p in parts):
-        tr.fail(i, f"P1-2: {i.opcode} (only the m8n8 .x1/.x2/.x4 shapes are modeled)")
+        tr.fail(
+            i, f"{tag(st)}{i.opcode} (only the m8n8 .x1/.x2/.x4 shapes are modeled)"
+        )
     x = next(int(p[1]) for p in parts if p in ("x1", "x2", "x4"))
     saved = tr.mask
     tr.mask = E.and1(saved, E.cmp("ult", E.LANE, E.const(8 * x, 32)))
@@ -481,30 +550,36 @@ def _stmatrix(st: State, tr, i, mn: str, maybe: bool) -> None:
         tr.mask = saved
 
 
-def landing(st: State, tr, i, dst_op, nbytes: int, mask=None) -> None:
-    """An asynchronous copy into shared memory (a TMA or bulk load, a cp.async): a
-    smem_write with `async` per issuing thread into the issuing CTA, or for a multicast
-    TMA load (`mask`: its CTA mask, a constant) one into each CTA of the mask at the same
-    offset (`cta`: the destination's rank); a load that then emits its tma_load (tma.py:
-    `landed_on`) gives its landing that event's mbarrier slot (`finish`; a multicast
-    landing names none)."""
-    what = i.opcode.split(".")[0] + " landing"
+def landing(st: State, tr, i, dst_op, nbytes: int, mask=None, proxy: bool = True,
+            what: str | None = None) -> None:  # fmt: skip
+    """An asynchronous copy into shared memory (a TMA or bulk load, a cp.async, a CLC
+    response): a smem_write with `async` per issuing thread into the issuing CTA, or for a
+    multicast (`mask`: its CTA mask, a constant) one into each CTA of the mask at the same
+    offset (`cta`: the destination's rank); a load that then emits its tma_load (tma.py,
+    sync.py: `landed_on`) gives its landing that event's mbarrier slot (`finish`; a
+    multicast landing names it only in a P1-3 pass, as the destination's: KIR change 24);
+    `proxy`: an async-proxy write (not a cp.async)."""
+    what = what or i.opcode.split(".")[0] + " landing"
     if mask is None:
         st.holders[id(i)] = holder = {}
-        _write(st, tr, i, dst_op, nbytes, what, async_=True, slot=holder)
+        _write(st, tr, i, dst_op, nbytes, what, async_=True, slot=holder, proxy=proxy)
         return
     m = tr.uniform(mask)
     if m is None or not E.is_const(m):
-        tr.fail(i, "P1-2: a multicast TMA load whose CTA mask is not a constant")
+        tr.fail(i, f"{tag(st)}a multicast TMA load whose CTA mask is not a constant")
     bits = E._unsigned(m[2], E.width(m))
     if bits >> tr.k.ncta:
         tr.fail(
             i,
-            f"P1-2: a multicast TMA load into a CTA outside the cluster (mask {bits:#x})",
+            f"{tag(st)}a multicast TMA load into a CTA outside the cluster (mask {bits:#x})",
         )
+    holder = None
+    if st.p13 and proxy:  # (P1-3: each destination's slot, `_slot_of`)
+        st.holders[id(i)] = holder = {}
     for r in range(tr.k.ncta):
         if bits >> r & 1:
-            _write(st, tr, i, dst_op, nbytes, what, async_=True, cta=E.const(r, 32))
+            _write(st, tr, i, dst_op, nbytes, what, async_=True, cta=E.const(r, 32),
+                   slot=holder, proxy=proxy)  # fmt: skip
 
 
 def landed_on(st: State, i, use) -> None:
@@ -518,11 +593,32 @@ def landed_on(st: State, i, use) -> None:
 def _slot_of(e: dict, holder) -> None:
     """The landing `e`'s `bar`, `idx` and `leader`: those of its load's tma_load, if that is
     one event on an mbarrier of the issuing CTA or (`leader`, a cta_group::2 load) of its
-    pair leader (not wrapped by a select between arrays, no `cta_mask` or `cta`)."""
+    pair leader (not wrapped by a select between arrays, no `cta_mask` or `cta`); for a
+    landing with `cta` (an async-proxy write of a P1-3 pass), the slot in its destination
+    CTA: of a multicast load (`landing`), the slot at that offset, if its tma_load has a
+    `cta_mask` and no `leader` (whose bytes complete on the pair leaders'); of a load whose
+    destination is a shared::cluster address of the issuing CTA (in a cluster of several
+    CTAs), its tma_load's, with no `cta_mask`, `cta` or `leader`; and of a shared::cluster
+    bulk copy (`_into_cta`), its complete_tx's (cluster.py: on the destination CTA's
+    mbarrier)."""
     use = None if holder is None else holder.get("use")
     ev = None if use is None else use.event
-    if (ev is not None and ev.get("op") == "event" and ev.get("ev") == "tma_load"
-            and ev.get("bar") is not None and not {"cta", "cta_mask"} & ev.keys()):  # fmt: skip
+    if (
+        ev is None
+        or ev.get("op") != "event"
+        or ev.get("ev") not in ("tma_load", "complete_tx")
+        or ev.get("bar") is None
+    ):
+        return
+    if "cta" in e:
+        multicast = "cta_mask" in ev and not {"cta", "leader"} & ev.keys()
+        # a load into the issuing CTA through a shared::cluster address of it (tma.py: the
+        # P0 rule refuses another destination), whose tma_load's slot is that CTA's
+        own = ev["ev"] == "tma_load" and not {"cta", "cta_mask", "leader"} & ev.keys()
+        if "proxy" in e and (multicast or own or ev["ev"] == "complete_tx"):
+            e["bar"], e["idx"] = ev["bar"], ev["idx"]
+        return
+    if ev["ev"] == "tma_load" and not {"cta", "cta_mask"} & ev.keys():
         e["bar"], e["idx"] = ev["bar"], ev["idx"]
         if ev.get("leader"):
             e["leader"] = True
@@ -538,7 +634,10 @@ def _tensormap(tr, i, a, what: str) -> tuple:
 
 
 def tmap(st: State, tr, i, dst) -> None:
-    """tensormap.cp_fenceproxy [dst], ...: a tmap_write of every warp executing it."""
+    """tensormap.cp_fenceproxy [dst], ...: a tmap_write of every warp executing it (P1-2
+    only: a tensormap is global memory)."""
+    if not st.p12:
+        return
     base, off = _tensormap(tr, i, dst, "tensormap.cp_fenceproxy to an address")
     act, _elect = _threads(tr, "tensormap.cp_fenceproxy")
     off = tr.json(off)
@@ -547,25 +646,28 @@ def tmap(st: State, tr, i, dst) -> None:
                  "warp": interp._c32(w), "loc": tr.loc()})  # fmt: skip
 
 
-def fixed(st: State, tr, a, nbytes: int, what: str) -> None:
+def fixed(st: State, tr, a, nbytes: int, what: str, p13: bool = True) -> None:
     """Shared bytes written outside the events (module doc): their static interval, also
     from the basic induction variables where _iv has none (interp's Translator.iv_bounds:
-    a CLC response ring indexed by a strength-reduced pointer beside the loop counter)."""
-    sym, off = _shared_offset(tr, tr.cur, a, what)
-    act, _elect = _threads(tr, what, [off])
+    a CLC response ring indexed by a strength-reduced pointer beside the loop counter);
+    `p13`: P1-3 checks them too (a CLC response is a P1-3 event)."""
+    t = tag(st, p13)
+    sym, off = _shared_offset(tr, tr.cur, a, what, t)
+    act, _elect = _threads(tr, what, [off], t)
     if act:
         iv = _range(tr, a, nbytes)
         if iv is None:
             fp = tr._footprint(a, nbytes, tr.iv_bounds)
             iv = (fp[1], fp[2]) if fp is not None and len(fp) == 3 else None
-        st.fixed.append((sym, iv, what, tr.loc()))
+        st.fixed.append((sym, iv, what, tr.loc(), p13))
 
 
 def store(st: State, tr, i, kind: str, src_op, nbytes: int, tmap_addr=None) -> None:
     """A bulk store of `nbytes` from shared memory (module doc)."""
     a = tr.k.mem.address(tr, src_op)
-    sym, off = _shared_offset(tr, i, a, "a bulk store source")
-    act, elect = _threads(tr, "a bulk store", [off])
+    t = tag(st)
+    sym, off = _shared_offset(tr, i, a, "a bulk store source", t)
+    act, elect = _threads(tr, "a bulk store", [off], t)
     if not act:
         return
     tm = None
@@ -724,51 +826,118 @@ def _runs(spans: list) -> list:
     return [(lo, hi, sorted(whats)) for lo, hi, whats in out]
 
 
-def _check_fixed(st: State, translators: list, stores: dict, misses: dict) -> None:
-    """The shared bytes written outside the events (st.fixed and the mbarrier objects):
-    refused where they may meet a store source (`_meets`), else added to `misses` for the
-    sources without static bounds of their symbol."""
+def _check_fixed(
+    st: State, translators: list, found, misses: dict, lmisses: dict
+) -> None:
+    """The shared bytes written outside the events (st.fixed and the mbarrier objects): in a
+    P1-2 pass refused where they may meet a store source (`_meets`: one with static bounds,
+    or any if they have none), in a P1-3 pass (the objects P1-3 checks) where they may meet an
+    async-proxy access, a store source or a landing (`found`, _Accesses), whose order with
+    them P1-3 does not model; else added to `misses` (`lmisses`) for the store sources (the
+    landings, P1-3) without static bounds of their symbol, checked per input."""
     objects = {(tr._region(u.sym), u.init, u.loc) for tr in translators for u in tr.barriers
                if u.init is not None}  # fmt: skip
     for sym, off, loc in sorted(objects):  # mbarrier objects (8 bytes; mem.py's arrays)
-        st.fixed.append((sym, (off, off + 8), "an mbarrier object", loc))
-    for sym, iv, what, loc in st.fixed:
-        if _meets(iv, stores.get(sym, ())):
+        st.fixed.append((sym, (off, off + 8), "an mbarrier object", loc, True))
+    for sym, iv, what, loc, p13 in st.fixed:
+        xs, ls = found.stores.get(sym, []), found.landings.get(sym, [])
+        p13 = st.p13 and p13
+        if st.p12 and _meets(iv, xs):
             raise interp.Unsupported("shared memory", loc, f"P1-2: {what} may overlap a bulk "
                                      "store's shared-memory source (not modeled)")  # fmt: skip
-        if None in stores.get(sym, ()):
+        if p13 and _meets(iv, xs + ls):
+            raise interp.Unsupported("shared memory", loc, f"P1-3: {what} may overlap an "
+                                     "async-proxy access of shared memory (not modeled)")  # fmt: skip
+        if (st.p12 or p13) and None in xs:
             misses.setdefault(sym, []).append((*iv, what))
+        if p13 and None in ls:
+            lmisses.setdefault(sym, []).append((*iv, what))
 
 
-def finish(st: State, translators: list) -> bool:
+def finish(st: State, translators: list) -> tuple:
     """After every role (module doc): the issuers of each role's bulk stores execute each
     of its commit/wait groups; no global store or atomic writes a buffer holding the
     tensormaps bulk stores read; the shared bytes written outside the events and the
     writes under a data predicate are disjoint from every store source with static bounds
     and checked per input against the others (their `misses`, _misses); the writes that
-    cannot meet a store source are pruned. Returns whether the kernel has bulk stores."""
-    stores: dict = {}  # symbol -> [interval or None]
-    misses: dict = {}  # symbol -> [(lo, hi, what)]: bytes its unbounded sources must miss
-    unbounded: list = []  # the bulk_store events whose source has no static bounds
-    bases: set = set()  # the global buffers of the tensormaps bulk stores read
+    cannot meet a store source are pruned (P1-2's checks). In a P1-3 pass the same bytes
+    and writes, and the reads under a data predicate, must miss every async-proxy access with
+    static bounds and are checked per input against the others (the `misses` of the store
+    sources and landings without static bounds), and a write, read (proxy.py) or landing stays
+    if it may meet an access of the other proxy (_keeps). Returns whether the kernel has bulk
+    stores (P1-2 applies) and async-proxy accesses of shared memory (P1-3 applies: a bulk
+    store, or a landing that is an async-proxy write)."""
+    if st.p12:
+        for tr in translators:
+            _check_groups(st.role(tr))
+    found = _Accesses()
     for tr in translators:
-        r = st.role(tr)
-        for g in r.groups:
-            for iss in r.issuers:
-                if not _covers(g, iss):
-                    who = f"lane {iss[1]}" if iss[1] is not None else "the elected lane"
-                    raise interp.Unsupported(
-                        "cp.async.bulk", g[2], f"P1-2: a bulk commit or wait group that the bulk "
-                        f"store issuer ({who} of warp {iss[0]}) does not execute")  # fmt: skip
         for s in _events(tr.stmts):
-            if s["ev"] == "bulk_store":
-                sym, iv = s["_p1_2"][:2]
-                stores.setdefault(sym, []).append(iv)
-                if iv is None:  # no static bounds: checked per input (_misses)
-                    unbounded.append(s)
-                if "tmap" in s:
-                    bases.add(s["tmap"]["base"])
-    for tr in translators:  # a tensormap write is a tmap_write (cp_fenceproxy) only
+            found.add(s)
+    if st.p12:
+        _check_tmap_writes(translators, found.bases)
+    misses: dict = {}  # symbol -> [(lo, hi, what)]: bytes its unbounded sources must miss
+    lmisses: dict = {}  # P1-3: the same for its unbounded landings
+    _check_fixed(st, translators, found, misses, lmisses)
+    keep = _keeps(st, found, misses, lmisses)
+    for tr in translators:
+        tr.stmts[:] = _lone_warp_syncs_dropped(_prune(tr.stmts, keep))
+    # (after every role's pruning: every role's writes)
+    _misses(found.unbounded, misses)
+    _misses(found.unbounded_landings, lmisses)
+    for tr in translators:
+        _unbound_slots(tr.stmts, set(tr.k.mem.used_params))
+        while _drop_dead_lets(tr.stmts):  # and then the loops and ifs left empty
+            tr.stmts[:] = _prune(tr.stmts, lambda s: True)
+    return bool(found.stores), bool(found.stores) or bool(found.landings)
+
+
+class _Accesses:
+    """finish's scan of the roles' events: by symbol, the intervals (None: no static bounds)
+    of the bulk stores' sources, of the async-proxy landings and of the generic accesses
+    (P1-3), the stores and the landings (P1-3) without static bounds and the global buffers of
+    the tensormaps the stores read."""
+
+    def __init__(self) -> None:
+        self.stores: dict = {}
+        self.landings: dict = {}
+        self.generic: dict = {}
+        self.unbounded: list = []
+        self.unbounded_landings: list = []
+        self.bases: set = set()
+
+    def add(self, s: dict) -> None:
+        if s["ev"] == "bulk_store":
+            sym, iv = s["_p1_2"][:2]
+            self.stores.setdefault(sym, []).append(iv)
+            if iv is None:  # no static bounds: checked per input (_misses)
+                self.unbounded.append(s)
+            if "tmap" in s:
+                self.bases.add(s["tmap"]["base"])
+        elif s["ev"] == "smem_write" and not s["_p1_2"][2]:
+            sym, iv, _maybe, _what, proxy_ = s["_p1_2"]
+            (self.landings if proxy_ else self.generic).setdefault(sym, []).append(iv)
+            if proxy_ and iv is None:  # (P1-3: checked per input, _misses)
+                self.unbounded_landings.append(s)
+        elif s["ev"] == "smem_read" and not s["_p1_3"][2]:
+            self.generic.setdefault(s["_p1_3"][0], []).append(s["_p1_3"][1])
+
+
+def _check_groups(r) -> None:
+    """Every issuer of the role's bulk stores executes each of its commit/wait groups."""
+    for g in r.groups:
+        for iss in r.issuers:
+            if not _covers(g, iss):
+                who = f"lane {iss[1]}" if iss[1] is not None else "the elected lane"
+                raise interp.Unsupported(
+                    "cp.async.bulk", g[2], f"P1-2: a bulk commit or wait group that the bulk "
+                    f"store issuer ({who} of warp {iss[0]}) does not execute")  # fmt: skip
+
+
+def _check_tmap_writes(translators: list, bases: set) -> None:
+    """No global store or atomic writes a buffer holding the tensormaps bulk stores read (a
+    tensormap write is a tmap_write only)."""
+    for tr in translators:
         for s in _events(tr.stmts):
             if s["ev"] in ("gstore", "gatomic") and s["tensor"] in bases:
                 why = (
@@ -776,33 +945,69 @@ def finish(st: State, translators: list) -> bool:
                     "tensormaps of bulk stores (not modeled)"
                 )
                 raise interp.Unsupported(s["ev"], s["loc"], why)
-    _check_fixed(st, translators, stores, misses)
+
+
+def _keeps(st: State, found, misses: dict, lmisses: dict):
+    """finish's pruning predicate (module doc, "Pruning"; proxy.py): a store, a group or a
+    fence stays; an smem_read stays if it may meet an async-proxy landing (a read conflicts
+    only with a write); a write if it may meet a store source (P1-2) or, in a P1-3 pass, a
+    generic write an async-proxy access, a landing a generic access. A read or write under a
+    data predicate is no event: refused where it may meet such an access with static bounds
+    (`_meets`), else added to the `misses` (`lmisses`) of the unbounded ones it may meet
+    (_maybe). The landings get their slots (_slot_of)."""
 
     def keep(s) -> bool:
         if "_slot" in s:
             _slot_of(s, s.pop("_slot"))
+        if s["ev"] == "smem_read":  # (proxy.py)
+            sym, iv, maybe, what = s.pop("_p1_3")
+            ls = found.landings.get(sym, [])
+            if maybe:
+                return _maybe(
+                    st, s["loc"], (sym, iv, what), ([], ls), (misses, lmisses)
+                )
+            return any(_overlap(iv, x) for x in ls)
         info = s.pop("_p1_2", None)
         if info is None or s["ev"] != "smem_write":
             return True
-        sym, iv, maybe, what = info
-        xs = stores.get(sym, ())
-        if not maybe:
-            return any(_overlap(iv, x) for x in xs)
-        if _meets(iv, xs):
-            raise interp.Unsupported(what, s["loc"], "P1-2: a shared-memory write under a "
-                                     "predicate that depends on data may overlap a bulk store source")  # fmt: skip
-        if None in xs:
-            misses.setdefault(sym, []).append((*iv, f"{what} under a data predicate"))
-        return False
+        sym, iv, maybe, what, proxy_ = info
+        xs, ls = found.stores.get(sym, []), found.landings.get(sym, [])
+        if maybe:  # (a landing is never under a data predicate)
+            return _maybe(
+                st, s["loc"], (sym, iv, what), (xs, ls), (misses, lmisses), True
+            )
+        ys = found.generic.get(sym, []) if proxy_ else xs + ls
+        return (st.p12 and any(_overlap(iv, x) for x in xs)) or (
+            st.p13 and any(_overlap(iv, y) for y in ys)
+        )
 
-    for tr in translators:
-        tr.stmts[:] = _lone_warp_syncs_dropped(_prune(tr.stmts, keep))
-    _misses(unbounded, misses)  # (after every role's pruning: every role's writes)
-    for tr in translators:
-        _unbound_slots(tr.stmts, set(tr.k.mem.used_params))
-        while _drop_dead_lets(tr.stmts):  # and then the loops and ifs left empty
-            tr.stmts[:] = _prune(tr.stmts, lambda s: True)
-    return bool(stores)
+    return keep
+
+
+def _maybe(
+    st: State, loc, access: tuple, asyncs: tuple, out: tuple, write: bool = False
+) -> bool:
+    """A `write` or read `access` (symbol, interval, what) under a data predicate, no event,
+    with the store sources and landings of its symbol (`asyncs`; a read meets only landings):
+    refused where it may meet a store source (P1-2) or an async-proxy access (P1-3) with
+    static bounds, else a run of the `misses` of the store sources (`out[0]`) and landings
+    (`out[1]`, P1-3) without them (_misses). Returns False (pruned)."""
+    sym, iv, what = access
+    xs, ls = asyncs
+    if st.p12 and _meets(iv, xs):
+        raise interp.Unsupported(what, loc, "P1-2: a shared-memory write under a predicate "
+                                 "that depends on data may overlap a bulk store source")  # fmt: skip
+    if st.p13 and _meets(iv, xs + ls):
+        which = "write under a predicate that depends on data may overlap an async-proxy access"
+        if not write:
+            which = "read under a predicate that depends on data may overlap an async-proxy write"
+        raise interp.Unsupported(what, loc, f"P1-3: a shared-memory {which}")
+    run = (*iv, f"{what} under a data predicate")
+    if (st.p12 or st.p13) and None in xs:
+        out[0].setdefault(sym, []).append(run)
+    if st.p13 and None in ls:
+        out[1].setdefault(sym, []).append(run)
+    return False
 
 
 def _unbound_slots(stmts: list, bound: set) -> None:

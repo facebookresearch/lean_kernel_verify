@@ -101,7 +101,7 @@ arrive) and mbarrier.complete_tx go to cluster.py.
 import collections
 from dataclasses import dataclass
 
-from . import cluster, expr as E, regions as R
+from . import bulk, cluster, expr as E, regions as R
 from .interp import Data, Translator, Unsupported
 
 PREFIXES = (
@@ -182,6 +182,7 @@ def _clc(tr: Translator, i, mn: str) -> None:
         )
         if len(tr.barriers) > issued:  # some thread issues it: it writes `resp`
             tr.clc_cancels.append((resp, (sym, tr.uniform(off))))
+        bulk.clc_landed(tr, i, issued)  # P1-3: the response's mbarrier slot
         tr.uses_clc = True
         return
     reg = i.operands[-1]

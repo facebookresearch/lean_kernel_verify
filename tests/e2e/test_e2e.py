@@ -1426,13 +1426,14 @@ class EndToEnd(unittest.TestCase):
                 "n200": r"^ValueError: probe takes at most 128 elements at lkv_e2e_probe_cute\.py:\d+$"
             },
         )
-        # The probe has no tensor memory and no bulk store: neither P1 spec applies (the
-        # legacy translation does not check P1-2), and nothing else changes.
+        # The probe has no tensor memory, no bulk store and no async-proxy access of shared
+        # memory: no P1 spec applies (the legacy translation checks neither P1-2 nor P1-3),
+        # and nothing else changes.
         self.assertEqual(report["variants_p1"], [])
         p12 = "not_checked" if report["translation"] == "legacy" else "not_applicable"
         self.assertEqual(
             sorted((x["status"], tuple(x["specs"])) for x in report["p1_not_checked"]),
-            [("not_applicable", ("P1-1",)), (p12, ("P1-2",))],
+            [("not_applicable", ("P1-1",)), (p12, ("P1-2",)), (p12, ("P1-3",))],
         )
         return report
 

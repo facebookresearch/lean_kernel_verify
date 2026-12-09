@@ -1,0 +1,21 @@
+# Report lines run_all.sh checks for the P1-3 fixtures besides expected_messages.txt:
+# <fixture> <text> must occur in the fixture's Lean output, <fixture> !<text> must not.
+slot_reuse P1: P1-3: 1 generic and 1 async-proxy shared-memory access(es) (1 landing(s)), 0 proxy fence(s), 0 unordered conflicting pair(s) (0 undecided), 0 named-barrier slot(s), 0 blocked wait(s)
+slot_reuse P1: P1-3: 3 generic and 3 async-proxy shared-memory access(es) (3 landing(s)), 0 proxy fence(s), 3 unordered conflicting pair(s) (0 undecided)
+slot_reuse P1: P1-3: 3 generic and 3 async-proxy shared-memory access(es) (3 landing(s)), 3 proxy fence(s), 0 unordered conflicting pair(s) (0 undecided)
+slot_reuse P1: P1-3: 2 generic and 2 async-proxy shared-memory access(es) (2 landing(s)), 0 proxy fence(s), 3 unordered conflicting pair(s) (0 undecided)
+slot_reuse 1 named-barrier slot(s) (inconsistent: ids [3])
+slot_reuse so P1-3 is not decided
+slot_reuse !P1-2:
+slot_reuse !TMEM accesses
+write_store P1: P1-3: 128 generic and 1 async-proxy shared-memory access(es) (0 landing(s)), 0 proxy fence(s), 128 unordered conflicting pair(s) (0 undecided), 1 named-barrier slot(s), 0 blocked wait(s)
+write_store P1: P1-3: 256 generic and 2 async-proxy shared-memory access(es) (0 landing(s)), 2 proxy fence(s), 256 unordered conflicting pair(s) (64 undecided)
+multicast P1: P1-3: 2 generic and 2 async-proxy shared-memory access(es) (2 landing(s)), 0 proxy fence(s), 0 unordered conflicting pair(s) (0 undecided)
+multicast P1: P1-3: 4 generic and 4 async-proxy shared-memory access(es) (4 landing(s)), 0 proxy fence(s), 2 unordered conflicting pair(s) (0 undecided)
+multicast !the asynchronous write is issued before the other access but may land after it
+remote_read P1: P1-3: 2 generic and 2 async-proxy shared-memory access(es) (2 landing(s)), 2 proxy fence(s), 1 unordered conflicting pair(s) (0 undecided)
+blocked NOTES after_blocked_wait P1-3 1
+blocked !NOTES no_wait P1-3
+misses (1 landing(s), 1 meeting shared bytes accessed outside the events)
+misses (1 landing(s), 2 meeting shared bytes accessed outside the events)
+misses P1-3 is proved only if no such access meets those bytes

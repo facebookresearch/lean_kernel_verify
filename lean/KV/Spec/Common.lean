@@ -15,6 +15,8 @@ namespace KV
 
 inductive SpecId where
   | bounds | tripCount | coverage | barrier | maskElision | namedBarriers | tmemReuse | storeReuse
+  /-- P1-3, async-proxy shared-memory accesses ordered (KIR change 24). -/
+  | proxyFence
   /-- P0-7, global waits reached and co-residency (KIR change 18). -/
   | gwait
   deriving BEq, Inhabited
@@ -22,8 +24,8 @@ inductive SpecId where
 /-- The five P0 specs P0-1..P0-5 (decided on a P0 KIR, `runCase`). -/
 def SpecId.all : List SpecId := [.bounds, .tripCount, .coverage, .barrier, .maskElision]
 
-/-- The P1 specs (decided on a P1 KIR only, references/specs.md "P1-1" and "P1-2"). -/
-def SpecId.p1 : List SpecId := [.tmemReuse, .storeReuse]
+/-- The P1 specs (decided on a P1 KIR only, references/specs.md "P1-1", "P1-2" and "P1-3"). -/
+def SpecId.p1 : List SpecId := [.tmemReuse, .storeReuse, .proxyFence]
 
 /-- P0-6, decided on the P0-6 KIR of a variant only (references/specs.md "P0-6"). -/
 def SpecId.nb : List SpecId := [.namedBarriers]
@@ -35,7 +37,7 @@ def SpecId.global : List SpecId := [.gwait]
 def SpecId.label : SpecId → String
   | .bounds => "P0-1" | .tripCount => "P0-2" | .coverage => "P0-3" | .barrier => "P0-4"
   | .maskElision => "P0-5" | .namedBarriers => "P0-6" | .tmemReuse => "P1-1" | .storeReuse => "P1-2"
-  | .gwait => "P0-7"
+  | .proxyFence => "P1-3" | .gwait => "P0-7"
 
 def SpecId.title : SpecId → String
   | .bounds => "global accesses in bounds"
@@ -46,6 +48,7 @@ def SpecId.title : SpecId → String
   | .namedBarriers => "named barriers convergent"
   | .tmemReuse => "TMEM reuse ordered"
   | .storeReuse => "async store sources reuse ordered"
+  | .proxyFence => "async-proxy shared-memory accesses ordered"
   | .gwait => "global waits reached, co-residency"
 
 /-- One counterexample or note line: IR location, where (CTA/role/slot), what. -/
@@ -215,7 +218,7 @@ def Run.events (r : Run) : Nat := r.ctas.foldl (fun n c => c.roles.foldl (fun n 
 def Run.stops (r : Run) : Array RoleTrace :=
   r.ctas.flatMap fun c => c.roles.filter (·.stopped)
 
-/-- Why P0-2..P0-6, P1-1 and P1-2 (P0-1 too after an `assume` stop) are undecided on `r`: the
+/-- Why P0-2..P0-6 and P1-1..P1-3 (P0-1 too after an `assume` stop) are undecided on `r`: the
 first role trace that stops (an out-of-bounds metadata load, an assumption that does not hold;
 none if every trace is complete), with every reason a trace stopped for. -/
 def undecided (r : Run) : Array Issue :=

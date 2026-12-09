@@ -687,8 +687,8 @@ _STORE_VIEW = """      %c = "cute.make_coord"(%0) : (i32) -> !cute.coord<"?"> lo
 
 class P1ResultsTest(unittest.TestCase):
     """to_kir._p1 when the P1 pass fails: the PTX translation's failure is every P1 spec's;
-    the legacy translation's is P1-1's, P1-2 stays not checked (report.json `p1`), also where
-    it passes; _p1_entries: the P1 KIR and the specs it decides, the specs an invalid P1 KIR
+    the legacy translation's is P1-1's, P1-2 and P1-3 stay not checked (report.json `p1`),
+    also where it passes; _p1_entries: the P1 KIR and the specs it decides, the specs an invalid P1 KIR
     decides failed, the ones of a variant whose inputs are refused refused too."""
 
     def results(self, ptx: bool, exc: Exception) -> dict:
@@ -707,28 +707,31 @@ class P1ResultsTest(unittest.TestCase):
 
     def test_failed_pass(self):
         refused = to_kir.Unsupported("tcgen05.mma", "k.py:1", "R2: not modeled")
-        self.assertEqual(self.results(True, refused), {"P1-1": "gap", "P1-2": "gap"})
+        legacy = {"P1-2": "not_checked", "P1-3": "not_checked"}
         self.assertEqual(
-            self.results(False, refused), {"P1-1": "gap", "P1-2": "not_checked"}
+            self.results(True, refused), {"P1-1": "gap", "P1-2": "gap", "P1-3": "gap"}
         )
+        self.assertEqual(self.results(False, refused), {"P1-1": "gap", **legacy})
         broken = KeyError("x")
-        self.assertEqual(self.results(True, broken), {"P1-1": "error", "P1-2": "error"})
         self.assertEqual(
-            self.results(False, broken), {"P1-1": "error", "P1-2": "not_checked"}
+            self.results(True, broken),
+            {"P1-1": "error", "P1-2": "error", "P1-3": "error"},
         )
+        self.assertEqual(self.results(False, broken), {"P1-1": "error", **legacy})
         entries = to_kir._p1_entries(Path("/nonexistent"), {"obj": None, "results": {
             "P1-1": ("gap", "R2"), "P1-2": to_kir.LEGACY_P1_2}}, [])  # fmt: skip
         self.assertEqual([(e["status"], e["specs"]) for e in entries],
                          [("refused", ["P1-1"]), ("not_checked", ["P1-2"])])  # fmt: skip
 
     def test_legacy_pass(self):
-        # P1-1 checked or with nothing to check: P1-2 not checked either way
+        # P1-1 checked or with nothing to check: P1-2 and P1-3 not checked either way
         for obj, p1_1 in (({"kernel": "k"}, "kir"), (None, "none")):
             with mock.patch.object(to_kir, "translate_p1", return_value=obj):
                 p1e = to_kir._p1({}, {}, False, [None], [], [])
+            r = p1e["results"]
             self.assertEqual(
-                (p1e["results"]["P1-1"][0], p1e["results"]["P1-2"]),
-                (p1_1, to_kir.LEGACY_P1_2),
+                (r["P1-1"][0], r["P1-2"], r["P1-3"]),
+                (p1_1, to_kir.LEGACY_P1_2, to_kir.LEGACY_P1_3),
             )
 
     def test_entries(self):

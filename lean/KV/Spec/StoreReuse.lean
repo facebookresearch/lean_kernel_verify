@@ -176,7 +176,9 @@ structure Hb where
   all : Array Nat
   deriving Inhabited
 
-structure Ctx where
+/-- The happens-before view of a cluster that P1-2 and P1-3 (ProxyFence.lean) share: its roles,
+P1 ledger, named barriers and the closures before every point of the roles they ask for. -/
+structure Core where
   pid : Nat × Nat × Nat
   roles : Array RoleTrace
   ledger : Array SlotLedger
@@ -192,10 +194,6 @@ structure Ctx where
   /-- Per ledger slot, its `TxIndex` (`landingWait`). -/
   ix : Array TxIndex
   sizes : Array Nat
-  /-- Per role, every thread of it issues each of its arrives (`everyThread`). -/
-  every : Array Bool
-  stores : Array Store
-  writes : Array Write
   /-- Per role, the trace positions of its warp syncs (ascending). -/
   wsyncs : Array (Array Nat)
   /-- Waits the ledger finds blocked: (role, loc). -/
@@ -204,10 +202,17 @@ structure Ctx where
   size if none; `firstBlockedOf`): the role's later events do not run in the lockstep model. -/
   firstBlocked : Array Nat
   /-- Per role, the closure before its point after k of its waits, k = 0, 1, ...
-  (sound reading; computed only for roles with stores or writes). -/
+  (sound reading; computed only for the roles the spec asks for). -/
   sound : Array (Array Hb)
   /-- The same in the lock reading (computed only if some pair is unordered soundly). -/
   lock : Thunk (Array (Array Hb))
+  deriving Inhabited
+
+structure Ctx extends Core where
+  /-- Per role, every thread of it issues each of its arrives (`everyThread`). -/
+  every : Array Bool
+  stores : Array Store
+  writes : Array Write
   deriving Inhabited
 
 /-- Arrivals of `rs` that can count toward phases 1..k of its slot: those before its first
@@ -247,9 +252,9 @@ def loadsCoverLock (L : SlotLedger) (rs : RoleSlot) (k : Int) : Nat := Id.run do
       if acc * K ≥ kk * total then return last
   return last
 
-/-- Grow `h` to a fixpoint over the waits inside its `done` prefixes (module doc; `every`:
-`Ctx.every`). -/
-def saturate (named : Array NamedSlot) (exact : Array Bool) (ledger : Array SlotLedger) (every : Array Bool)
+/-- Grow `h` to a fixpoint over the waits inside its `done` prefixes (module doc; `everyAt r p`:
+every thread of role `r` issues its arrive at trace position `p`; P1-2: `Ctx.every`, role by role). -/
+def saturate (named : Array NamedSlot) (exact : Array Bool) (ledger : Array SlotLedger) (everyAt : Nat → Nat → Bool)
     (waits : Array (Array PWait)) (lockstep : Bool) (h : Hb) (applied : Array Nat) : Hb × Array Nat :=
   saturateWith (·.done) (fun h (_, isNamed, s, k, may) => Id.run do
     let mut done := h.done
@@ -275,7 +280,8 @@ def saturate (named : Array NamedSlot) (exact : Array Bool) (ledger : Array Slot
         let (one, _) := creditArrivals rs.arrivals 1 (fun _ => 1) m
         done := done.modify rs.role (max · one)
         -- with no slack (module doc): every thread of the role issued the arrivals up to `one`
-        if lockstep || (every[rs.role]! && may.size == l.roles.size && may[j]! ≤ m) then
+        -- (the arrive event at `one - 1` holds the last of them)
+        if lockstep || (everyAt rs.role (one - 1) && may.size == l.roles.size && may[j]! ≤ m) then
           all := all.modify rs.role (max · one)
       if lockstep then
         -- bytes carry order (module doc, "Lock reading"): the loads that brought the
@@ -289,14 +295,17 @@ def saturate (named : Array NamedSlot) (exact : Array Bool) (ledger : Array Slot
 
 /-- Per role in `wanted`, the closures before a point of the role after k of its waits,
 k = 0 .. its waits (incrementally: each starts from the one before; `closuresWith`). -/
-def closures (named : Array NamedSlot) (exact : Array Bool) (ledger : Array SlotLedger) (every : Array Bool)
+def closures (named : Array NamedSlot) (exact : Array Bool) (ledger : Array SlotLedger) (everyAt : Nat → Nat → Bool)
     (waits : Array (Array PWait)) (lockstep : Bool) (wanted : Array Bool) : Array (Array Hb) :=
   closuresWith { done := Array.replicate waits.size 0, all := Array.replicate waits.size 0 }
-    (fun h r p applied => saturate named exact ledger every waits lockstep { h with done := h.done.modify r (max · p) } applied)
+    (fun h r p applied => saturate named exact ledger everyAt waits lockstep { h with done := h.done.modify r (max · p) } applied)
     waits wanted
 
 /-- The closure before position `q` of role `r`: after the role's waits before `q`. -/
-def before (C : Ctx) (H : Array (Array Hb)) (r q : Nat) : Hb := TmemReuse.before C.waits H r q
+def Core.before (C : Core) (H : Array (Array Hb)) (r q : Nat) : Hb := TmemReuse.before C.waits H r q
+
+/-- The closure before position `q` of role `r`: after the role's waits before `q`. -/
+def before (C : Ctx) (H : Array (Array Hb)) (r q : Nat) : Hb := C.toCore.before H r q
 
 /-- The runs of `misses` that the bytes `[lo, hi)` meet (offsets read signed, as every offset:
 a source at `-8` meets a run at `0`). -/
@@ -327,7 +336,7 @@ def accessesOf (croles : Array RoleTrace) (nr : Nat) : Array Store × Array Writ
         for (i, c) in pending do
           if (commits : Int) - c ≥ n + 1 then stores := stores.modify i ({ · with done := pos })
         pending := keep
-      | .smemWrite who sync async cta sym ranges slot =>
+      | .smemWrite who sync async cta sym ranges slot _ _ _ =>
         writes := writes.push { role := r, pos, who, sync, async, slot, tmap := false, cta, sym, ranges,
                                 loc := e.loc }
       | .tmapWrite warp base lo =>
@@ -339,7 +348,7 @@ def accessesOf (croles : Array RoleTrace) (nr : Nat) : Array Store × Array Writ
 mutual
 /-- Some `arrive` of the statement (in any branch or loop body) is `per_warp`. -/
 def Stmt.perWarpArrive : Stmt → Bool
-  | .event (.arrive _ _ _ perWarp _ _) => perWarp
+  | .event (.arrive _ _ _ perWarp _ _ _) => perWarp
   | .«for» _ _ _ _ body _ => perWarpArrives body
   | .«while» _ body _ _ => perWarpArrives body
   | .«if» _ t e _ => perWarpArrives t || perWarpArrives e
@@ -373,15 +382,20 @@ def warpSlots (wsyncs : Array (Array Nat)) (warps : Array Nat) (base : Nat) : Ar
     waits := waits.set! r (ks.map fun (q, k) => ((q, true, si, k, #[]) : PWait))
   return (slots, waits)
 
-/-- The P1-2 view of cluster `cl` with its P1 ledger `L` (`kroles`: the kernel's roles). -/
-def build (cl : ClusterTrace) (L : Array SlotLedger) (kroles : Array Role) (ctaThreads : Option Nat) : Ctx :=
+/-- The shared view of cluster `cl` (its roles `croles`, `cl.roles`) with its P1 ledger `L`
+(`kroles`: the kernel's roles; `ctaThreads`: the KIR's `cta_threads`): its named barriers (and the
+warp syncs of each role of one warp as an exact named barrier of its own, `warpSlots`), its
+waits, and the sound and lock closures of the roles `wanted` asks for, with the `all` credit of
+the arrives `everyAt` names (`saturate`) and the arrivals that may precede a wait's return also on
+the slots `keep` names (`mergedWaits`; the lock reading's waits never need them). -/
+def Core.build (cl : ClusterTrace) (croles : Array RoleTrace) (L : Array SlotLedger) (kroles : Array Role)
+    (ctaThreads : Option Nat) (everyAt : Nat → Nat → Bool) (keep : SlotLedger → Bool) (wanted : Array Bool) :
+    Core :=
   let nr := max 1 kroles.size
-  let croles := cl.roles nr
   let n := croles.size
   let (named, nwaits) := namedOf croles nr
   let exact := named.map (·.exact ctaThreads)
   let sizes := croles.map (·.events.size)
-  let every := (Array.range n).map fun g => (kroles[g % nr]?.map everyThread).getD false
   let wsyncs := croles.map fun rt =>
     (rt.events.zipIdx.filter fun (e, _) => match e.ev with | .warpSync => true | _ => false).map (·.2)
   -- the closures see the warp syncs of one-warp roles as named slots of their own
@@ -389,17 +403,26 @@ def build (cl : ClusterTrace) (L : Array SlotLedger) (kroles : Array Role) (ctaT
     named.size
   let nwaits := (nwaits.zip wwaits).map fun (a, b) => a ++ b
   let (named', exact') := (named ++ wslots, exact ++ wslots.map fun _ => true)
+  let mbar := waitBounds L n (·.minPhase)
+  let waits := mergedWaits L sizes nwaits mbar keep
+  { pid := cl.cid, roles := croles, ledger := L, named, exact, waits, ws := WaitsBySlot.of mbar, ix := L.map (·.txIndex),
+    sizes, wsyncs, blocked := blockedWaits L, firstBlocked := firstBlockedOf L sizes,
+    sound := closures named' exact' L everyAt waits false wanted,
+    lock := Thunk.mk fun _ =>
+      closures named' exact' L everyAt (mergedWaits L sizes nwaits (waitBounds L n (·.lockPhase))) true wanted }
+
+/-- The P1-2 view of cluster `cl` with its P1 ledger `L` (`kroles`: the kernel's roles). -/
+def build (cl : ClusterTrace) (L : Array SlotLedger) (kroles : Array Role) (ctaThreads : Option Nat) : Ctx :=
+  let nr := max 1 kroles.size
+  let croles := cl.roles nr
+  let n := croles.size
+  let every := (Array.range n).map fun g => (kroles[g % nr]?.map everyThread).getD false
   let (stores, writes) := accessesOf croles nr
   let wanted := (Array.range n).map fun r => stores.any (·.role == r) || writes.any (·.role == r)
-  let mbar := waitBounds L n (·.minPhase)
   -- the arrivals that may precede a return also where an `every` role arrives alone (`saturate`)
-  let waits := mergedWaits L sizes nwaits mbar fun l => l.roles.any fun rs => !rs.arrivals.isEmpty && every[rs.role]!
-  { pid := cl.cid, roles := croles, ledger := L, named, exact, waits, ws := WaitsBySlot.of mbar, ix := L.map (·.txIndex),
-    sizes, every, stores, writes, wsyncs,
-    blocked := blockedWaits L, firstBlocked := firstBlockedOf L sizes,
-    sound := closures named' exact' L every waits false wanted,
-    lock := Thunk.mk fun _ =>
-      closures named' exact' L every (mergedWaits L sizes nwaits (waitBounds L n (·.lockPhase))) true wanted }
+  let core := Core.build cl croles L kroles ctaThreads (fun r _ => every[r]!)
+    (fun l => l.roles.any fun rs => !rs.arrivals.isEmpty && every[rs.role]!) wanted
+  { core with every, stores, writes }
 
 /-! ## Pairs -/
 
@@ -431,10 +454,13 @@ def conflicts (s : Store) (x : Write) : Bool :=
   else x.cta == s.cta && x.sym == s.sym && overlaps s.lo s.hi x.ranges
 
 /-- A warp sync of role `r` lies strictly between positions `lo` and `hi`. -/
-def Ctx.warpSyncBetween (C : Ctx) (r lo hi : Nat) : Bool :=
+def Core.warpSyncBetween (C : Core) (r lo hi : Nat) : Bool :=
   let qs := C.wsyncs[r]!
   let i := searchFirst qs (· > lo)
   i < qs.size && qs[i]! < hi
+
+/-- A warp sync of role `r` lies strictly between positions `lo` and `hi`. -/
+def Ctx.warpSyncBetween (C : Ctx) (r lo hi : Nat) : Bool := C.toCore.warpSyncBetween r lo hi
 
 /-- `s` completes before `x`: its completing wait happened in every thread executing `x`
 (`bx`: the closure before `x`; `sm`: `same s x`), or `x` runs in the issuer's warp after a warp
@@ -455,38 +481,46 @@ as `Same` allows. -/
 def issuedBefore (C : Ctx) (H : Array (Array Hb)) (s : Store) (x : Write) : Bool :=
   issuedBeforeWith C (before C H s.role s.pos) (same s x) s x
 
-/-- The ledger slot of the landing `x` and the position of its load: the first transaction
-event of `x`'s role on `x`'s slot after it, with only global accesses between (module doc,
-"Landings"); none if `x` names no slot or no such load. -/
-def landingLoad (C : Ctx) (x : Write) : Option (Nat × Nat) := Id.run do
-  let some sl := x.slot | return none
+/-- The ledger slot of the landing of the write at position `pos` of role `role` that names slot
+`slot`, and the position of its load: the first transaction event of the role on that slot after
+it, with only events `between` admits between (P1-2: global accesses only; module doc,
+"Landings"); none if it names no slot or no such load. -/
+def Core.landingLoad (C : Core) (role pos : Nat) (slot : Option Slot)
+    (between : Ev → Bool := fun e => match e with | .gload _ _ => true | _ => false) : Option (Nat × Nat) := Id.run do
+  let some sl := slot | return none
   let some si := C.ledger.findIdx? fun l => l.slot.bar == sl.bar && l.slot.idx == sl.idx && l.slot.cta == sl.cta
     | return none
   let L := C.ledger[si]!
-  let some rs := L.roles.find? (·.role == x.role) | return none
-  let some t := rs.tx.find? fun t => t.load && t.pos > x.pos | return none
-  let evs := (C.roles[x.role]?.map (·.events)).getD #[]
-  let between := (List.range (t.pos - x.pos - 1)).all fun d =>
-    match evs[x.pos + 1 + d]? with
-    | some e => match e.ev with
-      | Ev.gload _ _ => true
-      | _ => false
+  let some rs := L.roles.find? (·.role == role) | return none
+  let some t := rs.tx.find? fun t => t.load && t.pos > pos | return none
+  let evs := (C.roles[role]?.map (·.events)).getD #[]
+  let ok := (List.range (t.pos - pos - 1)).all fun d =>
+    match evs[pos + 1 + d]? with
+    | some e => between e.ev
     | none => false
-  return if between then some (si, t.pos) else none
+  return if ok then some (si, t.pos) else none
+
+/-- The ledger slot of the landing `x` and the position of its load: the first transaction
+event of `x`'s role on `x`'s slot after it, with only global accesses between (module doc,
+"Landings"); none if `x` names no slot or no such load. -/
+def landingLoad (C : Ctx) (x : Write) : Option (Nat × Nat) := C.toCore.landingLoad x.role x.pos x.slot
 
 /-- The wait at position `p` of role `r` on ledger slot `si`, with phase bound `k`, shows the
 loads that may land before its return complete (module doc, "Landings"): `returnCuts` of its
 return, and whether the loads before those cuts bring no more bytes than phases 1..k surely
 hold. -/
-def landingWait (C : Ctx) (si r p : Nat) (k : Int) : Array Nat × Bool :=
+def Core.landingWait (C : Core) (si r p : Nat) (k : Int) : Array Nat × Bool :=
   let L := C.ledger[si]!
   let cuts := returnCuts C.ledger C.ws C.sizes r p
   (cuts, 0 < k && L.landedBefore C.ix[si]! cuts ≤ bytesIn L C.ix[si]! k)
 
-/-- The waits on ledger slot `si` that the landing test of a store tries (`hb`: the closure
-before the store): per role, its last wait on the slot that surely returned before the store
-is issued, as (role, position, phase bound). -/
-def landingWaits (C : Ctx) (si : Nat) (hb : Hb) : Array (Nat × Nat × Int) := Id.run do
+/-- `Core.landingWait` of P1-2's view. -/
+def landingWait (C : Ctx) (si r p : Nat) (k : Int) : Array Nat × Bool := C.toCore.landingWait si r p k
+
+/-- The waits on ledger slot `si` that the landing test before a point tries (`hb`: the closure
+before the point): per role, its last wait on the slot that surely returned before the point, as
+(role, position, phase bound). -/
+def Core.landingWaits (C : Core) (si : Nat) (hb : Hb) : Array (Nat × Nat × Int) := Id.run do
   let mut out := #[]
   for r in [0:C.ws.size] do
     for (s', xs) in C.ws[r]! do
@@ -495,18 +529,26 @@ def landingWaits (C : Ctx) (si : Nat) (hb : Hb) : Array (Nat × Nat × Int) := I
         out := out.push (r, p, k)
   return out
 
-/-- The landing `x` completed before `s` is issued under the closures `H` (module doc,
-"Landings"): its load (`landingLoad`) may land before the return of a wait on that slot that
-surely returned before `s` is issued (the last such wait of each role is tried), and the
-loads that may land before that return bring no more bytes than its phase bound surely
-needs (`landingWait`). -/
-def landed (C : Ctx) (H : Array (Array Hb)) (s : Store) (x : Write) : Bool := Id.run do
-  let some (si, t) := landingLoad C x | return false
-  for (r, p, k) in landingWaits C si (before C H s.role s.pos) do
-    let (cuts, bytes) := landingWait C si r p k
-    if t < cuts[x.role]! && bytes then
+/-- `Core.landingWaits` of P1-2's view (`hb`: the closure before the store). -/
+def landingWaits (C : Ctx) (si : Nat) (hb : Hb) : Array (Nat × Nat × Int) := C.toCore.landingWaits si hb
+
+/-- The landing of role `xrole` whose load is `load` (`Core.landingLoad`) completed before the
+point at position `q` of role `r` under the closures `H` (module doc, "Landings"): its load may
+land before the return of a wait on that slot that surely returned before the point (the last
+such wait of each role is tried), and the loads that may land before that return bring no more
+bytes than its phase bound surely needs (`landingWait`). -/
+def Core.landedAt (C : Core) (H : Array (Array Hb)) (r q xrole : Nat) (load : Option (Nat × Nat)) : Bool := Id.run do
+  let some (si, t) := load | return false
+  for (r', p, k) in C.landingWaits si (C.before H r q) do
+    let (cuts, bytes) := C.landingWait si r' p k
+    if t < cuts[xrole]! && bytes then
       return true
   return false
+
+/-- The landing `x` completed before `s` is issued under the closures `H` (`Core.landedAt` at the
+store). -/
+def landed (C : Ctx) (H : Array (Array Hb)) (s : Store) (x : Write) : Bool :=
+  C.toCore.landedAt H s.role s.pos x.role (landingLoad C x)
 
 /-- `s` and `x` are ordered under the closures `H` (module doc), counting the issuer's own
 program order as `Same` allows. -/

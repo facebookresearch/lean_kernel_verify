@@ -381,3 +381,28 @@ First public release.
   consumers, was stale (P0-4 FAIL) because the other consumer's next release, which needs
   that very next arrive, counted as possibly before the second wait. Such a re-check is
   now proved (`tests/lean/double_wait`).
+- P1-3 "async-proxy shared-memory accesses ordered", KIR change 24: a new P1 spec,
+  decided on the P1 KIR of every variant with an async-proxy access of shared memory (a
+  TMA or bulk copy into it, a bulk store, a CLC response) in the PTX translation of both
+  families. Every generic-proxy access of shared memory and every async-proxy access of
+  overlapping bytes, one a write, must be ordered: the landing complete before the generic
+  access (P1-2's landing test through the mbarrier's bytes), or the generic access before
+  the async one is issued with a bi-directional `fence.proxy.async` of the right scope on
+  a happens-before path between them (PTX ISA, "Proxies"). FAIL F1 (unfenced) and F2 (a
+  landing and a generic access unordered both ways); undecided U1-U4; a generic write
+  before a bulk store needs the fence, the other store pairs stay P1-2's. New KIR events
+  `smem_read` (generic reads: `ld.shared`, `ldmatrix`, generic `ld` of a shared address)
+  and `proxy_fence`, and fields `smem_write` `proxy` (an async-proxy landing; a multicast
+  landing may name its destination CTA's slot), `arrive` `every` (every thread of the role
+  passed what precedes the arrive: every thread issues it, or one lane per warp right
+  after a warp sync), `smem_write` `misses` (as a `bulk_store`'s: the bytes accessed
+  outside the events that an async-proxy landing without static bounds must not meet; P1-3
+  also reads a store's, undecided, U5, where an access meets a run). P1-2 shares its happens-before (`StoreReuse.Core`) and keeps its
+  verdicts (every P1-2 fixture's output unchanged). Not covered: the shared-memory
+  operands of `tcgen05.mma`, `tcgen05.cp` and `wgmma`. The pair search looks, per async
+  access and role, only at the window between the last fence of every thread of the role
+  before the access's issue and the point from which the access is ordered (about one tile),
+  checked against an all-pairs reference. `lkv.py` reports P1-3 in a section
+  of its own (report.json `totals_p1["P1-3"]`); `--p1-strict` and `--no-p1` apply to it;
+  the legacy translations do not check it (`tests/lean/p1_3`, `tests/ptx/test_proxy.py`,
+  `tests/e2e/cases/proxy_fence_tlx.json`).

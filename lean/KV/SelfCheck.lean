@@ -29,15 +29,17 @@ input:
      are compared too;
 2. every spec's result in the report (verdict, certainty, every counterexample and note line)
    as `SpecId.resultWith` computes it from the shared analyses (`Shared`: one P0-3 ledger for
-   the decision and the lines, the pair searches of P1-1 and P1-2 for the decision and the
+   the decision and the lines, the pair searches of P1-1..P1-3 for the decision and the
    report, P0-1's per-event checks, P0-7's analysis with the shared ledgers) against
    `resultRef`, which computes each from scratch with the decisions `decide (s.Holds r)`, as the
    report did before;
-3. if SPECS has P1-1 or P1-2, the pairs of that spec's search the decision and the report use
-   (`Shared`: `TmemReuse.pairs`, the window search; `StoreReuse.pairs`, the cursor search)
-   against a search that tries every pair (`tmemPairsRef`: every pair of accesses of a column
-   group, the search the window search replaced; `storePairsRef`: every (store, write) pair, by
-   `StoreReuse.pairs`' definition), in every cluster: the same pairs in the same order;
+3. if SPECS has P1-1, P1-2 or P1-3, the pairs of that spec's search the decision and the report
+   use (`Shared`: `TmemReuse.pairs`, the window search; `StoreReuse.pairs`, the cursor search;
+   `ProxyFence.pairs`, the hull search with shared landing cuts) against a search that tries
+   every pair (`tmemPairsRef`: every pair of accesses of a column group, the search the window
+   search replaced; `storePairsRef`: every (store, write) pair, by `StoreReuse.pairs`'
+   definition; `proxyPairsRef`: every (generic access, async access) pair, by
+   `ProxyFence.pairs`' definition), in every cluster: the same pairs in the same order;
 
 then prints `SELFCHECK <input> OK <counts>` (with 3., `same pairs as the reference searches:`
 and per search its clusters and pairs), or `SELFCHECK <input> DIFF <what>` at the first
@@ -49,11 +51,11 @@ search's cost (p1/s2t_drain_scale) without self-checks.
 The `BitVec` operations (KV/BV.lean), `binBV`, `wraps`, `cmpBV`, `select3`, the parallel maps
 (`parMap_eq`, `Run.ledgersPar_eq`, `Run.ledgersP1Par_eq`, `Run.collect_eq`), the fast decisions
 (`Bounds.eventOkB_eq`, `Bounds.holdsPar_eq`, `Coverage.writeOkB_iff`, `Coverage.okB_eq`,
-`TmemReuse.holdsB_eq`, `StoreReuse.holdsOnB_eq`) and the decisions from the shared analyses
-(`holdsWith_of`, `checkAll_snd`) are proved equal to what they replace; 2. checks the report
-lines, which no theorem covers, and 3. the pair searches: `TmemReuse.Holds` and
-`StoreReuse.Holds` are stated over them, and that they miss no pair is argued in their
-docstrings, not proved.
+`TmemReuse.holdsB_eq`, `StoreReuse.holdsOnB_eq`, `ProxyFence.holdsOnB_eq`) and the decisions
+from the shared analyses (`holdsWith_of`, `checkAll_snd`) are proved equal to what they replace;
+2. checks the report lines, which no theorem covers, and 3. the pair searches:
+`TmemReuse.Holds`, `StoreReuse.Holds` and `ProxyFence.Holds` are stated over them, and that
+they miss no pair is argued in their docstrings, not proved.
 -/
 import KV.Check
 
@@ -135,6 +137,10 @@ def resultRef (s : SpecId) (r : Run) : SpecResult :=
     let o := StoreReuse.analyze r r.ledgersP1
     { spec := s, holds := r.complete && decide (StoreReuse.Holds r), issues := o.issues, notes := o.notes,
       certain := o.certain }
+  | .proxyFence =>
+    let o := ProxyFence.analyze r r.ledgersP1
+    { spec := s, holds := r.complete && decide (ProxyFence.Holds r), issues := o.issues, notes := o.notes,
+      certain := o.certain }
   | .gwait =>
     let o := Global.analyze r Ls
     { spec := s, holds := r.complete && decide (s.Holds r), issues := o.issues, notes := #[],
@@ -197,6 +203,18 @@ def storePairsRef (C : StoreReuse.Ctx) : Array (Nat × Nat × StoreReuse.PairKin
         out := out.push (i, j, StoreReuse.pairKind C s x)
   return out
 
+/-- `ProxyFence.pairs` by its definition: every (generic access, async access) pair with
+`conflicts g a` and a `classify` kind, by async access then generic access. -/
+def proxyPairsRef (C : ProxyFence.Ctx) : Array (Nat × Nat × ProxyFence.PairKind) := Id.run do
+  let mut out := #[]
+  for (a, i) in C.asys.zipIdx do
+    let load := ProxyFence.landingLoadOf C a
+    for (g, j) in C.gens.zipIdx do
+      if ProxyFence.conflicts g a then
+        if let some k := ProxyFence.classify C g a load then
+          out := out.push (j, i, k)
+  return out
+
 /-- Pairs `ps` against the reference search's `ref`: their sizes and their first difference
 (index, (i, j) on each side, `another kind` if only the kinds differ). -/
 def pairsDiff {κ : Type} [BEq κ] (ps ref : Array (Nat × Nat × κ)) : String :=
@@ -229,6 +247,15 @@ def pairSearches (r : Run) (sh : Shared) (ss : List SpecId) : Except String (Arr
         throw s!"StoreReuse.pairs in cluster {pidStr C.pid}: {pairsDiff ps ref}"
       n := n + ps.size
     out := out.push s!"StoreReuse.pairs ({cps.size} cluster(s), {n} pair(s))"
+  if ss.contains .proxyFence then
+    let cps := sh.proxy.get
+    let mut n := 0
+    for (C, ps) in cps do
+      let ref := proxyPairsRef C
+      if ps != ref then
+        throw s!"ProxyFence.pairs in cluster {pidStr C.pid}: {pairsDiff ps ref}"
+      n := n + ps.size
+    out := out.push s!"ProxyFence.pairs ({cps.size} cluster(s), {n} pair(s))"
   return out
 
 def run (k : Kernel) (i : Input) (ss : List SpecId := SpecId.all) : IO Unit := do

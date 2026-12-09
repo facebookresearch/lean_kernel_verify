@@ -277,6 +277,38 @@ follow items 1 to 3, 6 and 8.
     `frontend/kir.py` rejects the three events outside a witness KIR, a `gtake` whose `w`
     is not its word's width or whose `accept` is no w=1 condition, and an `unknown` of
     another width. IR.lean's `Event` gained the three events, `Kernel` the flag `witness`.
+24. **Async-proxy accesses and proxy fences (P1-3).** `p1` may name `"P1-3"` (specs.md
+    "P1-3"); a KIR naming P1-2 or P1-3 may carry change 15's and change 20's events and
+    `cta_threads`. Two new events, only in a P1 KIR whose `p1` names P1-3: `smem_read`, a
+    generic-proxy read of shared memory (`sym`, `offsets` a TExpr of byte offsets, `bytes`
+    a positive int read at each offset, optional `mask` null or a w=1 TExpr of the offsets'
+    shape (the offsets read where it holds), optional `warp` and `lane` as `smem_write`'s
+    (`warp` absent: the reads of some threads of the role, one offset per thread, so only an
+    order of every thread of the role orders it), optional `cta`); and `proxy_fence`, a
+    bi-directional `fence.proxy.async` (optional `warp` and `lane`, absent: every thread of
+    the role; optional bool `cluster`: with no state space or `.shared::cluster`, ordering
+    the shared memory of every CTA of the cluster, else `.shared::cta`, its own CTA's). Two
+    new fields: an `smem_write` with `async` may carry `proxy` `"async"`, an async-proxy
+    landing (a TMA or bulk copy, a CLC response; absent: a generic-proxy write, `cp.async`'s
+    landing among them), which with `proxy` and without `leader` may name `bar` and `idx`
+    together with `cta`, the mbarrier slot of that CTA it completes its bytes on (each
+    destination of a multicast load; the destination of a shared::cluster bulk copy, whose
+    `complete_tx` there is its load), and with `proxy` may carry `misses`, as a
+    `bulk_store`'s (change 19: shared bytes accessed outside the P1-3 events that a landing
+    without static bounds must not meet; P1-3 is undecided, U5, on an input where it does);
+    and an `arrive` may carry `every` (bool): when its
+    arrivals happen, every thread of the role passed the role's events before it (every
+    thread issues it, or one lane of each warp right after a `warp_sync`). `frontend/kir.py`
+    rejects these events and fields in a KIR whose `p1` does not name P1-3, a `mask` of
+    another shape or width, a `lane` without `warp`, a `proxy` other than `"async"` or
+    without `async`, a slot with `cta` without `proxy` or with `leader`, and `misses` on an
+    `smem_write` without `proxy` (or malformed, as a `bulk_store`'s). Only P1-3 reads them:
+    P1-1 and P1-2 skip both events and ignore `every`, `proxy`, a landing's `misses` and a
+    slot with `cta` (P1-2 still checks a landing with `proxy` as before); P1-3 also reads a
+    `bulk_store`'s `misses` (U5 where its source meets a run). IR.lean's `Event` gained
+    `smem_read` and `proxy_fence`, `arrive` the field `every` and `smem_write` the fields
+    `aproxy` and `misses`, which `emit_lean.py` emits false and empty where absent: old KIR
+    stays valid and is decided as before.
 
 ## Top level
 
@@ -360,8 +392,9 @@ follow items 1 to 3, 6 and 8.
   `p1` or `nbar`; with `p1`, iff it names P1-1; never in a P0-6 KIR, whose `named_bar`
   events need none, nor for the `named_bar` events of a KIR with sync tensors, change 18).
 - `p1` (P1 KIR only, change 15): the P1 specs the KIR is decided for, a
-  non-empty list of distinct labels `"P1-1"`, `"P1-2"`; absent: `["P1-1"]`.
-- `cta_threads` (a P1 KIR deciding P1-2 only, change 15): the CTA's thread count, a
+  non-empty list of distinct labels `"P1-1"`, `"P1-2"`, `"P1-3"` (change 24); absent:
+  `["P1-1"]`.
+- `cta_threads` (a P1 KIR deciding P1-2 or P1-3 only, changes 15 and 24): the CTA's thread count, a
   positive multiple of 32 at least the roles' threads (warps no role has, such as the
   idle warps of a Triton warp-specialized kernel, included).
 - `nbar` (P0-6 KIR only, change 14): an object, the barrier pass's record for
@@ -399,7 +432,8 @@ for CuTe it is the gcd of the threads that issue the role's arrives (`n` the arr
 over it: an elected lane's arrive with count 32 is `threads_per_issue` 1, `n` 32), where
 a CuTe P0 KIR, whose arrivals alone count, takes the gcd of the arrivals; for TLX/Triton
 it is 1 (an arrive's `n` is its arrivals), so P1-2 takes no arrive as every thread's
-(frontend_ptx.md, "Family conventions").
+(frontend_ptx.md, "Family conventions"). P1-3 also takes an arrive with `every` (change 24)
+as one every thread of its role passed, whatever `threads_per_issue` says.
 
 `Stmt` (tagged by `"op"`):
 
@@ -471,7 +505,7 @@ Tagged by `"ev"`; all carry `loc`.
 | ev                             | fields                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
 | ------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `bar_init`                     | `bar`, `idx`, `count`                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
-| `arrive`                       | `bar`, `idx`, `n` (arrivals per issuing thread, default 1), `per_warp` (default false), `cta` (optional w=32 Expr: the slot's CTA, by rank; a remote arrive)                                                                                                                                                                                                                                                                                                                      |
+| `arrive`                       | `bar`, `idx`, `n` (arrivals per issuing thread, default 1), `per_warp` (default false), `cta` (optional w=32 Expr: the slot's CTA, by rank; a remote arrive), `every` (optional bool, P1-3 only, change 24: when its arrivals happen every thread of the role passed the role's events before it) |
 | `commit_arrive`                | `bar`, `idx` (completion of the issuing role's prior async MMAs arrives once, asynchronously: some time after the event), `cta_mask` (optional w=32 Expr: arrives once on the slot of every CTA in the mask, bit r = rank r)                                                                                                                                                                                                                                                       |
 | `expect_tx`                    | `bar`, `idx`, `bytes` (raises the expected transaction bytes; a negative count is an evaluation error; not an arrival: `mbarrier.arrive.expect_tx` is `expect_tx` then `arrive`, in the role that arrives for that phase), `cta` (optional)                                                                                                                                                                                                                                       |
 | `wait`                         | `bar`, `idx`, `parity`, `cta` (optional: the frontend-made cluster barrier)                                                                                                                                                                                                                                                                                                                                                                                                       |
@@ -488,9 +522,11 @@ Tagged by `"ev"`; all carry `loc`.
 | `bulk_store` (P1-2)            | `kind` (`tensor`, `tensor_reduce`, `bulk`, `bulk_reduce`), `warp` (w=32 Expr) and optional `lane` (w=32 Expr; absent: the elected lane of an `elect.sync` of the full warp): the issuing thread; `sym` (shared symbol) and `src` (Expr: byte offset in it) with `bytes` (positive int): the shared-memory bytes the store reads; optional `tmap` {`base` (global buffer), `addr` (Expr: byte offset)}: the 128-byte tensormap of an in-kernel descriptor it reads; optional `misses` (change 19): a non-empty list of runs {`lo`, `hi` (ints, `lo < hi`), `what` (string)} of bytes of `sym` written outside the P1-2 events that the source must not meet (P1-2 is undecided, U5, on an input where `[src, src + bytes)` meets one). Joins the issuing thread's open bulk async-group |
 | `bulk_commit` (P1-2)           | (no field) `cp.async.bulk.commit_group` of the role (every issuing thread of the role's bulk stores executes it)                                                                                                                                                                                                                                                                                                                                                                   |
 | `bulk_wait` (P1-2)             | `n` (non-negative int), `read` bool: `cp.async.bulk.wait_group{.read} n` of the role: completes the groups of all but the `n` most recent commits                                                                                                                                                                                                                                                                                                                                 |
-| `smem_write` (P1-2)            | `sym`, `offsets` TExpr (byte offsets), `mask` null (change 15), `bytes` (positive int: bytes at each offset), `warp`, optional `lane` (as `bulk_store`'s), optional `sync` bool (a warp-synchronizing write of every lane of `warp`, no `lane`), optional `async` bool (the landing of an asynchronous copy issued here), optional `cta` (w=32 Expr: the rank of the CTA whose shared memory it writes, absent: the issuing CTA; a write into another CTA, or each landing of a multicast TMA load, the issuing CTA's included), optional `bar` and `idx` (both or neither, only with `async` and without `cta`: the mbarrier slot the copy completes its bytes on, in the issuing CTA or, with the optional bool `leader`, in its pair leader's (a cta_group::2 load, as `tma_load`'s `leader`); its load is the role's next transaction event on that slot, only `gload`s between)                                                                                              |
+| `smem_write` (P1-2)            | `sym`, `offsets` TExpr (byte offsets), `mask` null (change 15), `bytes` (positive int: bytes at each offset), `warp`, optional `lane` (as `bulk_store`'s), optional `sync` bool (a warp-synchronizing write of every lane of `warp`, no `lane`), optional `async` bool (the landing of an asynchronous copy issued here), optional `cta` (w=32 Expr: the rank of the CTA whose shared memory it writes, absent: the issuing CTA; a write into another CTA, or each landing of a multicast TMA load, the issuing CTA's included), optional `bar` and `idx` (both or neither, only with `async` and without `cta`: the mbarrier slot the copy completes its bytes on, in the issuing CTA or, with the optional bool `leader`, in its pair leader's (a cta_group::2 load, as `tma_load`'s `leader`); its load is the role's next transaction event on that slot, only `gload`s between; with `proxy` and without `leader` also with `cta`: the slot of CTA `cta`, P1-3 only, change 24), optional `proxy` (`"async"`, only with `async`, P1-3 only: an async-proxy landing, change 24), optional `misses` (only with `proxy`, as `bulk_store`'s: runs a landing without static bounds must not meet, P1-3 U5, change 24) |
 | `tmap_write` (P1-2)            | `base` (global buffer), `addr` (Expr: byte offset), `warp` (w=32 Expr): the 128-byte tensormap written by every lane of `warp` in one warp-synchronizing instruction (`tensormap.cp_fenceproxy`)                                                                                                                                                                                                                                                                                 |
 | `warp_sync` (P1-2)             | (no field) a full-warp `.sync` instruction of every lane of every warp of the role: `bar.warp.sync` or `elect.sync` with the full member mask, which no lane of a warp leaves before every lane of that warp executed it (change 20)                                                                                                                                                                                                                                             |
+| `smem_read` (P1-3)             | `sym`, `offsets` TExpr (byte offsets), `bytes` (positive int: bytes at each offset), optional `mask` (null or a w=1 TExpr of the offsets' shape), optional `warp` and `lane` (as `smem_write`'s; `warp` absent: the reads of some threads of the role), optional `cta`: a generic-proxy read of shared memory (change 24) |
+| `proxy_fence` (P1-3)           | optional `warp` and `lane` (absent: every thread of the role), optional `cluster` bool: a bi-directional `fence.proxy.async`, with no state space or `.shared::cluster` (`cluster`: orders the shared memory of every CTA of the cluster) or `.shared::cta` (its own CTA's) (change 24) |
 | `handoff_put`                  | `chan` (string), `value` (w=32 Expr), optional `index` (w=32 Expr, default 0): the role's new value of element `index` of handoff channel `chan` (changes 17, 22) |
 | `handoff_get`                  | `chan` (string), `var` (string, bound at w=32), optional `index` (w=32 Expr, default 0): the value of element `index` of `chan` at the putter's arrive that this role's last wait pairs with (changes 17, 22) |
 | `gsig`                         | `tensor` (a sync tensor), `index` (w=32/64 Expr: element offset), `value` (the word's width), `data_lo` (optional bool, 64-bit words): a store of `value` to the word (change 18) |

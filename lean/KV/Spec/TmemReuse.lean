@@ -516,7 +516,7 @@ def build (cl : ClusterTrace) (L : Array SlotLedger) (roleWarps : Array Nat) (ct
         let rs := rects.map fun (use, write, l0, l1, c0, c1) => ({ use, write, l0, l1, c0, c1 } : Rect)
         accesses := accesses.push { role := r, warp := w, pos, inst, ctas, rects := rs, loc := e.loc, site,
                                     done := doneAt[pos]! }
-      | .arrive s _ false =>
+      | .arrive s _ false _ =>
         if !(plain[r]!.contains (s.cta, s.bar, s.idx)) then plain := plain.modify r (·.push (s.cta, s.bar, s.idx))
       | _ => pure ()
   let sizes := croles.map (·.events.size)

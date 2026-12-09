@@ -100,7 +100,7 @@ import re
 import weakref
 from dataclasses import dataclass, field
 
-from . import bulk, cluster, expr as E, interp, ops
+from . import bulk, cluster, expr as E, interp, ops, proxy
 
 _SYNC_EVENTS = ("arrive", "wait", "commit_arrive")  # order TMEM accesses in P1-1
 _NAMED_BARS = ("bar.sync", "bar.arrive", "barrier.sync", "barrier.arrive",
@@ -133,8 +133,10 @@ class P1:
         self.specs = tuple(specs)  # the P1 specs whose events the pass adds
         self._roles: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
         self._index: dict = {}  # id(instr) -> its index in fn.instructions() (site)
-        # P1-2 (bulk.py): bulk stores, groups and writes of shared memory and tensormaps
-        self.bulk = bulk.State() if "P1-2" in self.specs else None
+        # P1-2 (bulk.py): bulk stores, groups and writes of shared memory and tensormaps,
+        # which P1-3 reads too (its reads and fences: proxy.py)
+        p12, p13 = "P1-2" in self.specs, "P1-3" in self.specs
+        self.bulk = bulk.State(p12, p13) if p12 or p13 else None
         self._blocks: dict | None = None  # id(instr) -> its basic block's instructions
 
     def _role(self, tr: interp.Translator) -> _Role:
@@ -145,12 +147,15 @@ class P1:
 
     # ------------------------------------------------------------- dispatch
     def execute(self, tr: interp.Translator, i, mn: str, maybe: bool = False) -> None:
-        """`maybe`: i is under a predicate that depends on data (P1-2's writes only)."""
+        """`maybe`: i is under a predicate that depends on data (P1-2's and P1-3's events
+        only)."""
         if self.bulk is not None:
             bulk.execute(self.bulk, tr, i, mn, maybe)
+        if "P1-3" in self.specs:
+            proxy.execute(tr, i, mn, maybe)
         if maybe:
             return
-        if self.bulk is not None and mn in bulk.WARP_SYNC:  # P1-2 (bulk.py)
+        if self.bulk is not None and mn in bulk.WARP_SYNC:  # P1-2, P1-3 (bulk.py)
             return bulk.warp_sync(tr, i, mn)
         if mn in _NAMED_BARS or mn.startswith(("bar.red.", "barrier.red.")):
             return _named_bar(tr, i, mn)
@@ -227,8 +232,8 @@ class P1:
             for t in act:
                 per[t // 32] = per.get(t // 32, 0) + 1
             if any(n != 32 for n in per.values()):
-                tr.fail(tr.cur, "P1-2: an mbarrier wait executed by part of a warp (P1-2 takes "
-                                "a role's wait as every thread's)")  # fmt: skip
+                tr.fail(tr.cur, f"{bulk.tag(self.bulk)}an mbarrier wait executed by part of a "
+                                "warp (P1-2 and P1-3 take a role's wait as every thread's)")  # fmt: skip
         if ev not in _SYNC_EVENTS or tr.nw == 1:
             return
         if act is None:
@@ -243,6 +248,31 @@ class P1:
                 groups.append((tr.w0 + start, w - start))
                 start = w
         raise interp.SplitWarps(groups)
+
+    def every(self, tr: interp.Translator, stmt: dict, var, act) -> None:
+        """P1-3 (kir.md change 24): an arrive about to be issued by the threads `act` under
+        the thread-varying mask `var` is `every` when it shows that every thread of the role
+        passed the role's events before it: every thread issues it, or one lane of each warp
+        (its elected lane, or a fixed one) issues it right after a warp sync of the role (its
+        last statement a `warp_sync`, bulk.warp_sync: no lane leaves it before every lane of
+        its warp arrived, the trust item P1-2's warp syncs rest on; TLX turns an arrive of
+        every thread into one per warp so)."""
+        if "P1-3" not in self.specs or stmt["ev"] != "arrive" or act is None:
+            return
+        if len(act) == 32 * tr.nw:
+            stmt["every"] = True
+            return
+        warps = {tr.threads()[t][0] for t in act}
+        if not (len(act) == tr.nw and len(warps) == tr.nw):
+            return
+        tr.flush()
+        last = tr.stmts[-1] if tr.stmts else None
+        if (
+            last is not None
+            and last.get("op") == "event"
+            and last.get("ev") == "warp_sync"
+        ):
+            stmt["every"] = True
 
     def top(self, translators: list):
         """The P1 KIR's top-level `tmem` from the final roles' allocations and accesses;

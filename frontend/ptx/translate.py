@@ -192,6 +192,12 @@ DEFAULTS = {
 _BULK_STORE = re.compile(
     r"cp(\.reduce)?\.async\.bulk(\.tensor\.\dd)?\.global\.shared(::cta)?\."
 )
+# an async-proxy access of shared memory (P1-3's subject): a bulk copy into or out of it (not
+# a commit, wait or prefetch), a CLC response
+_ASYNC_PROXY = re.compile(
+    r"cp(\.reduce)?\.async\.bulk\.(tensor\.\dd\.)?(shared|global\.shared)"
+    r"|clusterlaunchcontrol\.try_cancel"
+)
 
 
 def policy(family: str, **overrides) -> dict:
@@ -264,18 +270,19 @@ def translate(ptx_text: str, entry: str, launch_records: list, pol: dict,
 
 
 # The tag of a refusal that one P1 spec's rules make: tmem.py's R1-R6 and R10 (P1-1),
-# bulk.py's "P1-2:" (P1-2). R7 (named barriers, a role split by issuing warps) and the P0
-# rules the pass runs again are both specs'.
-_P1_TAG = re.compile(r"(?:^|: )(R(?:10|[12356])|P1-2): ")
+# bulk.py's "P1-2:" (P1-2), proxy.py's and bulk.py's "P1-3:" (P1-3). R7 (named barriers, a
+# role split by issuing warps), the P0 rules the pass runs again and bulk.py's untagged
+# refusals of what P1-2 and P1-3 both read are every spec's.
+_P1_TAG = re.compile(r"(?:^|: )(R(?:10|[12356])|P1-2|P1-3): ")
 
 
 def p1_spec_of(msg: str) -> str | None:
-    """The P1 spec whose rules made a refusal (its tag), None if both specs need what it
+    """The P1 spec whose rules made a refusal (its tag), None if every spec needs what it
     refuses."""
     m = _P1_TAG.search(msg)
     if m is None:
         return None
-    return "P1-2" if m.group(1) == "P1-2" else "P1-1"
+    return m.group(1) if m.group(1) in ("P1-2", "P1-3") else "P1-1"
 
 
 def translate_p1(ptx_text: str, entry: str, launch_records: list, pol: dict,
@@ -319,9 +326,10 @@ def translate_p1(ptx_text: str, entry: str, launch_records: list, pol: dict,
 
 def p1_present(instrs) -> dict:
     """{spec: whether the kernel has anything it checks}: a tcgen05 instruction for P1-1
-    (TMEM), a bulk store for P1-2."""
+    (TMEM), a bulk store for P1-2, an async-proxy access of shared memory for P1-3."""
     return {"P1-1": any(i.opcode.startswith("tcgen05.") for i in instrs),
-            "P1-2": any(_BULK_STORE.match(i.opcode) for i in instrs)}  # fmt: skip
+            "P1-2": any(_BULK_STORE.match(i.opcode) for i in instrs),
+            "P1-3": any(_ASYNC_PROXY.match(i.opcode) for i in instrs)}  # fmt: skip
 
 
 def _p1_each_alone(
@@ -348,7 +356,7 @@ def p1_top(facts) -> dict:
     P1-1, `p1` and `cta_threads` where they decide P1-2 (kir.md changes 10 and 15: a KIR
     with `tmem` and no `p1` decides P1-1)."""
     out = {"tmem": facts.tmem} if facts.tmem is not None else {}
-    if "P1-2" in facts.p1:
+    if "P1-2" in facts.p1 or "P1-3" in facts.p1:
         out |= {"p1": list(facts.p1), "cta_threads": facts.cta_threads}
     return out
 
@@ -464,9 +472,8 @@ def _translate(
     facts.target = module.target.removesuffix("a")
     facts.block, facts.cluster = _launch_dims(fn, records)
     specs = ["P1-1"] if pol.get("p1") is True else list(pol.get("p1") or [])
-    tcgen05 = any(i.opcode.startswith("tcgen05.") for i in fn.instructions())
-    stores = any(_BULK_STORE.match(i.opcode) for i in fn.instructions())
-    specs = [s for s in specs if (tcgen05 if s == "P1-1" else stores)]
+    has = p1_present(fn.instructions())
+    specs = [s for s in specs if has[s]]
     extern = {v.name for v in module.vars + fn.vars if v.space == "shared" and v.extern}
     p1 = tmem.P1(specs) if specs else None  # interp.Kernel.p1
     switches = C.lower_switches(fn)
@@ -557,11 +564,17 @@ def _translate(
         (r, k.protocol_records[r.k]) for r in regions if r.k in k.protocol_records
     ]
     facts.tmem = p1.top(translators) if p1 is not None else None
-    stores = (
-        p1 is not None and p1.bulk is not None and bulk.finish(p1.bulk, translators)
+    stores, asyncs = (
+        bulk.finish(p1.bulk, translators)
+        if p1 is not None and p1.bulk is not None
+        else (False, False)
     )
-    facts.p1 = ["P1-1"] * (facts.tmem is not None) + ["P1-2"] * stores
-    if stores:
+    facts.p1 = (
+        ["P1-1"] * (facts.tmem is not None)
+        + ["P1-2"] * (stores and "P1-2" in specs)
+        + ["P1-3"] * (asyncs and "P1-3" in specs)
+    )
+    if "P1-2" in facts.p1 or "P1-3" in facts.p1:
         facts.cta_threads = facts.block[0] * facts.block[1] * facts.block[2]
     parts = {}  # partition -> its translators (a P1 pass splits a partition by warps)
     for tr in translators:

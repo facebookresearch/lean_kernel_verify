@@ -15,8 +15,9 @@ more trust items are not ISA facts: the Triton warp-specialize dispatch protocol
 Executable form: `frontend/ptx/ops.py` (normalization and classes), `interp.py` (values,
 collectives, special registers), `mem.py` (global memory, parameters, mbarriers),
 `tma.py` (TMA, bulk copies, tensormaps), `sync.py` (tcgen05 in P0, CLC), `cluster.py`
-(cluster scope), `tmem.py` (the P1 pass, P1-1 events) and `bulk.py` (its P1-2 events);
-keep them in sync with this file.
+(cluster scope), `tmem.py` (the P1 pass, P1-1 events), `bulk.py` (its P1-2 events, and
+P1-3's writes, landings and stores) and `proxy.py` (P1-3's reads and proxy fences); keep
+them in sync with this file.
 `python3 -I frontend/ptx/coverage.py PTX...` classifies every instruction of PTX files and
 lists the mnemonics without a row.
 
@@ -260,6 +261,23 @@ shared memory, also give these events in the P1 KIR:
 | `mbarrier.*` (but `mbarrier.inval`, which the P1 pass refuses), `tensormap.replace.*.shared`, `tcgen05.alloc`, `clusterlaunchcontrol.try_cancel` | no event: their bytes must miss every store source: checked statically against a source with static bounds, per input by P1-2 against one without (the store's `misses`, kir.md change 19: undecided, U5, where they meet) |
 | a global store or atomic (`gstore`, `gatomic`: `st`, `atom`, `red`, a non-tensor bulk store or reduce) into a buffer that holds a bulk store's tensormap | refused |
 
+P1-3 (`frontend_ptx.md`, "P1-3 pass", kir.md change 24): the events above (the bulk stores'
+source reads and the async-proxy landings, the generic writes, the warp syncs), and:
+
+| Instruction | P1-3 event |
+|---|---|
+| TMA load, bulk g2s, `cp{.reduce}.async.bulk.shared::cluster.shared` into another CTA | their `smem_write`s with `proxy` `"async"`; a multicast TMA load's (no `leader`): each with its destination CTA's slot (`bar`, `idx`, `cta`) |
+| `clusterlaunchcontrol.try_cancel...` | `smem_write` (`async`, `proxy` `"async"`) of the 16-byte response at `[resp]`, naming the CLC `tma_load`'s slot; with `.multicast::cluster::all` in a cluster, one per CTA (`cta`, its slot) |
+| `cp.async.{ca,cg}`, `st.async`, `red.async` | their `smem_write`s, no `proxy` (generic proxy) |
+| `ld.shared`, generic `ld` of a shared address | `smem_read` of the vector width times the element size: one event of the executing threads (offsets over the role's threads, `mask`), or per thread |
+| `ldmatrix.sync.aligned.m8n8.x{1,2,4}`, `.m16n16.x{1,2}` | `smem_read` of 16 bytes per address-providing lane (the first 8 or 16 rows' lanes); other shapes refused |
+| `fence.proxy.async`, `.shared::cta`, `.shared::cluster`, `membar.proxy.async{...}` | `proxy_fence` (`cluster` for no state space and `.shared::cluster`): of the role where every thread executes it, else per thread; under a data predicate or a runtime lane condition refused |
+| `fence.proxy.async::generic.{release,acquire}.sync_restrict::...` | refused (uni-directional, not modeled) |
+| `fence.proxy.async.global`, `fence.proxy.alias`, `fence.proxy.tensormap::generic.*`, `fence.{sc,acq_rel}`, `fence.mbarrier_init` | no event (no async-proxy access of shared memory) |
+| an `mbarrier.arrive` every thread of the role issues, or one lane of each warp right after a role-wide `bar.warp.sync -1`/`elect.sync` | `every` on its `arrive` |
+| `mbarrier.*` objects, `tensormap.replace.*.shared` staging, `tcgen05.alloc`'s slot, and reads and writes under a data predicate | no event: their bytes must miss every async-proxy access with static bounds (refused) and are runs of the `misses` of those without (kir.md change 24: undecided, U5, where they meet) |
+| `tcgen05.mma`, `tcgen05.cp`, `wgmma` shared-memory operands | no event (async proxy, not covered: `specs.md` "P1-3") |
+
 ## Thread barriers and clusters
 
 | Instruction | P0 | P1 |
@@ -366,8 +384,8 @@ entry is the stolen cluster's first CTA, to which TLX adds `%cluster_ctarank`):
 ## Drop and refuse
 
 Drop (no P0 event; results are Data; the P1-2 pass reads the shared-memory writes,
-`stmatrix`, `bar.warp.sync` and the `cp.async.bulk` commit/wait groups: "TMA and bulk
-copies"):
+`stmatrix`, `bar.warp.sync` and the `cp.async.bulk` commit/wait groups, the P1-3 pass also
+`ld.shared`, `ldmatrix` and the proxy fences: "TMA and bulk copies"):
 floating-point arithmetic, comparison, moves
 and conversions (`<op>.f`), `ld.shared`/`st.shared` and `atom`/`red.shared` (except the
 tensormap staging buffer's zeroing, the CLC response read and a TLX worker's load of a

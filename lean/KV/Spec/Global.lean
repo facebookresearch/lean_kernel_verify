@@ -188,7 +188,7 @@ def G.progress (G : G) : Progress := Id.run do
     for t in c.roles do
       let g := ci * G.nr + t.role
       for (e, pos) in t.events.zipIdx do
-        if let .arrive s k _ := e.ev then
+        if let .arrive s k _ _ := e.ev then
           if let some cl := G.clusterOf[ci]! then
             if let some si := slotOf[cl]![(s.cta, s.bar, s.idx)]? then
               arrivals := arrivals.modify g (·.push (pos, 0, cl, si, k))

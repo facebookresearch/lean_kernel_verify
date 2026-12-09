@@ -19,9 +19,9 @@ the five P0 specs, and P0-7 `gwait` for a KIR with sync tensors, KIR change 18):
 one evaluation of the kernel on the input prints the report (verdicts, counterexamples and
 notes with IR loc; lean/KV/Check.lean, Report.render) and proves, per spec, the theorem
 `KV.Holds .<spec> kernel <input>` or its negation, then prints `THEOREM <input> <spec> PASS|FAIL`.
-A P1 KIR (top-level `tmem` or `p1`, file suffix .p1.json; references/kir.md changes 10
-and 15) emits `tmem := some {...}` and `cta_threads := some n` in the
-kernel and `#lkv_check_p1` with its P1 specs (`tmemReuse`, `storeReuse`) instead; the output
+A P1 KIR (top-level `tmem` or `p1`, file suffix .p1.json; references/kir.md changes 10,
+15 and 21) emits `tmem := some {...}` and `cta_threads := some n` in the kernel and
+`#lkv_check_p1` with its P1 specs (`tmemReuse`, `storeReuse`, `proxyFence`) instead; the output
 for a P0 KIR is unchanged; a P0-6 KIR (top-level `nbar`, file suffix .nb.json; change 14)
 `#lkv_check_nb` with P0-6 (`namedBarriers`), a witness KIR (`nbar` `witness` true, file suffix
 .nbw.json; change 23) the same with `witness := true` in the kernel. --legacy-theorems writes the earlier form
@@ -201,6 +201,28 @@ def byte_runs(runs):
     )
 
 
+def smem_event(ev: str, s: dict, loc: str) -> str:
+    """The shared-memory events of the P1 specs: smem_write (P1-2, P1-3; its mask is null,
+    kir.py), smem_read and proxy_fence (P1-3, kir.md change 24)."""
+    if ev == "smem_write":
+        slot = (
+            "none"
+            if "bar" not in s
+            else f"(some ({lstr(s['bar'])}, {expr(s['idx'])}, {lbool(s.get('leader', False))}))"
+        )
+        return ctor(ev, lstr(s["sym"]), texpr(s["offsets"]), str(s["bytes"]),
+                    expr(s["warp"]), opt_expr(s.get("lane")), lbool(s.get("sync", False)),
+                    lbool(s.get("async", False)), opt_expr(s.get("cta")), slot,
+                    lbool(s.get("proxy") == "async"), byte_runs(s.get("misses", [])), loc)  # fmt: skip
+    if ev == "smem_read":
+        mask = "none" if s.get("mask") is None else f"(some {texpr(s['mask'])})"
+        return ctor(ev, lstr(s["sym"]), texpr(s["offsets"]), str(s["bytes"]), mask,
+                    opt_expr(s.get("warp")), opt_expr(s.get("lane")), opt_expr(s.get("cta")),
+                    loc)  # fmt: skip
+    return ctor(ev, opt_expr(s.get("warp")), opt_expr(s.get("lane")),
+                lbool(s.get("cluster", False)), loc)  # fmt: skip
+
+
 def event(s):
     ev, loc = s["ev"], lstr(s["loc"])
     if ev == "bar_init":
@@ -213,6 +235,7 @@ def event(s):
             str(s.get("n", 1)),
             lbool(s.get("per_warp", False)),
             opt_expr(s.get("cta")),
+            lbool(s.get("every", False)),
             loc,
         )
     if ev == "commit_arrive":
@@ -291,15 +314,8 @@ def event(s):
         return ctor(ev, loc)
     if ev == "bulk_wait":  # P1-2 takes `read` and plain waits alike (IR.lean)
         return ctor(ev, str(s["n"]), loc)
-    if ev == "smem_write":  # its mask is null (kir.py)
-        slot = (
-            "none"
-            if "bar" not in s
-            else f"(some ({lstr(s['bar'])}, {expr(s['idx'])}, {lbool(s.get('leader', False))}))"
-        )
-        return ctor(ev, lstr(s["sym"]), texpr(s["offsets"]), str(s["bytes"]),
-                    expr(s["warp"]), opt_expr(s.get("lane")), lbool(s.get("sync", False)),
-                    lbool(s.get("async", False)), opt_expr(s.get("cta")), slot, loc)  # fmt: skip
+    if ev in ("smem_write", "smem_read", "proxy_fence"):
+        return smem_event(ev, s, loc)
     if ev == "tmap_write":
         return ctor(ev, lstr(s["base"]), expr(s["addr"]), expr(s["warp"]), loc)
     if ev == "handoff_put":

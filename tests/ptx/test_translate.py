@@ -690,7 +690,12 @@ STORE = """
 """
 
 
-def p1_results(body, specs=p1specs.SPECS):
+# the specs of the retry tests below (written for P1-1 and P1-2; tests/ptx/test_proxy.py
+# `TranslateP1` covers P1-3's tags)
+P1_12 = ("P1-1", "P1-2")
+
+
+def p1_results(body, specs=P1_12):
     params = [{"ptx": "k_param_0", "kind": "ptr", "name": "x", "size": 8, "fields": {}},
               {"ptx": "k_param_1", "kind": "scalar", "name": "n", "size": 4, "fields": {}}]  # fmt: skip
     policy = T.policy(
@@ -801,13 +806,15 @@ class TranslateP1(unittest.TestCase):
         self.assertEqual((f.p1, f.tmem), (["P1-1"], {"cols": 512, "base": "zero"}))
 
     def test_neither_applies(self):
-        f, res = p1_results("    bar.sync 0;")
+        f, res = p1_results("    bar.sync 0;", specs=p1specs.SPECS)
         self.assertIsNone(f)
         self.assertEqual(res, {s: ("none", p1specs.NONE[s]) for s in p1specs.SPECS})
         f, res = p1_results(STORE, specs=["P1-2"])
         self.assertEqual((f.p1, list(res)), (["P1-2"], ["P1-2"]))
         # tcgen05 instructions, but no allocation or access: P1-1 has nothing to check
-        f, res = p1_results("    tcgen05.fence::before_thread_sync;")
+        f, res = p1_results(
+            "    tcgen05.fence::before_thread_sync;", specs=p1specs.SPECS
+        )
         self.assertIsNone(f)
         self.assertEqual(res, {s: ("none", p1specs.NONE[s]) for s in p1specs.SPECS})
 

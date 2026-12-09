@@ -2040,20 +2040,22 @@ def _p0(case: dict, dump: dict, ptx: bool, recs: list, launches: list, las: list
     )
 
 
-# The P1-2 result of a variant of the legacy translation (the P1 specs, why one has nothing
-# to check and report.json's statuses: frontend/ptx/p1specs.py, which imports nothing of the
-# PTX core).
+# The P1-2 and P1-3 results of a variant of the legacy translation (the P1 specs, why one has
+# nothing to check and report.json's statuses: frontend/ptx/p1specs.py, which imports nothing
+# of the PTX core).
 LEGACY_P1_2 = ("not_checked", "P1-2 not checked: the legacy CuTe DSL MLIR translation has no "
                "P1-2 pass")  # fmt: skip
+LEGACY_P1_3 = ("not_checked", "P1-3 not checked: the legacy CuTe DSL MLIR translation has no "
+               "P1-3 pass")  # fmt: skip
 
 
 def _failed_p1(ptx: bool, result: tuple) -> dict:
     """The results of a P1 pass that failed with `result` (kind, text): every P1 spec's in
-    the PTX translation; the legacy translation's P1-1 (it checks no P1-2)."""
+    the PTX translation; the legacy translation's P1-1 (it checks no P1-2 and no P1-3)."""
     return (
         dict.fromkeys(_ptx("p1specs").SPECS, result)
         if ptx
-        else {"P1-1": result, "P1-2": LEGACY_P1_2}
+        else {"P1-1": result, "P1-2": LEGACY_P1_2, "P1-3": LEGACY_P1_3}
     )
 
 
@@ -2070,7 +2072,7 @@ def _p1(
             obj1 = translate_p1(case, dump, recs[0], launches)
             none = ("none", _ptx("p1specs").NONE["P1-1"])
             p1_1 = ("kir", "") if obj1 is not None else none
-            results = {"P1-1": p1_1, "P1-2": LEGACY_P1_2}
+            results = {"P1-1": p1_1, "P1-2": LEGACY_P1_2, "P1-3": LEGACY_P1_3}
     except Unsupported as e:
         kind = "error" if e.kind == "error" else "gap"
         return {"obj": None, "results": _failed_p1(ptx, (kind, str(e)))}

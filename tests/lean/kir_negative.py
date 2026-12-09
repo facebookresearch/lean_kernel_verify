@@ -4,7 +4,7 @@
 # LICENSE file in the root directory of this source tree.
 
 """Negative controls for frontend/kir.py: every mutation of a valid fixture in MUTATIONS
-(and P1_MUTATIONS, P1_2_MUTATIONS, NB_MUTATIONS) must be rejected with the expected
+(and P1_MUTATIONS, P1_2_MUTATIONS, P1_3_MUTATIONS, NB_MUTATIONS) must be rejected with the expected
 message; every mutation in ACCEPTED must stay valid.
 
     python3 -I kir_negative.py      (exit 1 if some mutation is not handled as expected)
@@ -38,7 +38,7 @@ def generated(sub):
 
 
 def load(sub, name):
-    """Fixture `name` of tests/lean/`sub` ("": tests/lean; p1, p1_2, nb, gsync: as its
+    """Fixture `name` of tests/lean/`sub` ("": tests/lean; p1, p1_2, p1_3, nb, gsync: as its
     make_fixtures.py writes it)."""
     if sub:
         return generated(sub)[name]
@@ -452,7 +452,7 @@ MUTATIONS = [
         lambda k: k["roles"][0]["body"].append(
             {"op": "event", "ev": "warp_sync", "loc": "x.py:1"}
         ),
-        "P1-2 events in a KIR whose 'p1' does not name P1-2",
+        "P1-2 events in a KIR whose 'p1' names neither P1-2 nor P1-3",
     ),
     (
         "handoff",
@@ -909,7 +909,7 @@ P1_MUTATIONS = [
         lambda k: k["roles"][0]["body"].append(
             {"op": "event", "ev": "warp_sync", "loc": "x.py:1"}
         ),
-        "P1-2 events in a KIR whose 'p1' does not name P1-2",
+        "P1-2 events in a KIR whose 'p1' names neither P1-2 nor P1-3",
     ),
     (
         "named_bars",
@@ -925,7 +925,7 @@ P1_2_MUTATIONS = [
         "same_thread",
         "P1-2 events without p1",
         lambda k: k.pop("p1"),
-        "P1-2 events in a KIR whose 'p1' does not name P1-2",
+        "P1-2 events in a KIR whose 'p1' names neither P1-2 nor P1-3",
     ),
     (
         "same_thread",
@@ -936,7 +936,7 @@ P1_2_MUTATIONS = [
     (
         "same_thread",
         "unknown p1 label",
-        lambda k: k.update(p1=["P1-3"]),
+        lambda k: k.update(p1=["P1-9"]),
         "expected a non-empty list of distinct labels",
     ),
     (
@@ -1027,11 +1027,11 @@ P1_2_MUTATIONS = [
     ),
     (
         "same_thread",
-        "misses on a write",
+        "misses on a generic write (only an async-proxy landing's, KIR change 24)",
         lambda k: first(k, "smem_write").update(
             misses=[{"lo": 0, "hi": 4, "what": "an mbarrier object"}]
         ),
-        "unknown field 'misses'",
+        "only on an async-proxy landing (proxy)",
     ),
     (
         "same_thread",
@@ -1054,6 +1054,139 @@ P1_2_MUTATIONS = [
 ]
 
 
+def p1_3_ev(k, ev, field=None):  # p1_3: the first `ev` event (with `field`)
+    return first(k, ev, field)
+
+
+def fence_lane_no_warp(e):  # a one-thread proxy_fence's lane without its warp
+    e.pop("warp")
+    e["lane"] = c(0)
+
+
+P1_3_MUTATIONS = [
+    (
+        "slot_reuse",
+        "an smem_read in a KIR whose p1 does not name P1-3 (KIR change 24)",
+        lambda k: k.update(p1=["P1-2"]),
+        "smem_read in a KIR whose 'p1' does not name P1-3",
+    ),
+    (
+        "slot_reuse",
+        "an arrive's every in a KIR whose p1 does not name P1-3",
+        lambda k: k.update(p1=["P1-2"]),
+        "an arrive's every in a KIR whose 'p1' does not name P1-3",
+    ),
+    (
+        "slot_reuse",
+        "an smem_write's proxy in a KIR whose p1 does not name P1-3",
+        lambda k: k.update(p1=["P1-2"]),
+        "an smem_write's proxy in a KIR whose 'p1' does not name P1-3",
+    ),
+    (
+        "slot_reuse",
+        "a proxy_fence in a KIR whose p1 does not name P1-3",
+        lambda k: k.update(p1=["P1-2"]),
+        "proxy_fence in a KIR whose 'p1' does not name P1-3",
+    ),
+    (
+        "slot_reuse",
+        "an arrive's every that is no boolean",
+        lambda k: p1_3_ev(k, "arrive", "every").update(every=1),
+        ".every: expected a boolean",
+    ),
+    (
+        "slot_reuse",
+        "an smem_write's proxy other than async",
+        lambda k: p1_3_ev(k, "smem_write", "proxy").update(proxy="generic"),
+        'must be "async", on an async landing',
+    ),
+    (
+        "slot_reuse",
+        "an async-proxy write that is not async",
+        lambda k: p1_3_ev(k, "smem_write", "proxy").pop("async"),
+        'must be "async", on an async landing',
+    ),
+    (
+        "multicast",
+        "a multicast landing's slot without proxy",
+        lambda k: p1_3_ev(k, "smem_write", "cta").pop("proxy"),
+        "bar and idx name the mbarrier of an async landing",
+    ),
+    (
+        "multicast",
+        "a multicast landing's slot with leader",
+        lambda k: p1_3_ev(k, "smem_write", "cta").update(leader=True),
+        "bar and idx name the mbarrier of an async landing",
+    ),
+    (
+        "slot_reuse",
+        "an smem_read of zero bytes",
+        lambda k: p1_3_ev(k, "smem_read").update(bytes=0),
+        ".bytes: must be >= 1",
+    ),
+    (
+        "slot_reuse",
+        "an smem_read whose mask is not 1-bit",
+        lambda k: p1_3_ev(k, "smem_read").update(
+            mask={"t": "full", "v": 1, "shape": [128], "w": 32}
+        ),
+        "mask must have w=1",
+    ),
+    (
+        "slot_reuse",
+        "an smem_read whose mask has another shape",
+        lambda k: p1_3_ev(k, "smem_read").update(
+            mask={"t": "full", "v": 1, "shape": [64], "w": 1}
+        ),
+        "mask shape [64] != offsets shape [128]",
+    ),
+    (
+        "lane_identity",
+        "an smem_read with a lane but no warp",
+        lambda k: p1_3_ev(k, "smem_read").pop("warp"),
+        "a lane needs a warp",
+    ),
+    (
+        "slot_reuse",
+        "a proxy_fence with a lane but no warp",
+        lambda k: fence_lane_no_warp(p1_3_ev(k, "proxy_fence", "warp")),
+        "a lane needs a warp",
+    ),
+    (
+        "remote_read",
+        "a proxy_fence whose cluster is no boolean",
+        lambda k: p1_3_ev(k, "proxy_fence", "cluster").update(cluster=1),
+        ".cluster: expected a boolean",
+    ),
+    (
+        "slot_reuse",
+        "an smem_read whose offsets are 1-bit",
+        lambda k: p1_3_ev(k, "smem_read").update(
+            offsets={"t": "full", "v": 1, "shape": [1], "w": 1}
+        ),
+        "byte offsets must have w=32 or 64",
+    ),
+    (
+        "misses",
+        "an smem_write's misses in a KIR whose p1 does not name P1-3",
+        lambda k: k.update(p1=["P1-2"]),
+        "an smem_write's misses in a KIR whose 'p1' does not name P1-3",
+    ),
+    (
+        "misses",
+        "misses on a generic smem_write",
+        lambda k: p1_3_ev(k, "smem_write", "misses").pop("proxy"),
+        "only on an async-proxy landing (proxy)",
+    ),
+    (
+        "misses",
+        "an smem_write's misses run with lo >= hi",
+        lambda k: p1_3_ev(k, "smem_write", "misses")["misses"][0].update(lo=1032),
+        "a run needs lo < hi",
+    ),
+]
+
+
 # The mutation tables, with the directory of their fixtures
 TABLES = (
     ("", MUTATIONS),
@@ -1061,6 +1194,8 @@ TABLES = (
     ("p1", P1_MUTATIONS),
     # P1-2 KIR fixtures (tests/lean/p1_2, references/kir.md change 15)
     ("p1_2", P1_2_MUTATIONS),
+    # P1-3 KIR fixtures (tests/lean/p1_3, references/kir.md change 24)
+    ("p1_3", P1_3_MUTATIONS),
     # P0-6 KIR fixtures (tests/lean/nb, references/kir.md change 14)
     ("nb", NB_MUTATIONS),
     # Global-synchronization fixtures (tests/lean/gsync, references/kir.md change 18)

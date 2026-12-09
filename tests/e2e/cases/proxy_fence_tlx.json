@@ -1,0 +1,20 @@
+{
+ "name": "proxy_fence_tlx",
+ "description": "P1-3 slot reuse (tests/e2e/kernels/lkv_e2e_proxy_fence_tlx.py `slot_reuse`): a 64x64 fp16 shared-memory slot that a producer warp refills by TMA per tile and four consumer warps read with generic loads (tlx.local_load) and release, TILES = columns / 64. race_*: no fence, compiled with disable_all_nv_fence_insertion (P1-3 FAIL from the second tile on; race_one_tile has one tile, nothing to refill: PASS); reader_fence_*: tlx.fence_async_shared on the consumer before its release (PASS); issuer_fence_*: on the producer after its wait (PASS); compiler_fence_*: no fence in the kernel, the compiler's fence insertion on (PASS); *_count1: the slot is released through a barrier of count 1 one thread arrives on after the partition synchronizes, instead of a warp barrier every consumer thread arrives on. P0, P1-1 (no TMEM) and P1-2 (no bulk store) have nothing to report beyond PASS / not applicable.",
+ "src_root": "../kernels",
+ "source": "tests/e2e/kernels/lkv_e2e_proxy_fence_tlx.py",
+ "module": "lkv_e2e_proxy_fence_tlx",
+ "entry": "run_slot_reuse",
+ "kernel": "slot_reuse",
+ "num_sms": 2,
+ "intended_writes": {"out_ptr": "all"},
+ "inputs": [
+  {"name": "race_one_tile", "args": {"x": {"dtype": "float16", "shape": [128, 64]}, "out": {"dtype": "float32", "shape": [128, 64]}, "fence": 0, "insert": false}},
+  {"name": "race_three_tiles", "args": {"x": {"dtype": "float16", "shape": [128, 192]}, "out": {"dtype": "float32", "shape": [128, 64]}, "fence": 0, "insert": false}},
+  {"name": "reader_fence_three_tiles", "args": {"x": {"dtype": "float16", "shape": [128, 192]}, "out": {"dtype": "float32", "shape": [128, 64]}, "fence": 1, "insert": false}},
+  {"name": "issuer_fence_three_tiles", "args": {"x": {"dtype": "float16", "shape": [128, 192]}, "out": {"dtype": "float32", "shape": [128, 64]}, "fence": 2, "insert": false}},
+  {"name": "compiler_fence_three_tiles", "args": {"x": {"dtype": "float16", "shape": [128, 192]}, "out": {"dtype": "float32", "shape": [128, 64]}, "fence": 0, "insert": true}},
+  {"name": "race_three_tiles_count1", "args": {"x": {"dtype": "float16", "shape": [128, 192]}, "out": {"dtype": "float32", "shape": [128, 64]}, "fence": 0, "release": 1, "insert": false}},
+  {"name": "reader_fence_three_tiles_count1", "args": {"x": {"dtype": "float16", "shape": [128, 192]}, "out": {"dtype": "float32", "shape": [128, 64]}, "fence": 1, "release": 1, "insert": false}}
+ ]
+}

@@ -1,0 +1,47 @@
+# Expected P1-3 verdicts of every (fixture, input) of tests/lean/p1_3 (P1 KIR with
+# "p1": ["P1-3"], written by make_fixtures.py); run_all.sh compares them with the VERDICT
+# lines #lkv_check_p1 prints and with its theorems. An undecided input (a pair ordered only
+# under the lockstep reading, or only by a same-thread order the KIR does not pin down, a
+# landing or a generic copy not shown to land before the other access, a pair after a blocked
+# wait, an unordered pair under a named barrier used with two counts, a stopped role trace) is a
+# refuted theorem without a certain counterexample: UNDECIDED here (Lean prints
+# `UNDECIDED <input> P1-3`); expected_messages.txt checks its `not decided` line.
+# fixture       input                      P1-3
+slot_reuse      unfenced_1                 PASS
+slot_reuse      unfenced_2                 FAIL
+slot_reuse      unfenced_3                 FAIL
+slot_reuse      reader_fence_3             PASS
+slot_reuse      issuer_fence_3             PASS
+slot_reuse      fence_before_wait_2        FAIL
+slot_reuse      one_lane_fence_2           UNDECIDED
+slot_reuse      not_every_2                UNDECIDED
+slot_reuse      read_before_wait_2         FAIL
+slot_reuse      two_counts_2               UNDECIDED
+slot_reuse      stopped_2                  UNDECIDED
+slot_reuse      masked_none_2              PASS
+slot_reuse      masked_half_2              FAIL
+write_store     fenced_3                   PASS
+write_store     unfenced_1                 FAIL
+write_store     issuer_fence_3             PASS
+write_store     issuer_fence_before_bar_2  FAIL
+multicast       one_tile                   PASS
+multicast       unfenced_2                 FAIL
+multicast       reader_fence_3             PASS
+multicast       issuer_cluster_fence_3     PASS
+multicast       issuer_cta_fence_2         FAIL
+remote_read     cta_fence_2                FAIL
+remote_read     cluster_fence_3            PASS
+lane_identity   elected_fence              UNDECIDED
+lane_identity   every_lane_fence           UNDECIDED
+lane_identity   warp_sync_fence            PASS
+lane_identity   warp_sync_no_fence         FAIL
+blocked         after_blocked_wait         UNDECIDED
+blocked         no_wait                    FAIL
+timed           lands_later                UNDECIDED
+timed           plain_write                FAIL
+misses          next_to_run                PASS
+misses          into_run                   UNDECIDED
+misses          store_into_run             UNDECIDED
+misses          racy_into_run              FAIL
+peer_copy       read_after_wait            PASS
+peer_copy       read_before_wait           FAIL
