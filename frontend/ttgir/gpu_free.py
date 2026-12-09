@@ -64,17 +64,22 @@ def recorded_tma_fills():
     """While active, the stand-in's `utils.fill_tma_descriptor_tiled` (Triton's launcher calls
     it to encode a host TensorDescriptor's CUtensorMap) returns its arguments instead of a
     CUtensorMap: capture.launch_record computes the device parameters with Triton's own
-    launcher code but encodes nothing. Outside it host code calling it fails as before
-    (AttributeError), as does every other descriptor fill (im2col, legacy 1-D/2-D)."""
+    launcher code but encodes nothing. During a host call, host code calling it gets a
+    stand-in CUtensorMap holding the same record (capture.HostTensorMap); outside both it
+    fails (AttributeError), as does every other descriptor fill (im2col, legacy 1-D/2-D)."""
     utils = triton_driver.active.utils
-    utils.fill_tma_descriptor_tiled = _tiled_fill
+    saved = getattr(utils, "fill_tma_descriptor_tiled", None)
+    utils.fill_tma_descriptor_tiled = tiled_fill
     try:
         yield
     finally:
-        del utils.fill_tma_descriptor_tiled
+        if saved is None:
+            del utils.fill_tma_descriptor_tiled
+        else:
+            utils.fill_tma_descriptor_tiled = saved
 
 
-def _tiled_fill(address, swizzle, elem_size, host_dtype, box, shape, strides, padding):
+def tiled_fill(address, swizzle, elem_size, host_dtype, box, shape, strides, padding):
     """The arguments of make_tensordesc_arg's fill_tma_descriptor_tiled call (shape, strides
     and box outermost first, in elements; host_dtype is the CUtensorMapDataType)."""
     return {
@@ -189,17 +194,21 @@ def _served_on_cpu(func, args: tuple, kwargs: dict):
     served on the CPU: (to CUDA?, to the host?, args, kwargs) with every CUDA device
     replaced by cpu and `pin_memory=` dropped."""
     explicit = kwargs.get("device")
-    to_cuda = explicit is not None and _is_cuda(explicit)
+    to_cuda = explicit is not None and _is_cuda(explicit, index=True)
     to_host = explicit is not None and not to_cuda
     if to_cuda:
         kwargs["device"] = "cpu"
     kwargs.pop("pin_memory", None)
-    for a in args[1:] if func is torch.Tensor.to else ():
-        if _is_cuda(a):
+    moves = func is torch.Tensor.to
+    for a in args[1:] if moves else ():
+        if _is_cuda(a, index=True):
             to_cuda = True
         elif isinstance(a, (str, torch.device)):
             to_host = True
-    return to_cuda, to_host, tuple("cpu" if _is_cuda(a) else a for a in args), kwargs
+    args = tuple(
+        "cpu" if _is_cuda(a, index=moves and i > 0) else a for i, a in enumerate(args)
+    )
+    return to_cuda, to_host, args, kwargs
 
 
 def _placed(func, result, inputs: list, to_cuda: bool, to_host: bool):
@@ -230,9 +239,14 @@ def _moved(t, cuda: bool):
     return moved
 
 
-def _is_cuda(x) -> bool:
+def _is_cuda(x, index: bool = False) -> bool:
+    """Whether a placement request names a CUDA device: a CUDA torch.device, "cuda[:i]",
+    or, where `index` (a `device=` keyword, a device argument of Tensor.to), a device index
+    (torch reads `device=0` as the current accelerator's device 0)."""
     if isinstance(x, torch.device):
         return x.type == "cuda"
+    if index and isinstance(x, int) and not isinstance(x, bool):
+        return True
     return isinstance(x, str) and x.split(":")[0] == "cuda"
 
 

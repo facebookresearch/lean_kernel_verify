@@ -272,6 +272,8 @@ def _run(case: dict, out: Path, wanted: set | None, target: str) -> dict:
                             **capture.launch_record(launch, kernels[key]),
                             "ptxas": ptxas_v,
                         },
+                        # a warmup kernel host code launched itself (capture.py)
+                        **({"via": launch.via} if launch.via != "jit" else {}),
                     }
                 )
             if launch.cpu_copy is not None:  # ran on the CPU: its writes are not stale
@@ -297,6 +299,8 @@ def _run(case: dict, out: Path, wanted: set | None, target: str) -> dict:
             "launches": launches,
             "other_launches": others,
             "stale_reads": reads,
+            # occupancy queries answered for the modeled GPU (capture.py)
+            **({"host_queries": cap.queries} if cap.queries else {}),
         }
         if cpu_copies:
             record["cpu_copies"] = cpu_copies

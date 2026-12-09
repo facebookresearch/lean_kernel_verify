@@ -704,8 +704,19 @@ class Unit(unittest.TestCase):
                 },
             }
         }
+        dump["inputs"] = [
+            {"name": "a", "launches": [{"spec": "k__1", "via": "driver"}, {"spec": "k__3"}],
+             "host_queries": [{"call": "cuOccupancyMaxActiveClusters", "kernel": "k",
+                               "loc": "m.py:9", "block": 128, "cluster": [2, 1, 1],
+                               "dynamic_smem": 1024, "answer": 4,
+                               "model": {"num_sms": 8, "target": "sm_100", "ctas_per_sm": 1,
+                                         "limited_by": "smem", "registers": 96,
+                                         "smem_per_cta": 2048}}]},
+        ]  # fmt: skip
         settings = lkv_py.compile_settings(dump)
         self.assertEqual(sorted(settings["compile"]), ["k__1", "k__2", "k__4"])
+        self.assertEqual(settings["launched_by_host"], {"k__1": ["driver"]})
+        self.assertEqual(settings["host_queries"][0]["input"], "a")
         env = env_section(markdown(self.report(LEAN_OUT, 1, env=ENV, **settings)))
         self.assertIn(
             "- `k__1` compiled at its launch under: `nvidia.use_meta_ws=true`; "
@@ -723,6 +734,13 @@ class Unit(unittest.TestCase):
             "defaults do (no setting): `TRITON_USE_META_WS=0`",
             env,
         )
+        self.assertIn(
+            "- input `a`: `cuOccupancyMaxActiveClusters` of `k` at m.py:9 (block 128, cluster "
+            "[2, 1, 1], 1024 bytes of dynamic shared memory) answered 4 for the modeled GPU (8 "
+            "SMs of sm_100, 1 CTAs per SM, limited by smem; 96 registers per thread)",
+            env,
+        )
+        self.assertIn("- `k__1` launched by host code itself (driver)", env)
         # no specialization compiled under host settings: no record, no lines
         self.assertEqual(lkv_py.compile_settings({"specs": {"k__3": {}}}), {})
         self.assertNotIn(

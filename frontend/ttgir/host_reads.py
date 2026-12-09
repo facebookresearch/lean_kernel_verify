@@ -94,6 +94,9 @@ class HostReads(TorchFunctionMode):
         # storage key -> weak references to the tensors seen on it (storage(live=True))
         self._live: dict = {}
         self._moved: dict = {}  # storage key -> the source line of a move that returned it
+        # address -> weak references to the tensors whose data_ptr() host code read as it
+        # (tensors_at: the pointer arguments of a launch through the driver, capture.py)
+        self._addresses: dict = {}
         self._keep: list = []
         self._paused = False
         self._aten = _Aten(self)
@@ -139,6 +142,11 @@ class HostReads(TorchFunctionMode):
             return None
         return [keys[0], keys[0] + self._bytes[keys[0]]]
 
+    def tensors_at(self, address: int) -> list:
+        """The live tensors whose data pointer host code read (`data_ptr()`) as `address`."""
+        refs = self._addresses.get(address, ())
+        return [t for r in refs if (t := r()) is not None]
+
     def location(self) -> str:
         """The innermost frame of the exported sources in the current call stack."""
         return self._loc()
@@ -182,6 +190,14 @@ class HostReads(TorchFunctionMode):
                     refs.append(weakref.ref(t))
                 self._live[key] = refs
         name = getattr(func, "__name__", "")
+        if (
+            name == "data_ptr"
+            and type(result) is int
+            and isinstance(args[0], torch.Tensor)
+        ):
+            refs = self._addresses.setdefault(result, [])
+            if not any(r() is args[0] for r in refs):
+                refs.append(weakref.ref(args[0]))
         if name in MOVES and _aliasing_move(name, args, kwargs, result):
             self._moved[_key(result)] = self._loc()
             self._keep.append(result)

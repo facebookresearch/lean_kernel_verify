@@ -1496,7 +1496,10 @@ def md_variants(report):
 def compile_settings(dump):
     """report.json's `compile` (the TLX/Triton dump's per-specialization compile records:
     the host's compiler settings at the launch, generated sources, unmodeled settings,
-    dump.json `specs[key].compile`) and `generated_sources`, where there are some."""
+    dump.json `specs[key].compile`), `generated_sources`, `host_queries` (the occupancy
+    queries host code made, answered for the modeled GPU) and `launched_by_host` (the
+    specializations host code launched itself, not through JITFunction.run), where there
+    are some."""
     out = {}
     records = {
         k: s["compile"] for k, s in dump.get("specs", {}).items() if s.get("compile")
@@ -1505,6 +1508,20 @@ def compile_settings(dump):
         out["compile"] = records
     if dump.get("generated_sources"):
         out["generated_sources"] = dump["generated_sources"]
+    queries = [
+        {"input": i["name"], **q}
+        for i in dump.get("inputs", [])
+        for q in i.get("host_queries", [])
+    ]
+    if queries:
+        out["host_queries"] = queries
+    via = {}
+    for i in dump.get("inputs", []):
+        for la in i.get("launches", []):
+            if la.get("via"):
+                via.setdefault(la["spec"], set()).add(la["via"])
+    if via:
+        out["launched_by_host"] = {k: sorted(v) for k, v in sorted(via.items())}
     return out
 
 
@@ -1544,6 +1561,21 @@ def md_compile(report):
                 + ", ".join(code(f"{k}={v}") for k, v in same.items())
             )
         out.append(line)
+    for q in report.get("host_queries", []):
+        m = q["model"]
+        cluster = f", cluster {q['cluster']}" if q.get("cluster") else ""
+        out.append(
+            f"- input {code(q['input'])}: {code(q['call'])} of {code(q['kernel'])} at "
+            f"{q['loc']} (block {q['block']}{cluster}, {q['dynamic_smem']} bytes of dynamic "
+            f"shared memory) answered {q['answer']} for the modeled GPU ({m['num_sms']} SMs "
+            f"of {m['target']}, {m['ctas_per_sm']} CTAs per SM, limited by "
+            f"{m['limited_by']}; {m['registers']} registers per thread)"
+        )
+    for key, vias in report.get("launched_by_host", {}).items():
+        out.append(
+            f"- `{key}` launched by host code itself ({', '.join(vias)}): recorded as the same "
+            "launch through JITFunction.run, its parameters checked against Triton's launcher"
+        )
     for name, g in sorted(report.get("generated_sources", {}).items()):
         o = g.get("origin") or {}
         where = f"{o.get('file')}:{o['line']}" if o.get("line") else o.get("file")

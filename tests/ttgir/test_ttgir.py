@@ -302,6 +302,13 @@ def run_stats(x, stats, BLOCK=128):
     grid = (triton.cdiv(x.numel(), BLOCK),)
     with_stats[grid](x, stats, x.numel(), BLOCK=BLOCK)
     with_stats[grid](x, None, x.numel(), BLOCK=BLOCK)
+
+
+def run_index_device(x, BLOCK=128):
+    # an allocation on the input's device index (an int: torch's CUDA device 0)
+    y = torch.empty(x.numel(), device=x.get_device(), dtype=x.dtype)
+    assert y.is_cuda and y.get_device() == 0
+    probe[(triton.cdiv(y.numel(), BLOCK),)](y, y.numel(), BLOCK=BLOCK)
 """
 
 # Module-level caches persist from one input of a run to the next (one process).
@@ -918,6 +925,12 @@ class TtgirFrontendTest(unittest.TestCase):
             )
 
         c = device_case("own")
+        d = dump.run(c, self.out / c["name"])
+        self.assertEqual([la["grid"] for la in d["inputs"][0]["launches"]], [[2, 1, 1]])
+        # a placement request by device index is a CUDA one
+        c = case(self.root, "lkv_test_kernels", "run_index_device", "probe",
+                 [{"name": "n256", "args": {"x": {"dtype": "float32", "shape": [256]}}}],
+                 intended_writes={"x_ptr": "all"}, name="test_device_index")  # fmt: skip
         d = dump.run(c, self.out / c["name"])
         self.assertEqual([la["grid"] for la in d["inputs"][0]["launches"]], [[2, 1, 1]])
         c = device_case(1)

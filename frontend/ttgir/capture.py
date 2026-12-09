@@ -32,9 +32,22 @@ handle (`Functions`). Host code may set function attributes on that handle throu
 driver API (`ctypes.CDLL("libcuda.so.1").cuFuncSetAttribute`, or the library from
 `ctypes.cdll.LoadLibrary`, answered by `_Libcuda`); the attributes the CPU run models are
 recorded and every later launch of that kernel carries them in its LaunchRecord
-(`attrs.func_attributes`). A launch of a kernel whose handle the host loaded
-(`_init_handles()`) but set no attribute on through `_Libcuda` fails: the handle may have
-reached a driver call the CPU run does not see. Preloads are not recorded.
+(`attrs.func_attributes`). It may ask how many CTAs or clusters of the kernel fit at once
+(`cuOccupancyMaxActiveClusters`, `cuOccupancyMaxActiveBlocksPerMultiprocessor`), answered
+for the modeled GPU (occupancy.py) and recorded (`Capture.queries`). A launch of a kernel
+whose handle the host loaded (`_init_handles()`) but used in no driver call `_Libcuda`
+answered fails: the handle may have reached a driver call the CPU run does not see.
+Preloads are not recorded.
+
+Host code may also launch a warmup kernel itself: through its launcher (`kernel.run(...)`,
+`kernel[grid](...)`: `_Launcher`, the CudaLauncher stand-in), or through the driver's C
+launcher (`driver.active.utils.launch`) with the flat parameter list it built, descriptors
+encoded by Triton's make_tensordesc_arg (the driver stand-in's `fill_tma_descriptor_tiled`
+gives it a HostTensorMap). `Capture.direct` records such a launch as JITFunction.run
+records the same launch: a pointer passed as an address is the CUDA tensor host code read
+that data pointer from, a CUtensorMap is the descriptor it encodes, the binder must
+specialize the arguments as the warmup did, and the parameters must be the ones Triton's
+launcher builds from them; anything else fails the dump.
 
 Host code may also encode a CUtensorMap through `_Libcuda` (cuTensorMapEncodeTiled,
 answered by tensormaps.TensorMaps.encode: checked, recorded, a blob naming the record
@@ -85,12 +98,13 @@ from typing import Any, cast
 import torch
 import triton.backends.nvidia.driver as nvidia_driver
 from triton.backends.nvidia.driver import expand_signature, wrap_handle_tensordesc
+from triton.runtime import driver as triton_driver
 from triton.runtime.autotuner import Autotuner
 from triton.runtime.jit import JITFunction
 from triton.tools.tensor_descriptor import TensorDescriptor
 
 from ..ptx import launch as ptx_launch
-from . import gpu_free, tensormaps as tmaps
+from . import gpu_free, occupancy, tensormaps as tmaps
 from .compiles import Compiles
 from .host_reads import HostReads
 
@@ -99,6 +113,9 @@ MAX_RECORDED_INTS = 1 << 16
 
 _CALL = contextvars.ContextVar("lkv_jit_call")
 _CONFIG = contextvars.ContextVar("lkv_autotune_config", default=None)
+# The Capture of the host call running (a warmup kernel's launcher stand-in records its
+# launches there: _Launcher, Capture.direct).
+_ACTIVE = contextvars.ContextVar("lkv_capture", default=None)
 
 
 @dataclass
@@ -132,6 +149,10 @@ class Launch:
     compiled: Any = None  # (a CompiledKernel: triton.compiler.compiler)
     compile_record: dict = field(default_factory=dict)
     compile_seconds: float = 0.0
+    # How host code launched it: "jit" (JITFunction.run), "compiled_kernel" (a warmup
+    # kernel's own launcher: kernel.run, kernel[grid]) or "driver" (the driver's C
+    # launcher, driver.active.utils.launch, with the parameters encoded by host code).
+    via: str = "jit"
 
     def key(self, extra=None) -> str:
         """The specialization's key: a hash of kernel, signature, constexprs, attrs and
@@ -167,10 +188,16 @@ class Function:
     host code loaded the handle (`_init_handles()`); its compile record (compiles.py)."""
 
     handle: int
-    kernel: object  # the CompiledKernel
+    kernel: Any  # the CompiledKernel
     attributes: dict = field(default_factory=dict)
     handed_out: bool = False
     record: dict = field(default_factory=dict)
+    # (jit, device key, signature, constexprs, options, attrs) of the warmup's compile
+    compile_args: tuple = ()
+    launcher: Any = None  # the kernel's launcher stand-in (_Launcher)
+    # host code used the handle in a driver call the stand-in answered (an occupancy
+    # query, a driver launch): its driver calls reach the stand-in
+    queried: bool = False
 
 
 @dataclass
@@ -183,41 +210,158 @@ class Functions:
     by_handle: dict = field(default_factory=dict)
     by_entry: dict = field(default_factory=dict)
 
-    def add(self, entry: tuple, kernel, record: dict) -> Function:
+    def add(self, entry: tuple, kernel, record: dict, compile_args: tuple) -> Function:
         handle = 0x10000 + 0x100 * len(self.by_handle)
-        fn = Function(handle, kernel, record=record)
+        fn = Function(handle, kernel, record=record, compile_args=compile_args)
+        fn.launcher = _Launcher(kernel, fn)
         self.by_handle[handle] = self.by_entry[entry] = fn
 
         def init_handles():  # loads nothing: the CPU run has no device
             kernel.function = handle
-            kernel._run = _no_launch
+            kernel._run = fn.launcher
             fn.handed_out = True
 
         kernel._init_handles = init_handles
         return fn
 
 
-def _no_launch(*args, **kwargs):
-    raise RuntimeError(
-        "the CPU-only dump does not launch a kernel through its CompiledKernel (only "
-        "JITFunction launches are captured)"
-    )
+class _Opaque:
+    """What the launcher stand-in gives host code for a value only the C launcher reads
+    (its argument annotations and signature metadata): host code may only hand it back."""
+
+    __slots__ = ("what",)
+
+    def __init__(self, what: str):
+        self.what = what
+
+    def __repr__(self) -> str:
+        return f"<{self.what} (stand-in)>"
+
+
+class HostTensorMap:
+    """What the driver stand-in's fill_tma_descriptor_tiled gives host code for a
+    CUtensorMap (Triton's make_tensordesc_arg calls it): the fill's arguments
+    (gpu_free.tiled_fill). Host code may only hand it to a launch (Capture.direct)."""
+
+    __slots__ = ("fill",)
+
+    def __init__(self, fill: dict):
+        self.fill = fill
+
+    def __repr__(self) -> str:
+        return f"<CUtensorMap stand-in {self.fill}>"
+
+
+def _host_tiled_fill(*args) -> HostTensorMap:
+    return HostTensorMap(gpu_free.tiled_fill(*args))
+
+
+class _Launcher:
+    """Stand-in for a warmup kernel's CudaLauncher (`kernel.run` once host code loaded the
+    kernel's handles): the attributes host code reads to launch through the driver's C
+    launcher itself (driver.active.utils.launch), as the real one has them, and a call
+    (kernel.run(...), kernel[grid](...)) that records the launch (Capture.direct)."""
+
+    def __init__(self, kernel, fn: Function):
+        md = kernel.metadata
+        self._fn = fn
+        self.launch_cooperative_grid = md.launch_cooperative_grid
+        self.launch_pdl = md.launch_pdl
+        self.global_scratch_size = md.global_scratch_size
+        self.global_scratch_align = md.global_scratch_align
+        self.profile_scratch_size = md.profile_scratch_size
+        self.profile_scratch_align = md.profile_scratch_align
+        self.auto_tma_recipes = getattr(md, "auto_tma_recipes", []) or []
+        self.gsan_enabled = self.gsan_profile_enabled = False
+        self.shared = md.shared
+        self.arg_annotations = _Opaque(f"arg_annotations of {md.name}")
+        self.kernel_signature = _Opaque(f"kernel_signature of {md.name}")
+
+    def __call__(self, gridX, gridY, gridZ, stream, function, kernel_metadata,
+                 launch_metadata, launch_enter_hook, launch_exit_hook, *args):  # fmt: skip
+        _active("a launch of a warmup kernel").direct(
+            self._fn,
+            (gridX, gridY, gridZ),
+            function,
+            kernel_metadata,
+            args,
+            "compiled_kernel",
+        )
+
+
+def _driver_launch(*args):
+    """driver.active.utils.launch while host code runs: Capture._driver_launch of the
+    host call running (host code may keep the function across inputs)."""
+    return _active("driver.active.utils.launch")._driver_launch(*args)
+
+
+def _active(what: str):
+    capture = _ACTIVE.get()
+    if capture is None:
+        raise RuntimeError(f"{what} outside a host call of the dump")
+    return capture
+
+
+# CUlaunchConfig and CUlaunchAttribute as cuda.h lays them out (the value union is 64
+# bytes); CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION's value is {x, y, z}.
+class _CuLaunchAttribute(ctypes.Structure):
+    _fields_ = [("id", ctypes.c_int), ("pad", ctypes.c_char * 4), ("value", ctypes.c_uint * 16)]  # fmt: skip
+
+
+class _CuLaunchConfig(ctypes.Structure):
+    _fields_ = [
+        ("grid", ctypes.c_uint * 3),
+        ("block", ctypes.c_uint * 3),
+        ("shared", ctypes.c_uint),
+        ("stream", ctypes.c_void_p),
+        ("attrs", ctypes.POINTER(_CuLaunchAttribute)),
+        ("num_attrs", ctypes.c_uint),
+    ]
+
+
+CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION = 4
+_CPARAM = re.compile(r"\(0x([0-9a-f]+)\)>$")
+
+
+def _pointer(x) -> int:
+    """The address a pointer argument of a driver call passes: ctypes.byref(...) (its
+    address, offset included), a ctypes pointer, array or structure, c_void_p or an int."""
+    if type(x).__name__ == "CArgObject":
+        m = _CPARAM.search(repr(x))
+        if m is None:
+            raise RuntimeError(f"cannot read the address of {x!r}")
+        return int(m[1], 16)
+    try:
+        return tmaps._address(x, "pointer")
+    except tmaps.EncodeError as e:
+        raise RuntimeError(str(e)) from None
 
 
 class _Libcuda:
     """Stand-in for `ctypes.CDLL("libcuda.so.1")` (and `ctypes.cdll.LoadLibrary`) during
     the host run: only `cuFuncSetAttribute` on a handle of `Functions`, for the attributes
-    in REQUIRED_CLUSTER, and `cuTensorMapEncodeTiled` (tensormaps.TensorMaps.encode). Any
-    other driver function, attribute or handle raises."""
+    in REQUIRED_CLUSTER, `cuTensorMapEncodeTiled` (tensormaps.TensorMaps.encode), and the
+    occupancy queries `cuOccupancyMaxActiveClusters` and
+    `cuOccupancyMaxActiveBlocksPerMultiprocessor` on such a handle, answered for the
+    modeled GPU (Capture.occupancy). Any other driver function, attribute or handle
+    raises."""
 
-    def __init__(self, functions: Functions, tensormaps: tmaps.TensorMaps):
-        self.cuFuncSetAttribute = _CuFuncSetAttribute(functions)
-        self.cuTensorMapEncodeTiled = _DriverFunction(tensormaps.encode)
+    def __init__(self, capture):
+        self.cuFuncSetAttribute = _CuFuncSetAttribute(capture.functions)
+        self.cuTensorMapEncodeTiled = _DriverFunction(capture.tensormaps.encode)
+        # recorded in the host call running when host code asks (it may keep this object)
+        self.cuOccupancyMaxActiveClusters = _DriverFunction(
+            lambda *a: _active("an occupancy query").occupancy_clusters(*a)
+        )
+        self.cuOccupancyMaxActiveBlocksPerMultiprocessor = _DriverFunction(
+            lambda *a: _active("an occupancy query").occupancy_blocks(*a)
+        )
 
     def __getattr__(self, name):
         raise AttributeError(
-            "the CPU-only stand-in of libcuda has only cuFuncSetAttribute and "
-            f"cuTensorMapEncodeTiled, not {name}"
+            "the CPU-only stand-in of libcuda has only cuFuncSetAttribute, "
+            "cuTensorMapEncodeTiled, cuOccupancyMaxActiveClusters and "
+            f"cuOccupancyMaxActiveBlocksPerMultiprocessor, not {name}"
         )
 
 
@@ -277,6 +421,9 @@ class Capture:
     functions: Functions
     tensormaps: tmaps.TensorMaps
     launches: list = field(default_factory=list)
+    # The occupancy queries host code made, answered for the modeled GPU (dump.json
+    # `inputs[...].host_queries`).
+    queries: list = field(default_factory=list)
 
     def __enter__(self):
         self._saved = (
@@ -308,7 +455,12 @@ class Capture:
             if warmup:
                 return capture.warmup(entry, jit, signature, constexprs, options, attrs)
             fn = capture.functions.by_entry.get(entry)
-            if fn is not None and fn.handed_out and not fn.attributes:
+            if (
+                fn is not None
+                and fn.handed_out
+                and not fn.attributes
+                and not fn.queried
+            ):
                 raise RuntimeError(
                     f"{jit.fn.__name__}: launched after the host loaded the function "
                     "handle of its warmup kernel (_init_handles()) without setting an "
@@ -331,7 +483,7 @@ class Capture:
 
         def cdll(name, *args, **kwargs):
             if isinstance(name, str) and os.path.basename(name) in LIBCUDA:
-                return _Libcuda(capture.functions, capture.tensormaps)
+                return _Libcuda(capture)
             return orig_cdll(name, *args, **kwargs)
 
         JITFunction.run = run
@@ -339,11 +491,19 @@ class Capture:
         Autotuner.run = _autotuner_run
         ctypes.CDLL = cdll
         ctypes.cdll = ctypes.LibraryLoader(cast(Any, cdll))
+        # The driver's C launcher and the descriptor fill host code calls itself.
+        utils = triton_driver.active.utils
+        utils.launch = _driver_launch
+        utils.fill_tma_descriptor_tiled = _host_tiled_fill
+        self._token = _ACTIVE.set(self)
         self.reads.__enter__()
         return self
 
     def __exit__(self, *exc):
         self.reads.__exit__(*exc)
+        _ACTIVE.reset(self._token)
+        utils = triton_driver.active.utils
+        del utils.launch, utils.fill_tma_descriptor_tiled
         (
             JITFunction.run,
             JITFunction._do_compile,
@@ -398,7 +558,8 @@ class Capture:
             kernel, record, _ = self.kernel(
                 entry, jit, signature, constexprs, options, attrs
             )
-            fn = self.functions.add(entry, kernel, record)
+            compile_args = (jit, entry[1], signature, constexprs, options, attrs)
+            fn = self.functions.add(entry, kernel, record, compile_args)
         return fn.kernel
 
     def kernel(self, entry, jit, signature, constexprs, options, attrs) -> tuple:
@@ -418,6 +579,180 @@ class Capture:
             )
         self.compiles.by_entry[entry] = (jit, kernel, record)
         return kernel, record, seconds
+
+    def _function(self, handle, call: str) -> Function:
+        handle = getattr(handle, "value", handle)
+        fn = self.functions.by_handle.get(handle)
+        if fn is None:
+            raise RuntimeError(
+                f"{call} on {handle!r}: not the function handle of a kernel the CPU run "
+                "compiled with warmup"
+            )
+        fn.queried = True
+        return fn
+
+    def occupancy_clusters(self, num_clusters, func, config) -> int:
+        """CUresult cuOccupancyMaxActiveClusters(int *numClusters, CUfunction func, const
+        CUlaunchConfig *config): the clusters of the config's cluster dimension (the
+        kernel's .reqnctapercluster when it sets none) that the modeled GPU holds at once
+        (occupancy.max_active_clusters), for the config's block and dynamic shared
+        memory. Another launch attribute, or a cluster dimension the kernel's compiled
+        one contradicts, is not modeled."""
+        fn = self._function(func, "cuOccupancyMaxActiveClusters")
+        cfg = _CuLaunchConfig.from_address(_pointer(config))
+        ptx = fn.kernel.asm["ptx"]
+        cluster = None
+        for i in range(cfg.num_attrs):
+            attr = cfg.attrs[i]
+            if attr.id != CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION:
+                raise RuntimeError(
+                    f"cuOccupancyMaxActiveClusters: launch attribute {attr.id} is not "
+                    "modeled by the CPU-only dump"
+                )
+            cluster = [int(attr.value[k]) for k in range(3)]
+        compiled = _directive(ptx, "reqnctapercluster")
+        if cluster is None:
+            cluster = compiled or [1, 1, 1]
+        elif compiled is not None and cluster != compiled:
+            raise RuntimeError(
+                f"cuOccupancyMaxActiveClusters: cluster {cluster} for a kernel compiled "
+                f"for {compiled} is not modeled"
+            )
+        threads = math.prod(int(x) for x in cfg.block)
+        self._check_block(fn, threads, "cuOccupancyMaxActiveClusters")
+        got = occupancy.max_active_clusters(
+            fn.kernel, threads, int(cfg.shared), math.prod(cluster), *self._gpu()
+        )
+        self._answer(num_clusters, got["clusters"])
+        self._query("cuOccupancyMaxActiveClusters", fn, threads, int(cfg.shared), cluster,
+                    got, got["clusters"])  # fmt: skip
+        return 0
+
+    def occupancy_blocks(self, num_blocks, func, block_size, dynamic_smem) -> int:
+        """CUresult cuOccupancyMaxActiveBlocksPerMultiprocessor(int *numBlocks, CUfunction
+        func, int blockSize, size_t dynamicSMemSize): the CTAs one SM of the modeled GPU
+        holds at once (occupancy.ctas_per_sm)."""
+        fn = self._function(func, "cuOccupancyMaxActiveBlocksPerMultiprocessor")
+        threads = int(getattr(block_size, "value", block_size))
+        smem = int(getattr(dynamic_smem, "value", dynamic_smem))
+        self._check_block(fn, threads, "cuOccupancyMaxActiveBlocksPerMultiprocessor")
+        got = occupancy.ctas_per_sm(fn.kernel, threads, smem, self._gpu()[1])
+        self._answer(num_blocks, got["ctas"])
+        self._query("cuOccupancyMaxActiveBlocksPerMultiprocessor", fn, threads, smem,
+                    None, got, got["ctas"])  # fmt: skip
+        return 0
+
+    def _gpu(self) -> tuple:
+        props = cast(Any, triton_driver.active).utils.get_device_properties(0)
+        return props["multiprocessor_count"], self.compiles.target
+
+    @staticmethod
+    def _check_block(fn: Function, threads: int, call: str) -> None:
+        reqntid = _directive(fn.kernel.asm["ptx"], "reqntid")
+        if reqntid is not None and threads != math.prod(reqntid):
+            raise RuntimeError(
+                f"{call}: a block of {threads} threads for a kernel compiled for "
+                f"{reqntid} is not modeled"
+            )
+
+    @staticmethod
+    def _answer(out, value: int) -> None:
+        ctypes.c_int.from_address(_pointer(out)).value = value
+
+    def _query(self, call, fn, threads, smem, cluster, got, answer) -> None:
+        num_sms, target = self._gpu()
+        self.queries.append({
+            "call": call, "kernel": fn.kernel.metadata.name, "loc": self.reads.location(),
+            "block": threads, "dynamic_smem": smem, "cluster": cluster,
+            "model": {"num_sms": num_sms, "target": target, "ctas_per_sm": got["ctas"],
+                      "limited_by": got["limited_by"], "registers": got["registers"],
+                      "smem_per_cta": got["smem_per_cta"]},
+            "answer": answer,
+        })  # fmt: skip
+
+    def _driver_launch(self, gridX, gridY, gridZ, stream, function, cooperative, pdl,
+                       kernel_metadata, launch_metadata, launch_enter_hook,
+                       launch_exit_hook, global_scratch, profile_scratch,
+                       arg_annotations, kernel_signature, auto_tma_recipes, params):  # fmt: skip
+        """The driver's C launcher (driver.active.utils.launch) called by host code: a
+        launch of a warmup kernel with the flat parameter list host code encoded. The
+        launcher arguments must be the kernel's own (its launcher's signature metadata,
+        flags and packed metadata, no scratch buffers: none modeled), else the launch is
+        not modeled; the parameters are decoded and checked (Capture.direct)."""
+        fn = self._function(function, "driver.active.utils.launch")
+        own = fn.launcher
+        problems = [
+            what
+            for what, ok in (
+                ("arg_annotations", arg_annotations is own.arg_annotations),
+                ("kernel_signature", kernel_signature is own.kernel_signature),
+                ("auto_tma_recipes", list(auto_tma_recipes or []) == list(own.auto_tma_recipes)),
+                ("launch_cooperative_grid", bool(cooperative) == bool(own.launch_cooperative_grid)),
+                ("launch_pdl", bool(pdl) == bool(own.launch_pdl)),
+                ("global_scratch", global_scratch is None and not own.global_scratch_size),
+                ("profile_scratch", profile_scratch is None and not own.profile_scratch_size),
+            )
+            if not ok
+        ]  # fmt: skip
+        if problems:
+            raise RuntimeError(
+                f"{fn.kernel.metadata.name}: a driver launch whose {problems} are not the "
+                "kernel's own launcher's: not modeled by the CPU-only dump"
+            )
+        self.direct(
+            fn, (gridX, gridY, gridZ), function, kernel_metadata, params, "driver"
+        )
+
+    def direct(
+        self, fn: Function, grid, function, kernel_metadata, args, via: str
+    ) -> None:
+        """A launch of warmup kernel `fn` not made through JITFunction.run: `args` are the
+        launch's arguments by signature entry (via "compiled_kernel": kernel.run or
+        kernel[grid]) or its flat parameters as host code encoded them (via "driver").
+        Recorded as JITFunction.run would record the same launch: the arguments are
+        mapped back to the tensors and descriptors they stand for (_direct_values), the
+        binder must specialize them as the warmup was (signature, constexprs, attrs), and
+        the parameters the launch passes must be the ones Triton's launcher builds from
+        those (the descriptors' CUtensorMaps included)."""
+        kernel = fn.kernel
+        jit, device_key, signature, constexprs, options, attrs = fn.compile_args
+        name = jit.fn.__name__
+        if getattr(function, "value", function) != fn.handle:
+            raise RuntimeError(f"{name}: launched with another function handle")
+        if tuple(kernel_metadata) != tuple(kernel.packed_metadata):
+            raise RuntimeError(
+                f"{name}: launched with packed metadata {tuple(kernel_metadata)}, the "
+                f"kernel's is {tuple(kernel.packed_metadata)}: not modeled"
+            )
+        grid = tuple(int(getattr(g, "value", g)) for g in grid)
+        with self.reads.paused():
+            values = _direct_values(name, signature, constexprs, kernel.metadata, args,
+                                    via == "driver", self.reads, jit.arg_names)  # fmt: skip
+            binder, backend = (
+                jit.device_caches[device_key][4],
+                jit.device_caches[device_key][3],
+            )
+            bound, specialization, _ = binder(*values.values())
+            _, sig2, cex2, attrs2 = jit._pack_args(
+                backend, {}, bound, specialization, None
+            )
+        hook_attr = (len(jit.arg_names),)  # the custom_pipeline entry (_launch.by_name)
+        if (dict(sig2), cex2, attrs2) != (dict(signature), constexprs,
+                                          {k: v for k, v in attrs.items() if k != hook_attr}):  # fmt: skip
+            raise RuntimeError(
+                f"{name}: the launch's arguments specialize the kernel otherwise than its "
+                f"warmup (signature {dict(sig2)}, attrs {attrs2}; the warmup's "
+                f"{dict(signature)}, {attrs}): the compiled kernel does not fit them"
+            )
+        with self.reads.paused():
+            launch = _launch(jit, signature, constexprs, options, attrs, self.reads,
+                             bound, specialization, grid, self.tensormaps)  # fmt: skip
+        launch.compiled, launch.compile_record, launch.via = kernel, fn.record, via
+        launch.func_attributes = copy.deepcopy(fn.attributes)
+        if via == "driver":
+            _check_driver_params(launch, kernel, args)
+        self.carry(launch)
+        self.launches.append(launch)
 
 
 def _autotuner_run(tuner, *args, **kwargs):
@@ -546,6 +881,158 @@ def _launch(
             and (rec := tensormaps.find(_head(v, tmaps.BLOB_BYTES))) is not None
         },
     )
+
+
+def _direct_values(
+    name, signature, constexprs, md, args, expanded, reads, names
+) -> dict:
+    """The bound arguments (name -> value, in signature order) a launch of a warmup kernel
+    not made through JITFunction.run stands for: its arguments by signature entry or, when
+    `expanded`, its flat parameters as the C launcher takes them (expand_signature: a
+    descriptor of a kernel with tensordesc_meta is its CUtensorMap, shape and strides; a
+    constexpr takes a parameter whose value the launcher ignores). A pointer argument
+    given as an address is the CUDA tensor host code read that data pointer from
+    (_pointee); a descriptor given as a CUtensorMap is rebuilt from it (_descriptor_of); a
+    constexpr is its compiled value."""
+    cex = {names[path[0]]: value for path, value in constexprs.items()}
+    meta = getattr(md, "tensordesc_meta", None)
+    it = iter(args)
+    out = {}
+    k = 0
+    try:
+        for param, ty in signature.items():
+            if not isinstance(ty, str):
+                raise RuntimeError(f"{name}: tuple kernel arguments are not supported")
+            if ty == "constexpr":
+                next(it)
+                out[param] = cex[param]
+            elif ty.startswith("tensordesc"):
+                desc_meta = meta[k] if meta else None
+                k += 1
+                if not expanded:
+                    v = next(it)
+                    if not isinstance(v, TensorDescriptor):
+                        raise RuntimeError(
+                            f"{name}: descriptor {param} passed as {v!r}"
+                        )
+                    out[param] = v
+                    continue
+                if desc_meta is None:
+                    raise RuntimeError(
+                        f"{name}: a decomposed descriptor ({param}) in a driver launch is "
+                        "not modeled"
+                    )
+                types = _expand_descriptor(name, ty, meta, desc_meta)
+                leaves = [next(it) for _ in types]
+                out[param] = _descriptor_of(name, param, ty, leaves, reads)
+            elif ty.startswith("*"):
+                v = next(it)
+                out[param] = (
+                    v
+                    if isinstance(v, torch.Tensor)
+                    else _pointee(name, param, v, reads)
+                )
+            else:
+                out[param] = next(it)
+    except StopIteration:
+        raise RuntimeError(
+            f"{name}: fewer launch arguments than its signature takes"
+        ) from None
+    if next(it, it) is not it:
+        raise RuntimeError(f"{name}: more launch arguments than its signature takes")
+    return out
+
+
+def _pointee(name: str, param: str, value, reads: HostReads) -> torch.Tensor:
+    """The CUDA tensor a pointer argument passed as an address stands for: one whose
+    data_ptr() host code read as that address. Several such tensors that differ in dtype,
+    shape, strides or offset, a tensor that stands for host memory, or none (an address
+    host code computed) are not modeled."""
+    address = int(getattr(value, "value", value) or 0)
+    found = (
+        [t for t in reads.tensors_at(address) if gpu_free.on_device(t)]
+        if address
+        else []
+    )
+    if not found:
+        raise RuntimeError(
+            f"{name}: pointer argument {param} is {address:#x}, the data pointer of no CUDA "
+            "tensor host code read: not modeled"
+        )
+    if (
+        len(
+            {
+                (t.dtype, tuple(t.shape), tuple(t.stride()), t.storage_offset())
+                for t in found
+            }
+        )
+        > 1
+    ):
+        raise RuntimeError(
+            f"{name}: pointer argument {param} ({address:#x}) is the data pointer of "
+            "several different tensors: not modeled"
+        )
+    return found[-1]
+
+
+_DESC_TYPE = re.compile(r"tensordesc<[^\[>]*\[([^\]]*)\]>$")
+
+
+def _descriptor_of(name: str, param: str, ty: str, leaves: list, reads: HostReads):
+    """The TensorDescriptor a descriptor's flat parameters [CUtensorMap, *shape, *strides]
+    stand for: the CUtensorMap must be the driver stand-in's (HostTensorMap), its base the
+    CUDA tensor host code read its address from, the block shape the descriptor type's.
+    _check_driver_params checks that Triton's launcher encodes it into this CUtensorMap."""
+    tmap, rest = leaves[0], leaves[1:]
+    if not isinstance(tmap, HostTensorMap):
+        raise RuntimeError(
+            f"{name}: descriptor {param} is passed as {tmap!r}, not a CUtensorMap the "
+            "dump's fill_tma_descriptor_tiled encoded: not modeled"
+        )
+    m = _DESC_TYPE.match(ty)
+    if m is None:
+        raise RuntimeError(f"{name}: descriptor type {ty} is not modeled")
+    rank = len(rest) // 2
+    base = _pointee(name, param, tmap.fill["address"], reads)
+    try:
+        return TensorDescriptor(
+            base,
+            [int(x) for x in rest[:rank]],
+            [int(x) for x in rest[rank:]],
+            [int(x) for x in m[1].split(",")],
+            padding="nan" if tmap.fill["padding"] else "zero",
+        )
+    except (AssertionError, ValueError) as e:
+        raise RuntimeError(f"{name}: descriptor {param}: {e}") from None
+
+
+def _check_driver_params(launch: Launch, kernel, params) -> None:
+    """The flat parameters a driver launch passes are the ones Triton's launcher builds
+    for the arguments they stand for (_device_params; a CUtensorMap's fill arguments
+    included), constexprs aside."""
+    md = kernel.metadata
+    ours = [p for p in _device_params(launch, md, math.prod(launch.grid)) if not p["name"].startswith("__")]  # fmt: skip
+    theirs = []
+    it = iter(params)
+    for ty in launch.signature.values():
+        n = len(_expand_descriptor(launch.kernel, ty, getattr(md, "tensordesc_meta", None), True)) if ty.startswith("tensordesc") else 1  # fmt: skip
+        leaves = [next(it) for _ in range(n)]
+        if ty != "constexpr":
+            theirs += leaves
+    for p, v in zip_longest(ours, theirs):
+        got = v.fill if isinstance(v, HostTensorMap) else _plain(getattr(v, "value", v))
+        if p is not None and p["kind"] == "ptr":
+            got = (
+                int(got.data_ptr())
+                if hasattr(got, "data_ptr")
+                else int(cast(Any, got) or 0)
+            )
+        if p is None or got != p["value"]:
+            raise RuntimeError(
+                f"{launch.kernel}: driver launch parameter {p and p['name']} is {got!r}, "
+                f"Triton's launcher would pass {p and p['value']!r} for the arguments it "
+                "stands for: not modeled"
+            )
 
 
 def _head(t: torch.Tensor, n: int) -> bytes:

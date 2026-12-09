@@ -571,3 +571,17 @@ First public release.
   part of the key (no variant of their own). The compile record now also covers the
   variables only Triton's native code reads (libtriton's cache-invalidating ones, e.g.
   `DISABLE_MMA_V5`), which host code setting them around a launch changed unrecorded.
+- TLX/Triton dump: host code that compiles a kernel with `warmup` and launches it itself is
+  covered. A launch through the kernel's launcher (`kernel.run`, `kernel[grid]`) or the
+  driver's C launcher (`driver.active.utils.launch`, with descriptors encoded by
+  `make_tensordesc_arg`) is recorded as the same launch through JITFunction.run: pointers
+  passed as addresses are the CUDA tensors host code read those data pointers of,
+  CUtensorMaps the descriptors they encode, and the launch fails the dump unless the
+  binder specializes the arguments as the warmup did and every parameter is the one
+  Triton's launcher would pass (dump.json launch `via`, report.json `launched_by_host`).
+  The libcuda stand-in answers `cuOccupancyMaxActiveClusters` and
+  `cuOccupancyMaxActiveBlocksPerMultiprocessor` for the modeled GPU (`num_sms` SMs of the
+  target, the kernel's registers and shared memory from its cubin; dump.json
+  `host_queries`, report.json `host_queries`). Before, such a host failed the dump at the
+  query or the launch. A placement request by device index (`device=0`) is a CUDA one,
+  as in torch (`tests/ttgir/test_driver_launch.py`).

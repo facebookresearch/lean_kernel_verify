@@ -300,7 +300,8 @@ A verdict depends on exactly these items (`design.md`, "Trust base"):
    a variant compiled under a setting whose effect it does not reproduce,
    frontend_ttgir.md "Compiler settings at the launch"; a jit function the host makes from
    generated text is compiled from the text the dump records, checked, "Generated
-   sources"): the
+   sources"; occupancy queries are answered for the modeled GPU of `num_sms` SMs,
+   "Occupancy queries"): the
    kernel's PTX in the PTX translation (the default), else (`--frontend legacy`) its IR:
    TTGIR for `GPUTarget("cuda", 100|103)` or the CuTe `cute-to-nvvm` prefix stage at
    `sm_100a`; CuTe with the case's nvidia-cutlass-dsl (4.4.2 or 4.6.1). Nothing below it
