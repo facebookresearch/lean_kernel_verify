@@ -616,3 +616,10 @@ First public release.
   is the store on each descriptor under its side of the condition. Before, it was refused
   ("TMA descriptor address of unknown provenance"). Only whole-box host descriptors issued
   by one lane per warp, and not in the P1-2 pass (`tests/ptx/test_tma.py`).
+- P0-2: a slot whose arrivals have no lockstep contents (no fixed share per role and phase) no
+  longer fails when happens-before orders its arrive events totally and every waited phase ends
+  at the end of one: every run then puts the arrivals on the slot in that order, so each phase
+  holds exactly the arrivals the order gives it (`SlotLedger.sequential`, `Ledger.lean`
+  "Sequential contents"). E.g. a TLX epilogue ring whose slots one consumer releases for some
+  fills and an output store role for the rest, each release ordered after the previous one
+  through the producer's wait and the next fill (`tests/lean/alternating_release`).

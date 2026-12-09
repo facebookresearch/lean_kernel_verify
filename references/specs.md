@@ -179,7 +179,17 @@ waiting role's last wait, with presumed skips counted at the phase they skip to
    arrivals per phase), without some role's share (the arriving roles disagree
    on their per-phase share), or with arrivals of a role that has no share and
    no evidence that they follow the waited phases (e.g. count 1 where two roles
-   each arrive once per tile);
+   each arrive once per tile). Unless the contents are sequential
+   (`SlotLedger.sequential`, `Ledger.lean` "Sequential contents"): happens-before
+   (sound, with the precise needs) orders the slot's arrive events totally and
+   every waited phase ends at the end of one, so every run puts the arrivals on the
+   slot in that order and each phase holds exactly the arrivals that order gives it
+   (e.g. a ring slot that one consumer releases for some fills and another for the
+   rest, each release ordered after the previous one through the producer's wait
+   and the next fill: `tests/lean/alternating_release` `ordered`, PASS; a release
+   that waits for nothing: `unordered`, FAIL). Only for plain arrivals of the slot's
+   own CTA: a commit lands after its event and a remote arrival travels, so their
+   events do not order their arrivals (`commit_release`, FAIL);
 4. a missing wait on a data-ready slot: a static waiter with no wait, arrival or
    transaction event on a slot that completes and receives TMA bytes, and that no role
    waits on (the bytes land unobserved; P0-4 reports them too).

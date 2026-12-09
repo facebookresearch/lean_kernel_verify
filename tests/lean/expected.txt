@@ -304,6 +304,15 @@ cluster_dsmem_relay       negative_bytes   UNDECIDED UNDECIDED UNDECIDED UNDECID
 cluster_peer_rounds       two_buffers      PASS PASS PASS PASS PASS
 cluster_peer_rounds       one_buffer       PASS PASS PASS UNDECIDED PASS
 cluster_peer_rounds       half_rounds      PASS PASS PASS FAIL PASS
+# A ring slot released in turn by two roles: the consumer after most fills, a recycler after
+# every third one, which the consumer hands over through another barrier. No role has one
+# share per phase, but happens-before orders every release after the previous one (through
+# the producer's wait and the next fill): the contents are sequential (PASS). A recycler that
+# waits for nothing may release any phase early (FAIL); one that releases with a commit, which
+# lands after its event, is not ordered by its events (FAIL, as before).
+alternating_release       ordered          PASS PASS PASS PASS PASS
+alternating_release       unordered        PASS FAIL PASS PASS PASS
+alternating_release       commit_release   PASS FAIL PASS PASS PASS
 # A cta_group::2 pair whose first phase also carries a prologue load (a CuTe DSL backward): the
 # peer's bytes per phase are 192, 64, 64, ..., matched per iteration by its waits on its empty
 # slot, which the leader's MMA releases after each phase (before, no uniform share fit 3 or more

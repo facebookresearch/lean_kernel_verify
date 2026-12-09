@@ -26,10 +26,13 @@ extracted model:
   phase, reached exactly at one of its arrive events, and the shares sum to C; or an
   initialization arrival forms phase 1 by itself and the shares cover the phases after it
   (`SlotLedger.contents`). A role with arrivals takes no share only if they surely follow
-  the waited phases. Otherwise a waited phase completes early (inside an arrive event or
-  before some role's share arrived): the count does not match the arrivals per phase, the
-  arriving roles disagree on their per-phase share, or a role's arrivals may land in a
-  waited phase it has no share of;
+  the waited phases. Or, without such shares, happens-before orders the slot's arrive events
+  totally and every waited phase ends at the end of one (`SlotLedger.sequential`: the
+  contents of each phase are those of that order, e.g. a slot that two consumers release in
+  turn, each release ordered after the previous one). Otherwise a waited phase completes
+  early (inside an arrive event or before some role's share arrived): the count does not
+  match the arrivals per phase, the arriving roles disagree on their per-phase share, or a
+  role's arrivals may land in a waited phase it has no share of;
 * a missing wait on a data-ready slot: a role whose code waits on the barrier array has
   no wait, arrival or transaction event on a slot that completes and receives TMA bytes
   (a `bar_init` does not count), and no role waits on the slot (so the bytes land
@@ -66,7 +69,7 @@ def MissedDataWait (L : SlotLedger) (r : Nat) : Prop :=
 def SlotOk (L : SlotLedger) : Prop :=
   L.converged ∧ 0 < L.count ∧ (L.initDeclared → L.inits.size = 1) ∧
   (∀ i ∈ L.inits, i.1 = L.count) ∧ (∀ rs ∈ L.roles, RoleOk L rs) ∧
-  (0 < L.lockstep → L.contents.isSome) ∧ ∀ r ∈ L.staticWaiters, ¬ MissedDataWait L r
+  (0 < L.lockstep → L.contents.isSome ∨ L.sequential) ∧ ∀ r ∈ L.staticWaiters, ¬ MissedDataWait L r
 
 instance (L : SlotLedger) : Decidable (SlotOk L) := by
   unfold SlotOk RoleOk MissedDataWait; infer_instance
@@ -128,7 +131,7 @@ def slotIssues (h : Host) (pid : Nat × Nat × Nat) (L : SlotLedger) : Array Iss
       out := out.push (issue (lastLoc L rs) s!"{who h pid rs} needs {rs.needed} completions but {completes L}: the wait hangs{why}")
     else if let some (w, got, need) := rs.waits.findSome? fun w => w.blocked.map fun (g, n) => (w, g, n) then
       out := out.push (issue w.loc s!"{who h pid rs}: this wait never returns: even with every arrival as early as the roles' waits allow, {got} arrival(s) reach the slot before it and its phase needs {need} (a hang or a cross-role wait cycle){presumedWhy rs w}")
-  if 0 < L.lockstep && L.contents.isNone then
+  if 0 < L.lockstep && L.contents.isNone && !L.sequential then
     let arrivers := (L.roles.filter (0 < ·.total)).toList.map fun rs =>
       s!"role {h.gRoleName pid rs.role}: {rs.total} arrivals, reaching {(rs.arrivals.toList.take 4).map (·.2)}{if rs.arrivals.size > 4 then " ..." else ""}"
     out := out.push (issue L.firstLoc
