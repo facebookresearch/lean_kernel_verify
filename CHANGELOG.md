@@ -563,3 +563,11 @@ First public release.
   now dropped where the parameter is `None` or a scalar, and report.json `not_tensors`
   and report.md's "Variants" list where; a name that is no parameter of the kernel stays
   an error (`tests/ttgir/test_ttgir.py`, `tests/ttgir/test_translate.py`).
+- TLX/Triton dump: a compiler setting is a value, not how it was made. A knob the host sets to
+  the value it has anyway (e.g. `knobs.nvidia.use_meta_ws = False`) is no setting, and the
+  variable its setter writes (`TRITON_USE_META_WS=0`) is compared by effect: the dump
+  compiles the specialization once more with such variables at the frontend's values and,
+  where the TTGIR, PTX and metadata are the same, records them under `same_as_default`, no
+  part of the key (no variant of their own). The compile record now also covers the
+  variables only Triton's native code reads (libtriton's cache-invalidating ones, e.g.
+  `DISABLE_MMA_V5`), which host code setting them around a launch changed unrecorded.

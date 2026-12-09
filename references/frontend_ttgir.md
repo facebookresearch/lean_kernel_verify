@@ -234,13 +234,24 @@ reads it, in the dump as in a fresh process running the case's inputs.
 dump.json `specs[<key>].compile` records, where they are not empty: `knobs`, the knob values
 that differ from the frontend's own (taken before the kernel module is imported, so a
 module that sets one at import counts), `{"group.name": value}`; `env`, the compiler
-switches whose values differ from the pinned environment's; `stages_hook`, the hook's
+switches whose values differ from the pinned environment's (also the variables Triton's
+native code reads, e.g. `DISABLE_MMA_V5`); `same_as_default` (below); `stages_hook`, the hook's
 function and source line, the key it gave Triton and the stages it `replaced`, `added` or
 `removed` (observed around Triton's own calls of it); `sources`, the generated sources the
 kernel was compiled from ("Generated sources"); and `unmodeled` (below). They are part of
 the specialization's key: launches of one kernel compiled under different settings, or from
 different generated texts, are different variants. report.md lists them in its environment section, report.json under
 `compile`.
+
+A setting is a value, not how it was made: a knob set to the value it has anyway (e.g.
+`knobs.nvidia.use_meta_ws = False`) is no knob setting. Such a knob's setter also writes its
+variable (`TRITON_USE_META_WS=0`), which native code may read differently from unset (a
+variable it reads as a string, or a boolean whose knob default is true). So where only
+variables differ and every knob reads as in the frontend's own settings, the dump compiles
+the specialization once more with those variables at the frontend's values: if the TTGIR,
+the PTX and the metadata are the same (the metadata's copy of the variables and its hash
+aside), the variables are recorded under `same_as_default` and are no part of the key (no
+variant of their own); else they are a setting (`env`).
 
 The compiled kernel is the one the GPU runs as long as the stages a hook replaced are
 `ptx` or earlier ones. Where that does not hold, or another setting has an effect the
@@ -392,8 +403,8 @@ Consequences that are checked, not assumed:
  "specs": {"<key>": {"kernel", "ttgir": "<key>.ttgir", "signature", "constexprs",
                      "attrs", "specialization": {param: [type, key]}, "options",
                      "shared_bytes",
-                     "compile": {"knobs", "env", "stages_hook", "sources",
-                                 "unmodeled"}}},                         // if any
+                     "compile": {"knobs", "env", "same_as_default", "stages_hook",
+                                 "sources", "unmodeled"}}},              // if any
  "inputs": [{"name", "other_launches": [kernel names],
              "stale_reads": [{"op", "loc", "after": launches before it, "writers": [writer]}],
              "launches": [{"spec": "<key>", "index": position among all launches of the run,

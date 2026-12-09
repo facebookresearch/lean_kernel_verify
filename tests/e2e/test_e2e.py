@@ -699,10 +699,13 @@ class Unit(unittest.TestCase):
                 },
                 "k__2": {"compile": {"unmodeled": ["a jit_cache_hook is installed"]}},
                 "k__3": {},
+                "k__4": {
+                    "compile": {"same_as_default": {"env": {"TRITON_USE_META_WS": "0"}}}
+                },
             }
         }
         settings = lkv_py.compile_settings(dump)
-        self.assertEqual(sorted(settings["compile"]), ["k__1", "k__2"])
+        self.assertEqual(sorted(settings["compile"]), ["k__1", "k__2", "k__4"])
         env = env_section(markdown(self.report(LEAN_OUT, 1, env=ENV, **settings)))
         self.assertIn(
             "- `k__1` compiled at its launch under: `nvidia.use_meta_ws=true`; "
@@ -713,6 +716,11 @@ class Unit(unittest.TestCase):
         self.assertIn(
             "- `k__2` compiled at its launch under: -; NOT reproduced (every variant "
             "refused): a jit_cache_hook is installed",
+            env,
+        )
+        self.assertIn(
+            "- `k__4` compiled at its launch under: -; set to values that compile it as the "
+            "defaults do (no setting): `TRITON_USE_META_WS=0`",
             env,
         )
         # no specialization compiled under host settings: no record, no lines

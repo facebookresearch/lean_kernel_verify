@@ -25,11 +25,17 @@ holds the specialization, the options and the hook's hash, not the knobs).
   knobs        knob values that differ from the dump's own (the baseline, taken before
                the kernel module is imported, so a module that sets a knob at import
                counts), as {"group.name": value};
-  env          compiler switches (host_env.is_compiler_switch and every knob's variable)
-               whose values differ from the baseline's, {name: value, or None if unset};
+  env          compiler switches (host_env.is_compiler_switch, every knob's variable and the
+               variables Triton's native code reads) whose values differ from the
+               baseline's, {name: value, or None if unset};
   stages_hook  the installed hook: its function and source line, the key it gave Triton
                and the stages it replaced, added or removed (observed around Triton's own
                calls of the hook);
+  same_as_default  {"env": switches} whose values differ from the baseline's while every
+               knob reads the same (e.g. TRITON_USE_META_WS=0, which setting
+               knobs.nvidia.use_meta_ws = False writes) and that compile the kernel as the
+               baseline values do (compiled once more under those to check: TTGIR, PTX
+               and metadata the same): no setting, so not part of the key;
   sources      the generated sources the kernel was compiled from (below), by KIR name;
   unmodeled    settings whose effect the analysis does not reproduce, each with the
                reason (to_kir refuses every variant of such a spec, a gap): a hook that
@@ -73,6 +79,10 @@ from typing import Any, cast
 
 import triton
 from triton import knobs
+
+# triton._C.libtriton is Triton's native extension module; it ships no type stubs.
+# pyrefly: ignore [missing-import]
+from triton._C.libtriton import get_cache_invalidating_env_vars
 from triton.compiler import ASTSource, compile as triton_compile
 from triton.runtime.jit import JITCallable, JITFunction
 
@@ -132,9 +142,10 @@ def _knob_variables() -> frozenset:
 
 
 def env_state() -> dict:
-    """The compiler switches of the process environment: host_env's (TRITON_*, ...) and
-    every knob's variable (e.g. CC)."""
-    names = _knob_variables()
+    """The compiler switches of the process environment: host_env's (TRITON_*, ...), every
+    knob's variable (e.g. CC) and every variable Triton's native code reads that is set
+    (libtriton's cache-invalidating ones, e.g. DISABLE_MMA_V5)."""
+    names = _knob_variables() | set(get_cache_invalidating_env_vars())
     return {k: v for k, v in os.environ.items() if is_compiler_switch(k) or k in names}
 
 
@@ -283,7 +294,38 @@ class Compiles:
             )
         seconds = time.time() - t0
         self._sources(parsed, record)
-        return kernel, {k: v for k, v in record.items() if v}, seconds
+        record = {k: v for k, v in record.items() if v}
+        if record.get("env") and not set(record) & {
+            "knobs",
+            "stages_hook",
+            "unmodeled",
+        }:
+            # Only switches differ, the knobs read the same: compiled under the
+            # frontend's values as well, the same kernel makes them no setting.
+            same = self._same_under(record["env"], kernel, jit, signature, constexprs, attrs, options)  # fmt: skip
+            if same:
+                record["same_as_default"] = {"env": record.pop("env")}
+        return kernel, record, seconds
+
+    def _same_under(self, env: dict, kernel, jit, signature, constexprs, attrs, options) -> bool:  # fmt: skip
+        """Whether compiling the specialization with the switches `env` set to the baseline's
+        values gives `kernel`'s TTGIR, PTX and metadata (other than its hash and the copies
+        of those switches). A compile that fails is not the same."""
+        saved = {k: os.environ.get(k) for k in env}
+        try:
+            _set_env({k: self.env0.get(k) for k in env})
+            base = triton_compile(
+                ASTSource(jit, signature, constexprs, attrs),
+                target=gpu_free.TARGETS[self.target],
+                options=options,
+            )
+        except Exception:  # noqa: BLE001 - another outcome than `kernel`'s: not the same
+            return False
+        finally:
+            _set_env(saved)
+        return all(
+            kernel.asm[s] == base.asm[s] for s in ("ttgir", "ptx")
+        ) and _metadata(kernel, env) == _metadata(base, env)
 
     def _knobs(self) -> dict:
         now = knob_state()
@@ -464,6 +506,22 @@ def _observed_hook(record: dict, root: Path):
             f"stage list (replaced {seen['replaced']}, added {seen['added']}, removed "
             f"{seen['removed']}): the GPU's binary need not come from the analyzed PTX"
         )
+
+
+def _set_env(values: dict) -> None:
+    for k, v in values.items():
+        if v is None:
+            os.environ.pop(k, None)
+        else:
+            os.environ[k] = v
+
+
+def _metadata(kernel, env: dict) -> dict:
+    """A compiled kernel's metadata but its hash and the values of the variables `env`
+    names (Triton copies the cache-invalidating variables into the metadata)."""
+    md = kernel.metadata
+    items = md._asdict().items() if hasattr(md, "_asdict") else vars(md).items()
+    return {k: v for k, v in items if k != "hash" and k not in env}
 
 
 def replaced_after_ttgir(record: dict | None) -> list:

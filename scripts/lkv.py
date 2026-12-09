@@ -1537,6 +1537,12 @@ def md_compile(report):
             line += "; NOT reproduced (every variant refused): " + "; ".join(
                 rec["unmodeled"]
             )
+        same = (rec.get("same_as_default") or {}).get("env")
+        if same:
+            line += (
+                "; set to values that compile it as the defaults do (no setting): "
+                + ", ".join(code(f"{k}={v}") for k, v in same.items())
+            )
         out.append(line)
     for name, g in sorted(report.get("generated_sources", {}).items()):
         o = g.get("origin") or {}

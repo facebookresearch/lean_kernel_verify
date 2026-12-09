@@ -21,6 +21,10 @@ and what to_kir makes of it, in the PTX translation and in the legacy TTGIR one:
   specialization of its own; a warmup under the hook gives the launches of its entry its
   kernel; the legacy translation refuses the hooked specialization (its TTGIR is not
   what runs), the PTX translation translates it;
+* a knob set to its default, and a variable that compiles the kernel as the default value
+  does (here TRITON_USE_META_WS=0 and DISABLE_MMA_V5=0, which native code reads as
+  unset), are no setting: the key of the default compile, recorded as same_as_default;
+  DISABLE_MMA_V5=1 changes the TTGIR, a setting with a key of its own;
 * settings whose effect LKV does not reproduce (a hook that replaces the cubin stage, a
   jit_cache_hook) refuse every variant of the specialization, naming the setting;
 * a jit function the host makes from text it generated (an `unroll_varargs`-style exec
@@ -58,6 +62,7 @@ MODULE = "lkv_host_compile"
 KERNELS = '''
 import contextlib
 import functools
+import os
 import linecache
 
 import triton
@@ -82,6 +87,24 @@ def ws_probe(x_ptr, n, BLOCK: tl.constexpr):
     for i in tl.range(0, 2, warp_specialize=True):
         offs = (pid * 2 + i) * BLOCK + tl.arange(0, BLOCK)
         tl.store(x_ptr + offs, tl.load(x_ptr + offs, mask=offs < n) + 1, mask=offs < n)
+
+
+@triton.jit
+def dot_probe(a_ptr, c_ptr, BLOCK: tl.constexpr):
+    offs = tl.arange(0, BLOCK)
+    a = tl.load(a_ptr + offs[:, None] * BLOCK + offs[None, :])
+    tl.store(c_ptr + offs[:, None] * BLOCK + offs[None, :], tl.dot(a, a))
+
+
+def run_dot(a, c, mma_v5=None):
+    # DISABLE_MMA_V5 is read by Triton's native code only (no knob): "1" lowers the dot
+    # without tcgen05, "0" reads as unset
+    if mma_v5 is not None:
+        os.environ["DISABLE_MMA_V5"] = mma_v5
+    try:
+        dot_probe[(1,)](a, c, BLOCK=64)
+    finally:
+        os.environ.pop("DISABLE_MMA_V5", None)
 
 
 def run_meta_ws(x, again=False, knob=True):
@@ -277,6 +300,40 @@ class CompilesTest(unittest.TestCase):
         self.assertNotIn("compile", d["specs"][plain])
         ttgir = (self.out / c["name"] / d["specs"][plain]["ttgir"]).read_text()
         self.assertIn("ttg.use_meta_ws = false", ttgir)
+
+    def test_settings_that_compile_as_the_defaults_are_none(self):
+        # knobs.nvidia.use_meta_ws = False writes TRITON_USE_META_WS=0: the knob reads as
+        # its default and the kernel compiles as without it: the same key, no setting
+        plain = self.dump(case(self.root, "run_meta_ws", "ws_probe"), knob=None)
+        c = case(self.root, "run_meta_ws", "ws_probe")
+        c["name"] += "_false"
+        d = self.dump(c, knob=False)
+        self.assertEqual(list(d["specs"]), list(plain["specs"]))
+        (spec,) = d["specs"].values()
+        self.assertEqual(
+            spec["compile"], {"same_as_default": {"env": {"TRITON_USE_META_WS": "0"}}}
+        )
+        # a switch only native code reads: "0" reads as unset (no setting), "1" changes
+        # the TTGIR (a setting, a key of its own)
+        dot = {"a": {"dtype": "float16", "shape": [64, 64]}, "c": {"dtype": "float16", "shape": [64, 64]}}  # fmt: skip
+        keys, records, ttgir = {}, {}, {}
+        for value in (None, "0", "1"):
+            c = case(self.root, "run_dot", "dot_probe")
+            c["name"] += f"_{value}"
+            c["inputs"][0]["args"] = {**dot, "mma_v5": value}
+            c["intended_writes"] = {"c_ptr": "all"}
+            d = dump.run(c, self.out / c["name"])
+            ((key, spec),) = d["specs"].items()
+            keys[value], records[value] = key, spec.get("compile")
+            ttgir[value] = (self.out / c["name"] / spec["ttgir"]).read_text()
+        self.assertEqual(keys["0"], keys[None])
+        self.assertEqual(
+            records["0"], {"same_as_default": {"env": {"DISABLE_MMA_V5": "0"}}}
+        )
+        self.assertIsNone(records[None])
+        self.assertNotEqual(keys["1"], keys[None])
+        self.assertEqual(records["1"], {"env": {"DISABLE_MMA_V5": "1"}})
+        self.assertNotEqual(ttgir["1"], ttgir[None])
 
     def test_compile_stage_hook_at_the_launch_is_applied(self):
         c = case(self.root, "run_hooked", "probe")
