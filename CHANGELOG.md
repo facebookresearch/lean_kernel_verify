@@ -633,3 +633,12 @@ First public release.
   language's helpers stay no sources (their instructions located at the caller's line), and
   exported kernels are unchanged (`tests/ttgir/test_compiles.py`
   `test_library_kernels_are_their_own_sources`).
+- TLX/Triton translations (both): one specialization launched with a pointer argument's
+  tensor of another rank in some launches (a flat-indexed kernel that sums a `[S, R, C]` and
+  an `[S, R]` partials buffer) is one KIR whose tensor has the most dims of any launch; a
+  launch with fewer is seen with leading dims of extent 1 (`unsqueeze(0)` strides), which
+  hold the same elements. Before, the KIR took the first launch's rank and the translation
+  stopped with an internal error (IndexError) at a later launch of fewer dims. Such a tensor
+  annotated by rows (`segments`, row ranges, `all_rows_of_segments`) is an error naming the
+  launches' shapes (`tests/ttgir/test_ttgir.py`
+  `test_launches_of_a_kernel_with_tensors_of_two_ranks`).

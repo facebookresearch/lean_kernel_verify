@@ -1512,6 +1512,7 @@ def build(ttgir: str, dump: dict, key: str, case: dict) -> dict:
         {"name": n, "type": v.type} for n, v in args.items() if v.type in K.INT_WIDTHS
     ]
     tensors = []
+    ranks = _ranks(case, launches, annotations, tr.metadata)
     for name, t in tr.tensors.items():
         if name in args and t["kind"] == "desc":  # host descriptor
             desc_type = K.tensordesc_type(args[name].type)
@@ -1544,11 +1545,7 @@ def build(ttgir: str, dump: dict, key: str, case: dict) -> dict:
         elif (
             name in args
         ):  # pointer argument (in-kernel descriptors are complete already)
-            if name in tr.metadata and len(snap0[name]["shape"]) != 1:
-                raise KirError(
-                    f"metadata tensor {name} must be 1-D (shape {snap0[name]['shape']})"
-                )
-            rank = len(snap0[name]["shape"])
+            rank = ranks[name]
             t["shape"] = [K.var(f"{name}.shape.{i}", 64) for i in range(rank)]
             t["strides"] = [K.var(f"{name}.stride.{i}", 64) for i in range(rank)]
             params += [
@@ -1689,12 +1686,9 @@ def build_ptx(
             metadata.add(seg["offsets"])
     params = [{"name": n, "type": f"i{w}"} for n, w in facts.params.items()]
     tensors = []
+    ranks = _ranks(case, launches, annotations, metadata)
     for name, eb in elem_bytes.items():
-        rank = len(snap0[name]["shape"])
-        if name in metadata and rank != 1:
-            raise KirError(
-                f"metadata tensor {name} must be 1-D (shape {snap0[name]['shape']})"
-            )
+        rank = ranks[name]
         ann = annotations.get(name, {})
         tensors.append({"name": name, "kind": "global", "elem_bytes": eb,
                         "shape": [K.var(f"{name}.shape.{i}", 64) for i in range(rank)],
@@ -2554,6 +2548,55 @@ def _document(dump: dict, key: str, case: dict, ir: str, target: str, params: li
     }
 
 
+def _ranks(case: dict, launches: list, annotations: dict, metadata) -> dict:
+    """{tensor argument: its KIR rank}, the most dims any launch of the specialization passes
+    it with: one compiled kernel may be launched with a pointer argument's tensor of another
+    rank (a partials buffer [S, R, C] and [S, R] summed by one flat-indexed kernel), and a
+    launch that passes fewer dims is seen with leading dims of extent 1 (_as_rank), which
+    hold the same elements. A metadata tensor must be 1-D in every launch, and a tensor whose
+    rank differs between launches may not be annotated by dims (segments, row ranges of
+    intended_writes, all_rows_of_segments: which rows they name would depend on the launch):
+    KirError (error) naming the launches' shapes."""
+    shapes: dict = {}
+    for inp, la in launches:
+        for n, a in la["args"].items():
+            if a["kind"] == "tensor":
+                shapes.setdefault(n, []).append(
+                    (_input_name(inp, la, la["spec"]), a["shape"])
+                )
+    ranks = {}
+    for n, seen in shapes.items():
+        ranks[n] = max(len(s) for _i, s in seen)
+        bad = [s for _i, s in seen if len(s) != 1]
+        if n in metadata and bad:
+            raise KirError(f"metadata tensor {n} must be 1-D (shape {bad[0]})")
+        if len({len(s) for _i, s in seen}) == 1:
+            continue
+        rows = [i["name"] for i in [case, *case.get("inputs", [])]
+                if isinstance((i.get("intended_writes") or {}).get(n), list)
+                or (i.get("intended_writes") or {}).get(n) == "all_rows_of_segments"]  # fmt: skip
+        if (annotations.get(n) or {}).get("segments") or rows:
+            what = ", ".join(f"{i} {s}" for i, s in seen)
+            raise KirError(
+                f"tensor {n} has another rank in some launches of the specialization ({what}), "
+                "and the case names its rows (segments or intended_writes rows), which would "
+                "be another dim in each: split the inputs into cases of one rank",
+                kind="error",
+            )
+    return ranks
+
+
+def _as_rank(rec: dict, rank: int) -> tuple[list, list]:
+    """(shape, strides) of a tensor argument's launch record seen with `rank` dims (_ranks):
+    leading dims of extent 1 added as torch's unsqueeze(0) adds them (the stride of the dims
+    below it, shape[0] * strides[0])."""
+    shape, strides = list(rec["shape"]), list(rec["strides"])
+    while len(shape) < rank:
+        strides.insert(0, shape[0] * strides[0] if shape else 1)
+        shape.insert(0, 1)
+    return shape, strides
+
+
 def _annotations(case: dict, input_names: list, key: str, absent=()) -> dict:
     """Tensor annotations (case-level, overridden per input); one KIR needs one set. The
     annotations of `absent` parameters (not_tensors: no tensors here) do not apply."""
@@ -2610,6 +2653,7 @@ def _input(
     synthetic: dict | None = None,
 ) -> dict:
     snap = launch["args"]
+    ranks = {t["name"]: len(t["shape"]) for t in tensors if t["kind"] == "global"}
     values = {}
     for p in params:
         pname = p["name"]
@@ -2624,9 +2668,8 @@ def _input(
             values[pname] = int(snap[pname]["value"])
             continue
         base, field_, idx = pname.rsplit(".", 2)
-        values[pname] = int(
-            snap[base]["shape" if field_ == "shape" else "strides"][int(idx)]
-        )
+        rank = ranks.get(base, len(snap[base]["shape"]))
+        values[pname] = int(_as_rank(snap[base], rank)[field_ != "shape"][int(idx)])
     # Every launch is skipped: host code that read data an earlier launch may write may
     # have computed this launch (its grid, arguments, whether it happens) from stale
     # CPU contents.
@@ -2653,7 +2696,9 @@ def _input(
         rec = snap.get(t["name"])
         if rec is None:  # created in the kernel, or CLC schedule (attached later)
             continue
-        shapes[t["name"]] = rec["shape"]
+        shapes[t["name"]] = (
+            _as_rank(rec, ranks[t["name"]])[0] if t["name"] in ranks else rec["shape"]
+        )
         if rec["kind"] == "desc":
             _check_extents(
                 name,

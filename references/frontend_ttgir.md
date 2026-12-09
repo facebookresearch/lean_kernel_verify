@@ -513,7 +513,14 @@ conventions").
 * `params`: the TTGIR integer kernel arguments, including the per-descriptor arguments
   the host expands (`desc.shape.i` i32, `desc.stride.i` i64), plus `T.shape.i` /
   `T.stride.i` (i64) for every pointer tensor `T` the KIR declares; all valued from the
-  host tensors. `inputs[].shapes` repeats the shapes.
+  host tensors. `inputs[].shapes` repeats the shapes. `T` has the most dims any launch of
+  the specialization passes it with: one compiled kernel may take tensors of several ranks
+  (a flat-indexed kernel that sums a `[S, R, C]` and an `[S, R]` buffer), and a launch with
+  fewer dims is seen with leading dims of extent 1, as `unsqueeze(0)` adds them (stride
+  `shape[0] * strides[0]`), which hold the same elements. A metadata tensor must be 1-D in
+  every launch, and a tensor whose rank differs between launches may not be annotated by
+  rows (`segments`, row ranges or `all_rows_of_segments` in `intended_writes`): which rows
+  they name would depend on the launch, an error that says to split the case.
 * `grid`: each input carries its own grid; the top-level grid is the first input's.
 * `flags`: the boolean constexprs of the specialization (host-selected flags such as
   `ENABLE_LB`, `BROADCAST_Q`, `FULL_TILES`). Integer constexprs are compiled in.

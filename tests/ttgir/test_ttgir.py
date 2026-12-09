@@ -223,6 +223,12 @@ def run_derived(meta, buf, out, src, BLOCK=16):
     int_index[(2,)](rows, out, BLOCK=BLOCK)
 
 
+def run_ranks(a, b, BLOCK=128):
+    # one compiled kernel (the same numel) on a 3-D and a 2-D tensor
+    probe[(triton.cdiv(a.numel(), BLOCK),)](a, a.numel(), BLOCK=BLOCK)
+    probe[(triton.cdiv(b.numel(), BLOCK),)](b, b.numel(), BLOCK=BLOCK)
+
+
 @triton.jit
 def copy_count(src_ptr, cnt_ptr):
     tl.store(cnt_ptr, tl.load(src_ptr))
@@ -1031,6 +1037,35 @@ class TtgirFrontendTest(unittest.TestCase):
             self.translate(chain({"dtype": "int32", "values": [0, 1]}))
         )
         self.assertEqual([i["name"] for i in kir["case"]["inputs"]], ["two#0", "two#1"])
+
+    def test_launches_of_a_kernel_with_tensors_of_two_ranks(self):
+        # One specialization launched on a [2, 4, 32] and an [8, 32] tensor: the KIR tensor
+        # has 3 dims, the 2-D launch is seen as [1, 8, 32] (unsqueeze(0): stride 8 * 32),
+        # in both translations. Row ranges of such a tensor are refused (whose rows?).
+        def ranks(name, intended):
+            args = {"a": {"dtype": "float32", "shape": [2, 4, 32]},
+                    "b": {"dtype": "float32", "shape": [8, 32]}}  # fmt: skip
+            return case(self.root, "lkv_test_kernels", "run_ranks", "probe",
+                        [{"name": "two", "args": args}], intended_writes={"x_ptr": intended},
+                        name=f"test_ranks_{name}")  # fmt: skip
+
+        for frontend in ("ptx", "legacy"):
+            with (
+                self.subTest(frontend=frontend),
+                mock.patch.dict(os.environ, {"LKV_FRONTEND": frontend}),
+            ):
+                (kir,) = self.assert_valid(self.translate(ranks(frontend, "all")))
+                (x,) = [t for t in kir["tensors"] if t["name"] == "x_ptr"]
+                self.assertEqual(len(x["shape"]), 3)
+                got = [(i["shapes"]["x_ptr"], [i["params"][f"x_ptr.stride.{d}"] for d in range(3)])
+                       for i in kir["case"]["inputs"]]  # fmt: skip
+                self.assertEqual(
+                    got, [([2, 4, 32], [128, 32, 1]), ([1, 8, 32], [256, 32, 1])]
+                )
+                (err,) = self.translate(ranks(f"{frontend}_rows", [[0, 1]])).values()
+                self.assertIsInstance(err, to_kir.KirError)
+                self.assertIn("tensor x_ptr has another rank in some launches of the "
+                              "specialization (two#0 [2, 4, 32], two#1 [8, 32])", str(err))  # fmt: skip
 
     def test_metadata_computed_on_the_host_from_a_skipped_write_is_refused(self):
         def derived(src):
