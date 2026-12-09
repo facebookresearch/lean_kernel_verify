@@ -217,6 +217,50 @@ class PackedPredicates(unittest.TestCase):
         self.assertEqual(E.bin("or", x, c32(128))[2], "or")  # not below the zeros
 
 
+class SetInstruction(unittest.TestCase):
+    """set.CmpOp{.BoolOp}.dtype.stype with an integer dtype: all ones where the
+    comparison (combined with the predicate) holds, else 0 (ISA: set)."""
+
+    def offset(self, body, n):
+        # thread 0 stores at element (d & 12): 12 where its set held, else 0
+        f = run(
+            PRE
+            + body
+            + """
+    and.b32 %r4, %r3, 12;
+    mul.wide.u32 %rd2, %r4, 4;
+    add.s64 %rd3, %rd1, %rd2;
+    setp.eq.s32 %p1, %r1, 0;
+    @%p1 st.global.b32 [%rd3], %r1;
+    ret;
+"""
+        )
+        self.assertEqual((f.refusals, kir_errors(f)), ([], []))
+        (st,) = [t for t in evaluate(f, {"n": n}) if t[0] == "gstore"]
+        return st[2]
+
+    def test_set_compares_at_the_source_type(self):
+        lt_u = "    set.lt.u32.u32 %r3, %r1, %r2;\n"  # 0 < n unsigned
+        self.assertEqual(self.offset(lt_u, 5), [12])
+        self.assertEqual(self.offset(lt_u, 0), [0])
+        gt_s = "    set.gt.s32.s32 %r3, %r1, %r2;\n"  # 0 > n signed
+        self.assertEqual(self.offset(gt_s, -5), [12])
+        self.assertEqual(self.offset(gt_s, 5), [0])
+        gt_u = "    set.gt.u32.u32 %r3, %r1, %r2;\n"  # 0 > 2^32 - 5 unsigned: false
+        self.assertEqual(self.offset(gt_u, -5), [0])
+
+    def test_set_combines_with_a_predicate(self):
+        body = """
+    setp.gt.s32 %p2, %r2, 3;
+    set.lt.and.u32.u32 %r3, %r1, %r2, %p2;
+"""
+        self.assertEqual(self.offset(body, 5), [12])  # 0 < 5 and 5 > 3
+        self.assertEqual(self.offset(body, 2), [0])  # 0 < 2 but not 2 > 3
+        body = body.replace(".and.", ".or.").replace("%p2;\n", "%p2;\n", 1)
+        self.assertEqual(self.offset(body, 0), [0])  # neither
+        self.assertEqual(self.offset(body, 2), [12])  # 0 < 2
+
+
 class ShrunkConstants(unittest.TestCase):
     def test_shift_takes_the_constant_closest_to_zero(self):
         # LLVM writes (n - 2 - i) << 7 as (n + 0x1FFFFFE - i) << 7 (a 2-CTA forward

@@ -2919,6 +2919,15 @@ class Translator:
             return [self._carry(i, mn, w, signed)]
         if base == "setp":
             return self._setp(i, types)
+        if base == "set":
+            # set.CmpOp{.BoolOp}.dtype.stype d, a, b{, c}: an integer dtype gets all ones
+            # where the comparison (combined) holds, else 0 (ISA: set); a float dtype is
+            # the op table's set.f (Data)
+            (p,) = self._setp(i, types, ndst=1)
+            if isinstance(p, Data):
+                return [p]
+            dw = types[0][1]
+            return [E.select(p, E.const(-1, dw), E.const(0, dw))]
         if base == "selp":
             c = self.operand(i, 3, 1)
             a, b = self.operand(i, 1, w), self.operand(i, 2, w)
@@ -3151,15 +3160,16 @@ class Translator:
         rw = _reg_width(self.k.fn.regs.get(reg, "b32")) if reg else dw
         return E.resize(v, rw, dk == "s") if rw > dw else v
 
-    def _setp(self, i, types):
-        # The type may precede the comparison: `setp.u32.eq` (Triton's CLC asm).
+    def _setp(self, i, types, ndst=None):
+        # The type may precede the comparison: `setp.u32.eq` (Triton's CLC asm). `set`
+        # (ndst 1) compares at its source type, the last one.
         mods = [t for t in i.opcode.split(".")[1:] if not _TYPE.fullmatch(t)]
         cmpop = mods[0] if mods else ""
         boolop = mods[1] if mods[1:] and mods[1] in ("and", "or", "xor") else None
         kind, w = types[-1]
         a, b = self.operand(i, 1, w), self.operand(i, 2, w)
         c = self.operand(i, 3, 1) if boolop else None
-        ndst = len(_dest_regs(i))
+        ndst = len(_dest_regs(i)) if ndst is None else ndst
         if any(isinstance(x, Data) for x in (a, b, c)):
             return [self._data(f"setp of data at {self.loc(i)}", (a, b, c))] * ndst
         op = _CMP.get((cmpop, kind == "s"))

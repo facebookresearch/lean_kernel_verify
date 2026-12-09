@@ -322,6 +322,8 @@ class OpsTest(unittest.TestCase):
             ("ld.global.u32", "ld.global.b32", "ld.global.v4.b32"),
             ("ld.param::entry.b32", "ld.param.u32", "ld.param.v2.u8"),
             ("setp.u32.eq", "setp.eq.s32", "setp.lt.u64"),
+            ("set.lt.u32.u32", "set.eq.s32.s32", "set.ge.u32.u64"),
+            ("set.lt.and.u32.u32", "set.ne.and.s32.s32"),
             (
                 "tcgen05.cp.cta_group::1.warpx4.32x128b",
                 "tcgen05.cp.cta_group::1.32x128b.warpx4",
@@ -460,6 +462,13 @@ class OpsTest(unittest.TestCase):
             "prmt.b32.rc16 %r1, %r2, %r3, %r0": "value",
             # an L2 prefetch of global bytes; tcgen05.ld with a reduction (sm_103)
             "cp.async.bulk.prefetch.L2.global [%rd1], 256": "drop",
+            # set: an integer result is exact, a float one Data; an L2 discard (a weak
+            # write of indeterminate bytes) refused by design
+            "set.lt.u32.u32 %r1, %r2, %r3": "value",
+            "set.lt.or.s32.s32 %r1, %r2, %r3, %p1": "value",
+            "set.lt.f32.f32 %r1, %r2, %r3": "drop",
+            "set.lt.u32.f32 %r1, %r2, %r3": "drop",
+            "discard.global.L2 [%rd1], 128": "refuse",
             "tcgen05.ld.red.sync.aligned.32x32b.x2.max.abs.f32 {%r1, %r2}, {%r3}, [%r0]": "event",
         }
         for stmt, cls in cases.items():

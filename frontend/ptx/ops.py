@@ -231,6 +231,10 @@ _ROWS = [
             "setp.and",
             "setp.or",
             "setp.xor",
+            "set",
+            "set.and",
+            "set.or",
+            "set.xor",
             "selp",
             "mov",
             "cvt",
@@ -596,6 +600,13 @@ _FAMILIES = [
         "L2 cache eviction policy (ISA: createpolicy): an opaque value that only the "
         ".L2::cache_hint operand of a memory instruction takes, which no rule reads",
         ["createpolicy"],
+    ),
+    (
+        "refuse",
+        "discard of a global cache line (ISA: discard.global.L2: a weak write of an "
+        "indeterminate value to the 128 bytes at the address): not modeled (it needs the "
+        "line's bounds in its tensor and the tensor's role, a scratch buffer's)",
+        ["discard.global.L2"],
     ),
     (
         "drop",

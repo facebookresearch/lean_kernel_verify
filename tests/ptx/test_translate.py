@@ -279,6 +279,11 @@ class Contract(unittest.TestCase):
             "    mov.u32 %r1, %tid.x;\n    setp.eq.s32 %p1, %r1, 0;\n    @%p1 bra A;\n    ret;\nA:\n    ret;\n"
         )
         self.assertEqual((f.refusals[0]["kind"], f.roles), ("gap", []))
+        f = run(
+            "    ld.param.u64 %rd1, [k_param_0];\n    discard.global.L2 [%rd1], 128;\n    ret;\n"
+        )
+        self.assertEqual((f.refusals[0]["kind"], f.roles), ("gap", []))
+        self.assertIn("discard.global.L2: a weak write", f.refusals[0]["msg"])
 
     def test_internal_error_is_a_refusal(self):
         # An exception of the core is an "error" refusal, never raised: in a role at the

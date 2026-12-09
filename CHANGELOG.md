@@ -465,3 +465,8 @@ First public release.
   wraps for `within = 512` to the right offset 0), and the PTX cannot tell it from that
   constant as written. A plain constant, a shift that wraps either way, or one lane that does
   stays a FAIL (`tests/lean/shrunk_shift`).
+- PTX op table: `set` with an integer destination type (all ones where the comparison, combined
+  as `setp`'s, holds, else 0; Triton writes `(a < b).to(int32)` as `set.lt.u32.u32`; a float
+  destination or source is Data). It had no row, an error. `discard.global.L2` (a weak write of
+  an indeterminate value to a 128-byte line, which kernels issue on scratch lines they have read)
+  is refused by design rather than an error (`tests/ptx/test_interp.py` `SetInstruction`).
