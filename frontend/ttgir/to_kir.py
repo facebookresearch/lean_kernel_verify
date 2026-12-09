@@ -55,9 +55,11 @@ humans): one entry per variant (`<spec>`, `<spec>@cluster<dims>`, `<spec>@cluste
 spec order, each specialization's regular variant first), as in the CuTe frontend's
 kir/report.json: {variant, kernel, inputs (those with a launch of the specialization),
 the P0 translation's "kir" or "error" and "kind" (none for a geometry the legacy P0
-translation does not check), "nb": {status, kir | error} (P0-6), "p1": [{status, kir |
-error, specs}] (one entry per result of the P1 pass, each P1 spec in one: the P1 KIR and
-the specs it decides first; every spec not_checked in the legacy translation)}. It is
+translation does not check), "not_tensors" (if any: the parameters the case's `tensors`
+or `intended_writes` name that are no tensors in this variant, not_tensors), "nb":
+{status, kir | error} (P0-6), "p1": [{status, kir | error, specs}] (one entry per result
+of the P1 pass, each P1 spec in one: the P1 KIR and the specs it decides first; every
+spec not_checked in the legacy translation)}. It is
 written before the first task, every result still to come an error (to_kir stopped before
 it), and again as each line is logged, so a to_kir that stops leaves every result it
 logged.
@@ -1496,8 +1498,8 @@ def build(ttgir: str, dump: dict, key: str, case: dict) -> dict:
     tensor_args = {
         n for n, v in args.items() if K.ptr_pointee(v.type) or K.tensordesc_type(v.type)
     }
-    annotations = _annotations(case, [inp["name"] for inp, _ in launches], key)
-    _check_case_names(case, tensor_args, dump["kernel"])
+    absent = _check_case_names(case, tensor_args, dump["specs"][key], dump["kernel"])
+    annotations = _annotations(case, [inp["name"] for inp, _ in launches], key, absent)
     # Segment offsets (cu_seqlens) are metadata of the specs even where the kernel itself
     # never reads them (e.g. output offsets recomputed in the kernel).
     for ann in annotations.values():
@@ -1635,7 +1637,13 @@ def build_ptx(
         launches = _geometry_launches(launches, geometry)
     spec = dump["specs"][key]
     snap0 = launches[0][1]["args"]
-    annotations = _annotations(case, [inp["name"] for inp, _ in launches], key)
+    absent = _check_case_names(
+        case,
+        {n for n, a in snap0.items() if a["kind"] in ("tensor", "desc")},
+        spec,
+        dump["kernel"],
+    )
+    annotations = _annotations(case, [inp["name"] for inp, _ in launches], key, absent)
     records = [la["launch"] for _, la in launches]
     text = (where / spec["ptx"]).read_text()
     files, generated = generated_files(where, dump, key)
@@ -1673,8 +1681,6 @@ def build_ptx(
     metadata = {n for n, t in facts.tensors.items() if t["metadata"]}
     written = set(facts.written)
     _check_roles(dump, roles, work, facts.work_events, metadata, written)
-    _check_case_names(case, {n for n, a in snap0.items() if a["kind"] in ("tensor", "desc")},
-                      dump["kernel"])  # fmt: skip
     elem_bytes = {n: t["elem_bytes"] for n, t in facts.tensors.items()}
     for ann in annotations.values():  # segment offsets are metadata (as in build)
         seg = ann.get("segments")
@@ -2201,9 +2207,12 @@ class Report:
     here, each result still to come the error that to_kir stopped before it, and again
     with each result (put)."""
 
-    def __init__(self, path: Path, dump: dict, order: list):
+    def __init__(self, path: Path, dump: dict, order: list, case: dict):
         rank = {key: i for i, key in enumerate(dump["specs"])}
         self.path, self.kernel = path, dump["kernel"]
+        self.absent = {
+            key: not_tensors(case, spec) for key, spec in dump["specs"].items()
+        }
         self.inputs = {key: [inp["name"] for inp in dump["inputs"]
                              if any(la["spec"] == key for la in inp.get("launches", []))]
                        for key in rank}  # fmt: skip
@@ -2230,6 +2239,8 @@ class Report:
         for name, passes in self.results.items():
             e = {"variant": name, "kernel": self.kernel,
                  "inputs": self.inputs[name.partition("@")[0]]}  # fmt: skip
+            if self.absent[name.partition("@")[0]]:
+                e["not_tensors"] = self.absent[name.partition("@")[0]]
             for pas, r in passes.items():
                 out = (
                     {"kir": str(self.path.parent / f"{name}{KIR_SUFFIX[pas]}")}
@@ -2264,7 +2275,7 @@ def translate_all(dump_path: Path, case: dict, passes: tuple = PASSES, jobs: int
     dump = json.loads(dump_path.read_text())
     where = dump_path.parent
     order, tasks = _plan(dump, passes)
-    rep = Report(where / "report.json", dump, order) if report else None
+    rep = Report(where / "report.json", dump, order, case) if report else None
     finished: dict[int, Done] = {}
     got: dict[tuple, Done] = {}
 
@@ -2428,17 +2439,53 @@ def _source_loc(loc: str, generated: dict) -> bool:
     )
 
 
-def _check_case_names(case: dict, tensor_args: set, kernel: str) -> None:
+def _case_names(case: dict, key_: str) -> set:
+    """The names the case's `key_` (`tensors`, `intended_writes`) gives, at the case level
+    or in any input."""
+    inputs = case.get("inputs", [])
+    return set(case.get(key_, {})).union(*(i.get(key_, {}).keys() for i in inputs))
+
+
+def not_tensors(case: dict, spec: dict) -> dict:
+    """The parameters the case's `tensors` and `intended_writes` name that are no tensors in
+    the specialization `spec` (dump.json `specs[key]`): passed as None (a constexpr) or as
+    a scalar there, so the kernel has no tensor of that name: {name: "None", the constexpr
+    value or the scalar type}. Such an entry applies only to the variants where the
+    parameter is a tensor; the report lists the others (report.json `not_tensors`). A spec
+    without a signature (a synthetic dump) gives none."""
+    sig, out = spec.get("signature") or {}, {}
+    for name in sorted(
+        _case_names(case, "tensors") | _case_names(case, "intended_writes")
+    ):
+        t = sig.get(name)
+        if t is None or t.startswith(("*", "tensordesc")):
+            continue
+        out[name] = repr(spec["constexprs"].get(name)) if t == "constexpr" else t
+    return out
+
+
+def _check_case_names(case: dict, tensor_args: set, spec: dict, kernel: str) -> dict:
+    """not_tensors(case, spec), after a KirError (error) for a name that is no parameter
+    of the kernel at all (a typo), or a pointer/descriptor parameter that is no tensor
+    argument of this KIR."""
+    absent = not_tensors(case, spec)
+    params = set(spec.get("signature") or tensor_args)
     for key_ in ("tensors", "intended_writes"):
-        named = set(case.get(key_, {})).union(
-            *(i.get(key_, {}).keys() for i in case["inputs"])
-        )
-        if named - tensor_args:
+        named = _case_names(case, key_)
+        unknown = sorted(named - params)
+        if unknown:
             raise KirError(
-                f"case `{key_}` names {sorted(named - tensor_args)} that are not "
-                f"pointer/descriptor arguments of {kernel}",
+                f"case `{key_}` names {unknown} that are no parameters of {kernel}",
                 kind="error",
             )
+        other = sorted(named - tensor_args - set(absent))
+        if other:
+            raise KirError(
+                f"case `{key_}` names {other} that are not pointer/descriptor arguments "
+                f"of {kernel}",
+                kind="error",
+            )
+    return absent
 
 
 def _input_name(inp: dict, launch: dict, key: str) -> str:
@@ -2507,11 +2554,19 @@ def _document(dump: dict, key: str, case: dict, ir: str, target: str, params: li
     }
 
 
-def _annotations(case: dict, input_names: list, key: str) -> dict:
-    """Tensor annotations (case-level, overridden per input); one KIR needs one set."""
+def _annotations(case: dict, input_names: list, key: str, absent=()) -> dict:
+    """Tensor annotations (case-level, overridden per input); one KIR needs one set. The
+    annotations of `absent` parameters (not_tensors: no tensors here) do not apply."""
     by_name = {i["name"]: i for i in case["inputs"]}
     sets = [
-        {**case.get("tensors", {}), **by_name[n].get("tensors", {})}
+        {
+            t: a
+            for t, a in {
+                **case.get("tensors", {}),
+                **by_name[n].get("tensors", {}),
+            }.items()
+            if t not in absent
+        }
         for n in input_names
     ]
     if any(s != sets[0] for s in sets):
@@ -2621,7 +2676,7 @@ def _input(
             if problem is not None:
                 raise KirError(f"input {name}: {problem}")
             metadata[t["name"]] = rec["values"]
-    intended = _intended(case, inp, tensors)
+    intended = _intended(case, inp, tensors, snap)
     return {
         "name": name,
         "params": values,
@@ -2707,14 +2762,21 @@ def _given(case: dict, inp: dict, tensor: str) -> list | None:
                  if (g := (src.get("metadata_contents") or {}).get(tensor)) is not None), None)  # fmt: skip
 
 
-def _intended(case: dict, inp: dict, tensors: list) -> dict:
-    """The input's intended writes (its own, else the case's). An `unchecked` entry asks for no
-    check: one of a tensor that is no output of this KIR (a specialization or cluster geometry
-    that never writes it) is dropped."""
+def _intended(case: dict, inp: dict, tensors: list, args: dict) -> dict:
+    """The input's intended writes (its own, else the case's). An entry applies only where
+    its parameter is a tensor: one of a parameter the launch passes as None or a scalar
+    (`args`, the launch's arguments; not_tensors) is dropped. An `unchecked` entry asks for
+    no check: one of a tensor that is no output of this KIR (a specialization or cluster
+    geometry that never writes it) is dropped."""
     per = next((i for i in case["inputs"] if i["name"] == inp["name"]), {})
     intended = per.get("intended_writes", case.get("intended_writes", {})) or {}
     outputs = {t["name"] for t in tensors if t.get("role") == "output"}
-    return {t: v for t, v in intended.items() if v != "unchecked" or t in outputs}
+    return {
+        t: v
+        for t, v in intended.items()
+        if args.get(t, {"kind": "tensor"})["kind"] in ("tensor", "desc")
+        and (v != "unchecked" or t in outputs)
+    }
 
 
 def _metadata_problem(name: str, launch: dict, written: set) -> str | None:

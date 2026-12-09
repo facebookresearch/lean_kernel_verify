@@ -436,6 +436,8 @@ def frontend_report(report, log, what, failed=False):
             continue
         name = e.get("variant") or f"{e['kernel']}__{e['digest']}"
         base = {"variant": name, "kernel": e["kernel"], "inputs": e.get("inputs", [])}
+        if e.get("not_tensors"):
+            NOT_TENSORS[name] = e["not_tensors"]
         if "kir" in e:
             kirs.append(Path(e["kir"]))
             if "loc_quality" in e:
@@ -471,6 +473,10 @@ NB_NOT_CHECKED = []
 # attributes code to the wrong source files, takes only the line numbers, in the
 # kernel's own source file. Empty for the legacy translation: no report key.
 LOC_QUALITY = {}
+# The parameters a TLX/Triton case's `tensors` or `intended_writes` name that are no
+# tensors in a variant (None or a scalar there: the entry does not apply),
+# {variant: {name: what it is}}, filled from the frontend's report (to_kir not_tensors).
+NOT_TENSORS = {}
 
 
 def run_ttgir(case_path, root, fe, logs, sel, target, jobs=1):
@@ -1471,6 +1477,19 @@ def md_variants(report):
                 f"| {code(v['variant'])} | {v.get('kernel')} | {flags} "
                 f"| {len(v.get('inputs', []))} | {v.get('seconds', '-')} |"
             )
+        if report.get("not_tensors"):
+            out += [
+                "",
+                "Case `tensors` and `intended_writes` entries that apply to no tensor of a "
+                "variant (the parameter is None or a scalar there, so the variant has no "
+                "tensor of that name):",
+                "",
+            ]
+            out += [
+                f"- {code(v)}: "
+                + ", ".join(f"{code(n)} ({w})" for n, w in sorted(names.items()))
+                for v, names in sorted(report["not_tensors"].items())
+            ]
     return out
 
 
@@ -1809,6 +1828,8 @@ def write_report(report, out):
     report["nb_not_checked"] = list(NB_NOT_CHECKED)
     if LOC_QUALITY:
         report["loc_quality"] = dict(LOC_QUALITY)
+    if NOT_TENSORS:
+        report["not_tensors"] = dict(NOT_TENSORS)
     report["totals"] = totals(
         report["variants"] + report["variants_nb"],
         labels_p0(nb=True),

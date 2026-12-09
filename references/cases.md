@@ -28,7 +28,12 @@ DSL `frontend_cute.md`, "Case files" (a CuTe case also needs a builder).
 3. **Annotations** are the only per-kernel input. They name values; they never model
    behavior. `intended_writes` must cover **every** output (`all_rows_of_segments`,
    `all`, `[[lo, hi], ...]` rows, or `unchecked` with a reason for reduce-only or padded
-   outputs); an unnamed output fails P0-3. `tensors.<arg>.segments = {dim, offsets, per}`
+   outputs); an unnamed output fails P0-3. TLX/Triton: an entry (of `intended_writes` or
+   `tensors`) applies only where its parameter is a tensor, so a host that launches one
+   kernel with an optional output as a tensor and as `None` (e.g. statistics it computes
+   only on request) names it once: the variants that pass `None` or a scalar have no such
+   output, and the report lists them (report.json `not_tensors`); a name that is no
+   parameter of the kernel is an error. `tensors.<arg>.segments = {dim, offsets, per}`
    marks jagged tensors (P0-1 segments, P0-3 ownership). `work` maps batch/head/block
    to a variable (TLX/Triton) or a `{"load", "where"}` anchor (CuTe). `elision_flags`
    (TLX/Triton: top level; CuTe: per jit class) names the flags that select a mask-elided

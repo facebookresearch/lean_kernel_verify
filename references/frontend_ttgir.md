@@ -124,9 +124,14 @@ the patches below do not answer, an error of Triton or of the frontend.
   never read by the analysis.
 * `setup` steps run real host helpers (e.g. tile-table precomputation) before the entry
   point; `call` is an attribute of the kernel module or a dotted path into the export.
-* `tensors` and `intended_writes` must name pointer/descriptor arguments of the kernel
-  (checked). `segments.offsets` tensors become KIR metadata (their contents are recorded
-  per input) even when the kernel itself never reads them.
+* `tensors` and `intended_writes` must name parameters of the kernel (checked: another
+  name is an error). An entry applies only to the specializations where its parameter is
+  a pointer or descriptor: where a launch passes it as `None` (a constexpr) or a scalar,
+  the kernel has no tensor of that name and the entry is dropped from that variant's KIR
+  (report.json `not_tensors` and report.md's "Variants" list such entries), so one entry
+  serves a host that launches a kernel with an optional output and without it.
+  `segments.offsets` tensors become KIR metadata (their contents are recorded per input)
+  even when the kernel itself never reads them.
 * `intended_writes` must cover every tensor the kernel writes (a missing output fails
   P0-3): a region (`all_rows_of_segments`, `all`, `[[lo, hi], ...]` rows) or `unchecked`
   for outputs with no exactly-once contract (e.g. dQ accumulated by TMA reduce-add).

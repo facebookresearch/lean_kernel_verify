@@ -23,6 +23,7 @@ import textwrap
 import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import torch
 
@@ -285,6 +286,22 @@ def run_ptr_array(meta, other, out, target, use, BLOCK=16):
         fill[(int(meta.sum().item()) + 1,)](out, BLOCK=BLOCK)
     else:
         int_index[(2,)](meta, out, BLOCK=BLOCK)
+
+
+@triton.jit
+def with_stats(x_ptr, stat_ptr, n, BLOCK: tl.constexpr):
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    v = tl.load(x_ptr + offs, mask=offs < n)
+    tl.store(x_ptr + offs, v + 1, mask=offs < n)
+    if stat_ptr is not None:
+        tl.store(stat_ptr + offs, v, mask=offs < n)
+
+
+def run_stats(x, stats, BLOCK=128):
+    # one kernel, launched with its statistics output and without it (stat_ptr None)
+    grid = (triton.cdiv(x.numel(), BLOCK),)
+    with_stats[grid](x, stats, x.numel(), BLOCK=BLOCK)
+    with_stats[grid](x, None, x.numel(), BLOCK=BLOCK)
 """
 
 # Module-level caches persist from one input of a run to the next (one process).
@@ -1129,6 +1146,61 @@ class TtgirFrontendTest(unittest.TestCase):
             dump.run(cpu_alias(True), self.out / "test_cpu_alias_True")
         (kir,) = self.assert_valid(self.translate(cpu_alias(False)))
         self.assertEqual(kir["case"]["inputs"][0]["metadata"]["idx_ptr"], [2, 3])
+
+    def test_entries_of_parameters_passed_as_none_do_not_apply(self):
+        # with_stats is launched with stat_ptr a tensor and with stat_ptr None: its
+        # intended_writes entry applies to the first specialization only, in both
+        # translations; a name that is no parameter of the kernel stays an error.
+        def stats(writes, name):
+            args = {
+                "x": {"dtype": "float32", "shape": [300]},
+                "stats": {"dtype": "float32", "shape": [300]},
+            }
+            return case(
+                self.root,
+                "lkv_test_kernels",
+                "run_stats",
+                "with_stats",
+                [{"name": "a", "args": args}],
+                intended_writes=writes,
+                name=name,
+            )
+
+        writes = {"x_ptr": "all", "stat_ptr": "all"}
+        for translation in ("legacy", "ptx"):
+            with (
+                self.subTest(translation=translation),
+                mock.patch.dict(os.environ, {"LKV_FRONTEND": translation}),
+            ):
+                c = stats(writes, f"test_stats_{translation}")
+                out = self.out / c["name"]
+                dump.run(c, out)
+                got = to_kir.translate_all(out / "dump.json", c, ("p0",), report=True)
+                kirs = to_kir._loaded(out / "dump.json", got)
+                d = json.loads((out / "dump.json").read_text())
+                sig = {k: s["signature"]["stat_ptr"] for k, s in d["specs"].items()}
+                ptr, none = sorted(d["specs"], key=lambda k: sig[k] == "constexpr")
+                for key in (ptr, none):
+                    self.assertEqual(kir_contract.validate(kirs[key]), [], key)
+                self.assertEqual(d["specs"][none]["signature"]["stat_ptr"], "constexpr")
+                (inp,) = kirs[ptr]["case"]["inputs"]
+                self.assertEqual(inp["intended_writes"], writes)
+                (inp,) = kirs[none]["case"]["inputs"]
+                self.assertEqual(inp["intended_writes"], {"x_ptr": "all"})
+                self.assertNotIn("stat_ptr", [t["name"] for t in kirs[none]["tensors"]])
+                report = {
+                    e["variant"]: e
+                    for e in json.loads((out / "report.json").read_text())
+                }
+                self.assertEqual(report[none]["not_tensors"], {"stat_ptr": "None"})
+                self.assertNotIn("not_tensors", report[ptr])
+        typo = stats({"x_ptr": "all", "stat_pt": "all"}, "test_stats_typo")
+        for err in self.translate(typo).values():
+            self.assertIsInstance(err, to_kir.KirError)
+            self.assertIn(
+                "case `intended_writes` names ['stat_pt'] that are no parameters of with_stats",
+                str(err),
+            )
 
     def test_writes_through_an_address_argument_are_tracked(self):
         # scatter_rows writes meta through a pointer array, then meta is metadata, or the host

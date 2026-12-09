@@ -763,6 +763,15 @@ class Unit(unittest.TestCase):
             env,
         )
 
+    def test_report_lists_entries_that_apply_to_no_tensor(self):
+        # A TLX/Triton case entry whose parameter is None or a scalar in a variant.
+        absent = {"k__2": {"stat_ptr": "None", "n": "i32"}}
+        md = markdown(self.report(LEAN_OUT, 1, not_tensors=absent))
+        variants = md.split("## Variants")[1]
+        self.assertIn("apply to no tensor of a variant", variants)
+        self.assertIn("- `k__2`: `n` (i32), `stat_ptr` (None)", variants)
+        self.assertNotIn("apply to no tensor", markdown(self.report(LEAN_OUT, 1)))
+
     def test_cute_ptx_locations_are_best_effort(self):
         # The CuTe binary stands in as its to_kir alone, on the recorded DSL 4.4.2
         # probe_cute dump of tests/ptx (the legacy translation finds no stage there).
@@ -852,7 +861,7 @@ class Unit(unittest.TestCase):
              "kir": "s@cluster4x1x1.kir.json", "nb": {"status": "error", "error": stopped},
              "p1": [p1("refused", "a gap")]},
             {"variant": "t", "kernel": "k", "inputs": ["c"], "error": "x", "kind": "error",
-             "nb": {"status": "refused", "error": "y"},
+             "not_tensors": {"stat_ptr": "None"}, "nb": {"status": "refused", "error": "y"},
              "p1": [p1("not_applicable", "no TMEM", ["P1-1"]),
                     p1("not_applicable", "no bulk store", ["P1-2"])]},
             {"variant": "t@cluster", "kernel": "k", "inputs": ["c"], "kind": "gap",
@@ -862,10 +871,12 @@ class Unit(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d, \
                 mock.patch.object(lkv_py, "buck_run", stub(ttgir)), \
                 mock.patch.object(lkv_py, "NB_NOT_CHECKED", []) as nb, \
-                mock.patch.object(lkv_py, "P1_NOT_CHECKED", []) as nc:  # fmt: skip
+                mock.patch.object(lkv_py, "P1_NOT_CHECKED", []) as nc, \
+                mock.patch.object(lkv_py, "NOT_TENSORS", {}) as absent:  # fmt: skip
             (Path(d) / "report.json").write_text("[]")  # a stale one goes first
             kirs, failures = lkv_py.run_ttgir(Path(d) / "c.json", Path(d), Path(d),
                                               Path(d), [], "sm_100")  # fmt: skip
+        self.assertEqual(absent, {"t": {"stat_ptr": "None"}})
         self.assertEqual([k.name for k in kirs], ["s.kir.json", "s.nb.json", "s.p1.json",
                                                   "s@cluster4x1x1.kir.json"])  # fmt: skip
         self.assertEqual([(f["variant"], f["inputs"], f["kind"]) for f in failures],

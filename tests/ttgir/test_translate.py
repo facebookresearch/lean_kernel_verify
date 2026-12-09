@@ -1273,10 +1273,48 @@ class GlobalSyncInputTest(unittest.TestCase):
         case = {"inputs": [{"name": "a", "intended_writes": {"o": "unchecked", "w": "unchecked",
                                                              "x": "all"}}]}  # fmt: skip
         tensors = [{"name": "o", "role": "output"}, {"name": "w", "role": "input"}]
+        args = dict.fromkeys("owx", {"kind": "tensor"})
         self.assertEqual(
-            to_kir._intended(case, {"name": "a"}, tensors),
+            to_kir._intended(case, {"name": "a"}, tensors, args),
             {"o": "unchecked", "x": "all"},
         )
+
+    def test_entries_of_parameters_that_are_no_tensors_do_not_apply(self):
+        # One kernel, specialized with stat_ptr a tensor and with stat_ptr None.
+        case = {"intended_writes": {"out": "all", "stat_ptr": "all", "n": "all"},
+                "tensors": {"stat_ptr": {"role": "output"}},
+                "inputs": [{"name": "a"}]}  # fmt: skip
+        sig = {"out": "*fp32", "stat_ptr": "*fp32", "n": "i32"}
+        with_stats = {"signature": sig, "constexprs": {}}
+        without = {"signature": {**sig, "stat_ptr": "constexpr"}, "constexprs": {"stat_ptr": None}}  # fmt: skip
+        self.assertEqual(to_kir.not_tensors(case, with_stats), {"n": "i32"})
+        absent = {"n": "i32", "stat_ptr": "None"}
+        self.assertEqual(to_kir.not_tensors(case, without), absent)
+        self.assertEqual(to_kir._check_case_names(case, {"out"}, without, "k"), absent)
+        self.assertEqual(to_kir._annotations(case, ["a"], "k", absent), {})
+        args = {"out": {"kind": "tensor"}, "stat_ptr": {"kind": "scalar", "value": None},
+                "n": {"kind": "scalar", "value": 4}}  # fmt: skip
+        tensors = [{"name": "out", "role": "output"}]
+        self.assertEqual(
+            to_kir._intended(case, {"name": "a"}, tensors, args), {"out": "all"}
+        )
+        # Where it is a tensor, the entry applies.
+        self.assertEqual(
+            to_kir._check_case_names(case, {"out", "stat_ptr"}, with_stats, "k"),
+            {"n": "i32"},
+        )
+        args["stat_ptr"] = {"kind": "tensor"}
+        self.assertEqual(
+            to_kir._intended(case, {"name": "a"}, tensors, args),
+            {"out": "all", "stat_ptr": "all"},
+        )
+        # A name that is no parameter of the kernel (a typo) stays an error.
+        typo = {"intended_writes": {"stat_pt": "all"}, "inputs": [{"name": "a"}]}
+        for spec in (with_stats, without):
+            with self.assertRaisesRegex(
+                to_kir.KirError, r"names \['stat_pt'\] that are no parameters of k"
+            ):
+                to_kir._check_case_names(typo, {"out", "stat_ptr"}, spec, "k")
 
 
 class EvaluateTest(unittest.TestCase):

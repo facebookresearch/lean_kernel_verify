@@ -555,3 +555,11 @@ First public release.
   its file's (a replaced source, a generated file name that holds another text by now)
   refuses its variants; two texts under one file name are two sources and two variants.
   report.md lists the generated sources and shows their lines (`tests/ttgir/test_compiles.py`).
+- TLX/Triton cases: an `intended_writes` or `tensors` entry applies only to the
+  specializations where its parameter is a tensor. A host that launches one kernel with an
+  optional output as a tensor and as `None` (a constexpr) needed an entry for the tensor
+  variants (else P0-3 failed there, "output tensor without an intended_writes entry"),
+  which the other variants rejected as naming no pointer argument (ERROR). The entry is
+  now dropped where the parameter is `None` or a scalar, and report.json `not_tensors`
+  and report.md's "Variants" list where; a name that is no parameter of the kernel stays
+  an error (`tests/ttgir/test_ttgir.py`, `tests/ttgir/test_translate.py`).
