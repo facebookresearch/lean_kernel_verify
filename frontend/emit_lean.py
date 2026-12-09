@@ -23,7 +23,8 @@ A P1 KIR (top-level `tmem` or `p1`, file suffix .p1.json; references/kir.md chan
 and 15) emits `tmem := some {...}` and `cta_threads := some n` in the
 kernel and `#lkv_check_p1` with its P1 specs (`tmemReuse`, `storeReuse`) instead; the output
 for a P0 KIR is unchanged; a P0-6 KIR (top-level `nbar`, file suffix .nb.json; change 14)
-`#lkv_check_nb` with P0-6 (`namedBarriers`). --legacy-theorems writes the earlier form
+`#lkv_check_nb` with P0-6 (`namedBarriers`), a witness KIR (`nbar` `witness` true, file suffix
+.nbw.json; change 23) the same with `witness := true` in the kernel. --legacy-theorems writes the earlier form
 (`#eval KV.runCase` / `KV.runP1` / `KV.runNb` per input, then one theorem per (spec, input)
 closed by `native_decide`: one evaluation of the kernel per spec), for comparisons.
 --selfcheck writes `#eval KV.SelfCheck.run kernel <input>` per input instead (the
@@ -325,7 +326,29 @@ def event(s):
     if ev == "rget":
         return ctor(ev, lstr(s["chan"]), expr(s["ord"]), str(s["field"]), lstr(s["var"]),
                     str(s["w"]), loc)  # fmt: skip
+    if ev in WITNESS_ARGS:  # KIR change 23
+        return witness_ctor(s, loc)
     raise AssertionError(ev)
+
+
+def witness_ctor(s: dict, loc: str) -> str:
+    """The Lean constructor of a witness KIR's own event (KIR change 23)."""
+    return ctor(s["ev"], *[f(s[k]) for k, f in WITNESS_ARGS[s["ev"]]], loc)
+
+
+# The constructor arguments of the witness KIR's own events (KIR change 23), in order: (field,
+# how it is emitted).
+WITNESS_ARGS = {
+    "gtake": (
+        ("tensor", lstr),
+        ("index", expr),
+        ("accept", expr),
+        ("var", lstr),
+        ("w", str),
+    ),
+    "gdirty": (("tensor", lstr), ("index", expr)),
+    "unknown": (("var", lstr), ("w", str), ("why", lstr)),
+}
 
 
 class Chunks:
@@ -531,6 +554,9 @@ def emit(
         )
     if "cta_threads" in k:
         out.append(f"  cta_threads := some {k['cta_threads']}")
+    out += ["  witness := true"] * (
+        k.get("nbar", {}).get("witness") is True
+    )  # change 23
     out.append("")
     inputs = []
     elision = llist(map(lstr, k["case"].get("elision_flags", [])))

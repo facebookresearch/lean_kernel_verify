@@ -376,6 +376,92 @@ class Unit(unittest.TestCase):
             "witnessed by a feasible schedule", inp["specs"]["P0-3"]["notes"][-1]["msg"]
         )
 
+    def test_witness_fail_decides_an_undecided_input(self):
+        # kir.md change 23: a P0-6 witness KIR (`<v>.nbw`) is one execution of its P0-6 KIR's
+        # model: its FAIL of an input replaces that input's UNDECIDED (noted with what it
+        # rests on), disagrees with a PASS (ERROR); its other verdicts and its entry go, its
+        # Lean seconds stay; a witness that does not check leaves the P0-6 KIR's verdicts and
+        # says why; a witness without its P0-6 KIR keeps its FAILs and makes its PASSes
+        # UNDECIDED.
+        def spec(outcome):
+            return {"outcome": outcome, "verdict": "PASS" if outcome == "PASS" else "FAIL",
+                    "counterexamples": [], "notes": [], "more": 0, "notes_more": 0,
+                    "note_count": 0}  # fmt: skip
+
+        def entry(variant, *outcomes, status="checked"):
+            return {"variant": variant, "kir": f"/k/{variant}.json", "status": status,
+                    "seconds": 1.5,
+                    "inputs": [{"name": f"i{n}", "specs": {"P0-6": spec(o)}}
+                               for n, o in enumerate(outcomes)]}  # fmt: skip
+
+        base = entry("v.nb", "UNDECIDED", "UNDECIDED", "PASS", "FAIL")
+        wit = entry("v.nbw", "FAIL", "PASS", "FAIL", "UNDECIDED")
+        wit["witness"] = {"taken": ["sync"], "claimed": ["sync"], "unseen": {"sync": 3, "z": 1},
+                          "start_assumed": {"sync": "launch 0 of k0 writes it"}}  # fmt: skip
+        wit["inputs"][0]["specs"]["P0-6"]["counterexamples"] = [{"loc": "k.py:7"}]
+        out = lkv_py.merge_witness([base, entry("u.nb", "UNDECIDED"), wit])
+        self.assertEqual([e["variant"] for e in out], ["v.nb", "u.nb"])
+        got = [i["specs"]["P0-6"] for i in out[0]["inputs"]]
+        self.assertEqual(
+            [s["outcome"] for s in got], ["FAIL", "UNDECIDED", "ERROR", "FAIL"]
+        )
+        self.assertEqual(got[0]["counterexamples"], [{"loc": "k.py:7"}])
+        self.assertTrue(got[0]["witness"])
+        (note,) = got[0]["notes"]
+        self.assertEqual(got[0]["note_count"], 1)
+        self.assertIn("published-value reading", note["msg"])
+        self.assertIn("mbarrier order", note["msg"])
+        self.assertIn("representative claim schedule of sync", note["msg"])
+        self.assertIn("nbar.unseen: 3 of sync)", note["msg"])  # z is taken by no take
+        self.assertIn(
+            "start value 0 of the words of sync (launch 0 of k0 writes it)", note["msg"]
+        )
+        self.assertIn(
+            "fails where the P0-6 KIR passes", got[2]["counterexamples"][-1]["msg"]
+        )
+        self.assertEqual((out[0]["nb_witness"], out[0]["nb_witness_seconds"]),
+                         ("/k/v.nbw.json", 1.5))  # fmt: skip
+        self.assertEqual(out[1]["inputs"][0]["specs"]["P0-6"]["outcome"], "UNDECIDED")
+        plain = lkv_py.witness_note(
+            {"taken": ["sync"], "claimed": [], "unseen": {"z": 2}}
+        )
+        self.assertNotIn("claim", plain)
+        self.assertNotIn("unseen", plain)
+        bad = entry("v.nbw", status="lean_error")
+        bad["error"] = "Lean timed out"
+        (merged,) = lkv_py.merge_witness([entry("v.nb", "UNDECIDED"), bad])
+        self.assertEqual(merged["status"], "checked")
+        self.assertEqual(merged["inputs"][0]["specs"]["P0-6"]["outcome"], "UNDECIDED")
+        self.assertIn("did not check: Lean timed out", merged["nb_witness_why"])
+        (lone,) = lkv_py.merge_witness([entry("w.nbw", "FAIL", "PASS")])
+        self.assertEqual([i["specs"]["P0-6"]["outcome"] for i in lone["inputs"]],
+                         ["FAIL", "UNDECIDED"])  # fmt: skip
+        self.assertEqual(lone["inputs"][0]["specs"]["P0-6"]["note_count"], 1)
+        self.assertIn("holds for one execution",
+                      lone["inputs"][1]["specs"]["P0-6"]["counterexamples"][-1]["msg"])  # fmt: skip
+
+    def test_witness_info_and_table(self):
+        # witness_info reads what a witness KIR's FAILs rest on; md_witness lists the P0-6
+        # variants with a witness KIR (Lean seconds, inputs witnessed) or why there is none
+        take = {"op": "event", "ev": "gtake", "tensor": "s"}
+        claim = {"op": "event", "ev": "gclaim", "tensor": "c"}
+        k = {"nbar": {"witness": True, "unseen": {"s": 2}},
+             "roles": [{"body": [{"op": "if", "then": [take], "else": [claim]}]}]}  # fmt: skip
+        self.assertEqual(lkv_py.witness_info(k),
+                         {"taken": ["s"], "claimed": ["c"], "unseen": {"s": 2},
+                          "start_assumed": {}})  # fmt: skip
+        self.assertIsNone(lkv_py.witness_info({"nbar": {}, "roles": []}))
+        fail = {"name": "a", "specs": {"P0-6": {"outcome": "FAIL", "witness": True}}}
+        report = {"variants_nb": [
+            {"variant": "v.nb", "nb_witness": "/o/v.nbw.json", "nb_witness_seconds": 3.5,
+             "inputs": [fail]},
+            {"variant": "u.nb", "nb_witness_why": "the witness run reaches no certain nb_open",
+             "inputs": []},
+            {"variant": "x.nb", "inputs": []}]}  # fmt: skip
+        rows = [x for x in lkv_py.md_witness(report) if x.startswith("| `")]
+        self.assertEqual(rows, ["| `v.nb` | `v.nbw.json` | 3.5 | `a` |",
+                                "| `u.nb` | none | - | the witness run reaches no certain nb_open |"])  # fmt: skip
+
     def test_lkv_check_theorems_are_the_verdicts(self):
         (inp,) = lkv_py.parse_lean(LKV_CHECK_OUT, ONE_INPUT, 0)
         (legacy,) = lkv_py.parse_lean(LEAN_OUT, ONE_INPUT, 1)

@@ -61,6 +61,54 @@ each with the verdicts nb/expected.txt lists:
   all_mixed      operations with and without a count on one instance, the other role
                  ended: UNDECIDED
   all_cycle      barrier 0 without a count waits for a role blocked on barrier 1: FAIL
+
+Witness KIRs (`nbar.witness`, kir.md change 23: one execution of the model, Eval.lean
+evalWitness), grid 2, a 32-bit sync tensor `sync`:
+  wit_ticket     each CTA claims a ticket, stores ticket + 1 to its slot and takes it back,
+                 then reaches a certain nb_open where the value is TARGET: FAIL on input hit
+                 (CTA 1's ticket is 1); on miss no nb_open is reached: PASS (lkv.py makes a
+                 PASS on the representative claim schedule UNDECIDED, and drops a witness
+                 KIR's verdicts but its FAILs)
+  wit_cross      CTA 1 takes the value CTA 0 stores and reaches a certain nb_open on it: FAIL
+                 where the input's capacity holds both CTAs (resident), UNDECIDED without one
+                 (another CTA's store needs it resident while the take spins)
+  wit_blocked    a take whose test no store passes: UNDECIDED (blocked)
+  wit_two        a take whose test two stores pass: UNDECIDED (no one value)
+  wit_dirty      a take of a word a write the run does not fix reaches: UNDECIDED
+  wit_dirty_claim  a claim of such a word, whose value then decides a certain nb_open:
+                 UNDECIDED (its value is unknown)
+  wit_excluded   CTA 1 claims twice, CTA 0 once: the turns skip a value (no outcome of the
+                 fetch-adds), so the word is left out and the nb_open that CTA 1's second
+                 claim would reach is not decided: UNDECIDED
+  wit_take_claimed  a take of a word the CTAs also claim (CTA 0 stores the value the take
+                 accepts, but the fetch-adds change the word too): UNDECIDED
+  wit_claim_stored  claims of a word CTA 0 also stores to (the turns do not account for the
+                 store): the word is left out and the nb_open CTA 1's claim would reach is
+                 not decided: UNDECIDED
+  wit_unknown    a value selected from an unknown one: where the select takes the known
+                 operand the certain nb_open is reached (SEL 1: FAIL); where it takes the
+                 unknown one, a let of it binds no value without stopping and the branch on
+                 it stops the role (SEL 0: UNDECIDED)
+  wit_cycle      role p stores the value role c takes only after a barrier that c reaches
+                 after its take: no schedule reaches c's certain nb_open (UNDECIDED);
+                 wit_nocycle, p stores before the barrier: FAIL
+  wit_turns      CTA 1 claims and then stores, CTA 0 takes it and then claims: CTA 0's turn 0
+                 in the representative schedule contradicts that order (no schedule runs CTA 0's
+                 claim, which read the smaller value, first): the nb_open on CTA 0's ticket 0 is
+                 UNDECIDED, with and without a capacity
+  wit_rr         both CTAs claim twice; CTA 0 reaches a certain nb_open on its turns 0 and 2:
+                 FAIL where the capacity holds both CTAs (resident), UNDECIDED without one (a
+                 second claim's turn needs every claimer resident)
+  wit_turn_stop  CTA 1 loops past max_iters when its claim reads 0, which is CTA 0's turn: the
+                 first pass, which knows no turns, stops each claimer at its claim, so CTA 1
+                 reads its turn 1 and reaches a certain nb_open: FAIL
+  wit_arrive_ahead  role p arrives twice on a 64-thread barrier and then stores; role c takes
+                 the store and syncs: p's two arrivals may complete the first instance without
+                 c, so p's second arrive waits for it and c's nb_open is UNDECIDED
+  wit_bar_shared three 1-warp roles sync one 64-thread barrier (which two complete an instance
+                 depends on timing), then reach a certain nb_open: UNDECIDED
+  wit_take_zero  role c takes the word's start value 0: FAIL where no role stores to the word
+                 (STORE 0), UNDECIDED where role p stores another value to it (STORE 1)
 """
 
 import sys
@@ -136,6 +184,382 @@ META_INPUTS = [
 META_TENSOR = {"name": "meta", "kind": "global", "elem_bytes": 4,
                "shape": [{"e": "var", "name": "N_META", "w": 32}], "strides": [c32(1)],
                "segments": None, "role": "input", "metadata": True}  # fmt: skip
+
+
+def sync_tensor(n):
+    return {"name": "sync", "kind": "global", "elem_bytes": 4, "shape": [c32(n)],
+            "strides": [c32(1)], "segments": None, "role": "workspace", "metadata": False,
+            "sync": {"width": 32}}  # fmt: skip
+
+
+def wvar(n, w=32):
+    return {"e": "var", "w": w, "name": n}
+
+
+def wbin(o, x, y, w=32):
+    return {"e": "bin", "o": o, "a": x, "b": y, "w": w}
+
+
+def wcmp(o, x, y):
+    return {"e": "cmp", "o": o, "a": x, "b": y, "w": 1}
+
+
+PID = {"e": "pid", "axis": 0, "w": 32}
+
+
+def wev(name, line, **f):
+    return {"op": "event", "ev": name, "loc": f"nbw.py:{line}", **f}
+
+
+def gclaim(var, line):
+    return wev("gclaim", line, tensor="sync", index=c32(0), value=c32(1), var=var, w=32)
+
+
+def gsig(idx, value, line):
+    return wev("gsig", line, tensor="sync", index=idx, value=value)
+
+
+def gtake(idx, accept, var, line):
+    return wev("gtake", line, tensor="sync", index=idx, accept=accept, var=var, w=32)
+
+
+def wif(cond, then, els=(), line=1):
+    return {"op": "if", "cond": cond, "then": list(then), "else": list(els),
+            "loc": f"nbw.py:{line}"}  # fmt: skip
+
+
+def wlet(var, expr, line=1):
+    return {"op": "let", "var": var, "expr": expr, "loc": f"nbw.py:{line}"}
+
+
+def witness(name, body, inputs=None, params=(), claims=False):
+    """A witness KIR: one role of 4 warps running `body` in each of 2 CTAs."""
+    k = kir(name, [role("a", 4, body)], inputs, params, grid=(2, 1, 1))
+    k["tensors"] = [sync_tensor(8)]
+    k["nbar"]["witness"] = True
+    if claims:
+        k["representative"] = ["claims"]
+    return k
+
+
+def witness_roles(name, roles, inputs=None, params=(), grid=(1, 1, 1)):
+    """A witness KIR of several roles (each `role(...)`) in each CTA of `grid`."""
+    k = kir(name, roles, inputs, params, grid=grid)
+    k["tensors"] = [sync_tensor(8)]
+    k["nbar"]["witness"] = True
+    return k
+
+
+def nb_open2(line):
+    """A certain nb_open of barrier 2 (count 64)."""
+    return dict(nb_open(True, line), id=c32(2), count=c32(64),
+                why=f"bar.sync 2, 64 at PTX line {line}: under a lane condition")  # fmt: skip
+
+
+# the inputs of a 2-CTA witness KIR with and without a co-resident capacity of both CTAs
+RESIDENT = [{"name": "resident", "params": {}, "capacity": {"ctas": 2}},
+            {"name": "no_capacity", "params": {}}]  # fmt: skip
+
+SLOT = wbin("add", c32(1), PID)  # the CTA's slot, sync[1 + pid]
+NONZERO = wcmp("ne", wvar("v"), c32(0))  # a take's test of its value `v`
+
+WITNESS = {
+    "wit_ticket": witness(
+        "wit_ticket",
+        [
+            gclaim("t", 3),
+            gsig(SLOT, wbin("add", wvar("t"), c32(1)), 4),
+            gtake(SLOT, NONZERO, "v", 5),
+            wif(wcmp("eq", wvar("v"), wvar("TARGET")), [nb_open(True, 7)], line=6),
+        ],
+        [
+            {"name": "hit", "params": {"TARGET": 2}},
+            {"name": "miss", "params": {"TARGET": 7}},
+        ],
+        params=("TARGET",),
+        claims=True,
+    ),  # fmt: skip
+    "wit_cross": witness(
+        "wit_cross",
+        [
+            wif(
+                wcmp("eq", PID, c32(0)),
+                [gsig(c32(4), c32(7), 3)],
+                [
+                    gtake(c32(4), wcmp("eq", wvar("v"), c32(7)), "v", 4),
+                    wif(wcmp("eq", wvar("v"), c32(7)), [nb_open(True, 6)], line=5),
+                ],
+                line=2,
+            )
+        ],
+        RESIDENT,
+    ),  # fmt: skip
+    "wit_blocked": witness(
+        "wit_blocked",
+        [
+            gsig(SLOT, c32(1), 3),
+            gtake(SLOT, wcmp("eq", wvar("v"), c32(99)), "v", 4),
+            nb_open(True, 6),
+        ],
+    ),  # fmt: skip
+    "wit_two": witness(
+        "wit_two",
+        [
+            gsig(SLOT, c32(1), 3),
+            gsig(SLOT, c32(2), 4),
+            gtake(SLOT, NONZERO, "v", 5),
+            nb_open(True, 6),
+        ],
+    ),  # fmt: skip
+    "wit_dirty": witness(
+        "wit_dirty",
+        [
+            wev("gdirty", 2, tensor="sync", index=SLOT),
+            gsig(SLOT, c32(1), 3),
+            gtake(SLOT, NONZERO, "v", 4),
+            nb_open(True, 6),
+        ],
+    ),  # fmt: skip
+    "wit_dirty_claim": witness(
+        "wit_dirty_claim",
+        [
+            wev("gdirty", 2, tensor="sync", index=c32(0)),
+            gclaim("t", 3),
+            wif(wcmp("eq", wvar("t"), c32(0)), [nb_open(True, 6)], line=5),
+        ],
+        claims=True,
+    ),  # fmt: skip
+    "wit_excluded": witness(
+        "wit_excluded",
+        [
+            wif(
+                wcmp("eq", PID, c32(1)),
+                [
+                    gclaim("k1", 3),
+                    gclaim("k2", 4),
+                    wif(wcmp("eq", wvar("k2"), c32(3)), [nb_open(True, 6)], line=5),
+                ],
+                [gclaim("k0", 7)],
+                line=2,
+            )
+        ],
+        claims=True,
+    ),  # fmt: skip
+    "wit_take_claimed": witness(
+        "wit_take_claimed",
+        [
+            gclaim("t", 2),
+            wif(wcmp("eq", PID, c32(0)), [gsig(c32(0), c32(9), 3)], line=3),
+            gtake(c32(0), wcmp("eq", wvar("v"), c32(9)), "v", 4),
+            wif(wcmp("eq", wvar("v"), c32(9)), [nb_open(True, 6)], line=5),
+        ],
+        claims=True,
+    ),  # fmt: skip
+    "wit_claim_stored": witness(
+        "wit_claim_stored",
+        [
+            wif(wcmp("eq", PID, c32(0)), [gsig(c32(0), c32(0), 2)], line=2),
+            gclaim("t", 3),
+            wif(wcmp("eq", wvar("t"), c32(1)), [nb_open(True, 6)], line=5),
+        ],
+        claims=True,
+    ),  # fmt: skip
+    "wit_cycle": witness_roles(
+        "wit_cycle",
+        [
+            role("p", 1, [bar(1, 64, line=3), gsig(c32(0), c32(1), 4)]),
+            role(
+                "c",
+                1,
+                [
+                    gtake(c32(0), NONZERO, "v", 5),
+                    bar(1, 64, line=6),
+                    wif(wcmp("eq", wvar("v"), c32(1)), [nb_open2(8)], line=7),
+                ],
+            ),
+        ],
+    ),  # fmt: skip
+    "wit_nocycle": witness_roles(
+        "wit_nocycle",
+        [
+            role("p", 1, [gsig(c32(0), c32(1), 4), bar(1, 64, line=3)]),
+            role(
+                "c",
+                1,
+                [
+                    gtake(c32(0), NONZERO, "v", 5),
+                    bar(1, 64, line=6),
+                    wif(wcmp("eq", wvar("v"), c32(1)), [nb_open2(8)], line=7),
+                ],
+            ),
+        ],
+    ),  # fmt: skip
+    "wit_turns": witness(
+        "wit_turns",
+        [
+            wif(
+                wcmp("eq", PID, c32(1)),
+                [gclaim("k1", 3), gsig(c32(4), c32(1), 4)],
+                [
+                    gtake(c32(4), NONZERO, "v", 5),
+                    gclaim("k0", 6),
+                    wif(wcmp("eq", wvar("k0"), c32(0)), [nb_open(True, 8)], line=7),
+                ],
+                line=2,
+            )
+        ],
+        RESIDENT,
+        claims=True,
+    ),  # fmt: skip
+    "wit_rr": witness(
+        "wit_rr",
+        [
+            gclaim("k1", 3),
+            gclaim("k2", 4),
+            wif(
+                wbin(
+                    "and",
+                    wcmp("eq", PID, c32(0)),
+                    wbin(
+                        "and",
+                        wcmp("eq", wvar("k1"), c32(0)),
+                        wcmp("eq", wvar("k2"), c32(2)),
+                        1,
+                    ),
+                    1,
+                ),
+                [nb_open(True, 6)],
+                line=5,
+            ),
+        ],
+        RESIDENT,
+        claims=True,
+    ),  # fmt: skip
+    "wit_turn_stop": witness(
+        "wit_turn_stop",
+        [
+            gclaim("t", 2),
+            wlet(
+                "lim",
+                {
+                    "e": "select",
+                    "w": 32,
+                    "c": wbin(
+                        "and", wcmp("eq", PID, c32(1)), wcmp("eq", wvar("t"), c32(0)), 1
+                    ),
+                    "a": c32(1000),
+                    "b": c32(2),
+                },
+                3,
+            ),
+            wlet("i", c32(0), 4),
+            wlet("go", c32(1), 4),
+            {
+                "op": "while",
+                "cond": wcmp("ne", wvar("go"), c32(0)),
+                "max_iters": 16,
+                "loc": "nbw.py:5",
+                "body": [
+                    wlet("i", wbin("add", wvar("i"), c32(1)), 6),
+                    wlet(
+                        "go",
+                        {
+                            "e": "select",
+                            "w": 32,
+                            "c": wcmp("slt", wvar("i"), wvar("lim")),
+                            "a": c32(1),
+                            "b": c32(0),
+                        },
+                        7,
+                    ),
+                ],
+            },
+            wif(
+                wbin("and", wcmp("eq", PID, c32(1)), wcmp("eq", wvar("t"), c32(1)), 1),
+                [nb_open(True, 9)],
+                line=8,
+            ),
+        ],
+        claims=True,
+    ),  # fmt: skip
+    "wit_arrive_ahead": witness_roles(
+        "wit_arrive_ahead",
+        [
+            role(
+                "p",
+                1,
+                [
+                    bar(1, 64, sync=False, line=3),
+                    bar(1, 64, sync=False, line=4),
+                    gsig(c32(0), c32(1), 5),
+                ],
+            ),
+            role(
+                "c",
+                1,
+                [gtake(c32(0), NONZERO, "v", 6), bar(1, 64, line=7), nb_open2(8)],
+            ),
+        ],
+    ),  # fmt: skip
+    "wit_bar_shared": witness_roles(
+        "wit_bar_shared",
+        [
+            role("a", 1, [bar(1, 64, line=3), nb_open2(4)]),
+            role("b", 1, [bar(1, 64, line=5)]),
+            role("c", 1, [bar(1, 64, line=6)]),
+        ],
+    ),  # fmt: skip
+    "wit_take_zero": witness_roles(
+        "wit_take_zero",
+        [
+            role(
+                "p",
+                1,
+                [
+                    wif(
+                        wcmp("ne", wvar("STORE"), c32(0)),
+                        [gsig(c32(0), c32(5), 3)],
+                        line=2,
+                    )
+                ],
+            ),
+            role(
+                "c",
+                1,
+                [gtake(c32(0), wcmp("eq", wvar("v"), c32(0)), "v", 5), nb_open2(6)],
+            ),
+        ],
+        [
+            {"name": "store0", "params": {"STORE": 0}},
+            {"name": "store1", "params": {"STORE": 1}},
+        ],
+        params=("STORE",),
+    ),  # fmt: skip
+    "wit_unknown": witness(
+        "wit_unknown",
+        [
+            wev("unknown", 2, var="u", w=32, why="a value outside the run"),
+            wlet(
+                "x",
+                {
+                    "e": "select",
+                    "w": 32,
+                    "c": wcmp("ne", wvar("SEL"), c32(0)),
+                    "a": c32(5),
+                    "b": wvar("u"),
+                },
+                3,
+            ),
+            wlet("y", wbin("add", wvar("x"), c32(1)), 4),
+            wif(wcmp("eq", wvar("y"), c32(6)), [nb_open(True, 6)], line=5),
+        ],
+        [
+            {"name": "known", "params": {"SEL": 1}},
+            {"name": "unknown", "params": {"SEL": 0}},
+        ],
+        params=("SEL",),
+    ),  # fmt: skip
+}
 
 FIXTURES = {
     "uniform": kir("uniform", [role("all", 4, [loop(3, [bar(1, 128)])])]),
@@ -444,7 +868,7 @@ FIXTURES = {
 
 
 def fixtures():
-    return FIXTURES
+    return {**FIXTURES, **WITNESS}
 
 
 def main():

@@ -409,7 +409,7 @@ role, so every event is executed by every warp of its role:
 
 - a reached `nb_open` marked certain is a certain violation (F1/F2), one not marked
   certain leaves P0-6 UNDECIDED, and so does one inside a repeated region (it may run no
-  pass);
+  pass), unless the witness run below reaches it certain;
 - a count that is not a positive multiple of 32 or exceeds the CTA's threads is a
   certain violation (F3; the frontend reports those as certain `nb_open`s, and
   `frontend/kir.py` rejects a `named_bar` whose count is not a positive multiple of 32, so
@@ -532,6 +532,65 @@ rests on the PTX ISA's rule that exited threads release such a barrier (and on t
 roles reaching their end: P0-6 sees no other waits). A PASS says nothing about
 mbarriers (P0-2, P0-4), memory ordering or which data the barriers protect.
 
+**Witness run** (kir.md change 23). An `nb_open` that would be certain but lies in a
+repeated region is often there because the region's condition is a value that comes
+through global memory: a spin loop accepted the value another role or CTA stored, which
+that one computed from a fetch-add (a ticket, a claimed work item). For a variant with
+such an `nb_open` the barrier pass translates the PTX once more into a witness KIR
+(`<spec>.nbw.json`; frontend_ptx.md "The witness pass"), one execution the model
+admits, in which those values are fixed: a claim (a fetch-add whose result is used,
+issued by one thread of the role and at most one CTA of a cluster, under control the run
+fixes) reads its turn in the representative claim schedule of P0-7 (the claiming CTAs
+claim in turn; a word whose claims are no outcome of the fetch-adds there, that a write
+the run does not fix reaches or that a role also stores to gives its claims no value); a
+store of one fixed value to a sync word is recorded; the value a spin accepts is the one
+stored value its exit test accepts (the start value 0 included; none: the take blocks;
+several, a claimed word or a word a write the run does not fix reaches: the role stops),
+and a warp-specialize capture of it reaches the workers (after the fork barriers, which
+the witness KIR keeps as barriers of the whole CTA); a branch on `a & d` or `a | d` with
+`a` fixed is decided where `a` decides it; a register merged from a fixed and an unfixed
+value keeps the fixed one where its arm ran. Where the run does not fix a value that
+decides control, the role stops there (its later events are unknown), so a region on
+fixed values becomes exact KIR control. Lean evaluates each role of the witness KIR on its
+own, as P0-7 evaluates sync tensors (passes until the stores and claimers repeat), and
+then decides which events one schedule of the run reaches (NamedBarriers.lean
+`witnessReach`), every role running as far as these steps let it:
+
+- a take that read value `v` returns once a store of `v` to its word has run, by a role of
+  its cluster or, where the input's co-resident capacity (P0-7's) holds every CTA and every
+  cluster of the launch, of any CTA; a take of the start value 0 returns only where no role
+  stores to the word;
+- a claim runs once every claim of its word that read a smaller value has run, a role's
+  second and later claims of a word only where the capacity holds every CTA (the turns of
+  the representative schedule need the claiming CTAs resident at once);
+- a role's `j`-th operation on a barrier whose operations name one count, outside every
+  repeated region, that the threads of the roles using it make up, runs once each of those
+  roles has run its `(j-1)`-th one, and a `sync` returns once each has run its `j`-th
+  (instance `j` is one operation of each role: the order the warp-ahead reading takes); a
+  `sync` on any other barrier never returns;
+- an `nb_open` holds its role.
+
+Each step happens in that schedule as it does in the role traces, so the events before the
+positions reached run in one execution of the model the witness KIR fixes. A witness KIR's
+P0-6 FAILs are its certain `nb_open`s outside every repeated region that this schedule
+reaches; every other finding of it is not decided (a count or a pairing finding rests on
+traces whose takes may read stores no execution orders before them: `tests/lean/nb`
+`wit_cycle`). lkv.py takes only its **FAIL**s: each replaces the UNDECIDED P0-6 verdict of
+that input, with a note of what it rests on; a witness FAIL where the P0-6 KIR proves PASS
+is an ERROR (the two disagree), and its other verdicts say nothing (a witness KIR checked
+without its P0-6 KIR: its PASSes are UNDECIDED). A witness FAIL is a certain violation of
+the extracted model under assumption 4 (the taken word is published once: the value a spin
+accepts is the one store its test accepts, and no order the P0-6 KIR does not carry, such
+as an mbarrier wait between the take and that store, keeps the store from the take), the
+start value 0 of every sync word (checked against the recorded contents where no earlier
+launch writes the tensor; assumed, and noted, where one does, such as a kernel that zeroes
+it), the representative claim schedule where the run claims, and, where the witness pass
+does not see some writes of a tensor the run takes (atomics other than claims, reductions
+and stores of values it does not fix, at a word that is no value of the launch alone:
+`nbar.unseen`; those at a word of the launch alone are seen and leave the word without
+value), that those writes supply no value a take accepts; everything else in the run is
+what the barrier pass makes it, or stops the role.
+
 **Evidence.** The fixtures in `tests/lean/nb` (`tests/lean/nb/expected.txt`) cover each
 rule: uniform and per-input reach (one or two CTAs), the short barrier and the cycle
 (FAIL), count mismatches, certain and uncertain `nb_open`s, private, shared and keyed
@@ -544,7 +603,20 @@ forever while another role waits in a repeated region, in either role order
 (`wait_after_rep`, `wait_after_rep_swapped`: UNDECIDED), findings inside repeated regions
 (`rep_open_certain`, `rep_bad_count`: UNDECIDED) and barriers without a thread count
 (`all_exit`, `all_exit_two`: PASS; `all_counted`, `all_cycle`: FAIL; `all_mixed`:
-UNDECIDED).
+UNDECIDED) and witness KIRs: a claimed ticket taken back and a store another CTA takes
+deciding a certain `nb_open` (`wit_ticket`, `wit_cross`: FAIL, `wit_cross` UNDECIDED without
+a co-resident capacity), a take whose store comes only after a barrier the taker reaches
+after the take (`wit_cycle`: UNDECIDED; `wit_nocycle`: FAIL), claims against the cross-CTA
+order and second claims without a capacity (`wit_turns`, `wit_rr`: UNDECIDED; `wit_rr` FAIL
+with one), the first pass's stop at claims of unknown turn (`wit_turn_stop`: FAIL), an
+arrive that may complete an instance early and a barrier three roles share
+(`wit_arrive_ahead`, `wit_bar_shared`: UNDECIDED), takes of the start value 0
+(`wit_take_zero`: FAIL where no role stores to the word, else UNDECIDED), a take no store passes,
+two stores pass, a dirty word or a claimed one (`wit_blocked`, `wit_two`, `wit_dirty`,
+`wit_take_claimed`: UNDECIDED), claims of a dirty word, of a word a role stores to, or
+that are no outcome of the fetch-adds (`wit_dirty_claim`, `wit_claim_stored`,
+`wit_excluded`: UNDECIDED) and a select of an unknown value (`wit_unknown`: FAIL where it
+selects the known operand, UNDECIDED where a branch reads the unknown one).
 
 **Fails closed** (P0-6 UNDECIDED for the variant, `nb_not_checked`, kind `gap`): control
 flow outside cfg.py/regions.py (a loop exiting to two blocks, several rets, several

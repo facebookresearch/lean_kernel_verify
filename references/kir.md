@@ -242,6 +242,41 @@ follow items 1 to 3, 6 and 8.
     w=32 Expr; IR.lean's `handoff_put` and `handoff_get` gained the optional field,
     which `emit_lean.py` emits as `none` when absent: old KIR stays valid and is decided
     as before.
+23. **P0-6 witness KIR.** A P0-6 KIR whose `nbar` says `"witness": true` (file suffix
+    `.nbw.json`, written by the barrier pass next to its variant's `.nb.json` where an
+    `nb_open` is certain but for a repeated region around it; frontend_ptx.md "The witness
+    pass") is one execution of that P0-6 KIR's model (specs.md "P0-6", witness run).
+    Besides change 14's tensors and events it may declare sync tensors (change 18), its
+    inputs a `capacity` (change 18), and it may carry `gsig`, `gclaim` (with the top-level
+    `representative` `["claims"]`), a warp-specialize kernel's fork barriers as `named_bar`
+    events with `all` (a barrier of the whole CTA, which the P0-6 KIR leaves out), and three
+    events only it has: `gtake` {`tensor`, `index`, `accept`, `var`, `w`}, the value a spin
+    on the word accepts: `var` (the word's width) is bound to the one value, of the word's
+    start value 0 and the values stored to it, for which the w=1 condition `accept`, read
+    with `var` bound to that value, holds; `gdirty` {`tensor`, `index`}, a write of the
+    word whose value the run does not fix; `unknown` {`var`, `w` (1, 32 or 64), `why`}, a
+    value the run does not fix. Lean (`Eval.lean` `evalWitness`) runs passes as for P0-7
+    until the stores and claimers repeat: a claim whose turn a pass does not know yet stops
+    its role (the next pass knows it); a word whose claims are no outcome of the fetch-adds
+    in the representative schedule (`claimsFeasible`, `claimTurnsFeasible`), that a
+    `gdirty` reaches or that a role also stores to gives its claims no value; a take of a
+    word a `gdirty` reaches, of a claimed word, or that several values pass, stops its
+    role, and one that no value passes blocks it; a
+    role that reads a variable bound to no value (an `unknown`, a claim without value)
+    stops there, but a `let` of such a value binds none without stopping, and a scalar
+    `select` reads only the operand it selects (change 9). P0-6 (`NamedBarriers.lean`
+    `witnessReach`) then schedules the roles' traces (a take after a store of the value it
+    read, claims in the order of the values they read, a barrier's operations instance by
+    instance, an `nb_open` holding its role; the input's `capacity` for the cross-cluster
+    steps that need every CTA resident) and counts only the certain `nb_open`s that
+    schedule reaches; every other finding of a witness KIR is not decided. lkv.py counts
+    only the witness KIR's P0-6 FAILs: each replaces the UNDECIDED P0-6 verdict of that
+    input of its P0-6 KIR, noted with what it rests on (a PASS there: ERROR, the two
+    disagree); its other verdicts are dropped (checked without its P0-6 KIR, its PASSes
+    are UNDECIDED).
+    `frontend/kir.py` rejects the three events outside a witness KIR, a `gtake` whose `w`
+    is not its word's width or whose `accept` is no w=1 condition, and an `unknown` of
+    another width. IR.lean's `Event` gained the three events, `Kernel` the flag `witness`.
 
 ## Top level
 
@@ -335,8 +370,13 @@ follow items 1 to 3, 6 and 8.
   `split_blocks` (blocks copied by node splitting) and `sites` (every named
   barrier instruction reached,
   `{role, op, id, count, loc, ptx_line, status, kind, certain, rep, why}`,
-  `status` `counted` or `open`; report.json `nb_sites`). Not in a KIR with
-  `tmem` or `p1`.
+  `status` `counted` or `open`; report.json `nb_sites`); optional `witness_why` (why
+  the witness pass gave no witness KIR, change 23). Not in a KIR with `tmem` or `p1`.
+  In a witness KIR (change 23) `witness` is `true` (the one field Layer 2 reads:
+  `emit_lean` emits it as `Kernel.witness`), `unseen` counts per sync tensor the writes of
+  its words the witness pass does not see, and the optional `start_assumed` names the sync
+  tensors whose start value 0 the frontend could not check against recorded contents,
+  with why (lkv.py's note of a witness FAIL names both).
 
 ## Roles and statements
 
@@ -456,6 +496,9 @@ Tagged by `"ev"`; all carry `loc`.
 | `gsig`                         | `tensor` (a sync tensor), `index` (w=32/64 Expr: element offset), `value` (the word's width), `data_lo` (optional bool, 64-bit words): a store of `value` to the word (change 18) |
 | `gwait`                        | `tensor` (a 64-bit sync tensor), `index`, `target` (w=32), optional `var` and `w` (32) together, optional `timeout` bool (the spin has a trap-on-timeout exit, taken to be never taken; for audit, IR.lean omits it): a take, which returns once the word's tag is `target` and binds `var` to the value half of that tag's store (change 18) |
 | `gclaim`                       | `tensor`, `index`, `value` (the add), `var` and `w` (the word's width): a claim, `var` its old value (change 18) |
+| `gtake` (P0-6 witness)         | `tensor`, `index`, `accept` (w=1 condition that reads `var`), `var` and `w` (the word's width): the value a spin on the word accepts, the one stored value (or 0) `accept` passes (change 23) |
+| `gdirty` (P0-6 witness)        | `tensor`, `index`: a write of the word whose value the run does not fix (change 23) |
+| `unknown` (P0-6 witness)       | `var`, `w` (1, 32 or 64), `why` (string): `var` is a value the run does not fix; a role that reads it stops (change 23) |
 | `rput`                         | `chan` (string), `ord` (w=32/64 Expr: the slot), `field` (int >= 0), `value` (Expr): the role writes field `field` of slot `ord` of relay channel `chan` (change 18) |
 | `rget`                         | `chan`, `ord`, `field`, `var`, `w` (1, 32 or 64): `var` := that field of the slot, written by an earlier role of the CTA or earlier in this role (change 18) |
 

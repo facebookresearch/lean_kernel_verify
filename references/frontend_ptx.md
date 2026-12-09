@@ -893,6 +893,81 @@ the named barriers and the values that decide them.
   with its P0 and P1 KIRs: up to `--jobs` forked processes, one KIR each (`lkv.py run`
   passes `to_kir --jobs`; the results and files are the same in any order).
 
+### The witness pass
+
+Where the barrier pass emits an `nb_open` that is certain but for a repeated region
+around it (`Facts.rep_blocked`), `nbar.translate` translates the PTX once more with
+`frontend/ptx/nbwit.py`'s memory and translator classes into a witness KIR (`kir.md`
+change 23; `<spec>.nbw.json` next to the `.nb.json`, `<Kernel>__<digest>.nbw.json` in the
+CuTe `kir/`, recorded as the variant's `nb.witness`; `specs.md` "P0-6", witness run). It
+is the barrier pass's translation with values fixed where the run fixes the control: no
+divergent or repeated region, no loop translated by classes, no arm of a branch on data and
+no data predicate around the instruction ("exact" below).
+
+- **Sync tensors**: the 4- or 8-byte tensors an atomic or a strong load of the barrier
+  pass accesses, declared as P0-7's (role `workspace`, `sync` width; CuTe: flat, a
+  non-contiguous one refuses the witness KIR alone). Their words start at 0 (Lean's takes):
+  a launch whose recorded contents, or the case's `metadata_contents`, hold a nonzero word
+  refuses the witness KIR; where an earlier launch writes the tensor (the dump's CPU run
+  skips it, so the recorded contents are stale) or nothing was recorded, `nbar.start_assumed`
+  says so (the FAIL note names it). The TTGIR inputs carry P0-7's co-resident capacity
+  (`_capacity`; CuTe none).
+- **Claims.** An exact `atom.add` of a sync word whose result register is written, by one
+  thread of the role (the mask's thread-varying part; `(tid | rank) == 0` is split into
+  its conjuncts), with an index and add uniform over the role, by at most one CTA of a
+  cluster (a condition `%cluster_ctarank == k` of the mask or of an open uniform branch;
+  none needed without clusters): a `gclaim`, its old value a fresh variable (under a
+  uniform condition, a variable declared before the `if` that the claim's arm sets); the
+  top level says `representative: ["claims"]`.
+- **Stores.** An exact store of one value, the same word and value in every thread that
+  executes it (`{ %r }` operands of inline asm included): a `gsig`.
+- **Writes the run does not fix**: every other atomic, reduction or store of a sync word,
+  any under control the run does not fix, and each word of a write of several (a vector or
+  wider store). Where its word is a value of the launch alone (parameters, constants, the
+  program id) it is a `gdirty` at the start of the role (Lean reads no value of that word);
+  elsewhere it is not seen (`nbar.unseen` counts them per tensor; the witness run's
+  assumption, `specs.md`, where the run takes that tensor). An access of part of a sync word
+  refuses the witness KIR.
+- **Takes.** The value a spin loop publishes (the barrier pass's published value: a class
+  loop or a rotated spin on one strong load at a uniform address) is, where the run fixes
+  the control and the address is one sync word, a `gtake` of that word whose `accept` is
+  the loop's exit condition as a function of the loaded value: the loop body's straight-line
+  code before its one controlling branch, from the load on, holds only value
+  instructions, executed again with the loaded register bound to the take's variable.
+  The registers the spin publishes read that variable.
+- **Captures.** The warp-specialize capture forwarding of the P0 translation runs here too
+  (the default's stores of exact values to the capture bytes before its first fork barrier,
+  each worker's loads after its first): a value made from takes of words of the launch
+  alone reaches a worker, which takes the same words with the same tests (the published
+  value, again); a shared write that may touch a recorded capture clobbers it (a TMA load
+  any byte, an mbarrier object its 8 bytes).
+- **Partly fixed conditions.** `and.pred` / `or.pred` of an exact predicate `a` and a data
+  one is data except where `a` decides it (false for `and`, true for `or`); a branch on it
+  around barriers or sync accesses, where the run fixes the control, is a KIR `if` on that
+  value of `a` whose other side is an `assume` false (the role stops: the run does not fix
+  that branch). A branch on data whose arms may leave a loop translated exactly stops the
+  role likewise where a uniform condition of the loop body guards it (another CTA's path,
+  e.g. a non-leader's); where none does, every CTA running the loop would stop, and the
+  loop is translated by classes instead (its writes of sync words unknown, the role going
+  on after it).
+- **Fork barriers.** The warp-specialize dispatch's fork barriers, which the barrier pass
+  skips, are `named_bar` events of the whole CTA (`all`, the block's threads) where the run
+  fixes the control, so that Lean's schedule of the run (`witnessReach`) runs each worker's
+  region after the default's fork; elsewhere a fork is an `nb_open` that is not certain.
+- **Unknown values.** A KIR `if` on a uniform condition whose arms leave a register one
+  exact value and one of data (also the merge of a branch on such a condition translated
+  under a mask) binds an `unknown` variable for the data one, so the merge is a select:
+  where the exact arm ran the register stays exact (Lean reads only the operand a select
+  takes), elsewhere a role that uses it stops. `uniform` reads an expression under the
+  open uniform conditions, so a select on one of them simplifies in its arms.
+
+A witness pass that refuses the variant, fails (an internal error), or whose run reaches no
+certain `nb_open`, and a witness KIR that cannot be made or is invalid, leave no witness KIR:
+`nbar.witness_why` in the P0-6 KIR says why, and the P0-6 KIR stands (report.md "P0-6
+witness runs"). Lean's `evalWitness` evaluates the witness KIR and `witnessReach` schedules
+it (`kir.md` change 23); lkv.py's `merge_witness` keeps its P0-6 FAILs only, with a note of
+what each rests on.
+
 ## Global synchronization (policy `gsync`, gsev.py)
 
 With the policy key `gsync` set to `True` (the TTGIR case key `gsync: true`), synchronization

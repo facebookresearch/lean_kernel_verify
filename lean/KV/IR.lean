@@ -223,6 +223,21 @@ inductive Event where
   CTA (or this role, earlier) wrote, into variable `var` of width `w` (trusted: the ring's
   handshake delivers slot `ord`'s write to this read). -/
   | rget (chan : String) (ord : Expr) (field : Nat) (var : String) (w : Nat) (loc : Loc)
+  /-- A take of a stored value (P0-6 witness KIR, KIR change 23): a blocking spin until the
+  `w`-bit sync word at `index` holds a value its test `accept` (w=1, reading the value as the
+  variable `var`) holds for, which `var` then binds: the value of the run's store to the word
+  that the test accepts, or the start value 0 if the test accepts it (Eval.lean: none known,
+  blocked; several, or a word that is claimed or that a `gdirty` reaches, the run fixes no
+  value and the role stops). -/
+  | gtake (tensor : String) (index : Expr) (accept : Expr) (var : String) (w : Nat) (loc : Loc)
+  /-- A write of the sync word at `index` whose effect the model does not fix (KIR change 23):
+  an atomic other than a claim, a reduction, a store of data. A take or claim of a word some
+  such write reaches reads no value of the run. -/
+  | gdirty (tensor : String) (index : Expr) (loc : Loc)
+  /-- A value the witness run does not fix (P0-6 witness KIR, KIR change 23): `var` (width `w`)
+  is bound to none, and a role that reads it stops there (`why`); a scalar `select` reads only
+  the operand it selects. -/
+  | unknown (var : String) (w : Nat) (why : String) (loc : Loc)
   deriving Repr, Inhabited
 
 inductive Stmt where
@@ -320,6 +335,10 @@ structure Kernel where
   cluster : List Nat := [1, 1, 1]
   /-- P1-2 KIRs: the CTA's thread count, idle warps included (KIR change 15). -/
   cta_threads : Option Nat := none
+  /-- A P0-6 witness KIR (KIR change 23): one execution the model admits, in which the values
+  a spin accepted are those of the stores its test accepts and claims take the representative
+  schedule; Eval.lean `evalWitness` evaluates it, and only its certain findings count. -/
+  witness : Bool := false
   deriving Repr
 
 /-- P0-3 target region of one output tensor: rows of its segment dim (dim 0 without

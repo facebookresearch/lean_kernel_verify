@@ -188,6 +188,23 @@ def skip_unless_cute_dsl_loads(test: unittest.TestCase) -> None:
         test.skipTest(str(error))
 
 
+class NbWitnessTest(unittest.TestCase):
+    """translate_nb's witness KIR (KIR change 23): its sync tensors are indexed flat."""
+
+    def test_flat_len(self) -> None:
+        self.assertEqual(to_kir._flat_len({"t": {"data": [1, 2, 3]}}, "t"), 3)
+        flat = {"t": {"shape": [2, 4], "stride": [4, 1]}}
+        self.assertEqual(to_kir._flat_len(flat, "t"), 8)
+        unit = {
+            "t": {"shape": [1, 4], "stride": [99, 1]}
+        }  # a unit dim's stride is free
+        self.assertEqual(to_kir._flat_len(unit, "t"), 4)
+        with self.assertRaisesRegex(
+            to_kir.Unsupported, "sync tensor t is not contiguous"
+        ):
+            to_kir._flat_len({"t": {"shape": [2, 4], "stride": [8, 1]}}, "t")
+
+
 class ElectedTest(unittest.TestCase):
     def test_only_a_guard_on_the_elect_predicate_counts(self):
         elect = "elect.sync %r1|%p1, -1;\n"

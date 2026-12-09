@@ -1175,10 +1175,13 @@ class Translator:
                 self.env[r] = x
                 continue
             if isinstance(x, Data) or isinstance(y, Data) or x is None or y is None:
-                self.env[r] = Data(
-                    f"{r} merged at {loc} with a value outside the model"
-                )
-                continue
+                xy = self.merge_unknown(x, y)
+                if xy is None:
+                    self.env[r] = Data(
+                        f"{r} merged at {loc} with a value outside the model"
+                    )
+                    continue
+                x, y = xy
             if E.free_vars(x).isdisjoint(loc_t) and E.free_vars(y).isdisjoint(loc_e):
                 self.env[r] = E.select(c, x, y)
                 continue
@@ -1197,6 +1200,13 @@ class Translator:
             self.stmts.append(
                 {"op": "if", "cond": cj, "then": then_s, "else": else_s, "loc": loc}
             )
+
+    def merge_unknown(self, x, y):
+        """A KIR `if` whose arms leave a register one exact value and one outside the model
+        (Data, or undefined): (x, y) with the latter replaced by a value the merge can
+        select, or None (the register is Data after the `if`). Here None; the P0-6 witness
+        pass (nbwit.py) gives an unknown variable (KIR change 23)."""
+        return None
 
     def _masked_if(self, node: R.If, c) -> None:
         env0, saved, f0 = self.env, self.mask, self.forks

@@ -29,7 +29,21 @@ P0-6 undecided); a
 warp-specialized kernel whose default may run no round (the workers' barriers under its
 decision, refused on a decision that is data); a nest of loops translated by classes
 (the final rounds the enclosing fixed-point rounds drop are skipped: the same KIR, fewer
-passes); and the KIRs frontend/kir.py accepts.
+passes); and the KIRs frontend/kir.py accepts. The witness pass (nbwit.py, KIR change 23):
+a certain nb_open that only a repeated region on a spin's accepted value keeps undecided
+gets a witness KIR in which the region is an exact `if` on a take of the stored value
+(certain there), also on a take of a claimed ticket's slot; none without such an nb_open,
+and none where the spin's test is not one of the loaded value (why noted); a write of a
+sync word by every thread is a `gdirty` at the role's start; a branch on `a & d` decides
+its arm where `a` is false and stops the role elsewhere; a branch whose arms leave a
+register one exact value and one of data binds an unknown variable; a write of several
+sync words leaves each without value, one of part of a word refuses the witness KIR;
+threads that store different values or to different words store no one value (a word of the
+launch alone left without value, another not seen); a take forwarded to a worker through a
+warp-specialize capture is the worker's own take, after the fork barriers the witness KIR
+keeps; a data branch that may leave an exact loop stops the role under a uniform condition
+and makes the loop a class loop without one; `a & d` with `a` a constant takes its arm or
+stops the role.
 """
 
 import sys
@@ -130,6 +144,150 @@ def facts(
     pol["nb_meta"] = frozenset(meta)
     rec = {"block": [threads, 1, 1], "cluster": [1, 1, 1]}
     return nbar.translate(kernel(body, threads=threads), "k", [rec], pol)
+
+
+def witness_doc(f: "nbar.Facts") -> dict:
+    """The witness KIR of f (its sync tensors declared as build_nb declares them)."""
+    w = f.witness
+    assert w is not None
+    tensors = [{"name": n, "kind": "global", "elem_bytes": bits // 8,
+                "shape": [{"e": "var", "w": 64, "name": f"{n}.shape.0"}],
+                "strides": [{"e": "var", "w": 64, "name": f"{n}.stride.0"}],
+                "role": "workspace", "segments": None, "metadata": False,
+                "sync": {"width": bits}} for n, bits in w.sync.items()]  # fmt: skip
+    tparams = {f"{n}.{x}.0": 64 for n in w.sync for x in ("shape", "stride")}
+    params = {"n": 1, "x": 0, **{p: 8 if "shape" in p else 1 for p in tparams}}
+    return nbar.document(w, "k", "k.py", "test", [{"name": "i", "params": params,
+                                                    "grid": [1, 1, 1]}],
+                         tensors=tensors, tensor_params=tparams, witness=True)  # fmt: skip
+
+
+def events(f: "nbar.Facts", ev: str) -> list[dict]:
+    return [e for r in f.roles for e in _stmts(r["body"]) if e.get("ev") == ev]
+
+
+# Thread 0 stores 1 to x[0] (or, with CLAIM, claims a ticket of x[0] and stores ticket + 1 to
+# x[1]); every thread spins on that word until it is not 0, and the odd lanes alone sync a
+# barrier where the value is 1 (2 with CLAIM): a lane-divergent barrier in a branch on the
+# spin's accepted value (a repeated region in the barrier pass).
+FLAG = """
+    ld.param.u64 %rd1, [k_param_0];
+    mov.u32 %r9, %tid.x;
+    setp.ne.u32 %p9, %r9, 0;
+    @%p9 bra $SPIN;
+    mov.u32 %r8, 1;
+    st.relaxed.gpu.global.b32 [%rd1], %r8;
+$SPIN:
+    ld.acquire.gpu.global.u32 %r1, [%rd1];
+    setp.ge.s32 %p1, %r1, 1;
+    @!%p1 bra $SPIN;
+    setp.ne.s32 %p2, %r1, 1;
+    @%p2 bra $END;
+    and.b32 %r3, %r9, 1;
+    setp.eq.u32 %p3, %r3, 0;
+    @%p3 bra $END;
+    bar.sync 1, 128;
+$END:
+    ret;"""
+CLAIM = (
+    FLAG.replace(
+        "    mov.u32 %r8, 1;\n    st.relaxed.gpu.global.b32 [%rd1], %r8;\n$SPIN:\n",
+        "    atom.global.add.u32 %r7, [%rd1], 1;\n    add.s32 %r8, %r7, 1;\n"
+        "    st.relaxed.gpu.global.b32 [%rd1+4], %r8;\n$SPIN:\n",
+    )
+    .replace("[%rd1];\n    setp.ge", "[%rd1+4];\n    setp.ge")
+    .replace("setp.ne.s32 %p2, %r1, 1;", "setp.ne.s32 %p2, %r1, 2;")
+)
+
+
+# Before the barrier, a loop over n (an exact KIR loop) whose body leaves the loop on data
+# (x[4], which the kernel writes), under a uniform condition (n > 5) or not (EXIT_UNGUARDED).
+EXIT = FLAG.replace(
+    "    setp.ne.s32 %p2, %r1, 1;\n",
+    """    ld.param.u32 %r20, [k_param_1];
+    mov.u32 %r30, 0;
+$LOOP:
+    setp.gt.s32 %p30, %r20, 5;
+    @!%p30 bra $NEXT;
+    ld.global.u32 %r31, [%rd1+16];
+    setp.eq.u32 %p31, %r31, 0;
+    @%p31 bra $OUT;
+$NEXT:
+    add.s32 %r30, %r30, 1;
+    setp.lt.s32 %p29, %r30, %r20;
+    @%p29 bra $LOOP;
+$OUT:
+    setp.ne.s32 %p2, %r1, 1;
+""",
+)
+EXIT_UNGUARDED = EXIT.replace(
+    "    setp.gt.s32 %p30, %r20, 5;\n    @!%p30 bra $NEXT;\n", ""
+)
+# Before the barrier, a store of 3 to x[2] skipped where `a & d` holds (`a` the comparison
+# OP of the thread index with 0, a constant: false for lt, true for ge; `d` data).
+PARTIAL = FLAG.replace(
+    "    setp.ne.s32 %p2, %r1, 1;\n",
+    """    setp.OP.u32 %p20, %r9, 0;
+    ld.global.u32 %r21, [%rd1+16];
+    setp.gt.s32 %p21, %r21, 0;
+    and.pred %p22, %p20, %p21;
+    @%p22 bra $SKIP;
+    mov.u32 %r23, 3;
+    st.relaxed.gpu.global.b32 [%rd1+8], %r23;
+$SKIP:
+    setp.ne.s32 %p2, %r1, 1;
+""",
+)
+# A warp-specialized kernel (direct dispatch, 8 warps: default warps 0-3, partitions warp 7
+# and warp 6, padding warps 4-5): the default's thread 0 stores 1 to x[0], the default spins
+# on it and stores the accepted value to the capture byte smem+32 before its fork barriers;
+# warp 6 loads it after its first fork and, where it is 1, its odd lanes sync barrier 2.
+CAPTURE = """
+    mov.u32 %r1, %tid.x;
+    shr.u32 %r2, %r1, 5;
+    shfl.sync.idx.b32 %r3, %r2, 0, 31, -1;
+    ld.param.u64 %rd1, [k_param_0];
+    setp.lt.u32 %p1, %r3, 4;
+    @!%p1 bra $HDR;
+    setp.eq.u32 %p5, %r1, 0;
+    mov.u32 %r8, 1;
+    @%p5 st.relaxed.gpu.global.b32 [%rd1], %r8;
+$SPIN:
+    ld.acquire.gpu.global.u32 %r50, [%rd1];
+    setp.eq.u32 %p25, %r50, 0;
+    @%p25 bra $SPIN;
+    st.shared.b32 [smem+32], %r50;
+    barrier.sync 1;
+    barrier.sync 1;
+    bra.uni $RET;
+$HDR:
+    barrier.sync 1;
+    setp.gt.u32 %p2, %r3, 6;
+    @!%p2 bra $L2;
+    barrier.sync 1;
+    bra.uni $RET;
+$L2:
+    setp.eq.b32 %p3, %r3, 6;
+    @!%p3 bra $PAD;
+    ld.shared.b32 %r4, [smem+32];
+    barrier.sync 1;
+    setp.ne.u32 %p20, %r4, 1;
+    @%p20 bra $RET;
+    and.b32 %r60, %r1, 1;
+    setp.eq.u32 %p26, %r60, 0;
+    @%p26 bra $RET;
+    bar.sync 2, 32;
+    bra.uni $RET;
+$PAD:
+    barrier.sync 1;
+$RET:
+    ret;"""
+
+
+def assumes(f: "nbar.Facts") -> list[str]:
+    return [
+        x["msg"] for r in f.roles for x in _stmts(r["body"]) if x.get("op") == "assume"
+    ]
 
 
 def sites(f: "nbar.Facts", status: str | None = None) -> list[dict]:
@@ -1004,6 +1162,207 @@ $E1:
     setp.lt.s32 %p6, %r31, %r30;
     @%p6 bra $E1;
     ret;"""
+
+
+class WitnessTest(unittest.TestCase):
+    """The witness pass (frontend/ptx/nbwit.py, KIR change 23)."""
+
+    def test_take_decides_the_repeated_region(self) -> None:
+        f = facts(FLAG)
+        self.assertEqual(f.refusals, [])
+        (s,) = sites(f, "open")
+        self.assertEqual((s["kind"], s["certain"], s["rep"]), ("lane", False, True))
+        self.assertGreater(f.rep_blocked, 0)
+        w = f.witness
+        assert w is not None
+        self.assertEqual(w.sync, {"x": 32})
+        (o,) = sites(w, "open")
+        self.assertEqual((o["kind"], o["certain"], o["rep"]), ("lane", True, False))
+        (sig,) = events(w, "gsig")
+        (take,) = events(w, "gtake")
+        self.assertEqual((sig["tensor"], sig["value"]["v"]), ("x", 1))
+        self.assertEqual((take["tensor"], take["w"]), ("x", 32))
+        self.assertEqual(events(w, "nb_rep"), [])
+        self.assertFalse(w.claims)
+        k = witness_doc(f)
+        self.assertEqual(kir.validate(k), [])
+        self.assertIs(k["nbar"]["witness"], True)
+        self.assertNotIn("representative", k)
+        self.assertNotIn("witness_why", doc(f)["nbar"])
+
+    def test_claimed_ticket(self) -> None:
+        f = facts(CLAIM)
+        w = f.witness
+        assert w is not None
+        (claim,) = events(w, "gclaim")
+        self.assertEqual((claim["tensor"], claim["index"]["v"], claim["value"]["v"]),
+                         ("x", 0, 1))  # fmt: skip
+        self.assertEqual(len(events(w, "gsig")), 1)
+        self.assertEqual(len(events(w, "gtake")), 1)
+        self.assertTrue(w.claims)
+        k = witness_doc(f)
+        self.assertEqual(kir.validate(k), [])
+        self.assertEqual(k["representative"], ["claims"])
+
+    def test_no_witness_without_a_repeated_region(self) -> None:
+        f = facts("""
+    ld.param.u64 %rd1, [k_param_0];
+    ld.acquire.gpu.global.u32 %r1, [%rd1];
+    mov.u32 %r2, 0;
+$LOOP:
+    bar.sync 1, 128;
+    add.s32 %r2, %r2, 1;
+    setp.lt.s32 %p2, %r2, %r1;
+    @%p2 bra $LOOP;
+    ret;""")
+        self.assertEqual((f.rep_blocked, f.witness, f.witness_why), (0, None, ""))
+
+    def test_test_of_another_load_has_no_take(self) -> None:
+        f = facts(FLAG.replace(
+            "    setp.ge.s32 %p1, %r1, 1;\n",
+            "    ld.global.u32 %r5, [%rd1+4];\n    setp.ge.s32 %p1, %r1, %r5;\n"))  # fmt: skip
+        self.assertIsNone(f.witness)
+        self.assertEqual(f.witness_why, "the witness run reaches no certain nb_open")
+        self.assertEqual(doc(f)["nbar"]["witness_why"], f.witness_why)
+
+    def test_unfixed_write_is_dirty(self) -> None:
+        f = facts(FLAG.replace("    @%p9 bra $SPIN;\n", "    red.global.add.u32 [%rd1+8], 1;\n"
+                                                          "    @%p9 bra $SPIN;\n"))  # fmt: skip
+        w = f.witness
+        assert w is not None
+        first = w.roles[0]["body"][0]
+        self.assertEqual((first["ev"], first["tensor"], first["index"]["v"]),
+                         ("gdirty", "x", 2))  # fmt: skip
+        self.assertEqual(kir.validate(witness_doc(f)), [])
+
+    def test_write_of_several_words_is_dirty_per_word(self) -> None:
+        f = facts(FLAG.replace("    @%p9 bra $SPIN;\n", "    st.global.v2.b32 [%rd1+8], {%r9, %r9};\n"
+                                                          "    @%p9 bra $SPIN;\n"))  # fmt: skip
+        w = f.witness
+        assert w is not None
+        dirty = [e for e in w.roles[0]["body"] if e.get("ev") == "gdirty"]
+        self.assertEqual([e["index"] for e in dirty],
+                         [{"e": "const", "w": 64, "v": 2}, {"e": "const", "w": 64, "v": 3}])  # fmt: skip
+
+    def test_threads_storing_different_values_or_words_store_no_one_value(self) -> None:
+        values = FLAG.replace("    @%p9 bra $SPIN;\n",
+                              "    st.relaxed.gpu.global.b32 [%rd1+8], %r9;\n    @%p9 bra $SPIN;\n")  # fmt: skip
+        words = FLAG.replace(
+            "    @%p9 bra $SPIN;\n",
+            """    mul.wide.u32 %rd5, %r9, 4;
+    add.s64 %rd6, %rd1, %rd5;
+    st.relaxed.gpu.global.b32 [%rd6+64], %r9;
+    @%p9 bra $SPIN;
+""",
+        )
+        for body, unseen in ((values, {}), (words, {"x": 1})):
+            w = facts(body).witness
+            assert w is not None
+            self.assertEqual([e["value"]["v"] for e in events(w, "gsig")], [1])
+            self.assertEqual(w.unseen, unseen)
+        w = facts(values).witness
+        assert w is not None
+        dirty = events(w, "gdirty")
+        self.assertEqual([e["index"] for e in dirty], [{"e": "const", "w": 64, "v": 2}])
+
+    def test_take_reaches_the_workers_through_a_capture(self) -> None:
+        f = facts(CAPTURE, threads=256)
+        self.assertEqual(f.refusals, [])
+        w = f.witness
+        assert w is not None
+        takes = {r["w0"]: [e for e in _stmts(r["body"]) if e.get("ev") == "gtake"]
+                 for r in w.roles}  # fmt: skip
+        six = next(r["name"] for r in w.roles if r["w0"] == 6)
+        self.assertEqual(len(takes[0]), 1)  # the default's
+        self.assertEqual(len(takes[6]), 1)  # warp 6's: the capture's take replayed
+        self.assertEqual(takes[6][0]["index"], takes[0][0]["index"])
+        (o,) = sites(w, "open")
+        self.assertEqual((o["role"], o["kind"], o["certain"]), (six, "lane", True))
+        forks = [e for e in events(w, "named_bar") if e.get("all")]
+        self.assertEqual(sorted({e["id"]["v"] for e in forks}), [1])
+        self.assertEqual(kir.validate(witness_doc(f)), [])
+
+    def test_data_exit_of_an_exact_loop(self) -> None:
+        guarded = facts(EXIT).witness
+        assert guarded is not None
+        (msg,) = assumes(guarded)
+        self.assertIn("may leave its loop", msg)
+        self.assertEqual(sites(guarded, "open")[0]["certain"], True)
+        unguarded = facts(EXIT_UNGUARDED).witness  # every CTA would stop: a class loop
+        assert unguarded is not None
+        self.assertEqual(assumes(unguarded), [])
+        self.assertEqual(sites(unguarded, "open")[0]["certain"], True)
+        self.assertEqual(kir.validate(witness_doc(facts(EXIT))), [])
+
+    def test_and_with_a_constant_operand(self) -> None:
+        decided = facts(
+            PARTIAL.replace("OP", "lt")
+        ).witness  # a & d with a false: false
+        assert decided is not None
+        self.assertEqual(
+            sorted(e["value"]["v"] for e in events(decided, "gsig")), [1, 3]
+        )
+        self.assertEqual(assumes(decided), [])
+        cut = facts(
+            PARTIAL.replace("OP", "ge")
+        ).witness  # a true: d decides, the role stops
+        assert cut is not None
+        self.assertEqual([e["value"]["v"] for e in events(cut, "gsig")], [1])
+        (msg,) = assumes(cut)
+        self.assertIn("where its fixed operand does not decide it", msg)
+
+    def test_write_of_part_of_a_word_refuses_the_witness(self) -> None:
+        f = facts(FLAG.replace("    @%p9 bra $SPIN;\n", "    mov.u16 %rs1, 1;\n"
+                                                          "    st.global.b8 [%rd1+9], %rs1;\n"
+                                                          "    @%p9 bra $SPIN;\n"))  # fmt: skip
+        self.assertIsNone(f.witness)
+        self.assertIn("the witness pass cannot map to its words", f.witness_why)
+        self.assertEqual(f.refusals, [])
+
+    def test_and_with_data_decides_where_its_fixed_operand_does(self) -> None:
+        f = facts(
+            FLAG.replace(
+                "    @%p9 bra $SPIN;\n",
+                """    @%p9 bra $SPIN;
+    ld.param.u32 %r20, [k_param_1];
+    ld.acquire.gpu.global.u32 %r21, [%rd1+8];
+    setp.gt.s32 %p20, %r20, 0;
+    setp.gt.s32 %p21, %r21, 0;
+    and.pred %p22, %p20, %p21;
+    @%p22 bra $SPIN;
+""",
+            )
+        )
+        w = f.witness
+        assert w is not None
+        (cut,) = [
+            x for r in w.roles for x in _stmts(r["body"]) if x.get("op") == "assume"
+        ]
+        self.assertIn("the witness run does not fix the branch at PTX line", cut["msg"])
+        self.assertEqual(len(events(w, "gsig")), 1)
+        self.assertEqual(kir.validate(witness_doc(f)), [])
+
+    def test_merge_of_data_binds_an_unknown_value(self) -> None:
+        f = facts(
+            FLAG.replace(
+                "    @%p9 bra $SPIN;\n",
+                """    @%p9 bra $SPIN;
+    ld.param.u32 %r20, [k_param_1];
+    setp.gt.s32 %p20, %r20, 0;
+    mov.u32 %r22, 1;
+    @%p20 bra $J;
+    ld.acquire.gpu.global.u32 %r22, [%rd1+8];
+$J:
+    st.relaxed.gpu.global.b32 [%rd1+12], %r22;
+""",
+            )
+        )
+        w = f.witness
+        assert w is not None
+        (u,) = events(w, "unknown")
+        self.assertEqual(u["w"], 32)
+        self.assertEqual(len(events(w, "gsig")), 2)
+        self.assertEqual(kir.validate(witness_doc(f)), [])
 
 
 def _nest(depth: int) -> str:

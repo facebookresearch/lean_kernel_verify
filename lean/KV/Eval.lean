@@ -288,6 +288,13 @@ structure Host where
   /-- KIR change 18: per claimed word, the CTAs that claimed on it in the previous pass (linear
   index -> claimer index) and their count. -/
   claimOrder : Std.HashMap Word (Std.HashMap Nat Nat × Nat) := {}
+  /-- KIR change 23 (a witness KIR): the distinct values stored to each sync word in the
+  previous pass (`gsig`, every width), the words a write the model does not fix reached in it
+  (`gdirty`, a store of data), and the words whose claims `evalWitness` leaves out of the
+  representative schedule (their claims read no value). -/
+  stores : Std.HashMap Word (Array Int) := {}
+  dirty : Std.HashSet Word := {}
+  excluded : Std.HashSet Word := {}
 
 /-- The kernel has sync tensors (global synchronization events, KIR change 18). -/
 def Host.hasSync (h : Host) : Bool := h.tensors.any (·.decl.sync.isSome)
@@ -388,10 +395,15 @@ inductive Ev where
   violation); the role stops here. -/
   | syncOob (t : Nat) (index : Int)
   /-- KIR change 18: a store of `v` to sync word `w` (on a 64-bit word its high half is a tag),
-  a take of tag `tag` of `w`, a claim adding `add` to `w`. -/
+  a take of tag `tag` of `w`, a claim adding `add` to `w` that read `old` (none: no value, in a
+  witness KIR). -/
   | gsig (w : Word) (v : Int)
   | gwait (w : Word) (tag : Int)
-  | gclaim (w : Word) (add : Int)
+  | gclaim (w : Word) (add : Int) (old : Option Int)
+  /-- KIR change 23: a take of a stored value of `w` that read `v` (`gtake`; none: it read no
+  value and its role stops there), a write of `w` the model does not fix (`gdirty`). -/
+  | gtake (w : Word) (v : Option Int)
+  | gdirty (w : Word)
   deriving BEq
 
 structure TEvent where
@@ -407,7 +419,8 @@ inductive StopWhy where
   | metaOob
   | assume (msg : String) (loc : Loc)
   /-- A take of a tagged word at `loc` whose tag no store of the previous pass carries (KIR
-  change 18): blocked there, forever unless a later pass knows the store (`Run.hangs`). -/
+  change 18), or of a stored value no store of the previous pass passes the test of (KIR change
+  23): blocked there, forever unless a later pass knows the store (`Run.hangs`). -/
   | blocked (loc : Loc)
   deriving Inhabited, BEq
 
@@ -415,7 +428,7 @@ inductive StopWhy where
 def StopWhy.text : StopWhy → String
   | .metaOob => "an out-of-bounds metadata load"
   | .assume msg _ => s!"a model assumption that does not hold ({msg})"
-  | .blocked _ => "a take of a tagged word that no store carries (blocked)"
+  | .blocked _ => "a take of a sync word that no store carries (blocked)"
 
 /-- The reason, as the `not decided` lines print it. -/
 def StopWhy.detail : StopWhy → String
@@ -436,6 +449,10 @@ structure RoleTrace where
   puts : Array (Word × Int × Option Int) := #[]
   claimWords : Array Word := #[]
   blocked : Bool := false
+  /-- KIR change 23: the role's stores (word, value; every width) and the words its writes the
+  model does not fix reached (`gdirty`, stores of data). -/
+  stores : Array (Word × Int) := #[]
+  dirty : Array Word := #[]
 
 /-- Where a stopped trace stopped: the `assume`'s or the blocked take's loc, else its last
 event's (the `metaOob` event). -/
@@ -504,6 +521,9 @@ structure EvalError where
   kind : ErrKind := .unexpected
   /-- Raised by a take whose store is not known (KIR change 18; `stop` too). -/
   blocked : Bool := false
+  /-- Raised by a read of a value the witness run does not fix (KIR change 23; `stop` too): a
+  `let` binds its variable to no value instead (the role stops where such a value is used). -/
+  poisoned : Bool := false
 
 /-! ## Evaluation monad -/
 
@@ -551,8 +571,13 @@ structure St where
   puts : Array (Word × Int × Option Int) := #[]
   claimWords : Array Word := #[]
   relay : Std.HashMap (String × Int × Nat) Int := {}
+  /-- KIR change 23: the role's stores and the words its writes the model does not fix reached
+  (`RoleTrace`). -/
+  stores : Array (Word × Int) := #[]
+  dirty : Array Word := #[]
   /-- Variables of `rget`s of slots no role wrote, or of takes whose store is data: reading one
-  is a model limit, with its message. -/
+  is a model limit, with its message (in a witness KIR, KIR change 23, also claims of words
+  left out of the schedule: reading one stops the role). -/
   poison : Std.HashMap String String := {}
   /-- Under `Ctx.prof`: expression nodes evaluated, and per statement loc (executions, nodes). -/
   evals : Nat := 0
@@ -643,6 +668,8 @@ def evalExpr (loc : Loc) : Expr → M Val
         if why.startsWith blockedPrefix then  -- its putter is blocked: so is this role
           throw { msg := why, loc, context := "", stop := true, why := .blocked loc, blocked := true,
                   kind := .limit }
+        if (← read).host.kernel.witness then  -- the witness run fixes no value here: the role stops
+          throw { msg := why, loc, context := "", stop := true, why := .assume why loc, poisoned := true }
         throwK loc .limit why
       | none => throwAt loc s!"unbound variable {x}"
   | .pid a w => do
@@ -1059,10 +1086,15 @@ def execEvent : Event → M Unit
     let w ← wordOf loc tensor (← evalInt loc idx)
     let x ← evalInt loc v
     emit loc (.gsig w x)
+    let width := (← read).host.syncWidth w.t
     -- a store of a 64-bit word is a tagged store (tag: its high half)
-    if (← read).host.syncWidth w.t == 64 then
+    if width == 64 then
       let u := ((BitVec.ofInt 64 x).toNat : Int)
       modify fun st => { st with puts := st.puts.push (w, u / 2 ^ 32, if data then none else some (u % 2 ^ 32)) }
+    -- KIR change 23: in a witness KIR every store, for its takes (a store of data fixes no value)
+    if (← read).host.kernel.witness then
+      if data then modify fun st => { st with dirty := st.dirty.push w }
+      else modify fun st => { st with stores := st.stores.push (w, ((BitVec.ofInt width x).toNat : Int)) }
   | .gwait tensor idx tag var loc => do
     let w ← wordOf loc tensor (← evalInt loc idx)
     let t := ((BitVec.ofInt 32 (← evalInt loc tag)).toNat : Int)
@@ -1088,21 +1120,35 @@ def execEvent : Event → M Unit
   | .gclaim tensor idx v var wd loc => do
     let w ← wordOf loc tensor (← evalInt loc idx)
     let add ← evalInt loc v
+    let c ← read
+    -- KIR change 23: in a witness KIR, a claim of a word left out of the representative
+    -- schedule (`evalWitness`) or reached by a write the model does not fix reads no value
+    if c.host.kernel.witness && (c.host.excluded.contains w || c.host.dirty.contains w) then
+      let why := if c.host.dirty.contains w
+        then s!"a claim on {tensor} has no value in the witness run: a write whose value the model does not fix reaches the word"
+        else s!"a claim on {tensor} has no value in the witness run: its claims are no outcome of the fetch-adds in the representative schedule, or a store reaches the word"
+      modify fun st => { st with env := st.env.erase var, poison := st.poison.insert var why }
+      emit loc (.gclaim w add none)
+      return
     -- the claimers are the CTAs that claimed on the word in the previous pass, in linear order
     -- (0 of 1 before a pass knows this CTA's turn)
-    let c ← read
-    let (i, g) : Int × Int := match c.host.claimOrder[w]? with
-      | some (m, n) => match m[c.cta]? with
-        | some k => (k, n)
-        | none => (0, 1)
-      | none => (0, 1)
+    let turn : Option (Int × Int) := match c.host.claimOrder[w]? with
+      | some (m, n) => (m[c.cta]?).map fun k => ((k : Int), (n : Int))
+      | none => none
+    if turn.isNone && c.host.kernel.witness then
+      -- KIR change 23: the witness run's claimer stops at a claim whose turn the pass does not
+      -- know (the next pass does: `claimOrderOf`), rather than run on values of another turn
+      modify fun st => { st with claimWords := if st.claimWords.contains w then st.claimWords else st.claimWords.push w }
+      let why := s!"the turn of this CTA's claims on {tensor}[{w.e}] is known from the next pass"
+      throw { msg := why, loc, context := "", stop := true, why := .assume why loc }
+    let (i, g) := turn.getD (0, 1)
     let st ← get
     let k := st.claims.getD w 0
     let old := ((BitVec.ofInt wd (((k : Int) * g + i) * add)).toNat : Int)
     set { st with claims := st.claims.insert w (k + 1), claimed := st.claimed.push (w, old, add),
                   claimWords := if st.claimWords.contains w then st.claimWords else st.claimWords.push w,
-                  env := st.env.insert var ⟨wd, BitVec.ofInt wd old⟩ }
-    emit loc (.gclaim w add)
+                  env := st.env.insert var ⟨wd, BitVec.ofInt wd old⟩, poison := st.poison.erase var }
+    emit loc (.gclaim w add (some old))
   | .rput chan ord field v loc => do
     let o ← evalInt loc ord
     let x ← evalInt loc v
@@ -1124,6 +1170,43 @@ def execEvent : Event → M Unit
           s!"{blockedPrefix}{chan}: slot {o} field {field}, read at {loc}, is one its putter role, blocked at a take, never writes"
         else s!"relay {chan}: the value of slot {o} field {field}, read at {loc} before any write of it by a role of the CTA that puts relay slots, or earlier in this role, is used"
       set { st with env := st.env.erase var, poison := st.poison.insert var why }
+  | .gtake tensor idx acc var wd loc => do
+    let w ← wordOf loc tensor (← evalInt loc idx)
+    let h := (← read).host
+    let name := s!"{tensor}[{w.e}]"
+    let unknown (why : String) : M Unit := do
+      emit loc (.gtake w none)
+      throw { msg := s!"take of {name}: {why}", loc, context := "", stop := true,
+              why := .assume s!"a take of {tensor} reads no one value in the witness run: {why}" loc }
+    if h.dirty.contains w then
+      unknown "a write whose value the model does not fix (an atomic, a reduction, a store of data) reaches the word"
+    if h.claimOrder.contains w || h.excluded.contains w then
+      unknown "the word is claimed too (its fetch-adds change the value a spin reads)"
+    -- the values the spin may accept: the word's start value 0 and the stores of the previous
+    -- pass, each that the test accepts (evaluated with `var` bound to it)
+    let saved := (← get).env[var]?
+    let mut hits : Array Int := #[]
+    for x in #[(0 : Int)] ++ h.stores.getD w #[] do
+      modify fun st => { st with env := st.env.insert var ⟨wd, BitVec.ofInt wd x⟩ }
+      if (← evalCond loc acc) && !hits.contains x then hits := hits.push x
+    modify fun st => { st with env := match saved with
+      | some v => st.env.insert var v
+      | none => st.env.erase var }
+    match hits.toList with
+    | [] =>
+      emit loc (.gtake w none)
+      throw { msg := s!"take of {name}: no store of it passes the spin's test (blocked)", loc, context := "",
+              stop := true, why := .blocked loc, blocked := true, kind := .limit }
+    | [x] =>
+      emit loc (.gtake w (some x))
+      modify fun st => { st with env := st.env.insert var ⟨wd, BitVec.ofInt wd x⟩, poison := st.poison.erase var }
+    | _ => unknown "several values pass the spin's test: which one it reads depends on the schedule"
+  | .gdirty tensor idx loc => do
+    let w ← wordOf loc tensor (← evalInt loc idx)
+    emit loc (.gdirty w)
+    modify fun st => { st with dirty := st.dirty.push w }
+  | .unknown var _ why _ => do
+    modify fun st => { st with env := st.env.erase var, poison := st.poison.insert var why }
 
 def setVar (x : String) (v : Val) : M Unit :=
   modify fun s => { s with env := s.env.insert x v }
@@ -1148,11 +1231,19 @@ def Event.locOf : Event → Loc
   | .bulk_store _ _ _ _ _ _ _ _ l | .bulk_commit l | .bulk_wait _ l
   | .smem_write _ _ _ _ _ _ _ _ _ l | .tmap_write _ _ _ l | .warp_sync l
   | .handoff_put _ _ _ l | .handoff_get _ _ _ l | .gsig _ _ _ _ l | .gwait _ _ _ _ l
-  | .gclaim _ _ _ _ _ l | .rput _ _ _ _ l | .rget _ _ _ _ _ l => l
+  | .gclaim _ _ _ _ _ l | .rput _ _ _ _ l | .rget _ _ _ _ _ l | .gtake _ _ _ _ _ l | .gdirty _ _ l
+  | .unknown _ _ _ l => l
 
 mutual
 def execStmt : Stmt → M Unit
-  | .«let» x e loc => profiled loc do setVar x (← evalExpr loc e)
+  | .«let» x e loc => profiled loc do
+    -- KIR change 23: in a witness KIR a value made from one the run does not fix has none
+    -- either; the role stops only where such a value is used (a condition, an event)
+    if (← read).host.kernel.witness then
+      tryCatch (do setVar x (← evalExpr loc e)) fun err => do
+        unless err.poisoned do throw err
+        modify fun st => { st with env := st.env.erase x, poison := st.poison.insert x err.msg }
+    else setVar x (← evalExpr loc e)
   | .«for» x lb ub step body loc => do
     let (l, ui, si) ← profiled loc do
       let l ← evalExpr loc lb
@@ -1230,7 +1321,7 @@ def runRoleRun (h : Host) (pid : Nat × Nat × Nat) (ri : Nat) (role : Role) (ra
     (ref : Bool := false) : RoleRun :=
   let trace (s : St) (stopped : Bool) (why : StopWhy) (blocked : Bool) : RoleTrace :=
     { role := ri, events := s.trace, stopped, why, claimed := s.claimed, puts := s.puts,
-      claimWords := s.claimWords, blocked }
+      claimWords := s.claimWords, blocked, stores := s.stores, dirty := s.dirty }
   match runM h pid role true (execBlock role.body) rank records cta relay prof ref with
   | .ok () s => { trace := .ok (trace s false .metaOob false), records := s.records, relay := s.relay,
                   evals := s.evals, profLoc := s.profLoc }
@@ -1616,6 +1707,25 @@ def sameOrder (a b : Std.HashMap Word (Std.HashMap Nat Nat × Nat)) : Bool :=
     | some (m', n') => n == n' && m.size == m'.size && m.toList.all fun (k, v) => m'[k]? == some v
     | none => false
 
+/-- KIR change 23: the stores of a run, per word its distinct stored values (every width), and
+the words its writes the model does not fix reached (`gdirty`, stores of data). -/
+def storesOf (ctas : Array CtaTrace) : Std.HashMap Word (Array Int) × Std.HashSet Word := Id.run do
+  let mut m : Std.HashMap Word (Array Int) := {}
+  let mut d : Std.HashSet Word := {}
+  for c in ctas do
+    for t in c.roles do
+      for (w, v) in t.stores do
+        let xs := m.getD w #[]
+        unless xs.contains v do m := m.insert w (xs.push v)
+      for w in t.dirty do
+        d := d.insert w
+  return (m, d)
+
+def sameStores (a b : Std.HashMap Word (Array Int)) : Bool :=
+  a.size == b.size && a.toList.all fun (w, xs) => match b[w]? with
+    | some ys => xs.size == ys.size && xs.all ys.contains
+    | none => false
+
 /-- The passes of a run with sync tensors (module section above), each pass's CTAs evaluated by
 `all` (`evalAll`; KV/SelfCheck.lean's reference evaluation passes its sequential loop), and
 their number. The CTAs of a pass read only the stores and claimers of the previous one, so a
@@ -1627,8 +1737,13 @@ def evalSyncPassesWith (all : Host → Except EvalError (Array CtaTrace)) (h : H
     let ctas ← all h
     let puts ← putsOf h ctas
     let claims := claimOrderOf ctas
-    if samePuts puts h.puts && sameOrder claims h.claimOrder then return ({ host := h, ctas }, p + 1)
-    h := { h with puts, claimOrder := claims }
+    -- (only a witness KIR's roles record stores and dirty words: KIR change 23)
+    let (stores, dirty) := storesOf ctas
+    if samePuts puts h.puts && sameOrder claims h.claimOrder &&
+        (!h.kernel.witness || sameStores stores h.stores && dirty.size == h.dirty.size &&
+          dirty.toList.all h.dirty.contains) then
+      return ({ host := h, ctas }, p + 1)
+    h := { h with puts, claimOrder := claims, stores, dirty }
   throw { msg := s!"tagged words and claims: no pass of {maxPasses} starts from the stores and claimers it ends with",
           loc := "", context := "run", kind := .limit }
 
@@ -1636,10 +1751,11 @@ def evalSyncPassesWith (all : Host → Except EvalError (Array CtaTrace)) (h : H
 def evalSyncPasses (h : Host) (order : List Nat) (maxPasses : Nat := 256) : Except EvalError Run :=
   (·.1) <$> evalSyncPassesWith (evalAll · order) h maxPasses
 
-/-- The claim assignment is an outcome of the fetch-adds iff, per word, the old values its
-claims read are exactly `0, v, …, (T - 1) v` (T claims of `v`): every claiming CTA claims until
-its turn runs past the work, so no value is skipped. Why not, else `none`. -/
-def claimsFeasible (r : Run) : Option String := Id.run do
+/-- Per claimed word (in the order of its first claim), why its claim assignment is not an
+outcome of the fetch-adds: the old values its claims read must be exactly `0, v, …, (T - 1) v`
+(T claims of `v`): every claiming CTA claims until its turn runs past the work, so no value is
+skipped. -/
+def claimChainProblems (r : Run) : Array (Word × String) := Id.run do
   let mut byWord : Std.HashMap Word (Array (Int × Int)) := {}
   let mut order : Array Word := #[]
   for c in r.ctas do
@@ -1647,23 +1763,31 @@ def claimsFeasible (r : Run) : Option String := Id.run do
       for (w, old, add) in t.claimed do
         if !byWord.contains w then order := order.push w
         byWord := byWord.insert w ((byWord.getD w #[]).push (old, add))
+  let mut out := #[]
   for w in order do
     let xs := byWord.getD w #[]
     let name := s!"{(r.host.tensors[w.t]?.map (·.decl.name)).getD "?"}[{w.e}]"
     let v := (xs[0]?.map (·.2)).getD 1
-    if v == 0 || xs.any (·.2 != v) then return some s!"the claims on {name} add different or zero amounts"
+    if v == 0 || xs.any (·.2 != v) then
+      out := out.push (w, s!"the claims on {name} add different or zero amounts")
+      continue
     let m : Int := 2 ^ r.host.syncWidth w.t
     let ds := xs.map fun (o, _) => o % m
-    if ds.any (· % v != 0) then return some s!"a claim on {name} reads a value off the chain j x {v}"
+    if ds.any (· % v != 0) then
+      out := out.push (w, s!"a claim on {name} reads a value off the chain j x {v}")
+      continue
     let ks := (ds.map (· / v)).qsort (· < ·)
-    for (k, j) in ks.zipIdx do
-      if k != (j : Int) then
-        return some s!"the {xs.size} claims on {name} read j x {v} for j = {(ks.toList.take 6)}…, not 0..{xs.size - 1} (a CTA stops claiming before its turn runs past the work)"
-  return none
+    if ks.zipIdx.any fun (k, j) => k != (j : Int) then
+      out := out.push (w, s!"the {xs.size} claims on {name} read j x {v} for j = {(ks.toList.take 6)}…, not 0..{xs.size - 1} (a CTA stops claiming before its turn runs past the work)")
+  return out
 
-/-- The CTAs each CTA of `r` reaches (KIR change 18): t takes a tag a store of s carries,
-through any chain of CTAs; the CTAs of one cluster, and of one `Input.syncGroups` group, reach
-each other. -/
+/-- The claim assignment is an outcome of the fetch-adds (`claimChainProblems` finds no
+word). Why not, else `none`. -/
+def claimsFeasible (r : Run) : Option String := (claimChainProblems r)[0]?.map (·.2)
+
+/-- The CTAs each CTA of `r` reaches (KIR change 18): t takes a tag a store of s carries (KIR
+change 23: or a stored value of a word s stores to), through any chain of CTAs; the CTAs of one
+cluster, and of one `Input.syncGroups` group, reach each other. -/
 def reaches (r : Run) : Array (Array Bool) := Id.run do
   let n := r.ctas.size
   let mut storers : Std.HashMap (Word × Int) (Array Nat) := {}
@@ -1672,13 +1796,23 @@ def reaches (r : Run) : Array (Array Bool) := Id.run do
       for (w, tag, _) in t.puts do
         let xs := storers.getD (w, tag) #[]
         unless xs.contains ci do storers := storers.insert (w, tag) (xs.push ci)
+  -- KIR change 23: every storer of a word reaches each CTA that takes a stored value of it
+  let mut wordStorers : Std.HashMap Word (Array Nat) := {}
+  for (c, ci) in r.ctas.zipIdx do
+    for t in c.roles do
+      for (w, _) in t.stores do
+        let xs := wordStorers.getD w #[]
+        unless xs.contains ci do wordStorers := wordStorers.insert w (xs.push ci)
   let mut succ : Array (Array Nat) := Array.replicate n #[]
   for (c, ci) in r.ctas.zipIdx do
     for t in c.roles do
       for e in t.events do
-        if let .gwait w tag := e.ev then
-          for s in storers.getD (w, tag) #[] do
-            unless s == ci || succ[s]!.contains ci do succ := succ.modify s (·.push ci)
+        let from_ := match e.ev with
+          | .gwait w tag => storers.getD (w, tag) #[]
+          | .gtake w _ => wordStorers.getD w #[]
+          | _ => #[]
+        for s in from_ do
+          unless s == ci || succ[s]!.contains ci do succ := succ.modify s (·.push ci)
   let mut groups : List (List Nat) := r.host.input.syncGroups
   if r.host.csize > 1 then
     let mut byCluster : Std.HashMap (Nat × Nat × Nat) (List Nat) := {}
@@ -1703,28 +1837,32 @@ def reaches (r : Run) : Array (Array Bool) := Id.run do
     out := out.push seen
   return out
 
-/-- The representative claim order (`Event.gclaim`: in each round the claiming CTAs claim in
-linear turn order) is consistent with the order the run's synchronization imposes between
-CTAs, conservatively: where CTA s reaches CTA t (`reaches`), every claim of s on a word comes
-before every claim of t on it, i.e. s claims on it once, in an earlier turn. Why not, else
-`none`. -/
-def claimTurnsFeasible (r : Run) : Option String := Id.run do
-  if r.host.claimOrder.isEmpty then return none
+/-- Per claimed word, why the representative claim order (`Event.gclaim`: in each round the
+claiming CTAs claim in linear turn order) may contradict the order the run's synchronization
+imposes between CTAs, conservatively: where CTA s reaches CTA t (`reaches`), every claim of s on
+a word must come before every claim of t on it, i.e. s claims on it once, in an earlier turn. -/
+def claimTurnProblems (r : Run) : Array (Word × String) := Id.run do
+  if r.host.claimOrder.isEmpty then return #[]
   let mut count : Std.HashMap (Word × Nat) Nat := {}
   for (c, ci) in r.ctas.zipIdx do
     for t in c.roles do
       for (w, _, _) in t.claimed do
         count := count.insert (w, ci) (count.getD (w, ci) 0 + 1)
   let reach := reaches r
+  let mut out := #[]
   for (w, (turn, _)) in r.host.claimOrder.toList do
     let name := s!"{(r.host.tensors[w.t]?.map (·.decl.name)).getD "?"}[{w.e}]"
-    for (s, ts) in turn.toList do
-      for (t, tt) in turn.toList do
-        if s != t && (reach[s]?.bind (·[t]?)).getD false then
-          let ks := count.getD (w, s) 0
-          if ks > 1 || ts ≥ tt then
-            return some s!"CTA {s} reaches CTA {t} (tagged words, cluster or protocol region), but claims on {name} {ks} time(s) in turn {ts} against turn {tt}: the turns may contradict that order"
-  return none
+    let bad := turn.toList.findSome? fun (s, ts) => turn.toList.findSome? fun (t, tt) =>
+      let ks := count.getD (w, s) 0
+      if s != t && (reach[s]?.bind (·[t]?)).getD false && (ks > 1 || ts ≥ tt) then
+        some s!"CTA {s} reaches CTA {t} (tagged words, cluster or protocol region), but claims on {name} {ks} time(s) in turn {ts} against turn {tt}: the turns may contradict that order"
+      else none
+    if let some why := bad then out := out.push (w, why)
+  return out
+
+/-- The representative claim order is consistent with the order the run's synchronization
+imposes between CTAs (`claimTurnProblems` finds no word). Why not, else `none`. -/
+def claimTurnsFeasible (r : Run) : Option String := (claimTurnProblems r)[0]?.map (·.2)
 
 /-- The checks of a whole run `r` (`eval`): its handoffs (`checkHandoffs`; `putters` from
 `handoffPlan`) and its claims (`claimsFeasible`, `claimTurnsFeasible`). -/
@@ -1736,13 +1874,53 @@ def checkRun (k : Kernel) (r : Run) (putters : Std.HashMap String (List Nat)) : 
   if let some why := claimTurnsFeasible r then
     throw { msg := s!"the representative claim order: {why}", loc := "", context := "run", kind := .limit }
 
+/-- The claimed words of a run that some role also stores to (a store the representative
+schedule's turns do not account for). -/
+def claimedStored (r : Run) : Array Word := Id.run do
+  let mut stored : Std.HashSet Word := {}
+  for c in r.ctas do
+    for t in c.roles do
+      for (w, _) in t.stores do stored := stored.insert w
+  let mut out : Array Word := #[]
+  for c in r.ctas do
+    for t in c.roles do
+      for w in t.claimWords do
+        if stored.contains w && !out.contains w then out := out.push w
+  return out
+
+/-- KIR change 23: the run of a witness KIR (`Kernel.witness`) in passes (`evalSyncPassesWith`),
+its claims in the representative schedule wherever that is an outcome of the fetch-adds
+(`claimChainProblems`) and no role stores to the word (`claimedStored`): every other claimed
+word is left out (`Host.excluded`: its claims read no value, which stops the roles that use
+one) and the run is evaluated again from its start without it, until no claimed word is left
+to fail (each round leaves out at least one more word). A role whose take or claim has no value
+in that run stops (an `assume` stop). Each role is evaluated on its own: which of its events
+one schedule of the run reaches, the claims in the order of the values they read and the takes
+after the stores they read (so turns that contradict the run's cross-CTA order hold the claims
+they order: P0-7's `claimTurnProblems` is not needed), is NamedBarriers.lean's `witnessReach`. -/
+def evalWitness (all : Host → List Nat → Except EvalError (Array CtaTrace)) (h : Host) (order : List Nat)
+    (maxRounds : Nat := 64) : Except EvalError Run := do
+  let mut excluded := h.excluded
+  for _ in [0:maxRounds] do
+    let r ← (·.1) <$> evalSyncPassesWith (all · order) { h with excluded }
+    let bad := (claimChainProblems r).map (·.1) ++ (claimedStored r).filter (!excluded.contains ·)
+    if bad.isEmpty then return r
+    excluded := bad.foldl (fun s w => s.insert w) excluded
+  throw { msg := s!"the witness run leaves out claimed words in more than {maxRounds} rounds", loc := "",
+          context := "run", kind := .limit }
+
 /-- `eval` with the CTAs of the run (of each pass) evaluated by `all` (host, role order):
-`evalAll` for `eval`, the sequential reference loop for KV/SelfCheck.lean's `evalRef`. -/
+`evalAll` for `eval`, the sequential reference loop for KV/SelfCheck.lean's `evalRef`. A witness
+KIR (KIR change 23) is evaluated by `evalWitness`. -/
 def evalWith (all : Host → List Nat → Except EvalError (Array CtaTrace)) (k : Kernel) (inp : Input) :
     Except EvalError Run := do
   let h ← setupHost k inp
   let (putters, order) ← handoffPlan k
   let order ← roleOrder k putters order
+  if k.witness then
+    let r ← evalWitness all h order
+    unless putters.isEmpty do checkHandoffs k r putters
+    return r
   let r : Run ← if h.hasSync then (·.1) <$> evalSyncPassesWith (all · order) h
     else pure { host := h, ctas := ← all h order }
   checkRun k r putters

@@ -122,6 +122,12 @@ Rules of kir.md beyond its field tables, which lean/KV relies on:
   `sym` written outside the P1-2 events, `what` naming the writes; on an input where the
   bytes the store reads, [src, src + bytes) with `src` read signed, meet a run, P1-2 is
   undecided (the store's order with those writes is not modeled). Nothing else reads it.
+* P0-6 witness KIR (kir.md, change 23; file suffix .nbw.json): a P0-6 KIR whose "nbar" has
+  "witness" true (a boolean) may also declare sync tensors and carry `gsig` and `gclaim` (then
+  "representative"), and only it has `gtake` {"tensor", "index", "accept", "var", "w"} (the
+  value a spin accepts: "w" the word's width, "accept" a w=1 condition read with "var" bound,
+  which the take then binds), `gdirty` {"tensor", "index"} (a write the run does not fix) and
+  `unknown` {"var", "w" (1, 32 or 64), "why"} (a value the run does not fix, bound to none).
 """
 
 import json
@@ -207,8 +213,14 @@ EVENT_FIELDS = {
     "gclaim": ({"tensor", "index", "value", "var", "w"}, set()),
     "rput": ({"chan", "ord", "field", "value"}, set()),
     "rget": ({"chan", "ord", "field", "var", "w"}, set()),
+    "gtake": ({"tensor", "index", "accept", "var", "w"}, set()),
+    "gdirty": ({"tensor", "index"}, set()),
+    "unknown": ({"var", "w", "why"}, set()),
 }
-SYNC_EVENTS = ("gsig", "gwait", "gclaim")
+SYNC_EVENTS = ("gsig", "gwait", "gclaim", "gtake", "gdirty")
+# The sync events of a P0-6 witness KIR (change 23), and those only it has
+WITNESS_EVENTS = ("gsig", "gclaim", "gtake", "gdirty", "unknown")
+WITNESS_ONLY = ("gtake", "gdirty", "unknown")
 P1_EVENTS = ("tmem", "tmem_wait", "named_bar")
 NB_EVENTS = ("named_bar", "nb_open", "nb_rep")
 NB_KINDS = ("lane", "cond", "loop", "operand", "dispatch")
@@ -310,6 +322,7 @@ class _Checker:
         self.cluster_size = 1  # CTAs per cluster
         self.few_arrivals = []  # (path, arrivals, warps): arrives no P1 role may have
         self.nbar = False  # a P0-6 KIR (top-level "nbar")
+        self.witness = False  # a P0-6 witness KIR ("nbar" {"witness": true}, change 23)
         self.role_index = None  # index of the role being checked
         self.handoffs = []  # (role index, put?, channel, path) of each handoff event
         self.claims = 0  # gclaim events seen
@@ -687,7 +700,9 @@ class _Checker:
                     path,
                     f"{ev} writes '{name}', declared role 'input': declare it 'output' (P0-3 checks it) or 'workspace'",
                 )
-        if self.nbar or ev in ("nb_open", "nb_rep"):
+        if self._witness_routed(ev):
+            self.witness_event(path, ev, s, scope)
+        elif self.nbar or ev in ("nb_open", "nb_rep"):
             self.nb_event(path, ev, s, scope)
         elif ev in ("tma_load", "tma_store", "tma_reduce"):
             self._check_tma_coords(path, s, scope)
@@ -768,8 +783,43 @@ class _Checker:
             elif ri in put_roles:
                 self.err(path, "a role that puts a handoff channel reads one")
 
-    def sync_event(self, path, ev, s, scope):
-        """gsig / gwait / gclaim (kir.md, change 18)."""
+    def _witness_routed(self, ev) -> bool:
+        """`ev` is checked as a witness KIR's event (witness_event): one only a witness KIR
+        has, or a sync event of a witness KIR."""
+        return ev in WITNESS_ONLY or (self.witness and ev in WITNESS_EVENTS)
+
+    def witness_event(self, path, ev, s, scope):
+        """A sync event of a P0-6 witness KIR, `unknown` included; `gtake`, `gdirty` and
+        `unknown` outside one are errors (change 23)."""
+        if not self.witness:
+            self.err(path, f"{ev} outside a P0-6 witness KIR (change 23)")
+        elif ev == "gtake":
+            self.take_event(path, s, scope)
+        elif ev != "unknown":
+            self.sync_event(path, ev, s, scope)
+        else:
+            self.string(f"{path}.why", s["why"])
+            if s["w"] not in WIDTHS or isinstance(s["w"], bool):
+                self.err(f"{path}.w", f"must be one of {WIDTHS}")
+            else:
+                self.bind(f"{path}.var", s["var"], s["w"], scope)
+
+    def take_event(self, path, s, scope):
+        """A witness KIR's `gtake` (change 23): a word of a sync tensor (sync_word), bound at
+        its width, its test a w=1 condition that reads the value as `var`, which the take
+        then binds."""
+        width = self.sync_word(path, s, scope)
+        if s["w"] != width:
+            self.err(f"{path}.w", f"must be the sync word's width {width}")
+        if self.string(f"{path}.var", s["var"]) and s["w"] in WIDTHS:
+            self.cond(
+                f"{path}.accept", s["accept"], {**scope, s["var"]: (s["w"], False)}
+            )
+        self.bind(f"{path}.var", s["var"], s["w"], scope)
+
+    def sync_word(self, path, s, scope):
+        """The width of the sync word a sync event names (`tensor` a sync tensor, `index` a
+        w=32 or w=64 Expr), None if it names none."""
         t = self.tensors.get(s["tensor"]) if isinstance(s["tensor"], str) else None
         width = (
             t["sync"].get("width")
@@ -780,10 +830,14 @@ class _Checker:
             self.err(f"{path}.tensor", f"{s['tensor']!r} is not a sync tensor")
         if self.expr(f"{path}.index", s["index"], scope) not in (32, 64, None):
             self.err(f"{path}.index", "a sync word index must have w=32 or w=64")
-        if ev != "gwait" and self.expr(f"{path}.value", s["value"], scope) not in (
-            width,
-            None,
-        ):
+        return width
+
+    def sync_event(self, path, ev, s, scope):
+        """gsig / gwait / gclaim (kir.md, change 18), gdirty (change 23; gtake: take_event)."""
+        width = self.sync_word(path, s, scope)
+        if ev in ("gsig", "gclaim") and self.expr(
+            f"{path}.value", s["value"], scope
+        ) not in (width, None):
             self.err(f"{path}.value", f"must have the sync word's width {width}")
         if ev == "gsig" and "data_lo" in s:
             self.bool_field(f"{path}.data_lo", s["data_lo"])
@@ -1153,12 +1207,30 @@ class _Checker:
             return
         self.cluster_size = c[0] * c[1] * c[2]
 
+    def _witness_flag(self, k) -> bool:
+        """The P0-6 KIR's `nbar.witness` (change 23): true only as the boolean true."""
+        nbar = k.get("nbar")
+        if not isinstance(nbar, dict) or "witness" not in nbar:
+            return False
+        return (
+            self.bool_field("$.nbar.witness", nbar["witness"])
+            and nbar["witness"] is True
+        )
+
+    def _nb_tensor(self, t) -> bool:
+        """A tensor a P0-6 KIR may declare: a 1-D metadata tensor, in a witness KIR also a
+        sync tensor (change 23)."""
+        if self.witness and "sync" in t:
+            return True
+        return t.get("metadata") is True and len(t.get("shape") or ()) == 1
+
     def kernel(self, k):
         if not self.keys("$", k, TOP_FIELDS, TOP_OPTIONAL):
             return
         self.nbar = "nbar" in k
         if self.nbar and not isinstance(k["nbar"], dict):
             self.err("$.nbar", "expected an object")
+        self.witness = self._witness_flag(k)
         if self.nbar and ("tmem" in k or "p1" in k):
             self.err("$", "a KIR with both 'nbar' (P0-6) and 'tmem' or 'p1' (P1)")
         self._check_header(k)
@@ -1180,15 +1252,11 @@ class _Checker:
                     self.tensors[t["name"]] = t
             for i, t in enumerate(k["tensors"]):
                 self.tensor(f"$.tensors[{i}]", t, host)
-                if (
-                    self.nbar
-                    and isinstance(t, dict)
-                    and (
-                        t.get("metadata") is not True or len(t.get("shape") or ()) != 1
-                    )
-                ):
+                if self.nbar and isinstance(t, dict) and not self._nb_tensor(t):
                     self.err(
-                        f"$.tensors[{i}]", "a P0-6 KIR has only 1-D metadata tensors"
+                        f"$.tensors[{i}]",
+                        "a P0-6 KIR has only 1-D metadata tensors (a witness KIR also "
+                        "sync tensors)",
                     )
         if self.list_field("$.barriers", k["barriers"]):
             if self.nbar and k["barriers"]:

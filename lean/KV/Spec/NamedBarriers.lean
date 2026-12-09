@@ -67,6 +67,12 @@ thread count and whose other roles all ended. A CTA with a stopped role trace (a
 out-of-bounds metadata load, an `assume` that does not hold) is not paired (its later
 events are unknown; Check.lean's `not decided` line covers it): only the single-event
 checks above apply to the events that ran.
+
+A witness KIR (`Kernel.witness`, KIR change 23; references/specs.md "P0-6", witness run) is one
+execution of a P0-6 KIR's model whose role traces Eval.lean evaluates each on its own, a take
+reading the store its test accepts whatever the order. Its only certain violations are the
+certain `nb_open`s, outside every repeated region, that its roles reach in one schedule of the
+run (`witnessReach`): every other finding of it is not decided.
 -/
 import KV.Spec.Common
 
@@ -272,6 +278,180 @@ def pair (h : Host) (c : CtaTrace) (ops : Array (Array Op)) : Option (Bool × Is
                            msg := undecidedMsg s!"barrier {inst.id}: an instance of count {inst.count} ends the CTA with {inst.arrived} threads arrived (an arrive no operation completes)" }), nheld)
   return (none, nheld)
 
+/-! ## The witness run's schedule (KIR change 23) -/
+
+/-- A step of a witness run's role trace that may hold the trace (`witnessReach`). -/
+inductive WStep where
+  /-- A take that read the stored value `v` of word `w` (none: it read none). -/
+  | take (w : Word) (v : Option Int)
+  /-- The trace's `j`-th operation (from 1) on barrier `b` (an index of `witnessReach`'s
+  barriers); `sync`: it waits for its instance. -/
+  | bar (b : Nat) (j : Nat) (sync : Bool)
+  /-- The trace's `i`-th claim (from 0) of word `w`, which read `old` (none: no value). -/
+  | claim (w : Word) (old : Option Int) (i : Nat)
+  /-- An event the trace does not get past: an `nb_open` (a barrier P0-6 cannot count). -/
+  | stop
+  deriving Inhabited
+
+/-- A named barrier of one CTA of a witness run: the count of its first operation, whether every
+operation names that count outside every repeated region, the role traces that use it and the
+sum of their threads. -/
+structure WBar where
+  count : Int
+  regular : Bool
+  users : Array Nat
+  threads : Int
+  deriving Inhabited
+
+/-- The barrier's instances are made of one operation of each trace that uses it, in the order
+of each trace's operations, when its operations are regular and those traces' threads make up
+its count. -/
+def WBar.exact (b : WBar) : Bool := b.regular && b.threads == b.count
+
+/-- The role traces of a witness run, in CTA and trace order (`witnessReach`'s traces): the steps
+of each with their positions, its CTA's index and cluster, and its size; the barriers they use,
+the stores (trace, position) of each word and value (an unsigned integer of the word's width),
+the words some trace stores to, and per claimed word its claims that read a value (old value,
+trace, position). -/
+structure WSteps where
+  steps : Array (Array (Nat × WStep)) := #[]
+  cta : Array Nat := #[]
+  cluster : Array (Nat × Nat × Nat) := #[]
+  size : Array Nat := #[]
+  bars : Array WBar := #[]
+  stores : Std.HashMap (Word × Int) (Array (Nat × Nat)) := {}
+  stored : Std.HashSet Word := {}
+  claims : Std.HashMap Word (Array (Int × Nat × Nat)) := {}
+
+def witnessSteps (r : Run) : WSteps := Id.run do
+  let mut bars : Array WBar := #[]
+  let mut barKey : Std.HashMap (Nat × Int) Nat := {}
+  let mut steps : Array (Array (Nat × WStep)) := #[]
+  let mut ctaOf : Array Nat := #[]
+  let mut clusterOf : Array (Nat × Nat × Nat) := #[]
+  let mut sizes : Array Nat := #[]
+  let mut stores : Std.HashMap (Word × Int) (Array (Nat × Nat)) := {}
+  let mut stored : Std.HashSet Word := {}
+  let mut claims : Std.HashMap Word (Array (Int × Nat × Nat)) := {}
+  for (c, ci) in r.ctas.zipIdx do
+    for t in c.roles do
+      let g := steps.size
+      ctaOf := ctaOf.push ci
+      clusterOf := clusterOf.push (r.host.clusterOf c.pid)
+      sizes := sizes.push t.events.size
+      let mut depth : Nat := 0
+      let mut ops : Std.HashMap Nat Nat := {}
+      let mut nclaims : Std.HashMap Word Nat := {}
+      let mut out : Array (Nat × WStep) := #[]
+      for (e, p) in t.events.zipIdx do
+        match e.ev with
+        | .nbRep b _ => depth := if b then depth + 1 else depth - 1
+        | .nbOpen .. => out := out.push (p, .stop)
+        | .namedBar id count sync _ threads =>
+          let b := barKey.getD (ci, id) bars.size
+          if b == bars.size then
+            bars := bars.push { count, regular := true, users := #[], threads := 0 }
+            barKey := barKey.insert (ci, id) b
+          let x := bars[b]!
+          let fresh := !x.users.contains g
+          bars := bars.set! b { x with regular := x.regular && x.count == count && depth == 0,
+                                       users := if fresh then x.users.push g else x.users,
+                                       threads := if fresh then x.threads + threads else x.threads }
+          let j := ops.getD b 0 + 1
+          ops := ops.insert b j
+          out := out.push (p, .bar b j sync)
+        | .gsig w v =>
+          let u := ((BitVec.ofInt (r.host.syncWidth w.t) v).toNat : Int)
+          stores := stores.insert (w, u) ((stores.getD (w, u) #[]).push (g, p))
+          stored := stored.insert w
+        | .gtake w v => out := out.push (p, .take w v)
+        | .gclaim w _ old =>
+          let i := nclaims.getD w 0
+          nclaims := nclaims.insert w (i + 1)
+          if let some o := old then claims := claims.insert w ((claims.getD w #[]).push (o, g, p))
+          out := out.push (p, .claim w old i)
+        | _ => pure ()
+      steps := steps.push out
+  return { steps, cta := ctaOf, cluster := clusterOf, size := sizes, bars, stores, stored, claims }
+
+/-- KIR change 23: how far each role trace of a witness run gets in one schedule of the run
+(references/specs.md "P0-6", witness run), every trace running as far as its steps let it:
+* a take that read value `v` of its word returns once a store of `v` to the word has run (by a
+  trace of its cluster, or of any CTA when the input's capacity holds every CTA of the launch at
+  once, and every cluster of a cluster launch: P0-7's co-residency); one that read the word's
+  start value 0, only where no trace stores to the word; one that read no value, never;
+* a claim runs once every claim of its word that read a smaller value has run, the trace's
+  second and later claims of a word only when the capacity holds every CTA (the turns of the
+  representative schedule need the claiming CTAs resident at once); one that read no value
+  never runs;
+* a trace's `j`-th operation on a barrier whose instances are made of one operation of each
+  trace that uses it (`WBar.exact`) runs once every such trace has run its `(j-1)`-th one, and
+  a `sync` returns once every such trace has run its `j`-th one (instance `j` is complete); a
+  `sync` on any other barrier never returns, an `arrive` on it runs;
+* an `nb_open` holds its trace.
+In such a schedule each step happens as it does in the traces (a claim reads the value it read,
+a take the store it read, an instance is made of the operations that the traces' order puts in
+it), so the events before the positions reached run in one execution of the model the witness
+KIR fixes. Per CTA (index of `r.ctas`) and role trace (index of its `roles`): the position of the
+first step the trace does not get past (its size if none). -/
+def witnessReach (r : Run) : Array (Array Nat) := Id.run do
+  let h := r.host
+  let W := witnessSteps r
+  let (steps, bars, stores, stored, claims, sizes) := (W.steps, W.bars, W.stores, W.stored, W.claims, W.size)
+  let n := steps.size
+  -- every CTA of the launch (and every cluster) resident at once (P0-7's capacity, Global.lean)
+  let ctas := r.ctas.size
+  let coResident : Bool := match h.input.capacity with
+    | some (cap, ccap) => ctas ≤ cap && (h.csize ≤ 1 || ccap.any (ctas / h.csize ≤ ·))
+    | none => false
+  let clusterOf (g : Nat) : Nat × Nat × Nat := W.cluster.getD g (0, 0, 0)
+  -- the rank of each claim among its word's claims that read a value, by the value read
+  let mut rank : Std.HashMap (Nat × Nat) Nat := {}
+  for (_, xs) in claims.toList do
+    for ((_, g, p), k) in (xs.qsort (·.1 < ·.1)).zipIdx do
+      rank := rank.insert (g, p) k
+  let mut next : Array Nat := Array.replicate n 0
+  let mut issued : Std.HashMap (Nat × Nat) Nat := {}
+  let mut claimed : Std.HashMap Word Nat := {}
+  let total := steps.foldl (· + ·.size) 0
+  for _ in [0:2 * total + 1] do
+    let mut moved := false
+    for g in [0:n] do
+      let mut go := true
+      while go do
+        match steps[g]![next[g]!]? with
+        | none => go := false
+        | some (p, st) =>
+          let reached (g' p' : Nat) : Bool :=
+            p' < ((steps[g']![next[g']!]?.map (·.1)).getD sizes[g']!)
+          let mut ok := false
+          match st with
+          | .stop | .take _ none | .claim _ none _ => ok := false
+          | .take w (some v) =>
+            ok := if v == 0 then !stored.contains w
+              else (stores.getD (w, v) #[]).any fun (g', p') =>
+                reached g' p' && (coResident || clusterOf g' == clusterOf g)
+          | .claim w (some _) i =>
+            ok := (i == 0 || coResident) && claimed.getD w 0 ≥ rank.getD (g, p) 0
+            if ok then claimed := claimed.insert w (claimed.getD w 0 + 1)
+          | .bar b j sync =>
+            let x := bars[b]!
+            if !x.exact then ok := !sync
+            else
+              if issued.getD (b, g) 0 < j && x.users.all (fun u => issued.getD (b, u) 0 + 1 ≥ j) then
+                issued := issued.insert (b, g) j
+                moved := true
+              ok := issued.getD (b, g) 0 ≥ j && (!sync || x.users.all fun u => issued.getD (b, u) 0 ≥ j)
+          if ok then
+            next := next.modify g (· + 1)
+            moved := true
+          else go := false
+    if !moved then break
+  let mut out : Array (Array Nat) := r.ctas.map fun _ => #[]
+  for g in [0:n] do
+    out := out.modify (W.cta.getD g 0) (·.push ((steps[g]![next[g]!]?.map (·.1)).getD sizes[g]!))
+  return out
+
 /-- P0-6 findings of one CTA. A finding inside a repeated region (`nb_rep`; it may run no
 pass) is not certain. In a CTA with a role trace cut short (an out-of-bounds
 metadata load, an `assume` that does not hold; `CtaTrace.complete` false) only the checks
@@ -279,21 +459,29 @@ of single events that ran (certain whatever comes later): the repeated regions a
 pairing need every role's whole trace, so they are not evaluated there (Check.lean's
 `not decided` line covers the CTA), as the ledger specs skip such clusters
 (`Run.clusters`). A complete CTA is paired, its held arrivals counted (`Out.held`), even when
-a finding before the pairing decides it. -/
-def ctaOut (h : Host) (c : CtaTrace) : Out := Id.run do
+a finding before the pairing decides it. `reach` (a witness run, KIR change 23): per role trace
+the position `witnessReach` gives; then a certain `nb_open` outside every repeated region is
+certain only at or before it, and every other finding is not decided (a count, the pairing:
+they rest on role traces whose takes may read stores that no execution orders before them). -/
+def ctaOut (h : Host) (c : CtaTrace) (reach : Option (Array Nat) := none) : Out := Id.run do
   let mut out : Out := {}
   let threads : Int := c.roles.foldl (fun a t => a + roleThreads h t.role) 0
-  for t in c.roles do
+  for (t, ti) in c.roles.zipIdx do
     let ctx := h.roleCtx c.pid t.role
     let mut seen : Array (Loc × String) := #[]  -- each nb_open once per role (loops repeat it)
     let mut depth : Nat := 0  -- the repeated regions around the event
-    for e in t.events do
+    for (e, p) in t.events.zipIdx do
       match e.ev with
       | .nbRep b _ => depth := if b then depth + 1 else depth - 1
       | .nbOpen cert why =>
         unless seen.contains (e.loc, why) do
           seen := seen.push (e.loc, why)
-          let cert := cert && depth == 0
+          let ran := match reach with
+            | some rs => p ≤ rs.getD ti 0
+            | none => true
+          let cert := cert && depth == 0 && ran
+          let why := if ran || cert then why
+            else s!"{why} (not reached in a schedule of the witness run's takes, claims and named barriers)"
           out := out.add cert { loc := e.loc, context := ctx, msg := if cert then why else undecidedMsg why }
       | .namedBar id count _ _ _ =>
         -- frontend/kir.py rejects a count that is not a positive multiple of 32 (the barrier
@@ -305,7 +493,8 @@ def ctaOut (h : Host) (c : CtaTrace) : Out := Id.run do
             some s!"barrier {id}: count {count} exceeds the CTA's {threads} threads: no instance completes"
           else none
         if let some m := bad then
-          out := out.add (depth == 0) { loc := e.loc, context := ctx, msg := if depth == 0 then m else undecidedMsg m }
+          let cert := depth == 0 && reach.isNone
+          out := out.add cert { loc := e.loc, context := ctx, msg := if cert then m else undecidedMsg m }
       | _ => pure ()
   if !c.complete then return out
   let ops := c.roles.map items
@@ -317,11 +506,17 @@ def ctaOut (h : Host) (c : CtaTrace) : Out := Id.run do
                            msg := undecidedMsg s!"barrier {id}: role {h.roleName r} uses it in a region repeated a number of times the model does not fix, and role {h.roleName s} uses it too: how many instances each takes part in is not known" }
   if !out.ok then return out
   match found with
-  | some (cert, i) => return out.add cert i
+  | some (cert, i) =>
+    if cert && reach.isSome then return out.add false { i with msg := undecidedMsg s!"{i.msg} (in a witness run)" }
+    return out.add cert i
   | none => return out
 
-/-- P0-6 findings of a run. -/
-def analyze (r : Run) : Out := r.ctas.foldl (fun o c => o.append (ctaOut r.host c)) {}
+/-- P0-6 findings of a run (of a witness run: `ctaOut` with `witnessReach`). -/
+def analyze (r : Run) : Out :=
+  if r.host.kernel.witness then
+    let reach := witnessReach r
+    r.ctas.zipIdx.foldl (fun o (c, ci) => o.append (ctaOut r.host c (some (reach.getD ci #[])))) {}
+  else r.ctas.foldl (fun o c => o.append (ctaOut r.host c)) {}
 
 /-- P0-6 on one run. -/
 def Holds (r : Run) : Prop := (analyze r).ok = true

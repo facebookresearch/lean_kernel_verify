@@ -10,3 +10,8 @@ pairing 1 arrival(s) held under the warp-ahead reading
 forced_pair !held under the warp-ahead reading
 all_exit !waits forever
 all_exit_two !waits forever
+wit_ticket !cta (0,0,0) role a: bar.sync
+wit_excluded !cta (1,0,0) role a: bar.sync
+wit_dirty_claim !role a: bar.sync
+wit_take_claimed !role a: bar.sync
+wit_claim_stored !role a: bar.sync

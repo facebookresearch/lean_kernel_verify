@@ -210,6 +210,18 @@ class Facts:
         default_factory=dict
     )  # metadata tensor -> elem bytes (KIR loads)
     written: list | None = None  # the tensors the kernel may write (None: unknown)
+    # nb_opens only a repeated region keeps from being certain (the witness pass runs then)
+    rep_blocked: int = 0
+    # the witness pass (nbwit.py, kir.md change 23): its Facts, or why there are none
+    witness: "Facts | None" = None
+    witness_why: str = ""
+    # the tensors an atomic or a strong load accesses (the witness pass's sync tensors)
+    synced: frozenset = frozenset()
+    # of a witness pass's Facts: sync tensor -> word width, claims made, writes of sync
+    # words the run does not fix and does not see (nbwit.py, trust item 7)
+    sync: dict = field(default_factory=dict)
+    claims: bool = False
+    unseen: dict = field(default_factory=dict)  # sync tensor -> writes not seen
 
 
 class _Fallback(Exception):
@@ -268,7 +280,26 @@ def _lanes(cls) -> tuple:
 
 class _Memory(M.Memory):
     """mem.Memory's addresses and parameters, with no event: every load is a value of
-    its class, every other memory instruction a no-op (its results data)."""
+    its class, every other memory instruction a no-op (its results data). `synced`: the
+    tensors an atomic or a strong load accesses (the witness pass's sync tensors,
+    nbwit.py)."""
+
+    synced: set
+
+    def seen(self, a) -> None:
+        """Note the tensor of global address a in `synced` (an atomic's, a strong load's)."""
+        p = None if a is None or isinstance(a, interp.Data) else M.peel(a)
+        if p is not None and p[0][2].startswith("%g:"):
+            self.__dict__.setdefault("synced", set()).add(p[0][2][3:])
+
+    def seen_atomic(self, tr, i, mn: str) -> None:
+        """`seen` for a global atomic or reduction (nothing for any other instruction)."""
+        if not mn.startswith(("atom", "red")) or "shared" in mn:
+            return
+        try:
+            self.seen(self.address(tr, i.operands[1 if mn.startswith("atom") else 0]))
+        except interp.Unsupported:
+            pass
 
     def execute(self, tr, i, mn: str) -> None:
         try:
@@ -290,6 +321,7 @@ class _Memory(M.Memory):
             for r in R.dests(i):
                 tr.env[r] = tr._val(f"the CLC response at {tr.where(i)}", cls, (r,))
             return
+        self.seen_atomic(tr, i, mn)
         nondet = mn.startswith("atom")  # each thread's atomic returns its own value
         for r in R.dests(i):
             tr.env[r] = NbData(f"{i.opcode} at {tr.where(i)}", "t", nondet)
@@ -301,6 +333,7 @@ class _Memory(M.Memory):
         except interp.Unsupported:
             a = None
         if ops.strong(i.opcode):
+            self.seen(a)
             tr.strong_load(i, a)
             return
         p = None if isinstance(a, interp.Data) else M.peel(a)
@@ -886,7 +919,10 @@ class _Nb(interp.Translator):
 
     def _open(self, i, mn, kind, certain, why, vals) -> None:
         """An nb_open event: a barrier P0-6 cannot count (module doc); not certain inside
-        a repeated region, which may run no pass."""
+        a repeated region, which may run no pass (counted in the context's `rep_blocked`:
+        the witness pass, nbwit.py, may decide it)."""
+        if certain and self.reps:
+            self.ctx["rep_blocked"] += 1
         certain = bool(certain) and self.reps == 0
         what = f"{i.opcode} {', '.join(str(o[1]) for o in i.operands)}"
         why = f"{what} at PTX line {i.line}: {why}"
@@ -1064,6 +1100,11 @@ class _Nb(interp.Translator):
 
     def _data_if(self, node, c) -> None:
         """Both arms unmasked (a data condition), registers merged by class."""
+        env0, arms = self._data_arms(node)
+        self._data_merge(node, c, env0, arms)
+
+    def _data_arms(self, node) -> tuple:
+        """The environment before a data If and after each of its arms, run unmasked."""
         env0, arms = self.env, []
         for side, seq in ((1, node.then), (0, node.else_)):
             self.env = dict(env0)
@@ -1071,6 +1112,11 @@ class _Nb(interp.Translator):
             self.run(seq)
             self.regions.pop()
             arms.append(self.env)
+        return env0, arms
+
+    def _data_merge(self, node, c, env0, arms) -> None:
+        """The join of a data If: its registers merged by class (a rotated spin's accepted
+        value published)."""
         keys = self._guard(node, env0)
         self.env = dict(env0)
         self.cur = node.branch
@@ -1150,15 +1196,18 @@ class _Nb(interp.Translator):
         return cmp, typ, setp.operands[1][1], setp.operands[2]
 
     def _div_if(self, node, c, reason) -> None:
-        """A divergent If around barriers: both arms, every barrier in them an nb_open."""
+        """A divergent If around barriers: both arms, every barrier in them an nb_open (the
+        join outside the divergent region)."""
         self.div.append(reason)
         try:
             if isinstance(c, interp.Data):
-                self._data_if(node, c)
+                env0, arms = self._data_arms(node)
             else:
                 self._masked_if(node, c)
+                return
         finally:
             self.div.pop()
+        self._data_merge(node, c, env0, arms)
 
     def _rep_if(self, node, c, dec=None) -> None:
         """An If on a condition uniform over the role (class-u data, or a symbol) around
@@ -1703,31 +1752,49 @@ def _split_entries(blocks, succ, cyc, entries, preds, split) -> None:
 # ---------------------------------------------------------------------------- KIR
 
 
+def _doc_input(facts: Facts, x: dict, names: dict, witness: bool) -> dict:
+    """`document`'s KIR input of input `x`: its value of every param `names` names, grid,
+    flags, the metadata tensors' contents and, in a witness KIR, its co-resident capacity;
+    KeyError names a missing param value or metadata tensor."""
+    missing = sorted(set(names) - set(x["params"]))
+    missing += sorted(
+        f"metadata {t}" for t in facts.meta if t not in x.get("metadata", {})
+    )
+    if missing:
+        raise KeyError(f"input {x['name']} has no value for {missing}")
+    out = {"name": x["name"], "params": {n: x["params"][n] for n in names},
+           "grid": list(x["grid"]), "flags": dict(x.get("flags", {}))}  # fmt: skip
+    if facts.meta:
+        out["metadata"] = {t: x["metadata"][t] for t in facts.meta}
+    if witness and "capacity" in x:
+        out["capacity"] = x["capacity"]
+    return out
+
+
 def document(facts: Facts, kernel: str, source: str, case_name: str, inputs: list,
              compiler: dict | None = None, tensors: list | tuple = (),
-             tensor_params: dict | None = None) -> dict:  # fmt: skip
+             tensor_params: dict | None = None, witness: bool = False) -> dict:  # fmt: skip
     """The P0-6 KIR (kir.md, change 14) of a variant: the Facts' roles and the params
     they read, one input per launch (`inputs`: {"name", "params" (a value for every param
     of the Facts and of `tensor_params`), "grid", "flags", "metadata"}), the metadata
     tensors the roles load (`tensors`: their KIR declarations, whose shape and stride
     params `tensor_params` names with their widths), and the classification of every
     barrier site under "nbar" (informational, for audit). KeyError names an input without
-    a param's value or a metadata tensor's contents."""
+    a param's value or a metadata tensor's contents. `witness`: the witness KIR of the
+    witness pass's Facts (kir.md change 23: `nbar.witness` true, `tensors` also its sync
+    tensors, `representative` ["claims"] where it claims, and an input's `capacity` the
+    co-resident capacity P0-7 takes); else, where the barrier pass ran the witness pass and
+    it gave no KIR, `nbar.witness_why` says why (audit)."""
     names = {**facts.params, **(tensor_params or {})}
-    ins = []
-    for x in inputs:
-        missing = sorted(set(names) - set(x["params"]))
-        missing += sorted(
-            f"metadata {t}" for t in facts.meta if t not in x.get("metadata", {})
-        )
-        if missing:
-            raise KeyError(f"input {x['name']} has no value for {missing}")
-        ins.append({"name": x["name"], "params": {n: x["params"][n] for n in names},
-                    "grid": list(x["grid"]), "flags": dict(x.get("flags", {})),
-                    **({"metadata": {t: x["metadata"][t] for t in facts.meta}}
-                       if facts.meta else {})})  # fmt: skip
+    ins = [_doc_input(facts, x, names, witness) for x in inputs]
     keys = ("role", "op", "id", "count", "loc", "ptx_line", "status", "kind", "certain",
             "rep", "why")  # fmt: skip
+    info: dict = {
+        "block": list(facts.block),
+        "dispatch": facts.dispatch,
+        "split_blocks": len(facts.split),
+        "sites": [{k: x[k] for k in keys} for x in facts.sites],
+    }
     doc = {
         "kir_version": 1,
         "kernel": kernel,
@@ -1746,14 +1813,15 @@ def document(facts: Facts, kernel: str, source: str, case_name: str, inputs: lis
             }
             for r in facts.roles
         ],  # fmt: skip
-        "nbar": {
-            "block": list(facts.block),
-            "dispatch": facts.dispatch,
-            "split_blocks": len(facts.split),
-            "sites": [{k: x[k] for k in keys} for x in facts.sites],
-        },  # fmt: skip
+        "nbar": info,
         "case": {"name": case_name, "inputs": ins},
     }
+    if witness:
+        info.update(witness=True, unseen=facts.unseen)
+        if facts.claims:
+            doc["representative"] = ["claims"]
+    elif facts.witness_why:
+        info["witness_why"] = facts.witness_why
     if facts.target in ("sm_100", "sm_103"):
         doc["target"] = facts.target
     if compiler:
@@ -1775,10 +1843,30 @@ def translate(ptx_text: str, entry: str, launch_records: list, pol: dict,
     if T.guarded(facts, lambda: _translate(facts, ptx_text, entry, launch_records, pol,
                                            module)):  # fmt: skip
         facts.roles, facts.sites, facts.params = [], [], {}
+        return facts
+    if facts.rep_blocked:  # the witness pass (nbwit.py) may decide those nb_opens
+        w = Facts(entry)
+        sync = {t: 8 * pol["tensors"][t]["elem_bytes"] for t in sorted(facts.synced)
+                if pol["tensors"].get(t, {}).get("elem_bytes") in (4, 8)}  # fmt: skip
+        if T.guarded(w, lambda: _translate(w, ptx_text, entry, launch_records, pol, module,
+                                           witness=sync)):  # fmt: skip
+            # the P0-6 KIR stands whatever stops the witness pass (an error says so)
+            r = w.refusals[0]
+            facts.witness_why = (f"the witness pass failed: {r['msg']}" if r["kind"] == "error"
+                                 else r["msg"])  # fmt: skip
+        elif not any(s.get("certain") for s in w.sites):
+            facts.witness_why = "the witness run reaches no certain nb_open"
+        else:
+            facts.witness = w
     return facts
 
 
-def _translate(facts, text, entry, records, pol, module=None) -> None:
+def _translate(facts, text, entry, records, pol, module=None, witness=None) -> None:
+    """The barrier pass (facts.synced: the tensors an atomic or a strong load accesses), or
+    with `witness` (sync tensor -> word width) the witness pass (nbwit.py: its memory and
+    translator, the warp-specialize captures, each role's writes of sync words the run does
+    not fix at its start)."""
+    memory, cls, forwards = _pass_classes(witness)
     module = module or parse.parse(text)
     fn = module.function(entry)
     # a copy, so that the caller's module stays as it is
@@ -1793,14 +1881,15 @@ def _translate(facts, text, entry, records, pol, module=None) -> None:
     align = {v.name: v.align for v in module.vars + fn.vars if v.space == "shared"}
     written = (pol["nb_written"] if "nb_written" in pol
                else writes(text, entry, pol["params"], module))  # fmt: skip
-    mem = _Memory(cfg, pol["params"], pol["tensors"],
-                  {**pol, "shared_symbols": shared, "records": records, "target": facts.target,
-                   "shared_align": align, "dispatch": False,
-                   "written": None if written is None else set(written)})  # fmt: skip
+    mem = memory(cfg, pol["params"], pol["tensors"],
+                 {**pol, "shared_symbols": shared, "records": records, "target": facts.target,
+                  "shared_align": align, "dispatch": False, "nb_sync": witness or {},
+                  "written": None if written is None else set(written)})  # fmt: skip
     facts.written = written
     k = interp.Kernel(fn, mem, locs, facts.block, facts.cluster, pol["max_iters"],
                       split=True, vectorize=False, srclocs=srclocs,
                       switches=switches,
+                      captures={} if forwards and dispatch is not None else None,
                       gate_at=dispatch.gate if dispatch is not None else None)  # fmt: skip
     facts.dispatch = dispatch is not None
     forks = {id(i) for i in fn.instructions() if facts.dispatch and C._is_fork(i)}
@@ -1814,7 +1903,8 @@ def _translate(facts, text, entry, records, pol, module=None) -> None:
         return loop_ids[key]
 
     ctx = {"forks": forks, "dispatch": facts.dispatch, "loads": {}, "spins": {},
-           "pub": {}, "loop_instrs": loop_instrs, "nsym": 0, "sym_ou": set()}  # fmt: skip
+           "pub": {}, "loop_instrs": loop_instrs, "nsym": 0, "sym_ou": set(),
+           "rep_blocked": 0, "takes": {}, "claims": False, "unseen": {}, "cls": cls}  # fmt: skip
     nwarps = facts.block[0] // 32
     for role in roles:
         tree = R.build(cfg, role)
@@ -1824,13 +1914,37 @@ def _translate(facts, text, entry, records, pol, module=None) -> None:
         ctx["bars"], ctx["defs"] = {}, {}
         for tr in _role(k, tree, role.name, warps[0], len(warps), ctx, role.gate):
             name = _name(pol["family"], role.name, tr, warps)
+            # (the witness pass: the role's writes of sync words it does not fix first)
             facts.roles.append({"name": name, "w0": tr.w0, "warps": tr.nw,
-                                "body": tr.stmts})  # fmt: skip
+                                "body": [*getattr(tr, "dirty", {}).values(), *tr.stmts]})  # fmt: skip
             facts.sites += [{**s, "role": name} for s in tr.sites]
+    _finish(facts, ctx, mem, pol["tensors"], witness or {})
+
+
+def _pass_classes(witness: dict | None) -> tuple:
+    """(memory class, translator class, whether warp-specialize captures are forwarded) of
+    the barrier pass, or with `witness` of the witness pass (nbwit.py)."""
+    from . import nbwit  # nbwit.py subclasses this module's classes
+
+    if witness is None:
+        return _Memory, _Nb, False
+    return nbwit.witness_memory(), nbwit.witness_translator(), True
+
+
+def _finish(facts, ctx: dict, mem, tensors: dict, sync: dict) -> None:
+    """The Facts a translation fills from its context and memory: the nb_opens only a
+    repeated region keeps from being certain, the witness pass's claims, unseen writes and
+    the sync tensors its events name, the tensors an atomic or a strong load accesses, the
+    params read and the metadata tensors loaded."""
+    facts.rep_blocked, facts.claims, facts.unseen = (
+        ctx["rep_blocked"], ctx["claims"], ctx["unseen"])  # fmt: skip
+    used = {n.get("tensor") for r in facts.roles for n in _events(r["body"])}
+    facts.sync = {t: w for t, w in sync.items() if t in used}
+    facts.synced = frozenset(getattr(mem, "synced", ()))
     facts.params = dict(sorted(mem.used_params.items()))
     loaded = {n["tensor"] for r in facts.roles for n in T._expr_nodes(r["body"])
               if n.get("e") == "load"}  # fmt: skip
-    facts.meta = {t: pol["tensors"][t]["elem_bytes"] for t in sorted(loaded)}
+    facts.meta = {t: tensors[t]["elem_bytes"] for t in sorted(loaded)}
 
 
 def writes(ptx_text: str, entry: str, params: list, module=None) -> list | None:
@@ -1850,11 +1964,22 @@ def _name(family: str, role: str, tr, warps) -> str:
     return f"{role}:w{tr.w0}-{tr.w0 + tr.nw - 1}"
 
 
+def _events(stmts):
+    """The event statements of a statement list, nested ones included."""
+    for s in stmts:
+        if s.get("op") == "event":
+            yield s
+        for key in ("body", "then", "else"):
+            if key in s:
+                yield from _events(s[key])
+
+
 def _role(k, tree, name: str, w0: int, nw: int, ctx: dict, gate=None) -> list:
     """The translators of one role, after splitting it into warp ranges (translate.py
     split_role, without the P0 prologues; `gate`: cfg.Role.gate), their region keys
-    signed (_sign)."""
-    out = T.split_role(lambda a, n: _Nb(k, tree, a, n, name, ctx, (w0, nw)), tree, w0,
+    signed (_sign); the context's `cls` translates (_Nb, or the witness pass's)."""
+    cls = ctx["cls"]
+    out = T.split_role(lambda a, n: cls(k, tree, a, n, name, ctx, (w0, nw)), tree, w0,
                        nw, gate)  # fmt: skip
     _sign(out)
     return out

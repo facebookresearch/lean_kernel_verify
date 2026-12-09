@@ -140,7 +140,8 @@ python3 -I $S/scripts/lkv.py check K.kir.json... --out DIR   # Layer 2 alone on 
   division by zero, a barrier ledger that does not converge (P0-2, P0-4), another
   CTA's TMA bytes that balance only if a landing completes a later phase than its
   issue order shows (P0-4), a named barrier P0-6 cannot count or pair for certain
-  (an `nb_open` not marked certain, a pairing that may depend on timing), P1-1
+  (an `nb_open` not marked certain, or in a repeated region the witness run does not
+  decide, a pairing that may depend on timing), P1-1
   pairs only the lockstep contents (U1) or a named barrier used with two counts in
   no fixed per-phase pattern might order and unordered pairs after a wait the ledger
   finds blocked (U2), P1-2's undecided pairs U1-U4 and stores whose source meets
@@ -335,7 +336,20 @@ A verdict depends on exactly these items (`design.md`, "Trust base"):
    for arrive-based protocols the warp-ahead reading (no role runs a whole instance
    of a named barrier ahead of the others; the report counts the arrivals it holds or
    may hold), and the PTX ISA's rule that threads that exit release a barrier without a
-   thread count (`bar.sync a`).
+   thread count (`bar.sync a`). A P0-6 FAIL that the witness run decides (an `nb_open`
+   in a region on a value that comes through global memory; `specs.md` "P0-6", witness
+   run; report.json marks the verdict `witness` and its note names what it rests on) also
+   rests on: the published-value reading of the words it takes (a spin accepts the one
+   store its test accepts, and no order the P0-6 KIR does not carry, such as an mbarrier
+   wait between the take and that store, keeps the store from it: the run's schedule
+   orders takes, claims and named barriers only); the start value 0 of the sync words
+   (checked against the recorded contents where no earlier launch writes the tensor,
+   assumed where one does, e.g. a kernel that zeroes it); P0-7's representative claim
+   schedule where it claims (checked to be an outcome of the fetch-adds that agrees with
+   the run's order; second claims and cross-cluster takes only with a co-resident capacity
+   of every CTA, as P0-7 derives it); and, where the witness pass does not see some writes
+   of a tensor the run takes (`nbar.unseen`), on those writes supplying no value a take
+   accepts.
 8. **P1-2 only:** the P1 ledger and the role splitting of item 6; the PTX ISA
    reading that `cp.async.bulk.wait_group.read` also covers the store's tensormap
    read; `elect.sync` electing the same lane for the same membermask (a store and a

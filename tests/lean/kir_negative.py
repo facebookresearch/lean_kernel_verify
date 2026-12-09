@@ -249,6 +249,81 @@ NB_MUTATIONS = [
     for ev in ("gload", "gstore", "gatomic")
 ]
 
+# P0-6 witness KIRs (tests/lean/nb wit_*, references/kir.md change 23)
+WITNESS_MUTATIONS = [
+    (
+        "wit_ticket",
+        "a take outside a witness KIR",
+        lambda k: k["nbar"].pop("witness"),
+        "gtake outside a P0-6 witness KIR (change 23)",
+    ),
+    (
+        "wit_ticket",
+        "a witness flag that is not a boolean",
+        lambda k: k["nbar"].update(witness=1),
+        "expected a boolean",
+    ),
+    (
+        "wit_ticket",
+        "a take bound at another width than its word's",
+        lambda k: gs_ev(k, "gtake").update(w=64),
+        "must be the sync word's width 32",
+    ),
+    (
+        "wit_ticket",
+        "a take whose test is no condition",
+        lambda k: gs_ev(k, "gtake").update(accept=c(1)),
+        "w=1",
+    ),
+    (
+        "wit_ticket",
+        "a take whose test reads a variable bound nowhere",
+        lambda k: gs_ev(k, "gtake").update(
+            accept={
+                "e": "cmp",
+                "o": "eq",
+                "a": {"e": "var", "name": "zz", "w": 32},
+                "b": c(0),
+                "w": 1,
+            }
+        ),  # fmt: skip
+        "unbound variable 'zz'",
+    ),
+    (
+        "wit_dirty",
+        "a write the run does not fix of a tensor that is no sync tensor",
+        lambda k: gs_ev(k, "gdirty").update(tensor="out"),
+        "'out' is not a sync tensor",
+    ),
+    (
+        "wit_unknown",
+        "an unknown value of width 16",
+        lambda k: gs_ev(k, "unknown").update(w=16),
+        "must be one of (1, 32, 64)",
+    ),
+    (
+        "wit_unknown",
+        "an unknown value without its reason",
+        lambda k: gs_ev(k, "unknown").pop("why"),
+        "missing field 'why'",
+    ),
+    (
+        "uniform",
+        "an unknown value outside a witness KIR",
+        lambda k: nb_body(k).append(
+            {
+                "op": "event",
+                "ev": "unknown",
+                "var": "u",
+                "w": 32,
+                "why": "w",
+                "loc": "x.py:1",
+            }
+        ),  # fmt: skip
+        "unknown outside a P0-6 witness KIR (change 23)",
+    ),
+]
+
 
 def drop(e, *fields):  # the event without `fields`
     for f in fields:
@@ -990,6 +1065,8 @@ TABLES = (
     ("nb", NB_MUTATIONS),
     # Global-synchronization fixtures (tests/lean/gsync, references/kir.md change 18)
     ("gsync", GSYNC_MUTATIONS),
+    # P0-6 witness KIR fixtures (tests/lean/nb, references/kir.md change 23)
+    ("nb", WITNESS_MUTATIONS),
 )
 
 

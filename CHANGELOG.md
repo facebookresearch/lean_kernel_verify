@@ -28,6 +28,13 @@ First public release.
   `assume`, a model assumption: false on an input, its role stops there and the input
   is undecided) and 19 (`bulk_store` `misses`: the byte runs a store source without
   static bounds must miss on each input, checked by P1-2 alone, U5 where it meets one).
+- P0-6 witness run (KIR change 23): where an `nb_open` is certain but for a repeated
+  region around it, the barrier pass also writes a witness KIR (`.nbw.json`), one
+  execution of the model in which claims take their turn in the representative
+  schedule, spins take the one stored value their test accepts (events `gtake`,
+  `gdirty`, `unknown`; `nbar.witness`), so the region becomes exact control; Lean
+  schedules the run's takes, claims and named barriers and its certain `nb_open`s that
+  schedule reaches decide the P0-6 KIR's undecided inputs as FAILs.
   `lkv.py` reports P0-6 with the P0 specs (report.json `variants_nb`,
   `nb_not_checked`; report.md "P0-6 under the warp-ahead reading" and "P0-6 barrier
   sites not counted") and each P1 spec in a section of its own; `--p1-strict` and

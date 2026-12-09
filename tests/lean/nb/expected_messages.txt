@@ -25,3 +25,25 @@ rep_bad_count nb.py:6: cta (0,0,0) role all: not decided on this input: barrier 
 all_counted nb.py:4: cta (0,0,0) role w0_1: barrier 0: role w0_1 waits forever: 64 of the 128 threads arrive on its instance
 all_mixed nb.py:3: cta (0,0,0) role a: not decided on this input: barrier 0: role a waits forever: 96 of the 128 threads arrive on its instance (roles [a, b])
 all_cycle nb.py:3: cta (0,0,0) role a: barrier 0: role a waits forever
+wit_ticket nb.py:7: cta (1,0,0) role a: bar.sync 1, 128 at PTX line 7: inside a branch on data
+wit_cross nb.py:6: cta (1,0,0) role a: bar.sync 1, 128 at PTX line 6: inside a branch on data
+wit_blocked nbw.py:4: cta (0,0,0) role a: not decided on this input: 2 role trace(s) stop at a take of a sync word that no store carries (blocked)
+wit_two nbw.py:5: cta (0,0,0) role a: not decided on this input: 2 role trace(s) stop at a model assumption that does not hold (a take of sync reads no one value in the witness run: several values pass the spin's test: which one it reads depends on the schedule)
+wit_dirty nbw.py:4: cta (0,0,0) role a: not decided on this input: 2 role trace(s) stop at a model assumption that does not hold (a take of sync reads no one value in the witness run: a write whose value the model does not fix (an atomic, a reduction, a store of data) reaches the word)
+wit_dirty_claim nbw.py:5: cta (0,0,0) role a: not decided on this input: 2 role trace(s) stop at a model assumption that does not hold (a claim on sync has no value in the witness run: a write whose value the model does not fix reaches the word)
+wit_excluded nbw.py:5: cta (1,0,0) role a: not decided on this input: 1 role trace(s) stop at a model assumption that does not hold (a claim on sync has no value in the witness run: its claims are no outcome of the fetch-adds in the representative schedule, or a store reaches the word)
+wit_unknown nb.py:6: cta (1,0,0) role a: bar.sync 1, 128 at PTX line 6: inside a branch on data
+wit_unknown nbw.py:5: cta (0,0,0) role a: not decided on this input: 2 role trace(s) stop at a model assumption that does not hold (a value outside the run)
+wit_take_claimed nbw.py:4: cta (0,0,0) role a: not decided on this input: 2 role trace(s) stop at a model assumption that does not hold (a take of sync reads no one value in the witness run: the word is claimed too (its fetch-adds change the value a spin reads))
+wit_claim_stored nbw.py:5: cta (0,0,0) role a: not decided on this input: 2 role trace(s) stop at a model assumption that does not hold (a claim on sync has no value in the witness run: its claims are no outcome of the fetch-adds in the representative schedule, or a store reaches the word)
+wit_cross nb.py:6: cta (1,0,0) role a: not decided on this input: bar.sync 1, 128 at PTX line 6: inside a branch on data (not reached in a schedule of the witness run's takes, claims and named barriers)
+wit_cycle nb.py:8: cta (0,0,0) role c: not decided on this input: bar.sync 2, 64 at PTX line 8: under a lane condition (not reached in a schedule of the witness run's takes, claims and named barriers)
+wit_nocycle nb.py:8: cta (0,0,0) role c: bar.sync 2, 64 at PTX line 8: under a lane condition
+wit_turns nb.py:8: cta (0,0,0) role a: not decided on this input: bar.sync 1, 128 at PTX line 8: inside a branch on data (not reached in a schedule of the witness run's takes, claims and named barriers)
+wit_rr nb.py:6: cta (0,0,0) role a: bar.sync 1, 128 at PTX line 6: inside a branch on data
+wit_rr nb.py:6: cta (0,0,0) role a: not decided on this input: bar.sync 1, 128 at PTX line 6: inside a branch on data (not reached in a schedule of the witness run's takes, claims and named barriers)
+wit_turn_stop nb.py:9: cta (1,0,0) role a: bar.sync 1, 128 at PTX line 9: inside a branch on data
+wit_arrive_ahead nb.py:8: cta (0,0,0) role c: not decided on this input: bar.sync 2, 64 at PTX line 8: under a lane condition (not reached in a schedule of the witness run's takes, claims and named barriers)
+wit_bar_shared nb.py:4: cta (0,0,0) role a: not decided on this input: bar.sync 2, 64 at PTX line 4: under a lane condition (not reached in a schedule of the witness run's takes, claims and named barriers)
+wit_take_zero nb.py:6: cta (0,0,0) role c: bar.sync 2, 64 at PTX line 6: under a lane condition
+wit_take_zero nb.py:6: cta (0,0,0) role c: not decided on this input: bar.sync 2, 64 at PTX line 6: under a lane condition (not reached in a schedule of the witness run's takes, claims and named barriers)

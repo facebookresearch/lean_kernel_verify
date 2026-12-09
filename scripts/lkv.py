@@ -189,6 +189,29 @@ def has_sync(k):
     return any(t.get("sync") for t in k.get("tensors", []))
 
 
+def witness_info(k):
+    """What a P0-6 witness KIR's FAILs rest on besides P0-6's trust items (kir.md change 23;
+    merge_witness's note): the tensors its takes read, the words it claims on (the
+    representative claim schedule), the writes of sync tensors its frontend did not see
+    (`nbar.unseen`, per tensor) and the sync tensors whose start value 0 its frontend could
+    not check (`nbar.start_assumed`, with why), or None for any other KIR."""
+    nb = k.get("nbar")
+    if not isinstance(nb, dict) or nb.get("witness") is not True:
+        return None
+    taken, claimed = set(), set()
+    stack = [s for r in k.get("roles", []) for s in r.get("body", [])]
+    while stack:
+        st = stack.pop()
+        if st.get("ev") == "gtake":
+            taken.add(st["tensor"])
+        elif st.get("ev") == "gclaim":
+            claimed.add(st["tensor"])
+        stack += [x for key in ("body", "then", "else") for x in st.get(key, [])]
+    return {"taken": sorted(taken), "claimed": sorted(claimed),
+            "unseen": dict(nb.get("unseen") or {}),
+            "start_assumed": dict(nb.get("start_assumed") or {})}  # fmt: skip
+
+
 # Outcomes of a verdict and of a run (module doc), and the run's exit status.
 OUTCOMES = ("PASS", "FAIL", "ERROR", "UNDECIDED")
 EXIT_STATUS = {"PASS": 0, "UNDECIDED": 0, "FAIL": 1, "ERROR": 2}
@@ -418,6 +441,8 @@ def frontend_report(report, log, what, failed=False):
         nb = e.get("nb")
         if nb and nb["status"] == "checked":
             kirs.append(Path(nb["kir"]))
+            if nb.get("witness"):  # its witness KIR (merge_witness)
+                kirs.append(Path(nb["witness"]))
         elif nb:
             kind = "error" if nb["status"] == "error" else "gap"
             NB_NOT_CHECKED.append({**base, "variant": f"{name}.nb", "kind": kind,
@@ -454,8 +479,8 @@ def run_ttgir(case_path, root, fe, logs, sel, target, jobs=1):
     )
     if status != 0:
         raise RuntimeError(f"TTGIR dump failed:\n{tail(logs / 'dump.log')}")
-    for old in [*fe.glob("*.kir.json"), *fe.glob("*.nb.json"), *fe.glob("*.p1.json"),
-                *fe.glob("report.json")]:  # fmt: skip
+    for old in [*fe.glob("*.kir.json"), *fe.glob("*.nb.json"), *fe.glob("*.nbw.json"),
+                *fe.glob("*.p1.json"), *fe.glob("report.json")]:  # fmt: skip
         old.unlink()
     # Its exit status says only whether some P0 KIR failed: report.json has the rest.
     buck_run(
@@ -696,6 +721,10 @@ def check_kir(path, lean_dir, sources, timeout, threads=2):
         entry["p1_specs"] = kir.labels(k)
     if "nbar" in k and isinstance(k["nbar"], dict):
         entry["nb_sites"] = k["nbar"].get("sites", [])
+        if (info := witness_info(k)) is not None:
+            entry["witness"] = info
+        elif k["nbar"].get("witness_why"):
+            entry["nb_witness_why"] = k["nbar"]["witness_why"]
     errors = kir.validate(k)
     if errors:
         return dict(entry, status="invalid_kir", error="; ".join(errors[:10]))
@@ -777,7 +806,113 @@ def layer2(kirs, out, sources, jobs, timeout):
                 f"lean {n}/{len(kirs)} {e['variant']}: {state} ({e.get('seconds', '-')} s)"
             )
             results.append(e)
-    return sorted(results, key=lambda e: e["variant"])
+    return merge_witness(sorted(results, key=lambda e: e["variant"]))
+
+
+def merge_witness(results):
+    """The P0-6 witness KIRs' verdicts (kir.md change 23; variant `<v>.nbw`, of the P0-6
+    KIR `<v>.nb`): a witness KIR is one execution of its P0-6 KIR's model, so its FAIL of an
+    input (a certain nb_open that the execution's schedule reaches) replaces the P0-6 KIR's
+    UNDECIDED verdict of that input, with a note of what it rests on (witness_note), and
+    where the P0-6 KIR proves PASS the two disagree (ERROR, an LKV bug); its other verdicts
+    say nothing and are dropped with its entry. The P0-6 KIR's entry keeps the witness KIR
+    (`nb_witness`) and its Lean seconds (`nb_witness_seconds`; md_witness). A witness KIR that
+    does not check (invalid, a Lean error) leaves the P0-6 KIR's verdicts as they are and says
+    why (`nb_witness_why`). A witness KIR without its P0-6 KIR (`lkv.py check` of a lone
+    `.nbw.json`) keeps its FAILs (noted) and makes its PASSes UNDECIDED."""
+    by = {e["variant"]: e for e in results}
+    out = []
+    for e in results:
+        if not e["variant"].endswith(".nbw"):
+            out.append(e)
+            continue
+        base = by.get(e["variant"].removesuffix(".nbw") + ".nb")
+        if base is None:
+            out.append(_lone_witness(e))
+            continue
+        base.update(nb_witness=e["kir"], nb_witness_seconds=e.get("seconds"))
+        if e["status"] != "checked":
+            base["nb_witness_why"] = (
+                f"its witness KIR did not check: {e.get('error', e['status'])}"
+            )
+            continue
+        if base["status"] == "checked":
+            _adopt_witness(base, e)
+    return out
+
+
+def _adopt_witness(base, e):
+    """merge_witness for a checked P0-6 KIR entry `base` and its checked witness entry `e`."""
+    witnessed = {i["name"]: i for i in e["inputs"]}
+    for inp in base["inputs"]:
+        w = witnessed.get(inp["name"], {"specs": {}})
+        for label in LABELS_NB:
+            ws, s = w["specs"].get(label), inp["specs"].get(label)
+            if ws is None or s is None or ws["outcome"] != "FAIL":
+                continue
+            if s["outcome"] == "UNDECIDED":
+                inp["specs"][label] = _noted(dict(ws, witness=True), e)
+            elif s["outcome"] == "PASS":
+                s["outcome"] = "ERROR"
+                s["counterexamples"].append(
+                    {"loc": "", "context": "P0-6 witness run", "source": None,
+                     "line_text": None,
+                     "msg": "the witness KIR fails where the P0-6 KIR passes"})  # fmt: skip
+
+
+def _lone_witness(e):
+    """merge_witness for a witness entry without its P0-6 KIR: its FAILs noted, its PASSes
+    UNDECIDED (one execution of the model shows no PASS)."""
+    for inp in e.get("inputs", []):
+        for label in LABELS_NB:
+            s = inp["specs"].get(label)
+            if s is None:
+                continue
+            if s["outcome"] == "FAIL":
+                _noted(s, e)
+            elif s["outcome"] == "PASS":
+                s["outcome"] = "UNDECIDED"
+                s["counterexamples"].append(
+                    {"loc": "", "context": "P0-6 witness run", "source": None,
+                     "line_text": None,
+                     "msg": "not decided: a witness KIR's PASS holds for one execution of the "
+                            "model only"})  # fmt: skip
+    return e
+
+
+def witness_note(info):
+    """What a FAIL of a witness KIR with `witness_info` `info` rests on (merge_witness)."""
+    rests = ["the published-value reading of the words its takes read (each take reads the "
+             "one store its test accepts, and no store or mbarrier order that the P0-6 KIR "
+             "does not carry keeps that store from it)"]  # fmt: skip
+    start = {t: why for t, why in info.get("start_assumed", {}).items()
+             if t in info.get("taken", ())}  # fmt: skip
+    if start:
+        rests.append("the start value 0 of the words of "
+                     + ", ".join(f"{t} ({why})" for t, why in sorted(start.items())))  # fmt: skip
+    if info.get("claimed"):
+        rests.append(
+            f"the representative claim schedule of {', '.join(info['claimed'])}"
+        )
+    unseen = {
+        t: n for t, n in info.get("unseen", {}).items() if t in info.get("taken", ())
+    }
+    if unseen:
+        rests.append(
+            "the writes of sync words its frontend does not see (nbar.unseen: "
+            + ", ".join(f"{n} of {t}" for t, n in sorted(unseen.items()))
+            + ") supplying no value its takes accept"
+        )
+    return ("witnessed by one schedule of the P0-6 witness run (kir.md change 23); it rests "
+            "on " + "; ".join(rests))  # fmt: skip
+
+
+def _noted(s, e):
+    """Spec result `s` of witness entry `e` with witness_note added."""
+    s["notes"].append({"loc": "", "context": "P0-6 witness run", "source": None,
+                       "line_text": None, "msg": witness_note(e.get("witness") or {})})  # fmt: skip
+    s["note_count"] += 1
+    return s
 
 
 # ------------------------------------------------------------------- reports
@@ -1470,6 +1605,28 @@ def md_p1_spec(report, label, variants, no_verdicts):
     return out
 
 
+def md_witness(report):
+    """P0-6 witness runs (kir.md change 23, merge_witness): per P0-6 variant with a witness
+    KIR, its Lean seconds, the inputs whose P0-6 FAIL it witnesses, or why it decides none."""
+    vs = [v for v in report.get("variants_nb", [])
+          if v.get("nb_witness") or v.get("nb_witness_why")]  # fmt: skip
+    if not vs:
+        return []
+    out = ["## P0-6 witness runs", "",
+           "A witness KIR is one execution of its P0-6 KIR's model in which values that come",
+           "through global memory are fixed (references/specs.md \"P0-6\", witness run); only",
+           "its FAILs count.", "",
+           "| variant | witness KIR | Lean s | FAILs witnessed |", "|---|---|---|---|"]  # fmt: skip
+    for v in vs:
+        got = [i["name"] for i in v.get("inputs", [])
+               if any(s.get("witness") for s in i["specs"].values())]  # fmt: skip
+        what = ", ".join(map(code, got)) or v.get("nb_witness_why") or "none"
+        name = code(Path(v["nb_witness"]).name) if v.get("nb_witness") else "none"
+        out.append(f"| {code(v['variant'])} | {name} "
+                   f"| {v.get('nb_witness_seconds', '-')} | {what} |")  # fmt: skip
+    return out
+
+
 def md_nb_sites(report):
     """P0-6: what the barrier pass found at each named barrier site it could not count
     (nb_open), from the P0-6 KIRs ("nbar"), and the variants whose pairing rests on the
@@ -1545,6 +1702,7 @@ def markdown(report):
         lambda r: md_gaps(p0, nv, labels),
         md_notes,
         md_variants,
+        md_witness,
         md_nb_sites,
         md_p1,
     ):

@@ -1823,7 +1823,10 @@ def build_nb(
     gives the input's contents, metadata_contents, as in _input): such tensors are left
     out before the pass, which runs once. `geometry`: the all-preferred cluster
     geometry, as build_ptx's (the cluster dims, and with them the CTA's rank and the
-    cluster special registers that may decide which warps reach a barrier)."""
+    cluster special registers that may decide which warps reach a barrier). Where the
+    barrier pass ran its witness pass (nbar.Facts.witness: kir.md change 23), the
+    witness KIR is the result's `_witness` (_kir writes it as <name>.nbw.json), its sync
+    tensors declared as the P0 KIR's (role workspace, `sync` width)."""
     from ..ptx import nbar, parse as ptx_parse, translate as T
 
     launches = _launches(dump, key)
@@ -1851,24 +1854,95 @@ def build_nb(
     facts = nbar.translate(text, fn.name, records, pol, module)
     if facts.refusals:
         raise KirError(facts.refusals[0]["msg"], kind=facts.refusals[0]["kind"])
+    name = f"{dump['case']}/{key}" + (geometry_suffix(geometry) if geometry else "")
+    doc = _nb_document(facts, dump, case, launches, (key, spec, written, name))
+    if facts.witness is not None:
+        _add_witness(
+            doc, facts.witness, dump, case, launches, (key, spec, written, name)
+        )
+    return doc
+
+
+def _add_witness(
+    doc: dict, witness, dump: dict, case: dict, launches: list, what: tuple
+) -> None:
+    """build_nb's witness KIR of P0-6 KIR `doc` (`_witness`), its sync words' start value 0
+    checked (_start_values); one that cannot be made or is invalid (frontend/kir.py) is none,
+    the P0-6 KIR's `nbar.witness_why` says why: the P0-6 KIR stands whatever happens to its
+    witness KIR."""
+    try:
+        assumed = _start_values(witness.sync, case, launches)
+        w = _nb_document(witness, dump, case, launches, what, witness=True)
+    except (KirError, KeyError) as e:
+        doc["nbar"]["witness_why"] = f"the witness KIR cannot be made: {e}"
+        return
+    if assumed:
+        w["nbar"]["start_assumed"] = assumed
+    violations = kir_contract.validate(w)
+    if violations:
+        doc["nbar"]["witness_why"] = ("invalid witness KIR (frontend/kir.py): "
+                                      + "; ".join(violations[:5]))  # fmt: skip
+        return
+    doc["_witness"] = w
+
+
+def _start_values(sync: dict, case: dict, launches: list) -> dict:
+    """The sync tensors of a witness KIR whose words Lean takes to start at 0 (Eval.lean's
+    takes) without the dump showing it, with why: an earlier launch writes the tensor (the
+    dump's CPU run skips it, so its recorded contents are stale) or its contents were not
+    recorded; KirError if the case's `metadata_contents` or the recorded contents of a launch
+    no earlier launch writes hold a nonzero word."""
+    assumed = {}
+    for name in sync:
+        for inp, launch in launches:
+            got = _given(case, inp, name)
+            stale = launch["stale"].get(name)
+            if got is None and stale:
+                w = stale[0]
+                assumed[name] = (f"launch {w['launch']} of {w['kernel']} (argument "
+                                 f"{w['param']}) writes it before this launch")  # fmt: skip
+                continue
+            vals = got if got is not None else launch["args"][name].get("values")
+            if vals is None:
+                assumed[name] = "its contents were not recorded"
+            elif any(int(v) for v in vals):
+                raise KirError(f"sync tensor {name} of input {inp['name']} does not start at 0 "
+                               "(the witness run's takes read the start value 0)")  # fmt: skip
+    return assumed
+
+
+def _nb_document(facts, dump: dict, case: dict, launches: list, what: tuple,
+                 witness: bool = False) -> dict:  # fmt: skip
+    """build_nb's KIR of the barrier pass's Facts (or of its witness pass's, `witness`):
+    its metadata tensors, the witness KIR's sync tensors, their params, the inputs."""
+    from ..ptx import nbar
+
+    key, spec, written, name = what
     tensors = [{"name": n, "kind": "global", "elem_bytes": eb,
                 "shape": [K.var(f"{n}.shape.0", 64)], "strides": [K.var(f"{n}.stride.0", 64)],
                 "role": "input", "segments": None, "metadata": True}
                for n, eb in facts.meta.items()]  # fmt: skip
-    tparams = {f"{n}.{f}.0": 64 for n in facts.meta for f in ("shape", "stride")}
+    tensors += [{"name": n, "kind": "global", "elem_bytes": w // 8,
+                 "shape": [K.var(f"{n}.shape.0", 64)], "strides": [K.var(f"{n}.stride.0", 64)],
+                 "role": "workspace", "segments": None, "metadata": False, "sync": {"width": w}}
+                for n, w in facts.sync.items() if witness]  # fmt: skip
+    declared = [t["name"] for t in tensors]
+    tparams = {f"{n}.{f}.0": 64 for n in declared for f in ("shape", "stride")}
     params = [
         {"name": n, "type": f"i{w}"} for n, w in {**facts.params, **tparams}.items()
     ]
-    inputs = [_input(_input_name(inp, launch, key), inp, launch, params, tensors, spec,
-                     case, written, {})
+    # a witness KIR's inputs carry P0-7's co-resident capacity (Lean's witnessReach: the
+    # schedules that need every CTA resident at once)
+    capacity = _capacity(dump, spec) if witness else {}
+    inputs = [{**_input(_input_name(inp, launch, key), inp, launch, params, tensors, spec,
+                        case, written, {}), **capacity}
               for inp, launch in launches]  # fmt: skip
     compiler = {
         "name": dump["compiler"]["name"],
         "version": dump["compiler"]["version"],
     }
-    name = f"{dump['case']}/{key}" + (geometry_suffix(geometry) if geometry else "")
     return nbar.document(facts, dump["kernel"], case.get("source", ""), name, inputs,
-                         compiler, tensors, tparams)  # fmt: skip
+                         compiler, tensors, tparams, witness=witness)  # fmt: skip
 
 
 # The passes of to_kir (translate_all), in the order of their log lines: the P0
@@ -1877,6 +1951,7 @@ def build_nb(
 # message.
 PASSES = ("p0", "nb", "p1")
 KIR_SUFFIX = {"p0": ".kir.json", "nb": ".nb.json", "p1": ".p1.json"}
+WITNESS_SUFFIX = ".nbw.json"  # a P0-6 pass's witness KIR (kir.md change 23)
 PASS_NAME = {"p0": "P0 translation", "nb": "P0-6 pass", "p1": "P1 pass"}
 
 
@@ -1894,6 +1969,7 @@ class Done(NamedTuple):
     p1: tuple = ()
     exc: str = ""
     others: tuple = ()
+    witness: bool = False  # a P0-6 pass's witness KIR too (<name>.nbw.json, build_nb)
 
 
 def geometries(dump: dict, key: str) -> list:
@@ -1934,10 +2010,12 @@ def _variants(dump: dict, key: str, pas: str) -> list:
 
 def _kir(where: Path, dump: dict, case: dict, pas: str, key: str, geometry) -> tuple:
     """Pass `pas` of one variant: (its KIR, checked against the KIR contract, or None for
-    a P1 pass that decides no spec; the P1 pass's results per spec, else None)."""
-    results = None
+    a P1 pass that decides no spec; the P1 pass's results per spec, else None; the P0-6
+    pass's witness KIR, checked alike, else None)."""
+    results = witness = None
     if pas == "nb":
         kir, what = build_nb(where, dump, key, case, geometry), "P0-6 KIR contract"
+        witness = kir.pop("_witness", None)
     elif pas == "p1":
         (kir, results), what = (
             build_ptx(where, dump, key, case, geometry, p1=True),
@@ -1952,7 +2030,7 @@ def _kir(where: Path, dump: dict, case: dict, pas: str, key: str, geometry) -> t
     if violations:
         raise KirError(f"{what} (frontend/kir.py): {'; '.join(violations[:5])}",
                        kind="error")  # fmt: skip
-    return kir, results
+    return kir, results, witness
 
 
 def _task(where: Path, dump: dict, case: dict, task: tuple) -> Done:
@@ -1963,7 +2041,7 @@ def _task(where: Path, dump: dict, case: dict, task: tuple) -> Done:
     P1 passes never stop the P0 KIRs)."""
     pas, name, key, geometry = task
     try:
-        kir, results = _kir(where, dump, case, pas, key, geometry)
+        kir, results, witness = _kir(where, dump, case, pas, key, geometry)
     except (KirError, SliceError, OpError, ParseError) as e:
         return Done(failure_kind(e), str(e), exc=type(e).__name__)
     except Exception as e:  # noqa: BLE001 - see the docstring
@@ -1977,8 +2055,12 @@ def _task(where: Path, dump: dict, case: dict, task: tuple) -> Done:
             *(first[0] if first else ("none", "nothing to check")), others=others
         )
     (where / f"{name}{KIR_SUFFIX[pas]}").write_text(json.dumps(kir))
+    if witness is not None:
+        (where / f"{name}{WITNESS_SUFFIX}").write_text(json.dumps(witness))
     decided = tuple(s for s, (k, _t) in (results or {}).items() if k == "kir")
-    return Done("kir", summary(kir), decided, others=others)
+    return Done(
+        "kir", summary(kir), decided, others=others, witness=witness is not None
+    )
 
 
 def _child(where: Path, dump: dict, case: dict, task: tuple, conn) -> None:
@@ -2098,6 +2180,10 @@ class Report:
                     e |= out if r.kind == "kir" else {**out, "kind": r.kind}
                 elif pas == "nb":
                     e["nb"] = {"status": p1specs.STATUS[r.kind], **out}
+                    if r.witness:
+                        e["nb"]["witness"] = str(
+                            self.path.parent / f"{name}{WITNESS_SUFFIX}"
+                        )
                 else:
                     e["p1"] = p1_entries(out.get("kir", ""), r)
             entries.append(e)

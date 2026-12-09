@@ -400,6 +400,16 @@ it names in `elision_flags` the flags that select a mask-elided fast path.
    FAIL that needs no arrive is a forced pairing (no `arrive` ran before it in the
    pairing, outside every repeated region), or a certain divergence the model admits
    (strong loads may differ between threads; spin loops end in different iterations).
+   A FAIL of the witness run (kir.md change 23, `specs.md` "P0-6", witness run: a certain
+   `nb_open` that one schedule of the run's takes, claims and named barriers reaches)
+   also rests on: the published-value reading of the words it takes (a spin accepts the
+   one store its test accepts, and no order the P0-6 KIR does not carry, such as an
+   mbarrier wait between the take and that store, keeps the store from it); the start
+   value 0 of the sync words (checked against the recorded contents where no earlier
+   launch writes the tensor, else assumed and noted); item 10's representative claim
+   schedule and co-resident capacity where the run claims twice or takes a store of
+   another cluster; and, where the witness pass does not see some writes of a tensor the
+   run takes (`nbar.unseen`), on those writes supplying no value a take accepts.
 8. For P1-2 only (`specs.md`, "P1-2"): item 6's P1 ledger, role splitting and pair
    search (the cursor search); the PTX ISA reading that `cp.async.bulk.wait_group.read`
    also waits for the reads of the store's tensormap (its `.read` text lists them);
@@ -431,6 +441,15 @@ it names in `elision_flags` the flags that select a mask-elided fast path.
    `add r, r, c` per loop, every back edge checked to add c; the trip budget bounding
    their values), and each element's own pairing (a put of one element is ordered only
    against gets of it).
+10. For P0-7 only (kir.md change 18, `specs.md` "P0-7"): its optimistic progress; a
+    tagged word's store of a tag being the one store every take of that tag reads (not
+    overwritten before them); relay slots written once per slot and CTA and delivered to
+    their reads by the ring's handshake; the representative claim schedule (the claiming
+    CTAs claim in turn; checked to be an outcome of the fetch-adds and, conservatively, to
+    agree with the order tagged words, clusters and protocol teams impose between CTAs; a
+    PASS on it is reported UNDECIDED, a FAIL is witnessed by it); the occupancy model
+    behind `capacity`; and for protocol regions the single-transaction warp accesses of
+    proto.py's automata.
 
 A verdict covers the inputs in the case file, not all shapes. The report says
 so.

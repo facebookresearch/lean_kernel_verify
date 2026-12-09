@@ -1213,6 +1213,35 @@ class GlobalSyncInputTest(unittest.TestCase):
     """KIR change 18 input fields of a launch: its co-resident capacity, the case's
     metadata_contents and the intended writes of tensors a KIR does not write."""
 
+    def test_witness_sync_words_start_at_zero(self):
+        # kir.md change 23: a witness KIR's sync words start at 0 (Lean's takes read it):
+        # checked against the recorded contents of a launch no earlier launch writes and the
+        # case's metadata_contents, assumed (with why) where an earlier launch writes the tensor
+        # or nothing was recorded
+        def launch(values=None, stale=None):
+            rec = {} if values is None else {"values": values}
+            return {"args": {"s": rec}, "stale": {"s": stale} if stale else {}}
+
+        inp = {"name": "i"}
+        zero, dirty = launch([0, 0]), launch([0, 5])
+        earlier = launch([7, 7], [{"launch": 0, "kernel": "k0", "param": "z"}])
+        self.assertEqual(
+            to_kir._start_values({"s": 32}, {"inputs": []}, [(inp, zero)]), {}
+        )
+        with self.assertRaisesRegex(
+            to_kir.KirError, "sync tensor s of input i does not start at 0"
+        ):
+            to_kir._start_values({"s": 32}, {"inputs": []}, [(inp, dirty)])
+        self.assertEqual(
+            to_kir._start_values({"s": 32}, {"inputs": []}, [(inp, earlier)]),
+            {"s": "launch 0 of k0 (argument z) writes it before this launch"},
+        )
+        self.assertEqual(to_kir._start_values({"s": 32}, {"inputs": []}, [(inp, launch())]),
+                         {"s": "its contents were not recorded"})  # fmt: skip
+        given = {"inputs": [], "metadata_contents": {"s": [0, 3]}}
+        with self.assertRaisesRegex(to_kir.KirError, "does not start at 0"):
+            to_kir._start_values({"s": 32}, given, [(inp, earlier)])
+
     def test_capacity_needs_one_cta_per_sm(self):
         dump = {"num_sms": 6, "target": {"max_shared_mem": 232448}}
         self.assertEqual(

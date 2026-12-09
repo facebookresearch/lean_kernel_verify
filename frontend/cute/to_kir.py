@@ -1073,33 +1073,87 @@ def translate_nb(case: dict, dump: dict, recs: list, launches: list, las: list,
                 "status": "error" if r["kind"] == "error" else "refused",
                 "error": r["msg"],
             }
-        tensors = [{"name": n, "kind": "global", "elem_bytes": eb,
-                    "shape": [{"e": "var", "w": 64, "name": f"{n}.nb_len"}],
-                    "strides": [{"e": "const", "w": 64, "v": 1}], "segments": None,
-                    "role": "input", "metadata": True} for n, eb in facts.meta.items()]  # fmt: skip
-        tparams = {f"{n}.nb_len": 64 for n in facts.meta}
-        inputs = [{"name": n, "grid": r["grid"], "flags": recs[0].get("flags", {}),
-                   "params": {**_record_values(table, r, facts.params),
-                              **{f"{m}.nb_len": len(a[m]["data"]) for m in facts.meta}},
-                   "metadata": {m: list(a[m]["data"]) for m in facts.meta}}
-                  for (n, _a), r, a in zip(launches, records, args)]  # fmt: skip
-        obj = nbar.document(facts, recs[0]["callable"].rsplit(".", 1)[-1],
-                            recs[0]["callable"].rsplit(".", 1)[0].replace(".", "/") + ".py",
-                            case["name"], inputs,
-                            {"name": "nvidia-cutlass-dsl", "version": dump["dsl"]["version"]},
-                            tensors, tparams)  # fmt: skip
+        obj, wobj = _nb_documents(
+            facts, (case, dump, recs, launches, records, args, table)
+        )
     except Unsupported as e:
         return {"status": "error" if e.kind == "error" else "refused", "error": str(e)}
     except Exception as e:  # noqa: BLE001 - the P0-6 pass must never stop the P0 KIR
         return {"status": "error", "error": f"P0-6 pass: {type(e).__name__}: {e}"}
     errors = validate(obj)
     if errors:
-        return {
-            "status": "error",
-            "error": "invalid P0-6 KIR (frontend/kir.py): " + "; ".join(errors[:20]),
-        }
+        return {"status": "error",
+                "error": "invalid P0-6 KIR (frontend/kir.py): " + "; ".join(errors[:20])}  # fmt: skip
     path.write_text(json.dumps(obj, separators=(",", ":")))
-    return {"status": "checked", "kir": str(path)}
+    if wobj is None:
+        return {"status": "checked", "kir": str(path)}
+    wpath = path.with_name(path.name.removesuffix(".nb.json") + ".nbw.json")
+    wpath.write_text(json.dumps(wobj, separators=(",", ":")))
+    return {"status": "checked", "kir": str(path), "witness": str(wpath)}
+
+
+def _nb_documents(facts, what: tuple) -> tuple:
+    """translate_nb's P0-6 KIR and witness KIR (None without one: a witness KIR that cannot be
+    made or is invalid is none, the P0-6 KIR's `nbar.witness_why` says why, and the P0-6 KIR
+    stands)."""
+    obj, wobj = _nb_document(facts, what), None
+    if facts.witness is not None:
+        try:
+            wobj = _nb_document(facts.witness, what, witness=True)
+        except (Unsupported, KeyError) as e:
+            obj["nbar"]["witness_why"] = f"the witness KIR cannot be made: {e}"
+            return obj, None
+        errors = validate(wobj)
+        if errors:
+            obj["nbar"]["witness_why"] = ("invalid witness KIR (frontend/kir.py): "
+                                          + "; ".join(errors[:5]))  # fmt: skip
+            wobj = None
+    return obj, wobj
+
+
+def _nb_document(facts, what: tuple, witness: bool = False) -> dict:
+    """translate_nb's KIR of the barrier pass's Facts, or of its witness pass's (`witness`,
+    kir.md change 23: its sync tensors flat, of the length every launch gives them, `sync`
+    width; Unsupported if a sync tensor is not contiguous)."""
+    nbar = _ptx("nbar")
+    case, dump, recs, launches, records, args, table = what
+    tensors = [{"name": n, "kind": "global", "elem_bytes": eb,
+                "shape": [{"e": "var", "w": 64, "name": f"{n}.nb_len"}],
+                "strides": [{"e": "const", "w": 64, "v": 1}], "segments": None,
+                "role": "input", "metadata": True} for n, eb in facts.meta.items()]  # fmt: skip
+    tensors += [{"name": n, "kind": "global", "elem_bytes": w // 8,
+                 "shape": [{"e": "var", "w": 64, "name": f"{n}.nb_len"}],
+                 "strides": [{"e": "const", "w": 64, "v": 1}], "segments": None,
+                 "role": "workspace", "metadata": False, "sync": {"width": w}}
+                for n, w in facts.sync.items() if witness]  # fmt: skip
+    flat = [t["name"] for t in tensors]
+    lens = [{n: _flat_len(a, n) for n in flat} for a in args]
+    tparams = {f"{n}.nb_len": 64 for n in flat}
+    inputs = [{"name": n, "grid": r["grid"], "flags": recs[0].get("flags", {}),
+               "params": {**_record_values(table, r, facts.params),
+                          **{f"{m}.nb_len": k for m, k in ln.items()}},
+               "metadata": {m: list(a[m]["data"]) for m in facts.meta}}
+              for (n, _a), r, a, ln in zip(launches, records, args, lens)]  # fmt: skip
+    return nbar.document(facts, recs[0]["callable"].rsplit(".", 1)[-1],
+                         recs[0]["callable"].rsplit(".", 1)[0].replace(".", "/") + ".py",
+                         case["name"], inputs,
+                         {"name": "nvidia-cutlass-dsl", "version": dump["dsl"]["version"]},
+                         tensors, tparams, witness=witness)  # fmt: skip
+
+
+def _flat_len(args: dict, name: str) -> int:
+    """The element count of a launch's tensor `name`, which the P0-6 KIRs index flat:
+    its recorded contents' (a metadata tensor), else its shape's if it is contiguous."""
+    a = args[name]
+    if "data" in a:
+        return len(a["data"])
+    shape, stride, want = list(a["shape"]), list(a["stride"]), 1
+    for d, st in reversed(list(zip(shape, stride))):
+        if d > 1 and st != want:
+            raise Unsupported("P0-6 witness KIR", name, f"sync tensor {name} is not "
+                              f"contiguous (shape {shape}, strides {stride})")  # fmt: skip
+        want *= d
+    return want
 
 
 def _ptx_variant(case: dict, dump: dict, recs: list, launches: list, las: list):
