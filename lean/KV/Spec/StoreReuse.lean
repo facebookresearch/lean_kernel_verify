@@ -103,7 +103,9 @@ whose ledger does not converge; a stopped role trace.
 Landings (`landed`). A load's landing X issued before S is ordered before S if the bytes of
 its mbarrier slot (in X's CTA, or for a cta_group::2 load in its pair leader's) show it
 complete before S is issued: X's load t (the role's next
-transaction event on X's slot, only global accesses between) is among the loads that may
+transaction event on X's slot, only global accesses and other landings on that slot between:
+the messages of one Triton TMA block, whose one `tma_load` carries their bytes after the last)
+is among the loads that may
 land before the return of a wait W on that slot that surely returned before S is issued
 (`returnCuts`: positions from which every event surely follows W's return), and those loads
 bring no more bytes than the expect_tx bytes phases 1..k surely hold, k W's phase bound
@@ -484,7 +486,9 @@ def issuedBefore (C : Ctx) (H : Array (Array Hb)) (s : Store) (x : Write) : Bool
 /-- The ledger slot of the landing of the write at position `pos` of role `role` that names slot
 `slot`, and the position of its load: the first transaction event of the role on that slot after
 it, with only events `between` admits between (P1-2: global accesses only; module doc,
-"Landings"); none if it names no slot or no such load. -/
+"Landings") or other landings on that slot (the messages of one Triton TMA block, whose one
+`tma_load` carries the block's bytes after its last message); none if it names no slot or no
+such load. -/
 def Core.landingLoad (C : Core) (role pos : Nat) (slot : Option Slot)
     (between : Ev → Bool := fun e => match e with | .gload _ _ => true | _ => false) : Option (Nat × Nat) := Id.run do
   let some sl := slot | return none
@@ -494,15 +498,18 @@ def Core.landingLoad (C : Core) (role pos : Nat) (slot : Option Slot)
   let some rs := L.roles.find? (·.role == role) | return none
   let some t := rs.tx.find? fun t => t.load && t.pos > pos | return none
   let evs := (C.roles[role]?.map (·.events)).getD #[]
+  let sameSlot (e : Ev) : Bool := match e with
+    | .smemWrite _ _ true _ _ _ (some s) _ _ _ => s == sl
+    | _ => false
   let ok := (List.range (t.pos - pos - 1)).all fun d =>
     match evs[pos + 1 + d]? with
-    | some e => between e.ev
+    | some e => between e.ev || sameSlot e.ev
     | none => false
   return if ok then some (si, t.pos) else none
 
 /-- The ledger slot of the landing `x` and the position of its load: the first transaction
-event of `x`'s role on `x`'s slot after it, with only global accesses between (module doc,
-"Landings"); none if `x` names no slot or no such load. -/
+event of `x`'s role on `x`'s slot after it, with only global accesses and other landings on that
+slot between (module doc, "Landings"); none if `x` names no slot or no such load. -/
 def landingLoad (C : Ctx) (x : Write) : Option (Nat × Nat) := C.toCore.landingLoad x.role x.pos x.slot
 
 /-- The wait at position `p` of role `r` on ledger slot `si`, with phase bound `k`, shows the

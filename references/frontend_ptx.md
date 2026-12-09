@@ -729,10 +729,15 @@ TMA or bulk load names its load's mbarrier (`bar`, `idx`: the slot of the one
 `tma_load` the translation emits for it, right after it in the role's trace with only
 its footprint `gload` between), which lets P1-2 order the landing before a later store
 through that mbarrier's bytes (`specs.md` P1-2); a cta_group::2 load completing on its
-pair leader's mbarrier names that slot with `leader`, as its `tma_load` does; a later
-message of a Triton block (no `tma_load` of its own), a multicast load, one whose
-mbarrier is a select between arrays or one whose load computes the slot index only after
-the landing names none.
+pair leader's mbarrier names that slot with `leader`, as its `tma_load` does. The messages
+Triton cuts a block into ("TMA descriptors" above) have one `tma_load`, which carries the block's
+bytes: each later message's landing names the block's slot too, and the `tma_load`, emitted
+at the first message, moves after the latest landing of the block (P1 KIR only; the P0 KIR
+keeps it at the first message), so that every landing of the block lies before its load
+with only the block's other landings between (`tma._later_landed`). A multicast load, one
+whose mbarrier is a select between arrays or one whose load computes the slot index only
+after the landing names none (P1-3 takes the order of such a landing with a generic access
+as undecided, U3, never a race: `specs.md` "P1-3").
 `tensormap.cp_fenceproxy` is a `tmap_write` of each executing warp. A `bar.warp.sync` or
 `elect.sync` with the constant full member mask (-1) that every lane of every warp of the
 role executes, not under a data predicate, is a `warp_sync` of the role (`kir.md` change

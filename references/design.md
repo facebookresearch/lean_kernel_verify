@@ -313,10 +313,10 @@ marks as every thread's). A generic write before a bulk store needs the fence (P
 store's read before the write, or a pair unordered both ways, stays P1-2's. The Prop is
 stated over the bucketed pair search (`ProxyFence.pairs`), argued and tested as P1-2's
 (trust item 10). FAIL F1 (unfenced: the generic access happens before, no fence on any
-path even in the lockstep reading) and F2 (a landing and a generic access unordered both
-ways even there); undecided U1 (only the lockstep reading orders), U2 (a lane identity the
-KIR does not pin down), U3 (a landing, or a generic copy that lands later, not shown
-complete), U4 (after a blocked wait) and U5 (an access without static bounds that meets on
+path even in the lockstep reading) and F2 (a landing whose load the KIR names and a generic
+access unordered both ways even there); undecided U1 (only the lockstep reading orders), U2 (a
+lane identity the KIR does not pin down), U3 (a landing, or a generic copy that lands later,
+not shown complete, or one whose load the KIR does not name unordered with the access), U4 (after a blocked wait) and U5 (an access without static bounds that meets on
 the input the bytes accessed outside the events its KIR `misses` lists); notes for blocked
 waits (`specs.md`, "P1-3").
 Reported apart, like P1-1.

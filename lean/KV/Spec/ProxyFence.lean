@@ -64,13 +64,16 @@ as every thread's of its role, bytes carry order.
 Decision. P1-3 holds iff every conflicting pair is ordered in the sound reading. FAIL:
 F1 (unfenced) G happens before A is issued (in the sound reading, or for a landing at least in
 the lock reading, A's landing not preceding G even there) and no proxy fence lies on a path
-between them even in the lock reading; F2 (race) a landing and G unordered both ways even in the
-lock reading. Undecided: U1 a pair ordered only in the lock reading; U2 a pair that would be
+between them even in the lock reading; F2 (race) a landing whose load the KIR names (a slot and
+its transaction event, `landingLoadOf`) and G unordered both ways even in the lock reading.
+Undecided: U1 a pair ordered only in the lock reading; U2 a pair that would be
 ordered if G were executed by A's issuing thread (an elected lane and a fixed lane of one warp,
 or another lane, which a warp-synchronizing instruction the KIR does not keep, such as
 `shfl.sync`, may order as a warp sync does); U3 a landing issued before G (sound or lock
 reading) that is not shown complete before it (its mbarrier's bytes do not show it, or it names
-no slot), or a generic write that lands later issued before A; U4 a pair unordered even in the
+no slot), a landing whose load the KIR does not name and G unordered both ways (its completion
+is not modeled, so the bytes that order a landing before a wait's return cannot show its
+order: no race is certain), or a generic write that lands later issued before A; U4 a pair unordered even in the
 lock reading whose G or A follows a wait the P1 ledger finds blocked (`firstBlocked`); U5 an
 async-proxy access whose bytes meet on the input a run of its KIR `misses` (a landing's, change
 21, or a store's, change 19: shared bytes accessed outside the P1-3 events, such as an mbarrier
@@ -413,14 +416,16 @@ inductive PairKind where
   /-- F1: no proxy fence on any path from the generic access to the async one, which it
   precedes, even in the lock reading. -/
   | unfenced
-  /-- F2: a landing and a generic access unordered both ways, even in the lock reading. -/
+  /-- F2: a landing whose load the KIR names and a generic access unordered both ways, even in
+  the lock reading. -/
   | race
   /-- U1: ordered only in the lock reading. -/
   | lockOnly
   /-- U2: ordered if the generic access were the async access's issuing thread's. -/
   | maybeSame
-  /-- U3: a landing issued before the generic access not shown complete before it, or a
-  generic write that lands later issued before the async access. -/
+  /-- U3: a landing issued before the generic access not shown complete before it, a landing
+  whose load the KIR does not name unordered with it, or a generic write that lands later issued
+  before the async access. -/
   | landing
   /-- U4: unordered in the lock reading after a wait the ledger finds blocked. -/
   | blocked
@@ -443,6 +448,9 @@ def pairKind (C : Ctx) (g : Gen) (a : Asy) (load : Option (Nat × Nat)) (soundBe
   else if maybeOrdered C g a then .maybeSame
   else if blocked then .blocked
   else if genBefore C L g a.role a.pos (some a.who) then .unfenced
+  -- a landing whose load the KIR does not name: the bytes that carry the order of a landing
+  -- before a wait's return do not show its order with `g` either way (U3, not certain)
+  else if a.landing && load.isNone then .landing
   else .race
 
 /-- `g` and `a` conflict: overlapping bytes of one CTA's shared memory, one of them a write. -/
@@ -676,6 +684,8 @@ def pairIssue (h : Host) (C : Ctx) (j i : Nat) (k : PairKind) (extra : Nat) : Is
     | .maybeSame => s!"{both}: ordered only if the async access's issuing thread itself executes the generic access in program order, or a warp-synchronizing instruction the KIR does not keep (such as shfl.sync; it keeps bar.warp.sync and elect.sync) orders them"
     | .landing => if g.timed then
         s!"{both}: the generic write is a copy that lands at some time after its issue (cp.async, st.async or red.async), and nothing shows it landed before the async access"
+      else if (landingLoadOf C a).isNone then
+        s!"{both}: the KIR names no load of the asynchronous write (no mbarrier slot, or no transaction event of its role on that slot right after it), so its completion is not modeled and its order with the generic access is not shown"
       else s!"{both}: the asynchronous write is issued before the other access but may land after it (its mbarrier's bytes do not show it complete before it)"
     | .blocked => s!"{both}: unordered even under the lockstep reading, but {if a.pos > C.firstBlocked[a.role]! then "the async access" else "the generic access"} follows a wait the P1 ledger finds blocked (it never returns in the lockstep model: P0-2), so the pair may never run"
   let tag := if k == .unfenced || k == .race then "" else "not decided on this input: "

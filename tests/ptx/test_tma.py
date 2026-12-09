@@ -30,7 +30,9 @@ bulk reduce into this or the peer CTA's shared memory; every shared-memory write
 op table),
 and the refusals, a replace under a branch on data among them); the write set through
 descriptors; clusters, multicast and generic access to a descriptor refused; desc_base,
-segment_dims and the shared-memory bytes of a packed format's box (P1-2). A TMA load through a
+segment_dims and the shared-memory bytes of a packed format's box (P1-2); a block of several
+boxes in a P1 pass: every message's landing names the block's slot and the block's tma_load
+follows the latest landing (the first message's only, if a later one runs on no thread). A TMA load through a
 pointer parameter holding a host-encoded tensormap (frontend_ttgir.md patches 15 and 16): a
 host descriptor named after the parameter with its KIR `origin` (change 21) and per-launch
 shape and strides; refused: no record in some launch, a packed format, a tensormap not 64-byte
@@ -346,6 +348,44 @@ class HostTtgir(unittest.TestCase):
         self.assertEqual(
             writes(PRE.format(n=5) + TMAP32 + STORE, TTGIR_PARAMS), ["desc_x"]
         )
+
+    def test_block_landings_before_its_event_in_a_p1_pass(self):
+        # In a P1 pass (P1-2, P1-3) each message of the block lands naming the block's slot
+        # and the one tma_load that carries the block's bytes follows the last message, so
+        # that the landing test reaches every landing of the block (StoreReuse.Core.
+        # landingLoad); the P0 pass keeps the event at the first message.
+        second = (
+            "    add.s32 %r8, %r7, 32;\n    add.s32 %r9, %r6, 4096;\n"
+            "    @%p2 cp.async.bulk.tensor.2d.shared::cta.global.mbarrier::complete_tx::bytes"
+            " [%r9], [%rd2, {%r8, %r5}], [%r2];\n"
+        )
+        reads = (
+            "    mov.b32 %r20, 0;\n{\n    .reg .pred P1;\nWAIT:\n"
+            "    mbarrier.try_wait.parity.shared::cta.b64 P1, [%r2], %r20;\n"
+            "    @!P1 bra.uni WAIT;\n}\n"
+            "    shl.b32 %r21, %r1, 4;\n    add.s32 %r22, %r6, %r21;\n"
+            "    ld.shared.v4.b32 {%r30, %r31, %r32, %r33}, [%r22];\n"
+            "    ld.shared.v4.b32 {%r34, %r35, %r36, %r37}, [%r22+4096];\n"
+        )
+        blocks = {"desc_x": [64, 64]}
+        body = PRE.format(n=5) + TMAP32 + LOAD.format(nbytes=8192) + second + reads
+        f = run(body, TTGIR_PARAMS, blocks=blocks, p1=["P1-3"])
+        self.assertEqual(f.refusals, [])
+        evs = [(e["ev"], e.get("bar"), e.get("offsets", {}).get("a", {}).get("v"))
+               for e in events(f) if e["ev"] in ("smem_write", "tma_load")]  # fmt: skip
+        self.assertEqual(evs, [("smem_write", "mbar_0", 1024), ("smem_write", "mbar_0", 5120),
+                               ("tma_load", "mbar_0", None)])  # fmt: skip
+        p0 = run(body, TTGIR_PARAMS, blocks=blocks)
+        self.assertEqual([e["ev"] for e in events(p0)][-2:], ["tma_load", "wait"])
+        # a later message that no thread executes leaves the event after the first's landing
+        never = body.replace("@%p2 cp.async.bulk.tensor.2d.shared::cta.global.mbarrier::"
+                             "complete_tx::bytes [%r9]", "@%p31 cp.async.bulk.tensor.2d.shared"
+                             "::cta.global.mbarrier::complete_tx::bytes [%r9]").replace(
+            "    elect.sync", "    setp.ne.u32 %p31, %r1, %r1;\n    elect.sync")  # fmt: skip
+        f = run(never, TTGIR_PARAMS, blocks=blocks, p1=["P1-3"])
+        self.assertEqual([(e["ev"], e.get("bar")) for e in events(f)
+                          if e["ev"] in ("smem_write", "tma_load")],
+                         [("smem_write", "mbar_0"), ("tma_load", "mbar_0")])  # fmt: skip
 
     def test_block_of_several_boxes(self):
         # Triton cuts a block [64, 64] into two messages of box [64, 32] (inner coordinate

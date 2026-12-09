@@ -352,13 +352,36 @@ class Tma:
             self._kernel_load(tr, i, d, coords, (sym, off, extra), lanes)
             return self._landed_on(tr, i, uses)
         if d.msg is not None and not self._message(tr, i, d, d.msg, coords, (sym, off)):
-            return  # a later message of a block: its first stands for it
+            return self._later_landed(tr, i)  # a later message: its first stands for it
         tr.barrier_event("tma_load", sym, off, "thread", lanes=lanes, desc=d.name,
                          coords=coords, **extra)  # fmt: skip
         self._landed_on(tr, i, uses)
         d.uses.add("tma_load")
+        if p12 is not None and d.msg is not None and len(tr.barriers) == uses + 1:
+            # (_later_landed: its statement and mbarrier use)
+            self.groups[id(i)]["load"] = (tr.stmts, tr.stmts[-1], tr.barriers[-1])
         if self.footprint:
             self._footprint(tr, i, "gload", d, coords, None)
+
+    def _later_landed(self, tr: Translator, j) -> None:
+        """In a P1 pass (P1-2, P1-3), the landing of a later message j of a block names the
+        block's mbarrier slot, and the statement of the tma_load that carries the block's
+        bytes, emitted at the first message, moves after it: so every landing of the block
+        precedes that event, as the P1 specs' landing test wants a landing's load (the
+        role's next transaction event on its slot, with only the block's other landings
+        between: StoreReuse.Core.landingLoad), and the bytes reach every message's issue (a
+        message no thread executes leaves the event after the last one that lands)."""
+        p12 = bulk.of(tr)
+        load = self.groups[self.later[id(j)]].get("load")
+        if p12 is None or load is None:
+            return
+        stmts, stmt, use = load
+        bulk.landed_on(p12, j, use)
+        tr.flush()  # (j's landing: a pending per-thread event)
+        if stmts is tr.stmts and stmts and stmts[-1] is not stmt:
+            k = next((n for n, x in enumerate(stmts) if x is stmt), None)
+            if k is not None:
+                stmts.append(stmts.pop(k))
 
     def _tensor_store(self, tr: Translator, i, reduce: bool) -> None:
         """cp.async.bulk.tensor.Nd.global.shared::cta.bulk_group [tmap, {coords}], [src]

@@ -45,3 +45,7 @@ misses          store_into_run             UNDECIDED
 misses          racy_into_run              FAIL
 peer_copy       read_after_wait            PASS
 peer_copy       read_before_wait           FAIL
+block_messages  named_3                    PASS
+block_messages  unnamed_2                  UNDECIDED
+block_messages  named_after_load_2         UNDECIDED
+block_messages  read_before_wait_2         FAIL

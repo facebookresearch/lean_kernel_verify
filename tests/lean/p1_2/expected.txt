@@ -77,6 +77,7 @@ landing         resolved_2                 PASS
 landing         store_before_wait_2        UNDECIDED
 landing         load_ahead_1               UNDECIDED
 landing         no_slot_1                  UNDECIDED
+landing         two_messages_2             PASS
 pair_chain      leader_slot_2              PASS
 pair_chain      leader_slot_3              PASS
 pair_chain      no_slot_3                  UNDECIDED

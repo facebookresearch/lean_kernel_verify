@@ -26,7 +26,8 @@ and a cluster-scope fence on the reader); the issuing thread's identity (`lane_i
 fixed lane's read and an elected lane's fence and copy, a warp sync between them); a read
 after a wait that never returns (`blocked`); a generic write that lands later (a cp.async)
 before a TMA load into its bytes (`timed`); a landing and a store source without static bounds
-with the `misses` the frontend gives them (`misses`).
+with the `misses` the frontend gives them (`misses`); a Triton TMA block of two messages whose
+one tma_load follows both landings, or a later landing that names no slot (`block_messages`).
 """
 
 import sys
@@ -550,9 +551,60 @@ def peer_copy():
                   cluster=[2, 1, 1], barriers=(("full", 1),))  # fmt: skip
 
 
+# ------------------------------------------------------------- a block of messages
+
+
+def block_messages():
+    """A Triton TMA block of two hardware boxes, one copy each (frontend_ptx.md, "P1-3
+    pass"): role prod (1 warp) per tile i of T waits `empty` (producer parity), expects 2048
+    bytes on `full`, arrives and issues the two messages, landing in [0, 1024) and
+    [1024, 2048), and one tma_load carries the block's bytes. Role cons (4 warps) per tile
+    waits `full`, reads [0, 2048), fences and every thread arrives on `empty`. MODE: 0 both
+    landings name `full` and precede the tma_load, as the frontend emits them (each shown
+    complete by the bytes of `full` before the reads, the next tile's copies fenced after
+    them: PASS); 1 the second landing names no slot and follows the tma_load, as the frontend
+    emitted it before (its completion is not modeled: undecided, U3, not a race); 2 it names
+    `full` but follows the tma_load (no load after it with only the block's landings between:
+    U3 as 1); 3 as 0 with the reads before the wait (a race with both landings: F2)."""
+    f = "block_messages.py"
+    i = var("i")
+    second_named = landing(c(1024), 1024, f"{f}:8")
+    second_unnamed = landing(c(1024), 1024, f"{f}:8")
+    for k in ("bar", "idx"):
+        second_unnamed.pop(k)
+    prod_body = [
+        wait("empty", prod_parity(i), f"{f}:4"),
+        ev("expect_tx", f"{f}:6", bar="full", idx=c(0), bytes=c(2048)),
+        arrive("full", f"{f}:6"),
+        landing(c(0), 1024, f"{f}:7"),
+        if_(mode_is(0, 3), [second_named, tma_load(f"{f}:7")],
+            [tma_load(f"{f}:7"), if_(mode_is(1), [second_unnamed], [second_named], f"{f}:8")],
+            f"{f}:7"),
+    ]  # fmt: skip
+    cons_body = [
+        when(mode_is(3), [read(f"{f}:12", n=128, step=16)], f"{f}:12"),
+        wait("full", b("and", i, c(1)), f"{f}:13"),
+        when(cmp_ne(3), [read(f"{f}:14", n=128, step=16)], f"{f}:14"),
+        fence(f"{f}:15"),
+        every_arrive("empty", 128, f"{f}:16"),
+    ]
+    roles = [
+        role("prod", 1, [for_("i", c(0), var("T"), prod_body, f"{f}:2")]),
+        role("cons", 4, [for_("i", c(0), var("T"), cons_body, f"{f}:11")]),
+    ]
+    inputs = [
+        inp("named_3", MODE=0, T=3),
+        inp("unnamed_2", MODE=1, T=2),
+        inp("named_after_load_2", MODE=2, T=2),
+        inp("read_before_wait_2", MODE=3, T=2),
+    ]
+    return kernel("block_messages", roles, inputs, ("MODE", "T"),
+                  barriers=(("full", 1), ("empty", 128)))  # fmt: skip
+
+
 def fixtures():
     ks = (slot_reuse(), write_store(), multicast(), remote_read(), lane_identity(), blocked(),
-          timed(), misses(), peer_copy())  # fmt: skip
+          timed(), misses(), peer_copy(), block_messages())  # fmt: skip
     return {k["kernel"]: k for k in ks}
 
 

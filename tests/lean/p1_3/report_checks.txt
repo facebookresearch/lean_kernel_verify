@@ -19,3 +19,5 @@ blocked !NOTES no_wait P1-3
 misses (1 landing(s), 1 meeting shared bytes accessed outside the events)
 misses (1 landing(s), 2 meeting shared bytes accessed outside the events)
 misses P1-3 is proved only if no such access meets those bytes
+block_messages P1: P1-3: 3 generic and 6 async-proxy shared-memory access(es) (6 landing(s)), 3 proxy fence(s), 0 unordered conflicting pair(s) (0 undecided)
+block_messages !F2: the generic read at block_messages.py:14

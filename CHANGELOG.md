@@ -389,8 +389,12 @@ First public release.
   access (P1-2's landing test through the mbarrier's bytes), or the generic access before
   the async one is issued with a bi-directional `fence.proxy.async` of the right scope on
   a happens-before path between them (PTX ISA, "Proxies"). FAIL F1 (unfenced) and F2 (a
-  landing and a generic access unordered both ways); undecided U1-U4; a generic write
-  before a bulk store needs the fence, the other store pairs stay P1-2's. New KIR events
+  landing whose load the KIR names and a generic access unordered both ways; one whose load
+  it does not name is undecided, U3: its completion is not modeled); undecided U1-U4. In a
+  P1 KIR every message of a Triton TMA block now lands naming the block's mbarrier slot,
+  and the block's one `tma_load` follows the last of them, so P1-2's landing test reaches
+  every message (a later message named no slot before: P1-2 left a pair with it undecided,
+  U3). A generic write before a bulk store needs the fence, the other store pairs stay P1-2's. New KIR events
   `smem_read` (generic reads: `ld.shared`, `ldmatrix`, generic `ld` of a shared address)
   and `proxy_fence`, and fields `smem_write` `proxy` (an async-proxy landing; a multicast
   landing may name its destination CTA's slot), `arrive` `every` (every thread of the role

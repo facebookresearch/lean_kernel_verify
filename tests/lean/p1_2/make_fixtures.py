@@ -720,7 +720,9 @@ def landing():
     landing is complete before the store: PASS); 1 the store before the wait (undecided);
     2 a second load (into [4096, 5120)) on `full` without its own expect_tx, before the wait
     (the phase can complete with either load's bytes: undecided); 3 the landing names no
-    slot (undecided)."""
+    slot (undecided); 4 the load is one block of two TMA messages: two landings of 512
+    bytes on `full`, then its tma_load (the second landing is between the first and the
+    load: PASS as 0)."""
     f = "landing.py"
     i = var("i")
     w0 = c(0)
@@ -729,13 +731,19 @@ def landing():
         return [write1(c(off), 1024, loc, w0, async_=True, bar=bar),
                 ev("tma_load", loc, desc="src", coords=[c(0)], bar="full", idx=c(0))]  # fmt: skip
 
+    def block(loc):
+        return [write1(c(0), 512, loc, w0, async_=True, bar="full"),
+                write1(c(512), 512, loc, w0, async_=True, bar="full"),
+                ev("tma_load", loc, desc="src", coords=[c(0)], bar="full", idx=c(0))]  # fmt: skip
+
     wait_ = wait("full", b("urem", i, c(2)), f"{f}:5")
     store_ = [store(c(0), 1024, f"{f}:6", kind="bulk"), commit(f"{f}:6")]
     body = [
         for_("i", c(0), var("T"), [
             ev("expect_tx", f"{f}:2", bar="full", idx=c(0), bytes=c(1024)),
             arrive("full", f"{f}:2"),
-            if_(mode_is(3), load(f"{f}:3", 0, None), load(f"{f}:3", 0, "full"), f"{f}:3"),
+            if_(mode_is(3), load(f"{f}:3", 0, None),
+                [if_(mode_is(4), block(f"{f}:3"), load(f"{f}:3", 0, "full"), f"{f}:3")], f"{f}:3"),
             when(mode_is(2), load(f"{f}:4", 4096, "full"), f"{f}:4"),
             if_(mode_is(1), store_ + [wait_], [wait_] + store_, f"{f}:5"),
             bwait(0, True, f"{f}:7"),
@@ -751,6 +759,7 @@ def landing():
         inp("store_before_wait_2", MODE=1, T=2),
         inp("load_ahead_1", MODE=2, T=1),
         inp("no_slot_1", MODE=3, T=1),
+        inp("two_messages_2", MODE=4, T=2),
     ]
     return kernel("landing", roles, inputs, ("MODE", "T"), barriers=(("full", 1),),
                   tensors=[src])  # fmt: skip

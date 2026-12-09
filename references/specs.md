@@ -885,7 +885,9 @@ happens before X in every thread executing X) or X happens before S is issued. A
 asynchronous write X (a load's landing) happens before S is issued only if the bytes
 of its mbarrier show it complete (`StoreReuse.landed`): X's load t (the role's next
 transaction event on the slot X names, `smem_write`'s `bar`/`idx`, in X's CTA or
-with `leader` in its pair leader's, only gload footprints between) may land before
+with `leader` in its pair leader's, only gload footprints and other landings on that slot
+between: the messages of one Triton TMA block, whose one `tma_load` carries their bytes after
+the last) may land before
 the return of a wait W on that slot that surely returned before S is issued
 (`returnCuts`: positions from which every event surely follows that return), and the
 loads that may land before that return bring no more bytes than the `expect_tx`
@@ -1141,8 +1143,8 @@ reading and no async-proxy access meets a run of its KIR `misses` (U5 below).
 | Kind      | Condition |
 | --------- | --------- |
 | FAIL F1   | unfenced: G happens before A is issued (in the sound reading, or for a landing at least in the lock reading, A's landing not preceding G even there) and no proxy fence lies on a happens-before path between them even in the lock reading |
-| FAIL F2   | race: a landing and G unordered both ways, even in the lock reading |
-| undecided | U1 a pair ordered only in the lock reading; U2 a pair that would be ordered if G were executed by A's issuing thread (an elected lane and a fixed lane of one warp, or another fixed lane, which a warp-synchronizing instruction the KIR does not keep, such as `shfl.sync`, may order); U3 a landing issued before G (sound or lock reading) that is not shown complete before it (its mbarrier's bytes do not show it, or it names no slot), or a generic write that lands later issued before A; U4 a pair unordered even in the lock reading whose G or A follows a wait the P1 ledger finds blocked; U5 an async-proxy access whose bytes meet on the input a run of its KIR `misses` (a landing's, kir.md change 24, or a store's, change 19: shared bytes accessed outside the P1-3 events, such as an mbarrier object or an access under a data predicate, that the frontend could not keep off an access without static bounds), whose order with it is not modeled (this decides nothing else); F pairs in a cluster with a named barrier used with two counts in no fixed per-phase pattern or whose ledger does not converge; a stopped role trace. First line `not decided on this input` |
+| FAIL F2   | race: a landing whose load the KIR names (a slot and its transaction event after it, P1-2's landing test) and G unordered both ways, even in the lock reading |
+| undecided | U1 a pair ordered only in the lock reading; U2 a pair that would be ordered if G were executed by A's issuing thread (an elected lane and a fixed lane of one warp, or another fixed lane, which a warp-synchronizing instruction the KIR does not keep, such as `shfl.sync`, may order); U3 a landing issued before G (sound or lock reading) that is not shown complete before it (its mbarrier's bytes do not show it, or it names no slot), a landing whose load the KIR does not name unordered with G both ways (its completion is not modeled, and the bytes that order a landing before a wait's return cannot show its order: no race is certain), or a generic write that lands later issued before A; U4 a pair unordered even in the lock reading whose G or A follows a wait the P1 ledger finds blocked; U5 an async-proxy access whose bytes meet on the input a run of its KIR `misses` (a landing's, kir.md change 24, or a store's, change 19: shared bytes accessed outside the P1-3 events, such as an mbarrier object or an access under a data predicate, that the frontend could not keep off an access without static bounds), whose order with it is not modeled (this decides nothing else); F pairs in a cluster with a named barrier used with two counts in no fixed per-phase pattern or whose ledger does not converge; a stopped role trace. First line `not decided on this input` |
 | NOTE N1   | the P1 ledger finds a blocked wait: happens-before after it is vacuous |
 
 Lines are located at the generic access, with both accesses (line, role, thread, bytes) and
