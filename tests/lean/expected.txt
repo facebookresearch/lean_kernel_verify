@@ -295,6 +295,15 @@ cluster_dsmem_relay       uneven_copies    PASS PASS PASS FAIL PASS
 # negative_bytes: a negative complete_tx count (it cancels an excess copy) is an evaluation
 # error (unexpected), never a balanced phase.
 cluster_dsmem_relay       negative_bytes   UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED
+# Three CTAs exchange partial sums each round: each arms its own slot of the round's buffer
+# for both peers' copies, copies into both peers' slots, and waits. With two buffers a peer's
+# next copy into a buffer follows the wait for its previous phase there (through the copy
+# that phase needed from this CTA): PASS. With one buffer a peer may copy round r + 1
+# before the third CTA's round r copy lands, which completes phase r early: not decided.
+# half_rounds: one copy of two per peer, a phase short (certain).
+cluster_peer_rounds       two_buffers      PASS PASS PASS PASS PASS
+cluster_peer_rounds       one_buffer       PASS PASS PASS UNDECIDED PASS
+cluster_peer_rounds       half_rounds      PASS PASS PASS FAIL PASS
 # A cta_group::2 pair whose first phase also carries a prologue load (a CuTe DSL backward): the
 # peer's bytes per phase are 192, 64, 64, ..., matched per iteration by its waits on its empty
 # slot, which the leader's MMA releases after each phase (before, no uniform share fit 3 or more

@@ -1,0 +1,509 @@
+{
+ "kir_version": 1,
+ "kernel": "cluster_peer_rounds",
+ "source": "tests/lean/cluster_peer_rounds.kir.json",
+ "ir": "ttgir",
+ "grid": [
+  {
+   "e": "const",
+   "v": 3,
+   "w": 32
+  },
+  {
+   "e": "const",
+   "v": 1,
+   "w": 32
+  },
+  {
+   "e": "const",
+   "v": 1,
+   "w": 32
+  }
+ ],
+ "cluster": [
+  3,
+  1,
+  1
+ ],
+ "params": [
+  {
+   "name": "MODE",
+   "type": "i32"
+  }
+ ],
+ "tensors": [],
+ "barriers": [
+  {
+   "name": "red_full",
+   "count": {
+    "e": "const",
+    "v": 1,
+    "w": 32
+   },
+   "num": {
+    "e": "const",
+    "v": 2,
+    "w": 32
+   }
+  }
+ ],
+ "roles": [
+  {
+   "name": "red",
+   "warps": 1,
+   "threads_per_issue": 1,
+   "body": [
+    {
+     "op": "for",
+     "var": "r",
+     "lb": {
+      "e": "const",
+      "v": 0,
+      "w": 32
+     },
+     "ub": {
+      "e": "const",
+      "v": 6,
+      "w": 32
+     },
+     "step": {
+      "e": "const",
+      "v": 1,
+      "w": 32
+     },
+     "body": [
+      {
+       "op": "event",
+       "ev": "expect_tx",
+       "loc": "rounds.py:10",
+       "bar": "red_full",
+       "idx": {
+        "e": "select",
+        "c": {
+         "e": "cmp",
+         "o": "eq",
+         "a": {
+          "e": "var",
+          "name": "MODE",
+          "w": 32
+         },
+         "b": {
+          "e": "const",
+          "v": 1,
+          "w": 32
+         },
+         "w": 1
+        },
+        "a": {
+         "e": "const",
+         "v": 0,
+         "w": 32
+        },
+        "b": {
+         "e": "bin",
+         "o": "urem",
+         "a": {
+          "e": "var",
+          "name": "r",
+          "w": 32
+         },
+         "b": {
+          "e": "const",
+          "v": 2,
+          "w": 32
+         },
+         "w": 32
+        },
+        "w": 32
+       },
+       "bytes": {
+        "e": "const",
+        "v": 1024,
+        "w": 32
+       }
+      },
+      {
+       "op": "event",
+       "ev": "arrive",
+       "loc": "rounds.py:10",
+       "bar": "red_full",
+       "idx": {
+        "e": "select",
+        "c": {
+         "e": "cmp",
+         "o": "eq",
+         "a": {
+          "e": "var",
+          "name": "MODE",
+          "w": 32
+         },
+         "b": {
+          "e": "const",
+          "v": 1,
+          "w": 32
+         },
+         "w": 1
+        },
+        "a": {
+         "e": "const",
+         "v": 0,
+         "w": 32
+        },
+        "b": {
+         "e": "bin",
+         "o": "urem",
+         "a": {
+          "e": "var",
+          "name": "r",
+          "w": 32
+         },
+         "b": {
+          "e": "const",
+          "v": 2,
+          "w": 32
+         },
+         "w": 32
+        },
+        "w": 32
+       }
+      },
+      {
+       "op": "for",
+       "var": "q",
+       "lb": {
+        "e": "const",
+        "v": 0,
+        "w": 32
+       },
+       "ub": {
+        "e": "const",
+        "v": 3,
+        "w": 32
+       },
+       "step": {
+        "e": "const",
+        "v": 1,
+        "w": 32
+       },
+       "body": [
+        {
+         "op": "if",
+         "cond": {
+          "e": "cmp",
+          "o": "ne",
+          "a": {
+           "e": "var",
+           "name": "q",
+           "w": 32
+          },
+          "b": {
+           "e": "bin",
+           "o": "urem",
+           "a": {
+            "e": "pid",
+            "axis": 0,
+            "w": 32
+           },
+           "b": {
+            "e": "const",
+            "v": 3,
+            "w": 32
+           },
+           "w": 32
+          },
+          "w": 1
+         },
+         "then": [
+          {
+           "op": "event",
+           "ev": "complete_tx",
+           "loc": "rounds.py:12",
+           "bar": "red_full",
+           "idx": {
+            "e": "select",
+            "c": {
+             "e": "cmp",
+             "o": "eq",
+             "a": {
+              "e": "var",
+              "name": "MODE",
+              "w": 32
+             },
+             "b": {
+              "e": "const",
+              "v": 1,
+              "w": 32
+             },
+             "w": 1
+            },
+            "a": {
+             "e": "const",
+             "v": 0,
+             "w": 32
+            },
+            "b": {
+             "e": "bin",
+             "o": "urem",
+             "a": {
+              "e": "var",
+              "name": "r",
+              "w": 32
+             },
+             "b": {
+              "e": "const",
+              "v": 2,
+              "w": 32
+             },
+             "w": 32
+            },
+            "w": 32
+           },
+           "bytes": {
+            "e": "const",
+            "v": 256,
+            "w": 32
+           },
+           "cta": {
+            "e": "var",
+            "name": "q",
+            "w": 32
+           }
+          },
+          {
+           "op": "if",
+           "cond": {
+            "e": "bin",
+            "o": "or",
+            "a": {
+             "e": "cmp",
+             "o": "eq",
+             "a": {
+              "e": "var",
+              "name": "MODE",
+              "w": 32
+             },
+             "b": {
+              "e": "const",
+              "v": 0,
+              "w": 32
+             },
+             "w": 1
+            },
+            "b": {
+             "e": "cmp",
+             "o": "eq",
+             "a": {
+              "e": "var",
+              "name": "MODE",
+              "w": 32
+             },
+             "b": {
+              "e": "const",
+              "v": 1,
+              "w": 32
+             },
+             "w": 1
+            },
+            "w": 1
+           },
+           "then": [
+            {
+             "op": "event",
+             "ev": "complete_tx",
+             "loc": "rounds.py:13",
+             "bar": "red_full",
+             "idx": {
+              "e": "select",
+              "c": {
+               "e": "cmp",
+               "o": "eq",
+               "a": {
+                "e": "var",
+                "name": "MODE",
+                "w": 32
+               },
+               "b": {
+                "e": "const",
+                "v": 1,
+                "w": 32
+               },
+               "w": 1
+              },
+              "a": {
+               "e": "const",
+               "v": 0,
+               "w": 32
+              },
+              "b": {
+               "e": "bin",
+               "o": "urem",
+               "a": {
+                "e": "var",
+                "name": "r",
+                "w": 32
+               },
+               "b": {
+                "e": "const",
+                "v": 2,
+                "w": 32
+               },
+               "w": 32
+              },
+              "w": 32
+             },
+             "bytes": {
+              "e": "const",
+              "v": 256,
+              "w": 32
+             },
+             "cta": {
+              "e": "var",
+              "name": "q",
+              "w": 32
+             }
+            }
+           ],
+           "else": [],
+           "loc": "rounds.py:13"
+          }
+         ],
+         "else": [],
+         "loc": "rounds.py:11"
+        }
+       ],
+       "loc": "rounds.py:11"
+      },
+      {
+       "op": "event",
+       "ev": "wait",
+       "loc": "rounds.py:14",
+       "bar": "red_full",
+       "idx": {
+        "e": "select",
+        "c": {
+         "e": "cmp",
+         "o": "eq",
+         "a": {
+          "e": "var",
+          "name": "MODE",
+          "w": 32
+         },
+         "b": {
+          "e": "const",
+          "v": 1,
+          "w": 32
+         },
+         "w": 1
+        },
+        "a": {
+         "e": "const",
+         "v": 0,
+         "w": 32
+        },
+        "b": {
+         "e": "bin",
+         "o": "urem",
+         "a": {
+          "e": "var",
+          "name": "r",
+          "w": 32
+         },
+         "b": {
+          "e": "const",
+          "v": 2,
+          "w": 32
+         },
+         "w": 32
+        },
+        "w": 32
+       },
+       "parity": {
+        "e": "select",
+        "c": {
+         "e": "cmp",
+         "o": "eq",
+         "a": {
+          "e": "var",
+          "name": "MODE",
+          "w": 32
+         },
+         "b": {
+          "e": "const",
+          "v": 1,
+          "w": 32
+         },
+         "w": 1
+        },
+        "a": {
+         "e": "bin",
+         "o": "and",
+         "a": {
+          "e": "var",
+          "name": "r",
+          "w": 32
+         },
+         "b": {
+          "e": "const",
+          "v": 1,
+          "w": 32
+         },
+         "w": 32
+        },
+        "b": {
+         "e": "bin",
+         "o": "and",
+         "a": {
+          "e": "bin",
+          "o": "udiv",
+          "a": {
+           "e": "var",
+           "name": "r",
+           "w": 32
+          },
+          "b": {
+           "e": "const",
+           "v": 2,
+           "w": 32
+          },
+          "w": 32
+         },
+         "b": {
+          "e": "const",
+          "v": 1,
+          "w": 32
+         },
+         "w": 32
+        },
+        "w": 32
+       }
+      }
+     ],
+     "loc": "rounds.py:9"
+    }
+   ]
+  }
+ ],
+ "case": {
+  "name": "cluster_peer_rounds",
+  "inputs": [
+   {
+    "name": "two_buffers",
+    "params": {
+     "MODE": 0
+    }
+   },
+   {
+    "name": "one_buffer",
+    "params": {
+     "MODE": 1
+    }
+   },
+   {
+    "name": "half_rounds",
+    "params": {
+     "MODE": 2
+    }
+   }
+  ]
+ }
+}

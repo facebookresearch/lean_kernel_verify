@@ -310,6 +310,26 @@ So (`Ledger.lean`, "Landers"):
   so (`tests/lean/cluster_lander_shares`): a transaction clause fails only if it
   fails certainly under every assignment.
 
+Before a slot is left not decided so, its landings get candidate phases that
+balance it (`SlotLedger.roundPuts`: the waited phases filled in order from the
+landers in turn, each in issue order, none before the phase after its floor),
+and the ledger proves them (`Ledger.lean`, "Landers across rounds"): it adds to
+happens-before that a wait for phase k returns only after every landing put in a
+phase up to k on its slot was issued, recomputes the floors with it, and keeps
+the candidates if every landing's floor reaches the phase before its own and
+every such slot's transaction clauses hold. Every such slot of the cluster is
+proved at once (the attribution then holds by induction over the run's phase
+completions in time: the first one that did not receive exactly its landings
+would contradict the floor of a landing issued before it); a slot whose
+candidates fail is dropped and the rest proved again; a dropped slot stays not
+decided. E.g. CTAs of a cluster that exchange partial sums each round through
+two buffers: a peer's next copy into a buffer follows its wait for its own
+buffer, which needs this CTA's copy issued after its own wait on that buffer's
+previous phase, an order only the copies' bytes carry
+(`tests/lean/cluster_peer_rounds` `two_buffers`, PASS; with one buffer a peer may
+copy the next round before a third CTA's copy for this one lands: `one_buffer`,
+not decided).
+
 "Surely completed before" uses the precise needs (`Ledger.lean`, the arrivals
 of other roles that may precede a wait's return instead of their run totals):
 in a multicast pipeline every CTA's consumer arrives on every CTA's empty slot,

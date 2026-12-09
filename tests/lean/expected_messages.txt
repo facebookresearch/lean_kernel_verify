@@ -137,6 +137,8 @@ cluster_remote_arrive arrive names CTA rank 2, outside the cluster of 2 CTA(s)
 cluster_dsmem_relay cluster.py:51: cta (0,0,0) slot peer_full[0]: phase 1: expect_tx 512 bytes != tma_load 256 bytes landing in it
 cluster_dsmem_relay cluster.py:51: cta (0,0,0) slot peer_full[0]: phase 2: expect_tx 512 bytes != tma_load 768 bytes landing in it
 cluster_dsmem_relay cluster.py:53: cta (0,0,0) role relay: complete_tx: negative byte count -256 (transaction counts are unsigned)
+cluster_peer_rounds rounds.py:12: cta (1,0,0) slot red_full[0]: not decided on this input: role(s) red of cta (0,0,0), red of cta (2,0,0) land transaction bytes on the slot without arriving or expecting bytes there
+cluster_peer_rounds rounds.py:10: cta (0,0,0) slot red_full[0]: phase 2: expect_tx 1024 bytes != tma_load 0 bytes landing in it
 cluster_pair_prologue prologue.py:12: cta (0,0,0) slot full[0]: phase 2: expect_tx 128 bytes != tma_load 96 bytes landing in it
 cluster_pair_prologue prologue.py:12: cta (0,0,0) slot full[0]: phase 2: expect_tx 128 bytes != tma_load 192 bytes landing in it
 cluster_pair_prologue prologue.py:12: cta (0,0,0) slot full[0]: not decided on this input: role(s) producer of cta (1,0,0) land transaction bytes on the slot without arriving or expecting bytes there, and the barrier events do not show which phase each landing completes: with each put in the first phase it can complete by its issue order (after the phases that surely completed before it is issued), phase 1 receives 512 bytes for expect_tx 384 bytes

@@ -165,6 +165,29 @@ evaluation error, Eval.lean `txBytes`).
   one of them fails only so (none being `TxOk`), and the slot's lines are that
   assignment's.
 
+Landers across rounds (`ledger`, `SlotLedger.roundPuts`). The floors above miss an order that
+only the landings' own bytes carry: CTAs of a cluster that exchange partial sums each round
+arm their own slot for both peers' copies, copy into both peers' slots, and wait, so a peer's
+copy of round r + 2 into this CTA's buffer follows the peer's wait for round r + 1, which needs
+this CTA's copy of round r + 1, issued after this CTA's wait for round r there; the bytes rule
+below cannot see it (with two peers, the other's later copies could fill the phase as far as
+the totals tell). A slot left not decided (`txUndecided`) gets candidate phases instead that
+balance it (`roundPuts`), and the ledger proves them, for every such slot of the cluster at
+once: happens-before also holds that a wait for phase k of a slot returns only after every
+landing put in a phase up to k there was issued (`saturate` with `lands`, which also carries
+the phases of the slots whose attribution already holds; landings of 0 bytes, which no phase
+needs, order nothing), the floors are recomputed under it,
+and the candidates stand if every landing's floor reaches the phase before its own and every
+candidate slot's transaction clauses hold (`TxOk`); a candidate slot that fails is dropped
+(its edges with it) and the rest are proved again. Why that is sound: suppose some phase
+completion of such a slot did not receive exactly the landings put in it, and take the first
+in time, phase g at time T. A landing put in a later phase g' that landed in g was issued
+before T, after phase g' - 1 >= g completed by its floor, whose happens-before chain uses only
+waits that returned before that issue, whose phases therefore completed correctly before T:
+a contradiction. A landing put in an earlier phase landed in its own (completed before T,
+correctly). So phase g received only landings put in it, and needs all of them (`TxOk`), so it
+received exactly those.
+
 Bytes carry order (the landers' floors only: `returnCuts` with `bytes`). A phase completes
 only when its transaction count is back to 0, so when phase k of a slot completes, the bytes
 landed on it equal the expect_tx bytes issued on it, every one of which applies to the phase
@@ -686,7 +709,8 @@ warps' and `every` is `done`. `applied` counts, per role, the waits already appl
 prefix of its waits). Each round applies at least one new wait, so `waits + 1` rounds
 suffice. -/
 def saturate (L : Array SlotLedger) (waits : Array (Array WaitPos)) (lockstep : Bool) (done applied : Array Nat)
-    (may : Array (Array (Array Int)) := #[]) (warps : Array Nat := #[]) (every : Array Nat := #[]) :
+    (may : Array (Array (Array Int)) := #[]) (warps : Array Nat := #[]) (every : Array Nat := #[])
+    (lands : Array (Array (Array (Int × Nat))) := #[]) :
     Array Nat × Array Nat × Array Nat := Id.run do
   let mut done := done
   let mut every := if every.isEmpty then Array.replicate done.size 0 else every
@@ -706,6 +730,11 @@ def saturate (L : Array SlotLedger) (waits : Array (Array WaitPos)) (lockstep : 
           let (one, all) := creditArrivals rs.arrivals w (warpShare w lockstep) (l.needsWith j k lockstep mw)
           done := done.modify rs.role (max · one)
           every := every.modify rs.role (max · all)
+          -- `lands` (module doc, "Landers across rounds"): the landings of a lander put in
+          -- phases up to `k` were issued before phase `k` completed
+          let xs := (lands[s]?.bind (·[j]?)).getD #[]
+          let c := searchFirst xs (·.1 > k)
+          if c > 0 then done := done.modify rs.role (max · (xs[c - 1]!.2 + 1))
     if !changed then break
   return (done, applied, if warps.isEmpty then done else every)
 
@@ -720,7 +749,8 @@ the prefixes before a later event of the role contain those before an earlier on
 position `(done, every)` (`saturate`); the event's own role is in `every` up to it only if
 it is one warp. -/
 def surelyBeforeAll (L : Array SlotLedger) (waits : Array (Array WaitPos)) (lockstep : Bool) (role : Nat)
-    (ps : Array Nat) (may : Array (Array (Array Int)) := #[]) (warps : Array Nat := #[]) :
+    (ps : Array Nat) (may : Array (Array (Array Int)) := #[]) (warps : Array Nat := #[])
+    (lands : Array (Array (Array (Int × Nat))) := #[]) :
     Array (Array Nat × Array Nat) := Id.run do
   let mut done := Array.replicate waits.size 0
   let mut every := Array.replicate waits.size 0
@@ -728,7 +758,7 @@ def surelyBeforeAll (L : Array SlotLedger) (waits : Array (Array WaitPos)) (lock
   let mut out := Array.emptyWithCapacity ps.size
   for p in ps do
     let own := if warps.getD role 1 ≤ 1 then every.modify role (max · p) else every
-    let (d, a, e) := saturate L waits lockstep (done.modify role (max · p)) applied may warps own
+    let (d, a, e) := saturate L waits lockstep (done.modify role (max · p)) applied may warps own lands
     done := d
     applied := a
     every := e
@@ -1040,6 +1070,55 @@ def SlotLedger.landerUnsure (L : SlotLedger) : Bool :=
     L.txPhases.all (fun p => p.phase ≤ L.waited || p.landed == 0) && total (·.expect) == total (·.landed) &&
     (w.find? fun p => p.expect != p.landed).any fun p => p.landed > p.expect
 
+/-- Candidate phases for the landings on the slot `L`, attributed and not decided
+(`txUndecided`; module doc, "Landers across rounds"): per entry of `roles`, per transaction
+event, its phase (0 for a role that is not a lander). The waited phases are filled in order
+with the bytes their expect_tx bytes need beyond the loads of the slot's own roles, from the
+landers in turn, one landing each per turn, each lander in program order and never before
+the phase after its floor; the landings left over go to the phase after their floor, never
+before their role's last phase. -/
+def SlotLedger.roundPuts (L : SlotLedger) : Array (Array Int) := Id.run do
+  let lim := L.completions + 1
+  let put (x : TxRec) : Int := min (x.floor + 1) lim
+  let n := L.waited.toNat
+  -- the bytes the landers bring to each waited phase: expect_tx minus the own roles' loads
+  let mut need : Array Int := (Array.range n).map fun (g : Nat) =>
+    match L.txPhases.find? (·.phase == (g : Int) + 1) with
+    | some p => p.expect - p.landed
+    | none => 0
+  for rs in L.roles do
+    if rs.lander then
+      for x in rs.tx do
+        let g := put x
+        if 1 ≤ g && g ≤ n then need := need.modify (g - 1).toNat (· + x.bytes)
+  let mut out : Array (Array Int) := L.roles.map fun rs => rs.tx.map fun _ => 0
+  let mut next : Array Nat := L.roles.map fun _ => 0
+  let mut last : Array Int := L.roles.map fun _ => 1
+  let events := L.roles.foldl (· + ·.tx.size) 0
+  for gi in [0:n] do
+    let g : Int := gi + 1
+    let mut left := need[gi]!
+    for _ in [0:events + 1] do
+      if left ≤ 0 then break
+      let mut moved := false
+      for (rs, j) in L.roles.zipIdx do
+        if !rs.lander || left ≤ 0 then continue
+        let some x := rs.tx[next[j]!]? | continue
+        if put x ≤ g && x.bytes ≤ left then
+          out := out.modify j (·.set! next[j]! g)
+          next := next.modify j (· + 1)
+          last := last.set! j g
+          left := left - x.bytes
+          moved := true
+      if !moved then break
+  for (rs, j) in L.roles.zipIdx do
+    if rs.lander then
+      for k in [next[j]!:rs.tx.size] do
+        let g := max (put rs.tx[k]!) last[j]!
+        out := out.modify j (·.set! k g)
+        last := last.set! j g
+  return out
+
 /-- Attribute the slot's transaction bytes under the representative shares or, if that
 violates `TxOk`, under the first other fitting assignment that does not (module doc). If none
 does, the slot is not decided (`txUndecided`) under the first assignment that fails only
@@ -1226,11 +1305,54 @@ def ledger (h : Host) (c : ClusterTrace) (precise : Bool := false) : Array SlotL
   let mayF := if landings.all (·.isEmpty) then #[] else mayBeforeReturn fin bounds sizes (bytes := true)
   let hb := (Array.range n).map fun r => if landings[r]!.isEmpty then #[] else surelyBeforeAll fin bounds false r landings[r]! mayF
   let floor (i r p : Nat) : Int := completedUpTo bounds (hb[r]![searchFirst landings[r]! (· ≥ p)]!).1 i
-  return (fin.zipIdx.filter (·.1.used)).map fun (l, i) =>
+  let used := (fin.zipIdx.filter (·.1.used)).map (·.2)
+  let attributed (i : Nat) (fl : Nat → Nat → Int) : SlotLedger :=
+    let l := fin[i]!
     SlotLedger.attribute { l with staticWaiters := sw[l.slot.bar]!.map (· + l.slot.cta * nr),
                                   initDeclared := inited[l.slot.bar]!, converged,
                                   roles := l.roles.map fun rs => if !rs.lander then rs else
-                                    { rs with tx := rs.tx.map fun x => { x with floor := floor i rs.role x.pos } } }
+                                    { rs with tx := rs.tx.map fun x => { x with floor := fl rs.role x.pos } } }
+  let first := used.map fun i => attributed i (floor i)
+  if !first.any (·.txUndecided) then return first
+  -- Landers across rounds (module doc): candidate phases for the slots not decided, the
+  -- happens-before they induce with the phases of the slots whose attribution holds, and
+  -- the check that every landing's floor under it reaches the phase before its own
+  let mut puts : Std.HashMap (Nat × Nat × Nat) Int := {}
+  let mut cand : Array Nat := #[]
+  let mut known : Array Nat := #[]
+  for (a, i) in first.zip used do
+    if !a.roles.any (·.lander) then continue
+    let ps : Array (Array Int) ←
+      if a.txUndecided then do cand := cand.push i; pure a.roundPuts
+      else if decide a.TxOk then do
+        known := known.push i
+        pure (a.roles.map fun rs => rs.tx.map fun x => min (x.floor + 1) (a.completions + 1))
+      else pure #[]
+    for (rs, j) in a.roles.zipIdx do
+      if rs.lander then
+        for (x, k) in rs.tx.zipIdx do
+          if let some g := ps[j]?.bind (·[k]?) then puts := puts.insert (i, rs.role, x.pos) g
+  let mut out := first
+  for _ in [0:cand.size + 1] do
+    if cand.isEmpty then break
+    let on := known ++ cand
+    -- only landings with bytes: a phase needs each of them, so none can land later
+    let lands : Array (Array (Array (Int × Nat))) := fin.mapIdx fun i l => l.roles.map fun rs =>
+      if !rs.lander || !on.contains i then #[] else
+        (rs.tx.filter (·.bytes > 0)).map fun x => (puts.getD (i, rs.role, x.pos) 0, x.pos)
+    let hb2 := (Array.range n).map fun r =>
+      if landings[r]!.isEmpty then #[] else surelyBeforeAll fin bounds false r landings[r]! mayF (lands := lands)
+    let floor2 (i r p : Nat) : Int := completedUpTo bounds (hb2[r]![searchFirst landings[r]! (· ≥ p)]!).1 i
+    let holds (i : Nat) : Bool := fin[i]!.roles.all fun rs => !rs.lander || rs.tx.all fun x =>
+      floor2 i rs.role x.pos ≥ puts.getD (i, rs.role, x.pos) 0 - 1
+    if !known.all holds then break
+    let second := cand.map fun i => (i, attributed i fun r p => puts.getD (i, r, p) 1 - 1)
+    let bad := second.filter fun (i, a) => !holds i || !decide a.TxOk
+    if bad.isEmpty then
+      out := used.zipIdx.map fun (i, j) => ((second.find? (·.1 == i)).map (·.2)).getD first[j]!
+      break
+    cand := cand.filter fun i => !bad.any (·.1 == i)
+  return out
 
 /-- The clusters of the run whose roles all ran to their end (a trace cut short, at an
 out-of-bounds metadata load or an assumption that does not hold, has no meaningful ledger),

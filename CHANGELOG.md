@@ -513,3 +513,11 @@ First public release.
   arriver's reset of its ticket word. The evaluation checks that a store to a claimed word
   follows the word's last claim in the role that makes it (`claimStoreProblems`; else a
   limit) (`tests/ptx/test_proto.py` `Tickets`, `tests/lean/gsync` `tickets`).
+- P0-4: a slot whose landings' issue order leaves it not decided gets candidate phases that
+  balance it, which the ledger proves: a wait for phase k returns only after every landing
+  put in a phase up to k on its slot was issued, and under that order every landing's floor
+  must reach the phase before its own and every such slot's transaction clauses must hold
+  (`Ledger.lean`, "Landers across rounds"; induction over the phase completions in time). CTAs
+  of a cluster that exchange partial sums each round through two buffers are now PASS, not
+  undecided; through one buffer a peer may copy the next round before a third CTA's copy for
+  this one lands, which stays undecided (`tests/lean/cluster_peer_rounds`).
