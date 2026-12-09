@@ -117,15 +117,15 @@ def resultRef (s : SpecId) (r : Run) : SpecResult :=
   | .bounds =>
     let own := Bounds.issues r.certainPart
     { spec := s, holds := r.complete && decide (Bounds.Holds r),
-      issues := (if r.assumeStopped || r.hangs then un else #[]) ++ own, notes := Bounds.notes r,
-      certain := !own.isEmpty }
+      issues := (if r.assumeStopped || r.hangs then un else #[]) ++ Bounds.undecided r.certainPart ++ own,
+      notes := Bounds.notes r, certain := !own.isEmpty }
   | .tripCount => p0 (r.complete && decide (TripCount.HoldsWith Ls)) (TripCount.issues r.host Ls) (TripCount.notes r.host Ls)
       (unconverged r.host Ls ++ TripCount.undecided r.host Ls)
   | .coverage => p0 (r.complete && decide (Coverage.Holds r)) (Coverage.issues r.certainPart) (Coverage.notes r)
   | .barrier => p0 (r.complete && decide (Barrier.HoldsWith Ls)) (Barrier.issues r.host Ls)
       (Barrier.notes r.host Ls ++ Barrier.placedNotes r) (unconverged r.host Ls ++ Barrier.undecided r.host Ls)
   | .maskElision => p0 (r.complete && decide (MaskElision.Holds r)) (MaskElision.issues r.certainPart)
-      (MaskElision.notes r)
+      (MaskElision.notes r) (if r.elided then Bounds.eventsUndecided r.certainPart else #[])
   | .namedBarriers =>
     let o := NamedBarriers.analyze r
     { spec := s, holds := r.complete && decide (NamedBarriers.Holds r), issues := un ++ o.certain ++ o.undecided,

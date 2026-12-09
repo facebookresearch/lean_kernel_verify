@@ -175,6 +175,66 @@ theorem binBV_eq {w : Nat} (o : BinOp) (a b : BitVec w) : binBV o a b = binBVRef
   cases o <;> simp [binBV, binBVRef, BV.add_eq, BV.sub_eq, BV.mul_eq, BV.shl_eq,
     BV.sshiftRight_eq, BV.slt_eq]
 
+/-! ## Shrunk constants (P0-1 overflow)
+
+LLVM clears the bits of a constant that no use demands: when only the low `d` bits of
+`x + c` matter (it is shifted left by `w - d` at width `w`, or multiplied by `2^(w-d)`), a
+negative `c` is written as `c mod 2^d`, with bits `d..w-1` clear and bit `d - 1` set, which is
+the same value of the shift's result. The shift may then wrap where the source's does not:
+`(x + 16776704) << 8` for the source's `(x - 512) * 256`, x = 512. A wrap of such a shift is not
+certain if one of the representatives of its operand modulo `2^d` that the shrunk constants
+allow shifts without one. -/
+
+/-- The constant `v` at width `w` looks shrunk to `d` demanded bits: bits `d..w-1` clear and bit
+`d - 1` set (`v - 2^d` in the source). -/
+def shrunkConst (d w : Nat) (v : Int) : Bool :=
+  0 < d && d < w && (let u := v % 2 ^ w; 2 ^ (d - 1) ≤ u && u < 2 ^ d)
+
+/-- The most shrunk constants (`shrunkConst d`) that an evaluation of `e` adds into its value,
+through `add`, `sub` and the chosen operand of a `select`. -/
+def shrunkIn (d : Nat) : Expr → Nat
+  | .const v w => if shrunkConst d w v then 1 else 0
+  | .bin .add a b _ _ | .bin .sub a b _ _ => shrunkIn d a + shrunkIn d b
+  | .select _ a b _ => max (shrunkIn d a) (shrunkIn d b)
+  | _ => 0
+
+/-- `shrunkIn` of a tensor expression (its shape operations are transparent). -/
+def tShrunkIn (d : Nat) : TExpr → Nat
+  | .full v _ w => if shrunkConst d w v then 1 else 0
+  | .splat a _ _ => shrunkIn d a
+  | .bcast a _ _ _ | .expand a _ _ _ => tShrunkIn d a
+  | .bin .add a b _ _ _ | .bin .sub a b _ _ _ => tShrunkIn d a + tShrunkIn d b
+  | .select _ a b _ _ => max (tShrunkIn d a) (tShrunkIn d b)
+  | _ => 0
+
+/-- The shift `k` (`0 < k < w`) of `shl(a, k)` or `mul` by `2^k` with a constant operand, and
+whether the shifted operand is the left one. -/
+def shiftOf (o : BinOp) (bk ak : Option Int) (w : Nat) : Option (Nat × Bool) :=
+  let pow (v : Int) : Option Nat := (List.range w).find? fun k => 0 < k && (2 : Int) ^ k = v
+  match o, bk, ak with
+  | .shl, some k, _ => if 0 < k && k < w then some (k.toNat, true) else none
+  | .mul, some v, _ => (pow v).map (·, true)
+  | .mul, none, some v => (pow v).map (·, false)
+  | _, _, _ => none
+
+/-- The constant of a scalar or tensor constant expression. -/
+def Expr.constOf : Expr → Option Int
+  | .const v _ => some v
+  | _ => none
+
+def TExpr.constOf : TExpr → Option Int
+  | .full v _ _ => some v
+  | .splat a _ _ => a.constOf
+  | _ => none
+
+/-- A wrap of a shift by `k` at width `w` whose operand has value `x` and adds `n` shrunk
+constants (`shrunkIn (w - k)`): some representative `x - j 2^(w-k)`, `1 ≤ j ≤ n`, shifts by `k`
+without a wrap, so the source may have had none. -/
+def shrunkFits (w k n : Nat) (x : Int) : Bool :=
+  (List.range n).any fun j =>
+    let r := (x - (j + 1) * 2 ^ (w - k)) * 2 ^ k
+    decide (r + 2 ^ (w - 1) ≥ 0) && decide (r < 2 ^ (w - 1))
+
 /-- Signed wrap: the `w`-bit result `r` of add/sub/mul/shl differs from the integer result
 (a shift by `w` or more bits wraps unless `a = 0`). -/
 def wrapsRef {w : Nat} (o : BinOp) (a b r : BitVec w) : Bool :=
@@ -349,8 +409,10 @@ inductive Ev where
   | gstore (t : Nat) (offsets : Array Int)
   | gatomic (t : Nat) (offsets : Array Int)
   | work (fields : Array (String × Int))
-  /-- An `addr` node `what` (e.g. `mul(2048, 1048576)`) wrapped to `r` at width `w`. -/
-  | overflow (what : String) (r : Int) (w : Nat)
+  /-- An `addr` node `what` (e.g. `mul(2048, 1048576)`) wrapped to `r` at width `w`; not `sure`:
+  a shift whose operand adds constants LLVM may have shrunk to the bits the shift keeps
+  (`shrunkFits`), so the wrap may be one the source never had. -/
+  | overflow (what : String) (r : Int) (w : Nat) (sure : Bool)
   /-- A `load` of metadata tensor `t` at `index`, outside its extents `shape`; the role
   stops here. -/
   | metaOob (t : Nat) (index : Array Int) (shape : Array Int)
@@ -716,7 +778,13 @@ def evalExpr (loc : Loc) : Expr → M Val
     match binBV o x y with
     | none => throwK loc .limit s!"division by zero: {o.name}({x.toInt}, 0)"
     | some r =>
-      if addr && wraps o x y r then emit loc (.overflow s!"{o.name}({x.toInt}, {y.toInt})" r.toInt w)
+      if addr && wraps o x y r then
+        let sure := match shiftOf o b.constOf a.constOf w with
+          | some (k, left) =>
+            let n := shrunkIn (w - k) (if left then a else b)
+            !(0 < n && shrunkFits w k n (if left then x else y).toInt)
+          | none => true
+        emit loc (.overflow s!"{o.name}({x.toInt}, {y.toInt})" r.toInt w sure)
       pure ⟨w, r⟩
   | .cmp o a b w => do
     tick
@@ -739,7 +807,7 @@ def evalExpr (loc : Loc) : Expr → M Val
     let x ← evalExpr loc a
     unless w < x.w do throwAt loc s!"trunc from i{x.w} to i{w}"
     let r := BV.trunc w x.bv
-    if addr && truncLoses x.bv r then emit loc (.overflow s!"trunc({x.int})" (bvInt r) w)
+    if addr && truncLoses x.bv r then emit loc (.overflow s!"trunc({x.int})" (bvInt r) w true)
     pure ⟨w, r⟩
   | .load t index w => do
     tick
@@ -891,7 +959,18 @@ def evalTExpr (loc : Loc) : TExpr → M TVal
     match (if (← read).ref then mapBinRef o addr x y else mapBin o addr x y) with
     | none => throwK loc .limit s!"division by zero in tensor {o.name}"
     | some (r, wrap) =>
-      if let some (p, q, z) := wrap then emit loc (.overflow s!"{o.name}({p.toInt}, {q.toInt})" z.toInt w)
+      if let some (p, q, z) := wrap then
+        -- a shift of an operand with shrunk constants: certain only on a lane none of whose
+        -- representatives shifts without a wrap (`shrunkFits`)
+        match shiftOf o b.constOf a.constOf w with
+        | some (k, left) =>
+          let n := tShrunkIn (w - k) (if left then a else b)
+          let sureAt (i : Nat) : Bool :=
+            wraps o x[i]! y[i]! r[i]! && !(0 < n && shrunkFits w k n (if left then x[i]! else y[i]!).toInt)
+          match (List.range r.size).find? sureAt with
+          | some i => emit loc (.overflow s!"{o.name}({x[i]!.toInt}, {y[i]!.toInt})" r[i]!.toInt w true)
+          | none => emit loc (.overflow s!"{o.name}({p.toInt}, {q.toInt})" z.toInt w false)
+        | none => emit loc (.overflow s!"{o.name}({p.toInt}, {q.toInt})" z.toInt w true)
       pure ⟨w, shape, r⟩
   | .cmp o a b shape w => do
     unless w = 1 do throwAt loc "cmp result must be i1"
@@ -918,7 +997,7 @@ def evalTExpr (loc : Loc) : TExpr → M TVal
     let r := x.data.map (BV.trunc w ·)
     if addr then
       if let some i := (Array.range r.size).find? fun i => truncLoses x.data[i]! r[i]! then
-        emit loc (.overflow s!"trunc({bvInt x.data[i]!})" (bvInt r[i]!) w)
+        emit loc (.overflow s!"trunc({bvInt x.data[i]!})" (bvInt r[i]!) w true)
     pure ⟨w, shape, r⟩
 
 /-! ## Events and statements -/

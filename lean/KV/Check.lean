@@ -293,8 +293,8 @@ def SpecId.resultWith (s : SpecId) (r : Run) (sh : Shared) : SpecResult :=
   match s with
   | .bounds =>
     let own := Bounds.issues r.certainPart
-    { spec := s, holds, issues := (if r.assumeStopped || r.hangs then un else #[]) ++ own, notes := Bounds.notes r,
-      certain := !own.isEmpty }
+    { spec := s, holds, issues := (if r.assumeStopped || r.hangs then un else #[]) ++ Bounds.undecided r.certainPart ++ own,
+      notes := Bounds.notes r, certain := !own.isEmpty }
   | .tripCount =>
     let Ls := sh.ledgers.get
     p0 (TripCount.issues r.host Ls) (TripCount.notes r.host Ls) (unconverged r.host Ls ++ TripCount.undecided r.host Ls)
@@ -318,7 +318,7 @@ def SpecId.resultWith (s : SpecId) (r : Run) (sh : Shared) : SpecResult :=
       else if r.assumeStopped then MaskElision.issues r.certainPart
       else Bounds.eventsIssues r ++ Coverage.okIssuesWith sh.covTargets.get sh.covLedgers.get r
     let notes := if !r.elided then #[] else Bounds.eventsNotes r ++ Coverage.okNotesWith sh.covTargets.get r
-    p0 issues notes
+    p0 issues notes (if !r.elided then #[] else Bounds.eventsUndecided r.certainPart)
   | .namedBarriers =>
     let o := sh.named.get
     { spec := s, holds, issues := un ++ o.certain ++ o.undecided, notes := #[], certain := !o.certain.isEmpty }

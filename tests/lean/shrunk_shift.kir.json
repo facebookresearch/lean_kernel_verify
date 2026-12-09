@@ -1,0 +1,390 @@
+{
+ "kir_version": 1,
+ "kernel": "shrunk_shift",
+ "source": "tests/lean/shrunk_shift.kir.json",
+ "ir": "ptx",
+ "grid": [
+  {
+   "e": "const",
+   "v": 1,
+   "w": 32
+  },
+  {
+   "e": "const",
+   "v": 1,
+   "w": 32
+  },
+  {
+   "e": "const",
+   "v": 1,
+   "w": 32
+  }
+ ],
+ "params": [
+  {
+   "name": "X",
+   "type": "i32"
+  },
+  {
+   "name": "D",
+   "type": "i32"
+  },
+  {
+   "name": "MODE",
+   "type": "i32"
+  }
+ ],
+ "tensors": [
+  {
+   "name": "out",
+   "kind": "global",
+   "elem_bytes": 2,
+   "shape": [
+    {
+     "e": "const",
+     "v": 8192,
+     "w": 32
+    }
+   ],
+   "strides": [
+    {
+     "e": "const",
+     "v": 1,
+     "w": 32
+    }
+   ],
+   "segments": null,
+   "role": "output",
+   "metadata": false
+  }
+ ],
+ "barriers": [],
+ "roles": [
+  {
+   "name": "w",
+   "warps": 1,
+   "threads_per_issue": 1,
+   "body": [
+    {
+     "op": "if",
+     "cond": {
+      "e": "cmp",
+      "o": "slt",
+      "a": {
+       "e": "var",
+       "name": "MODE",
+       "w": 32
+      },
+      "b": {
+       "e": "const",
+       "v": 4,
+       "w": 32
+      },
+      "w": 1
+     },
+     "then": [
+      {
+       "op": "event",
+       "ev": "gstore",
+       "loc": "shrunk_shift.py:3",
+       "tensor": "out",
+       "offsets": {
+        "t": "splat",
+        "a": {
+         "e": "select",
+         "c": {
+          "e": "cmp",
+          "o": "eq",
+          "a": {
+           "e": "var",
+           "name": "MODE",
+           "w": 32
+          },
+          "b": {
+           "e": "const",
+           "v": 1,
+           "w": 32
+          },
+          "w": 1
+         },
+         "a": {
+          "e": "bin",
+          "o": "shl",
+          "a": {
+           "e": "bin",
+           "o": "add",
+           "a": {
+            "e": "var",
+            "name": "X",
+            "w": 32
+           },
+           "b": {
+            "e": "const",
+            "v": 256,
+            "w": 32
+           },
+           "w": 32,
+           "addr": true
+          },
+          "b": {
+           "e": "const",
+           "v": 8,
+           "w": 32
+          },
+          "w": 32,
+          "addr": true
+         },
+         "b": {
+          "e": "select",
+          "c": {
+           "e": "cmp",
+           "o": "eq",
+           "a": {
+            "e": "var",
+            "name": "MODE",
+            "w": 32
+           },
+           "b": {
+            "e": "const",
+            "v": 3,
+            "w": 32
+           },
+           "w": 1
+          },
+          "a": {
+           "e": "bin",
+           "o": "mul",
+           "a": {
+            "e": "bin",
+            "o": "add",
+            "a": {
+             "e": "var",
+             "name": "X",
+             "w": 32
+            },
+            "b": {
+             "e": "const",
+             "v": 16776704,
+             "w": 32
+            },
+            "w": 32,
+            "addr": true
+           },
+           "b": {
+            "e": "const",
+            "v": 256,
+            "w": 32
+           },
+           "w": 32,
+           "addr": true
+          },
+          "b": {
+           "e": "bin",
+           "o": "shl",
+           "a": {
+            "e": "bin",
+            "o": "add",
+            "a": {
+             "e": "var",
+             "name": "X",
+             "w": 32
+            },
+            "b": {
+             "e": "const",
+             "v": 16776704,
+             "w": 32
+            },
+            "w": 32,
+            "addr": true
+           },
+           "b": {
+            "e": "const",
+            "v": 8,
+            "w": 32
+           },
+           "w": 32,
+           "addr": true
+          },
+          "w": 32
+         },
+         "w": 32
+        },
+        "shape": [
+         1
+        ],
+        "w": 32
+       },
+       "mask": null
+      }
+     ],
+     "else": [
+      {
+       "op": "event",
+       "ev": "gstore",
+       "loc": "shrunk_shift.py:5",
+       "tensor": "out",
+       "offsets": {
+        "t": "bin",
+        "o": "shl",
+        "a": {
+         "t": "bin",
+         "o": "add",
+         "a": {
+          "t": "bin",
+          "o": "add",
+          "a": {
+           "t": "splat",
+           "a": {
+            "e": "var",
+            "name": "X",
+            "w": 32
+           },
+           "shape": [
+            2
+           ],
+           "w": 32
+          },
+          "b": {
+           "t": "bin",
+           "o": "mul",
+           "a": {
+            "t": "range",
+            "start": 0,
+            "end": 2,
+            "shape": [
+             2
+            ],
+            "w": 32
+           },
+           "b": {
+            "t": "splat",
+            "a": {
+             "e": "var",
+             "name": "D",
+             "w": 32
+            },
+            "shape": [
+             2
+            ],
+            "w": 32
+           },
+           "shape": [
+            2
+           ],
+           "w": 32,
+           "addr": true
+          },
+          "shape": [
+           2
+          ],
+          "w": 32,
+          "addr": true
+         },
+         "b": {
+          "t": "full",
+          "v": 16776704,
+          "shape": [
+           2
+          ],
+          "w": 32
+         },
+         "shape": [
+          2
+         ],
+         "w": 32,
+         "addr": true
+        },
+        "b": {
+         "t": "full",
+         "v": 8,
+         "shape": [
+          2
+         ],
+         "w": 32
+        },
+        "shape": [
+         2
+        ],
+        "w": 32,
+        "addr": true
+       },
+       "mask": null
+      }
+     ],
+     "loc": "shrunk_shift.py:2"
+    }
+   ]
+  }
+ ],
+ "case": {
+  "name": "shrunk",
+  "inputs": [
+   {
+    "name": "shrunk_shl",
+    "params": {
+     "X": 512,
+     "D": 0,
+     "MODE": 0
+    },
+    "intended_writes": {
+     "out": "unchecked"
+    }
+   },
+   {
+    "name": "plain_constant",
+    "params": {
+     "X": 16776960,
+     "D": 0,
+     "MODE": 1
+    },
+    "intended_writes": {
+     "out": "unchecked"
+    }
+   },
+   {
+    "name": "shrunk_still_wraps",
+    "params": {
+     "X": 16777728,
+     "D": 0,
+     "MODE": 0
+    },
+    "intended_writes": {
+     "out": "unchecked"
+    }
+   },
+   {
+    "name": "shrunk_mul",
+    "params": {
+     "X": 512,
+     "D": 0,
+     "MODE": 3
+    },
+    "intended_writes": {
+     "out": "unchecked"
+    }
+   },
+   {
+    "name": "lanes_shrunk",
+    "params": {
+     "X": 512,
+     "D": 16,
+     "MODE": 4
+    },
+    "intended_writes": {
+     "out": "unchecked"
+    }
+   },
+   {
+    "name": "lanes_one_certain",
+    "params": {
+     "X": 512,
+     "D": 16777216,
+     "MODE": 4
+    },
+    "intended_writes": {
+     "out": "unchecked"
+    }
+   }
+  ]
+ }
+}

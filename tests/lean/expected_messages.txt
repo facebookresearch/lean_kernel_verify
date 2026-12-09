@@ -167,3 +167,6 @@ inval_lifetime inval_lifetime.py:9: cta (0,0,0) role mma: mbarrier event on done
 inval_lifetime inval_lifetime.py:10: cta (0,0,0) role mma: mbarrier.inval of done[0], already invalidated at inval_lifetime.py:8 (undefined in PTX)
 inval_lifetime inval_lifetime.py:11: cta (0,0,0) role mma: bar_init of done[0] after its mbarrier.inval: a second lifetime of the slot, which the model does not track (KIR change 26)
 inval_lifetime inval_lifetime.py:8: cta (0,0,0) slot done[0]: not decided on this input: role mma invalidates the slot (mbarrier.inval), which role(s) other also use
+shrunk_shift shrunk_shift.py:3: cta (0,0,0) role w: not decided on this input: i32 wrap in address arithmetic: shl(16777216, 8) = 0, but the shifted operand adds a constant whose bits above those the shift keeps are clear
+shrunk_shift shrunk_shift.py:3: cta (0,0,0) role w: i32 wrap in address arithmetic: shl(33554432, 8) = 0
+shrunk_shift shrunk_shift.py:5: cta (0,0,0) role w: i32 wrap in address arithmetic: shl(33554432, 8) = 0

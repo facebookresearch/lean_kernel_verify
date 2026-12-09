@@ -161,6 +161,16 @@ inval_lifetime            inval_twice      FAIL FAIL FAIL FAIL FAIL
 inval_lifetime            reinit           UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED
 inval_lifetime            other_role       PASS PASS PASS UNDECIDED PASS
 inval_lifetime            sync_arrive_after PASS PASS PASS PASS PASS
+# An addr shift (shl, or mul by 2^k) that wraps while its operand adds a constant LLVM may
+# have shrunk from a negative one to the bits the shift keeps: not decided if with that
+# constant negative it does not wrap (shrunk_shl, shrunk_mul, lanes_shrunk); certain with a
+# plain constant, if even the negative constant wraps, or on a lane that wraps either way.
+shrunk_shift              shrunk_shl       UNDECIDED PASS PASS PASS PASS
+shrunk_shift              plain_constant   FAIL PASS PASS PASS PASS
+shrunk_shift              shrunk_still_wraps FAIL PASS PASS PASS PASS
+shrunk_shift              shrunk_mul       UNDECIDED PASS PASS PASS PASS
+shrunk_shift              lanes_shrunk     UNDECIDED PASS PASS PASS PASS
+shrunk_shift              lanes_one_certain FAIL PASS PASS PASS PASS
 # A wait that never returns in the optimistic progress pass (cross-role cycle).
 empty_parity_deadlock     correct_parity   PASS PASS PASS PASS PASS
 empty_parity_deadlock     wrong_parity     PASS FAIL PASS PASS PASS

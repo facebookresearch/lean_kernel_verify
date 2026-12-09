@@ -457,3 +457,11 @@ First public release.
   initialized before the loop, committed and waited per iteration, waited once more after it
   and invalidated (`tests/lean/inval_lifetime`, `tests/ptx/test_sync.py`
   `test_other_invals_are_events`).
+- P0-1: the wrap of an address shift by a constant k (`shl`, or `mul` by `2^k`) is not decided,
+  rather than a certain overflow, when its operand adds constants with their bits above the
+  `w - k` the shift keeps clear and the next bit set, and the operand with one of them read as
+  negative shifts without a wrap: LLVM writes a negative constant whose high bits no use
+  demands that way (the source's `(within - 512) * 256` as `(within + 16776704) << 8`, which
+  wraps for `within = 512` to the right offset 0), and the PTX cannot tell it from that
+  constant as written. A plain constant, a shift that wraps either way, or one lane that does
+  stays a FAIL (`tests/lean/shrunk_shift`).

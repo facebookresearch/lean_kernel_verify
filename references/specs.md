@@ -126,6 +126,15 @@ any event (`Bounds.EventOk`):
   not choose (it is not evaluated). Host-side Exprs record no events, so a wrap
   in a grid, extent, stride or barrier Expr is not reported (Limits).
 
+UNDECIDED (a `not decided` line, Bounds.lean `undecided`): the wrap of an `addr`
+shift by a constant k (`shl`, or `mul` by `2^k`) at width w whose operand adds
+constants with bits `w-k..w-1` clear and bit `w-k-1` set, through add, sub and
+select operands, when the operand less `j·2^(w-k)` for some j up to their number
+shifts without a wrap (on every lane that wraps). LLVM writes a negative constant
+whose high bits no use demands that way (`x - 512` before `* 256` at i32 as
+`x + 16776704`): the PTX cannot tell it from the constant as written, which would
+wrap (Eval.lean, "Shrunk constants").
+
 FAIL, on every input (elided or not): a metadata `load` whose index lies outside
 the tensor's extents (an out-of-bounds global read), with its loc and index. The
 role stops there; the other roles and CTAs are still evaluated, and P0-1 lists
@@ -1665,7 +1674,9 @@ with at least one note, whatever their outcome (a PASS can have notes).
   double write).
 - Overflow is detected only on `addr`-marked add/sub/mul/shl/trunc, as signed
   wrap or a changed value at the node's width (any width; the frontends mark
-  only address paths), including lanes that a later mask disables, and only in
+  only address paths), including lanes that a later mask disables (a shift whose
+  operand adds a constant LLVM may have shrunk to the bits the shift keeps is not
+  decided, P0-1), and only in
   role code: host-side Exprs (grid, extents, strides, barrier count and num)
   wrap the same way but record no events (`KV.hostInts`), so a wrap there is not
   reported and the wrapped value is used. An `addr` trunc reads its result as

@@ -15,7 +15,10 @@ extracted model, whatever the data values:
   current work item; a work item that does not name the segment field owns no segment.
   TMA clips at the descriptor extents (zero fill on load, dropped on store), so a TMA box
   never leaves the descriptor and only its in-extent rows count;
-* `overflow` events: an `addr` add/sub/mul/shl wrapped or an `addr` trunc lost bits;
+* `overflow` events: an `addr` add/sub/mul/shl wrapped or an `addr` trunc lost bits (one
+  that is not `sure`, a shift whose operand adds constants LLVM may have shrunk to the bits
+  the shift keeps, Eval.lean "Shrunk constants", is a `not decided` line, `undecided`: the
+  spec is refuted without a certain counterexample);
 * `metaOob` events: a metadata `load` outside the tensor's extents (its role stops there,
   Eval.lean).
 
@@ -146,7 +149,7 @@ def allocIssues (h : Host) (e : TEvent) (t : Nat) (offs : Array Int) : Array Str
 /-- Why `EventOk h e` fails (empty iff it holds). -/
 def eventIssues (h : Host) (e : TEvent) : Array String :=
   match e.ev with
-  | .overflow what r w => #[s!"i{w} wrap in address arithmetic: {what} = {r}"]
+  | .overflow what r w true => #[s!"i{w} wrap in address arithmetic: {what} = {r}"]
   | .gload t offs | .gatomic t offs => allocIssues h e t offs
   | .gstore t offs =>
     let info := h.tensors[t]!
@@ -183,8 +186,20 @@ def oobIssues (h : Host) (e : TEvent) : Array String :=
     #[s!"sync access {h.tensorName t}[{idx}] outside the sync tensor (shape {h.tensors[t]!.shape.toList}): an out-of-bounds global access; the role's evaluation stops here and the other specs are not decided on this input"]
   | _ => #[]
 
-/-- Why `EventsOk r` fails (empty iff it holds). -/
+/-- The `not decided` line of a wrap that is not certain (`Ev.overflow` not `sure`): a shift of
+an operand that adds constants LLVM may have shrunk to the bits the shift keeps (Eval.lean,
+"Shrunk constants"). -/
+def eventUndecided (_h : Host) (e : TEvent) : Array String :=
+  match e.ev with
+  | .overflow what r w false =>
+    #[s!"not decided on this input: i{w} wrap in address arithmetic: {what} = {r}, but the shifted operand adds a constant whose bits above those the shift keeps are clear, as LLVM writes a negative constant whose high bits no use demands, and with it negative the shift does not wrap; an overflow only if the source adds that constant as written; the lines of this spec that are not `not decided` lines are certain counterexamples"]
+  | _ => #[]
+
+/-- Why `EventsOk r` fails, but for the wraps that are not certain (`eventsUndecided`). -/
 def eventsIssues (r : Run) : Array Issue := r.collect (eventIssues r.host)
+
+/-- The `not decided` lines of the wraps that are not certain (`eventUndecided`). -/
+def eventsUndecided (r : Run) : Array Issue := r.collect (eventUndecided r.host)
 
 /-- Segment spills of the run's reads and reductions. -/
 def eventsNotes (r : Run) : Array Issue := r.collect (eventNotes r.host)
@@ -192,6 +207,9 @@ def eventsNotes (r : Run) : Array Issue := r.collect (eventNotes r.host)
 /-- Counterexamples of P0-1. -/
 def issues (r : Run) : Array Issue :=
   (if r.elided then #[] else eventsIssues r) ++ r.collect (oobIssues r.host)
+
+/-- `not decided` lines of P0-1 (`eventsUndecided`). -/
+def undecided (r : Run) : Array Issue := if r.elided then #[] else eventsUndecided r
 
 /-- Notes of P0-1. -/
 def notes (r : Run) : Array Issue := if r.elided then #[] else eventsNotes r
