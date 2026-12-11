@@ -315,8 +315,12 @@ arrives on its own, which it does not count).
 
 Clusters (both families):
 
-* `mapa.shared::cluster d, a, r` makes a remote address (a in the CTA of rank r); any
-  other arithmetic on it makes it Data. An `mbarrier.arrive{.expect_tx}.shared::cluster`
+* `mapa.shared::cluster d, a, r` makes a remote address (a in the CTA of rank r). A
+  32-bit `add` of an integer to it (either order) or `sub` of one from it moves it within
+  that CTA (mapa(a) + k = mapa(a + k), as a memory operand's immediate offset: a CTA's
+  shared memory is one contiguous range of its shared::cluster window; the slot it names
+  must be a known mbarrier slot of the symbol); any other arithmetic on it makes it Data.
+  An `mbarrier.arrive{.expect_tx}.shared::cluster`
   through one gets the event's `cta` (uniform over the role; one uniform per warp splits
   the role); through a local address it is the issuing CTA's slot.
 * The peer bit: `a & 0xFEFFFFF8` (or a mask LLVM narrowed by bits it knows are zero) of a

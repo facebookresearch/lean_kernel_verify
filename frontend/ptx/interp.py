@@ -4165,6 +4165,10 @@ class Translator:
             args = [self.operand(i, 1, w)]
         else:
             args = [self.operand(i, k, w, signed) for k in range(1, n)]
+        from .cluster import offset  # (it imports this module)
+
+        if (moved := offset(base, args, w)) is not None:  # a mapa result's offset
+            return [moved]
         return self._result(i, mn, base, args, w, signed)
 
     def _result(self, i, mn, base, args, w, signed) -> list:

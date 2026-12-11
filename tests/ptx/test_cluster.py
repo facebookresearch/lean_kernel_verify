@@ -247,6 +247,44 @@ class RemoteArrive(unittest.TestCase):
         self.assertEqual((role["threads_per_issue"], a64["n"]), (1, 64))
         self.assertEqual(kir_errors(f), [])
 
+    def test_byte_offsets_of_a_mapa_result(self):
+        # the CuTe DSL maps an mbarrier array's base once and adds the slot offsets to the
+        # result: `add` (either order) and `sub` of an integer move the Remote's address in
+        # its CTA, as a memory operand's immediate offset does
+        imm = run(PRE + """
+    mapa.shared::cluster.u32 %r11, %r2, %r5;
+    mbarrier.arrive.release.cluster.shared::cluster.b64 _, [%r11+8];
+    mbarrier.arrive.release.cluster.shared::cluster.b64 _, [%r11];
+""")  # fmt: skip
+        added = run(PRE + """
+    mapa.shared::cluster.u32 %r11, %r2, %r5;
+    add.s32 %r12, %r11, 8;
+    mov.b32 %r13, 16;
+    add.s32 %r14, %r13, %r11;
+    sub.s32 %r15, %r14, 16;
+    mbarrier.arrive.release.cluster.shared::cluster.b64 _, [%r12];
+    mbarrier.arrive.release.cluster.shared::cluster.b64 _, [%r15];
+""")  # fmt: skip
+        self.assertEqual(added.refusals, [])
+        self.assertEqual(events(added, "arrive"), events(imm, "arrive"))
+        a8, a0 = events(added, "arrive")
+        self.assertEqual([(a["bar"], resolved(added, a["cta"])) for a in (a8, a0)],
+                         [("mbar_8", PEER), ("mbar_0", PEER)])  # fmt: skip
+        self.assertEqual(kir_errors(added), [])
+        # an offset that is data, or other arithmetic on a mapa result, stays refused
+        for op in ("ld.shared.u32 %r20, [%r2+64];\n    add.s32 %r12, %r11, %r20;",
+                   "shl.b32 %r12, %r11, 1;", "and.b32 %r12, %r11, -16;"):  # fmt: skip
+            with self.subTest(op=op):
+                f = run(PRE + f"""
+    mapa.shared::cluster.u32 %r11, %r2, %r5;
+    {op}
+    mbarrier.arrive.release.cluster.shared::cluster.b64 _, [%r12];
+""")  # fmt: skip
+                self.assertIn(
+                    "reaches an mbarrier address",
+                    f.refusals[0]["msg"] if f.refusals else "",
+                )
+
     def test_release_at_cluster_scope(self):
         # CUTLASS's ClusterBarrier::arrive(cta_id): the same events as the default release
         plain = run(PRE + """
@@ -301,10 +339,12 @@ WAIT:
         self.assertIn("operand 'cta' varies", refusal(run(lane)))
         f = run(PRE + """
     mapa.shared::cluster.u32 %r11, %r2, %r5;
-    add.s32 %r12, %r11, 8;
+    xor.b32 %r12, %r11, 8;
     mbarrier.arrive.release.cta.shared::cluster.b64 _, [%r12], 1;
 """)  # fmt: skip
-        self.assertIn("mapa", refusal(f))  # arithmetic on a mapa result: data
+        self.assertIn(
+            "mapa", refusal(f)
+        )  # arithmetic but a byte offset on a mapa result: data
         f = run(PRE + """
     mapa.shared::cluster.u32 %r11, %r2, %r5;
     @%p1 mbarrier.init.shared::cta.b64 [%r11+16], 1;

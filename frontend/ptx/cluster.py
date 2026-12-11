@@ -8,6 +8,8 @@ as the legacy CuTe frontend models them (references/frontend_cute.md "Clusters",
 references/kir.md change 11).
 
     mapa(tr, i)                       mem.py: mapa.shared::cluster d, a, rank
+    offset(base, args, w) -> Remote | None
+                                      interp.py: add/sub of a byte offset to a mapa result
     peer(tr, v) -> Peer | None        interp.py: a shared address with the peer bit cleared
     per_rank(tr, e) -> [int] | None   the value of a rank expression in each CTA of the
                                       cluster (a TMA load's mapa'd mbarrier)
@@ -33,9 +35,15 @@ The cluster special registers (%cluster_ctarank, %cluster_nctarank, %clusterid,
 LaunchRecords' cluster dims by interp.Translator.sreg.
 
 Addresses. `mapa.shared::cluster d, a, r` makes a Remote: the shared address `a` (a
-shared symbol plus an offset, or another Remote's) in the CTA of rank r. A Remote is Data
-to every rule but the operands below, so any arithmetic on it is refused where it reaches
-a root, as a mapa result was before. An mbarrier arrive or arrive.expect_tx through a
+shared symbol plus an offset, or another Remote's) in the CTA of rank r. A byte offset
+added to a Remote moves its address within that CTA (`offset`: `add` of an integer
+operand, either order, or `sub` of one from it, 32-bit), as a memory operand's immediate
+offset does (`_address`): a CTA's shared memory is one contiguous range of its
+shared::cluster window, so mapa(a) + k = mapa(a + k) while a + k stays in the symbol (the
+slot rules below accept only a known mbarrier slot of it). E.g. the CuTe DSL maps an
+mbarrier array's base to the leader CTA once and indexes the result. A Remote is Data to
+every other rule but the operands below, so any other arithmetic on it is refused where it
+reaches a root, as a mapa result was before. An mbarrier arrive or arrive.expect_tx through a
 Remote gets the event's `cta` (uniform over the role, a role whose warps differ in it is
 split), as the legacy frontend's interp.Remote; through a shared::cta address it is the
 issuing CTA's slot (no `cta`). In a cluster of one CTA a Remote must name rank 0, and no
@@ -151,6 +159,21 @@ def mapa(tr: Translator, i) -> None:
         tr.env[dst[1]] = Data(origin)
         return
     tr.env[dst[1]] = Remote(origin, E.resize(a, 32, False), r)
+
+
+def offset(base: str, args: list, w: int):
+    """The Remote `add` (either operand order) or `sub` (from the Remote) of a 32-bit integer
+    operand makes from a Remote: its address moved by that many bytes in the same CTA
+    (module doc), or None (no such operands: _result's Data)."""
+    if w != 32 or len(args) != 2 or base not in ("add", "sub"):
+        return None
+    r, k = args
+    if base == "add" and isinstance(k, Remote) and not isinstance(r, Remote):
+        r, k = k, r
+    if not isinstance(r, Remote) or isinstance(k, Data) or E.width(k) != 32:
+        return None
+    a = E.bin(base, r.addr, k)
+    return Remote(r.origin, a, r.cta) if _shared(a) is not None else None
 
 
 def peer(tr: Translator, v):
