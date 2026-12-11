@@ -200,9 +200,10 @@ structure Ctx extends Core where
   warps : Array Nat
   /-- Roles per CTA. -/
   nr : Nat
-  /-- Per role, its mbarrier waits in program order with their sound phase bounds (position,
-  ledger slot, bound; `returnCutsLeast`). -/
-  mwaits : Array (Array WaitPos)
+  /-- Per role, in program order, its mbarrier waits with their sound phase bounds and its
+  bar.syncs of exact named barriers with their phases (position, named?, ledger or named slot,
+  bound; `returnCutsLeast`). -/
+  mwaits : Array (Array (Nat × Bool × Nat × Int))
   deriving Inhabited
 
 /-- The P1-3 view of cluster `cl` with its P1 ledger `L` (`kroles`: the kernel's roles): the
@@ -225,7 +226,9 @@ def build (cl : ClusterTrace) (L : Array SlotLedger) (kroles : Array Role) (ctaT
     (fun l => l.roles.any fun rs => !rs.arrivals.isEmpty && anyEvery[rs.role]!) wanted
   let byRole := (Array.range n).map fun r => (fences.zipIdx.filter (·.1.role == r)).map (·.2)
   let warps := (Array.range n).map fun g => (kroles[g % nr]?.map (·.warps)).getD 0
-  let mwaits := waitBounds L n (·.minPhase)
+  let mwaits := core.waits.map (·.filterMap fun (p, named, s, k, _) =>
+    if !named then some (p, false, s, k)
+    else if s < core.named.size && core.exact[s]! then some (p, true, s, k) else none)
   { core with gens, asys, fences, byRole, warps, nr, mwaits }
 
 /-! ## Order -/
@@ -317,21 +320,29 @@ def fenced (C : Ctx) (H : Array (Array Hb)) (g : Gen) (a : Asy) : Bool := Id.run
 
 /-- Per role, the first trace position from which every event surely follows the return of the
 wait at position `pos` of `role` (as `returnCuts`), computed from below: each other role's cut
-starts at its first mbarrier wait (`mw`: per role its waits in program order, with their phase
-bounds) and moves to its next wait while the arrivals on the wait's slot before the cuts can
-complete the wait's phase bound, until every cut is at a wait those arrivals cannot complete
-(or at its role's end). Sound by induction over time: were the first of those waits to return
-before the given one to return, every role would still be before its cut, so its phase would
-lack arrivals. It is never above `returnCuts`' cuts (their greatest fixpoint), and lower where
-roles wait on each other in a cycle (a producer whose release needs two CTAs' consumers, each
-waiting for the producer's next tile). Each round but the last moves some cut by one wait, so
-`waits + 1` rounds reach it. -/
-def returnCutsLeast (L : Array SlotLedger) (mw : Array (Array WaitPos)) (sizes : Array Nat) (role pos : Nat) :
-    Array Nat := Id.run do
+starts at its first wait (`mw`: per role its mbarrier waits and its bar.syncs of exact named
+barriers in program order, with their phase bounds) and moves to its next wait while that wait
+can return before the cuts: an mbarrier wait while the arrivals on its slot before the cuts can
+complete its phase bound; the k-th bar.sync of an exact named barrier
+(`NamedSlot.exact`, whose phase k completes only with the k-th bar.sync of every
+participant) while every participant reaches its own k-th bar.sync by its cut (at it or
+before: a role blocked at a bar.sync arrived there). It stops when every cut is at a wait that
+cannot return so (or at its role's end). Sound by induction over time: were the first of those
+waits to return before the given one to return, every role would still be at or before its cut,
+so the wait's phase would lack arrivals, or a participant of the named barrier would not have
+reached its bar.sync. A named barrier that is not exact never stops a cut: threads outside the
+roles may take part. It is never above `returnCuts`' cuts (their greatest fixpoint), and lower
+where roles wait on each other in a cycle (a producer whose release needs two CTAs' consumers,
+each waiting for the producer's next tile) or through a named barrier (a consumer of 1 warp that
+releases a slot for itself and the 3 warps of another role after their common bar.sync: the
+other role's read of the next phase cannot be overtaken). Each round but the last moves some
+cut by one wait, so `waits + 1` rounds reach it. -/
+def returnCutsLeast (L : Array SlotLedger) (named : Array TmemReuse.NamedSlot) (mw : Array (Array (Nat × Bool × Nat × Int)))
+    (sizes : Array Nat) (role pos : Nat) : Array Nat := Id.run do
   let n := sizes.size
   let cutsOf (at_ : Array Nat) : Array Nat := (Array.range n).map fun r =>
     if r == role then pos else match mw[r]![at_[r]!]? with
-      | some (p, _, _) => p
+      | some (p, _, _, _) => p
       | none => sizes[r]!
   let mut at_ : Array Nat := Array.replicate n 0
   for _ in [0:mw.foldl (fun k ws => k + ws.size) 1] do
@@ -341,8 +352,12 @@ def returnCutsLeast (L : Array SlotLedger) (mw : Array (Array WaitPos)) (sizes :
       if r == role then continue
       let mut i := at_[r]!
       while i < mw[r]!.size do
-        let (_, s, k) := mw[r]![i]!
-        if 0 < k && L[s]!.arrivedBefore cuts < k * L[s]!.count then break
+        let (_, isNamed, s, k) := mw[r]![i]!
+        if isNamed then
+          if !(named[s]!.roles.all fun nr => match nr.syncs[(k - 1).toNat]? with
+              | some q => q ≤ cuts[nr.role]!
+              | none => false) then break
+        else if 0 < k && L[s]!.arrivedBefore cuts < k * L[s]!.count then break
         i := i + 1
       if i != at_[r]! then
         at_ := at_.set! r i
@@ -355,7 +370,7 @@ def returnCutsLeast (L : Array SlotLedger) (mw : Array (Array WaitPos)) (sizes :
 its return complete. -/
 def landingWait (C : Ctx) (si r p : Nat) (k : Int) : Array Nat × Bool :=
   let L := C.ledger[si]!
-  let cuts := returnCutsLeast C.ledger C.mwaits C.sizes r p
+  let cuts := returnCutsLeast C.ledger C.named C.mwaits C.sizes r p
   (cuts, 0 < k && L.landedBefore C.ix[si]! cuts ≤ StoreReuse.bytesIn L C.ix[si]! k)
 
 /-- `a`'s landing (load `load`) completed before `g` under `H`: some wait on its slot that surely

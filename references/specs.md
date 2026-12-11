@@ -1177,7 +1177,10 @@ same CTA's shared memory (an `smem_write` with `proxy` `"async"`, A's landing; o
   more bytes than its phases surely hold. The positions that surely follow that return are computed from
   below (`ProxyFence.returnCutsLeast`, a least fixpoint, sound by induction over time) rather
   than P1-2's `returnCuts`, which cannot show a multicast landing complete when the
-  consumers of two CTAs release one slot. A landing of a multicast load names the slot of
+  consumers of two CTAs release one slot. A role passes its k-th bar.sync of an exact named
+  barrier there only once every participant reached its own k-th bar.sync (a role released by
+  another role's thread after their common bar.sync, TLX's `clc_consumer`, cannot fall a
+  phase behind its releaser). A landing of a multicast load names the slot of
   its destination CTA (kir.md change 24: `bar`/`idx` with `cta`), the other destinations'
   landings and the load's other transaction events lying between it and its load; or
 - G happens before A is issued and a proxy fence F lies on a happens-before path between

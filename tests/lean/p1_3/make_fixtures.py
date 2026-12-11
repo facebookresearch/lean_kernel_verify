@@ -27,7 +27,9 @@ fixed lane's read and an elected lane's fence and copy, a warp sync between them
 after a wait that never returns (`blocked`); a generic write that lands later (a cp.async)
 before a TMA load into its bytes (`timed`); a landing and a store source without static bounds
 with the `misses` the frontend gives them (`misses`); a Triton TMA block of two messages whose
-one tma_load follows both landings, or a later landing that names no slot (`block_messages`).
+one tma_load follows both landings, or a later landing that names no slot (`block_messages`);
+a 2-CTA response that a split consumer releases from one thread after a named barrier of its
+two roles (`named_release`: exact, none, not exact).
 """
 
 import sys
@@ -602,9 +604,72 @@ def block_messages():
                   barriers=(("full", 1), ("empty", 128)))  # fmt: skip
 
 
+# --------------------------------------------- a release after a common named barrier
+
+
+RESP = {"name": "resp", "kind": "desc", "elem_bytes": 1, "shape": [c(16)], "strides": [c(1)],
+        "box": [16], "segments": None, "role": "input", "metadata": False}  # fmt: skip
+
+
+def named_release():
+    """A 2-CTA cluster, a CLC-like 16-byte response multicast to both CTAs. Rank 0's role prod
+    (1 warp): per tile i of T, waits `empty` (count 2: one arrival per CTA), expects 16 bytes on
+    and arrives on `full` of each CTA, and issues the multicast load (a landing per CTA). Each
+    CTA's consumer is split into roles w0 (1 warp) and w1 (3 warps): per tile both wait `full`,
+    read the response with every thread and fence; then they meet at named barrier 0 and w0's
+    issuing thread alone releases the slot to rank 0's `empty` (TLX's clc_consumer: a bar.sync
+    of the 4 warps, then one thread's remote arrive). MODE: 0 the bar.sync of count 128, w0's
+    32 and w1's 96 threads (exact: w1 cannot fall a phase behind w0, so the next landing waits
+    for w1's read: PASS); 1 no named barrier (w1's reads unordered with the next landings: F2);
+    2 the barrier's count 192, neither its participants' 128 threads nor the CTA's 160 (not
+    exact: threads outside the roles may take part, so w0 may pass it without w1: undecided)."""
+    f = "named_release.py"
+    i = var("i")
+    rank = b("urem", {"e": "pid", "axis": 0, "w": 32}, c(2))
+    prod_body = [wait("empty", prod_parity(i), f"{f}:4")]
+    for d in (0, 1):
+        e = ev("expect_tx", f"{f}:6", bar="full", idx=c(0), bytes=c(16), cta=c(d))
+        a = arrive("full", f"{f}:6")
+        a["cta"] = c(d)
+        prod_body += [e, a]
+    load = tma_load(f"{f}:7", cta_mask=c(3))
+    load["desc"] = "resp"
+    prod_body += [
+        landing(c(0), 16, f"{f}:7", cta=c(0)),
+        landing(c(0), 16, f"{f}:7", cta=c(1)),
+        load,
+    ]
+    release = arrive("empty", f"{f}:17")
+    release["cta"] = c(0)
+
+    def cons(extra):
+        return [wait("full", b("and", i, c(1)), f"{f}:13"),
+                ev("smem_read", f"{f}:14", sym=SYM, offsets=splat(c(0), 32), bytes=16),
+                fence(f"{f}:15"),
+                when(mode_is(0), [nbar(0, 128, f"{f}:16")], f"{f}:16"),
+                when(mode_is(2), [nbar(0, 192, f"{f}:16")], f"{f}:16")] + extra  # fmt: skip
+
+    roles = [
+        role("prod", 1, [when({"e": "cmp", "o": "eq", "a": rank, "b": c(0), "w": 1},
+                              [for_("i", c(0), var("T"), prod_body, f"{f}:3")], f"{f}:2")]),
+        role("w0", 1, [for_("i", c(0), var("T"), cons([release]), f"{f}:12")]),
+        role("w1", 3, [for_("i", c(0), var("T"), cons([]), f"{f}:12")]),
+    ]  # fmt: skip
+    inputs = [
+        inp("one_tile", grid=2, MODE=0, T=1),
+        inp("exact_3", grid=2, MODE=0, T=3),
+        inp("no_barrier_3", grid=2, MODE=1, T=3),
+        inp("inexact_3", grid=2, MODE=2, T=3),
+    ]
+    k = kernel("named_release", roles, inputs, ("MODE", "T"), grid=2, cluster=[2, 1, 1],
+               barriers=(("full", 1), ("empty", 2)), cta_threads=160)  # fmt: skip
+    k["tensors"].append(RESP)
+    return k
+
+
 def fixtures():
     ks = (slot_reuse(), write_store(), multicast(), remote_read(), lane_identity(), blocked(),
-          timed(), misses(), peer_copy(), block_messages())  # fmt: skip
+          timed(), misses(), peer_copy(), block_messages(), named_release())  # fmt: skip
     return {k["kernel"]: k for k in ks}
 
 

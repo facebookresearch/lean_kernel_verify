@@ -662,3 +662,6 @@ First public release.
   an unpredicated `get_first_ctaid` used only where is_canceled holds), and CLC schedules for
   clusters spanning the grid's y and z extents (`tests/ptx/test_sync.py` `Clc`,
   `tests/ptx/test_integration.py` `CuteProbe.test_clc`).
+- P1-3: a role released after a common `bar.sync` of an exact named barrier that every
+  participant reached counts as released for the landing test
+  (`ProxyFence.returnCutsLeast`; `tests/lean/p1_3` `named_release`).

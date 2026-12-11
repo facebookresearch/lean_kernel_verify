@@ -49,3 +49,7 @@ block_messages  named_3                    PASS
 block_messages  unnamed_2                  UNDECIDED
 block_messages  named_after_load_2         UNDECIDED
 block_messages  read_before_wait_2         FAIL
+named_release   one_tile                   PASS
+named_release   exact_3                    PASS
+named_release   no_barrier_3               FAIL
+named_release   inexact_3                  UNDECIDED
