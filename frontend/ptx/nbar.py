@@ -168,6 +168,7 @@ from . import (
     parse,
     regions as R,
     translate as T,
+    xchg,
 )
 
 # Named barrier instructions (op table rows "thread and cluster barriers" and
@@ -435,6 +436,9 @@ class _Nb(interp.Translator):
         # open arms of branches on data or of repeated regions, translated unconditionally
         # (a capture store there may not run: _capture_store)
         self.arms = 0
+        # an instruction executed under a data predicate (predicated): the exchanges take
+        # its shared writes as maybe, and its barrier as no barrier of the role
+        self.xs_maybe = False
 
     def where(self, i) -> str:
         """`file.py:line (PTX line n)` of an instruction, for messages (the event's own
@@ -783,20 +787,29 @@ class _Nb(interp.Translator):
     def execute(self, i, cls) -> None:
         mn = ops.mnemonic(i.opcode)
         self._capture_step(i, mn)
+        maybe = self.xs_maybe  # (under a data predicate: predicated)
         if is_named(mn):
+            if self.xs is not None:  # (the exchanges' barriers, xchg.py)
+                xchg.event(self, i, mn, maybe)
             self.named_bar(i, mn)
             if mn.startswith(_RED):
                 self._barrier_red(i, mn)
             return
         if cls == "drop":
+            if self.xs is not None:
+                self._xchg_drop(i, mn, maybe)
             if mn.startswith(("ld.shared", "ldmatrix")):
-                self._shared_load(i, mn)
+                if not (self.xs is not None and not maybe and mn.startswith("ld.shared")
+                        and xchg.load(self, i)):  # fmt: skip
+                    self._shared_load(i, mn)
                 return
             for r in R.dests(i):
                 self.env[r] = interp.Data(f"{i.opcode} at {self.where(i)}")
             return
         if cls == "event" or mn == "ld.param" or mn.startswith(("mapa", "cvta")):
             self.k.mem.execute(self, i, mn)
+            if cls == "event" and self.xs is not None:
+                xchg.event(self, i, mn, maybe)
             return
         try:
             super().execute(i, cls)
@@ -805,6 +818,15 @@ class _Nb(interp.Translator):
                 self.env[r] = NbData(
                     f"{i.opcode} at {self.where(i)} ({e.why})", "t", False
                 )
+
+    def _xchg_drop(self, i, mn: str, maybe: bool) -> None:
+        """A dropped write of shared memory for the exchanges (xchg.py), as
+        interp.Translator._shared_drop records it in the P0 translation."""
+        kind = interp.shared_write(mn)
+        if kind == "st.shared":
+            xchg.store(self, i, maybe)
+        elif kind is not None:
+            xchg.clobber_site(self, i, self._write_site(i, mn))
 
     def write(self, reg: str, v) -> None:
         own = (self.track and isinstance(v, tuple) and E.thread_varying(v)
@@ -979,7 +1001,11 @@ class _Nb(interp.Translator):
                 ".cc"
             ):  # the carry flag it writes merges like its destinations
                 old[interp._CC] = self.env.get(interp._CC)
-            self.execute(i, cls)
+            self.xs_maybe, saved = True, self.xs_maybe
+            try:
+                self.execute(i, cls)
+            finally:
+                self.xs_maybe = saved
             for r, x in old.items():
                 self.env[r] = self._select(p, self.env.get(r), x, r)
             return
@@ -1400,18 +1426,26 @@ class _Nb(interp.Translator):
         key = self._key(node.branch.line, self.klass(c)[3])
         spec = ((node.branch.guard[0],), {dec} if dec else _NONE)
         f0, forks = self.forks, []  # (each arm from the fork barriers before the If)
+        xs0, ends = (None if self.xs is None else self.xs.copy()), []
         self.arms += 1
         try:
             for side, seq in ((1, node.then), (0, node.else_)):
                 self.env, self.forks = dict(env0), f0
+                if (
+                    xs0 is not None
+                ):  # (each arm from the state before: the exchanges, xchg.py)
+                    self.xs = xs0.copy()
                 self._rep_arm(
                     node, side, seq, why, f"{key}/{side}" if key else "", spec
                 )
                 arms.append(self.env)
                 forks.append(self.forks)
+                ends.append(self.xs)
         finally:
             self.arms -= 1
         self.forks = max(forks)
+        if xs0 is not None:
+            self.xs = xchg.State.merged(ends[0], ends[1])
         self.env = dict(env0)
         self.cur = node.branch
         for r in self._live(node):
@@ -1618,7 +1652,16 @@ class _Nb(interp.Translator):
         barrier inside, an nb_rep region or a divergent region. Inside an enclosing
         loop's fixed-point round, whose work its caller discards (restore forgets it,
         names included), that final round is skipped (_SKIP_DISCARDED): what follows
-        reads only the last fixed-point round (its classes, exits and loads)."""
+        reads only the last fixed-point round (its classes, exits and loads). No exchange
+        (xchg.py) is read in it (no trip is followed as such), and none of the values
+        before it or written in it after it."""
+        self.xs_trial += 1
+        try:
+            self._class_loop_rounds(node, bars)
+        finally:
+            self.xs_trial -= 1
+
+    def _class_loop_rounds(self, node, bars: bool) -> None:
         head = self.k.mem.first_instr(node.header)
         why = f"the loop at {self.where(head)}"
         written = sorted(self.tree.defs[node.header])
@@ -1630,6 +1673,8 @@ class _Nb(interp.Translator):
         # a strong load's value as loaded, or (at the entry) one value over the role: at
         # an exit, either one is what the spin accepted (_spin)
         entry = {r: self.env.get(r) for r in written if r in live}
+        if self.xs is not None:  # (no exchange into, within or out of it: xchg.py)
+            self.xs.havoc(range(self.forks, self.forks + 1))
         snap = self.snapshot()
         hoisted = self.hoist[-1][0] if self.hoist else []
         nh = len(hoisted)
@@ -1667,6 +1712,8 @@ class _Nb(interp.Translator):
                               ("loop", certain, f"inside {why}, whose exit depends on "
                                f"{origin}: the participants may leave it in different "
                                "iterations", data))  # fmt: skip
+        if self.xs is not None:
+            self.xs.havoc(range(self.forks, self.forks + 1))
         spin = self._spin(node, top["exits"])
         keys = frozenset(self.ctx["loads"][s][1] for s in spin)
         if spin:
@@ -1945,8 +1992,11 @@ def translate(ptx_text: str, entry: str, launch_records: list, pol: dict,
             )
 
     if T.guarded(facts, run):
-        facts.roles, facts.sites, facts.params = [], [], {}
-        return facts
+        again = _with_exchanges(facts, ptx_text, entry, launch_records, pol, module)
+        if again is None:
+            facts.roles, facts.sites, facts.params = [], [], {}
+            return facts
+        facts, pol = again
     if facts.rep_blocked:  # the witness pass (nbwit.py) may decide those nb_opens
         w = Facts(entry)
         sync = {t: 8 * pol["tensors"][t]["elem_bytes"] for t in sorted(facts.synced)
@@ -1979,6 +2029,35 @@ def _captured(facts, text, entry, records, pol, module) -> str | None:
     if facts.captures_why:
         return facts.captures_why
     return "" if facts.capture_assumes and not facts.captured else None
+
+
+def _with_exchanges(facts, text, entry, records, pol, module):
+    """(Facts, policy) of the pass translated again with the shared-memory exchanges
+    (xchg.py), where its refusal is one they may carry (translate._DATA_REFUSAL: a data
+    value at a root, or a warp-specialize decision on data) and the entry has an integer
+    ld.shared: they read only the bytes the P0 translation's exchanges read where its
+    check passed (Kernel.xchg_used, xchg.check_used), so that translation runs first;
+    None where either refuses (the first refusal stays, with why the retry did not carry
+    it) or does not apply."""
+    if ("exchanges" in pol or not T._DATA_REFUSAL.search(facts.refusals[0]["msg"])
+            or not T._exchanges(module or parse.parse(text), entry)):  # fmt: skip
+        return None
+    p0 = T.translate(text, entry, records, {**pol, "exchanges": True}, module)
+    why = p0.refusals[0]["msg"] if p0.refusals else None
+    if why is None and p0.xchg_used is None:
+        why = "the P0 translation reads nothing through an exchange"
+    if why is None:
+        pol = {**pol, "exchanges": True, "xchg_used": p0.xchg_used}
+        again = Facts(entry)
+        if not T.guarded(again, lambda: _translate(again, text, entry, records, pol,
+                                                   module)):  # fmt: skip
+            return again, pol
+        why = again.refusals[0]["msg"]
+    r = facts.refusals[0]
+    if r["kind"] != "error":
+        facts.refusals = [dict(r, msg=f"{r['msg']} (translated again with shared-memory "
+                                      f"exchanges: {why})")]  # fmt: skip
+    return None
 
 
 def _translate(facts, text, entry, records, pol, module=None, witness=None,
@@ -2015,7 +2094,9 @@ def _translate(facts, text, entry, records, pol, module=None, witness=None,
     k = interp.Kernel(fn, mem, locs, facts.block, facts.cluster, pol["max_iters"],
                       split=True, vectorize=False, srclocs=srclocs,
                       switches=switches, captures={} if captures else None,
-                      gate_at=dispatch.gate if dispatch is not None else None)  # fmt: skip
+                      gate_at=dispatch.gate if dispatch is not None else None,
+                      exchanges=bool(pol.get("exchanges")),
+                      xchg_used=pol.get("xchg_used"))  # fmt: skip
     k.data_pred_ok = frozenset(pol.get("data_pred_ok") or ())
     facts.dispatch = dispatch is not None
     forks = {id(i) for i in fn.instructions() if facts.dispatch and C._is_fork(i)}
@@ -2033,6 +2114,7 @@ def _translate(facts, text, entry, records, pol, module=None, witness=None,
            "rep_blocked": 0, "takes": {}, "claims": False, "unseen": {}, "cls": cls,
            "conflict": ""}  # fmt: skip
     nwarps = facts.block[0] // 32
+    states = []
     for role in roles:
         tree = R.build(cfg, role)
         warps = T.role_warps(role, nwarps)
@@ -2047,6 +2129,8 @@ def _translate(facts, text, entry, records, pol, module=None, witness=None,
             k.captures[None] = None
         for tr in trs:
             name = _name(pol["family"], role.name, tr, warps)
+            if tr.xs is not None:
+                states.append((name, tr.xs))
             # (the witness pass: the role's writes of sync words it does not fix first)
             facts.roles.append({"name": name, "w0": tr.w0, "warps": tr.nw,
                                 "body": [*getattr(tr, "dirty", {}).values(), *tr.stmts]})  # fmt: skip
@@ -2058,6 +2142,8 @@ def _translate(facts, text, entry, records, pol, module=None, witness=None,
         facts.captured = len(k.capture_forwarded)
         facts.capture_assumes = sum(s["op"] == "assume" for r in facts.roles
                                     for s in T._statements(r["body"]))  # fmt: skip
+    if k.exchanges:
+        xchg.check_used(k, states)
     _finish(facts, ctx, mem, pol["tensors"], witness or {})
 
 

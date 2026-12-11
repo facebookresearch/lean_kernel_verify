@@ -583,6 +583,37 @@ $END:
         self.assertEqual([x["id"]["v"] for x in _stmts(gate["then"]) if x.get("ev") == "named_bar"],
                          [3, 4])  # fmt: skip
 
+    def test_decision_through_an_exchange(self) -> None:
+        # the default's decision reads n back from shared memory, another thread's store
+        # across its barrier 2 (count 128): data to this pass, until it is translated again
+        # with the exchanges, which read only the bytes the P0 translation's did
+        text = WS_ZERO.replace(
+            "    ld.param.b32 %r4, [k_param_1];\n",
+            "    ld.param.b32 %r40, [k_param_1];\n    shl.b32 %r41, %r1, 2;\n"
+            "    mov.u32 %r42, smem;\n    add.s32 %r43, %r42, %r41;\n"
+            "    st.shared.b32 [%r43+1024], %r40;\n    bar.sync 2, 128;\n"
+            "    add.s32 %r44, %r1, 1;\n    and.b32 %r45, %r44, 127;\n"
+            "    shl.b32 %r46, %r45, 2;\n    add.s32 %r47, %r42, %r46;\n"
+            "    ld.shared.b32 %r4, [%r47+1024];\n",
+        )
+        p0 = run(text, threads=256)
+        self.assertEqual((p0.refusals, kir_errors(p0)), ([], []))
+        f = facts(text, threads=256)
+        self.ok(f)
+        body = {r["name"]: r["body"] for r in f.roles}
+        (gate,) = [s for s in body["partition0"] if s["op"] == "if"]
+        self.assertEqual([x["id"]["v"] for x in _stmts(gate["then"]) if x.get("ev") == "named_bar"],
+                         [3, 4])  # fmt: skip
+        # an asynchronous copy into those bytes by partition0 (no fork barrier bounds when
+        # it lands): the P0 translation's check refuses the exchange, so does this pass
+        bad = text.replace("$P0:\n", "$P0:\n    mov.u32 %r48, smem;\n"
+                           "    ld.param.u64 %rd9, [k_param_0];\n"
+                           "    cp.async.ca.shared.global [%r48+1028], [%rd9], 4;\n")  # fmt: skip
+        g = facts(bad, threads=256)
+        msg = g.refusals[0]["msg"] if g.refusals else ""
+        self.assertIn("run a round depends on data", msg)
+        self.assertIn("translated again with shared-memory exchanges", msg)
+
     def test_id_from_memory_is_not_certain(self) -> None:
         f = facts("""
     ld.param.u64 %rd1, [k_param_0];

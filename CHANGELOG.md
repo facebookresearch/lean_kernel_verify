@@ -1015,3 +1015,9 @@ First public release.
   Before, its fork barrier count depended on the path and the kernel was refused
   (`tests/ptx/test_cfg.py` `test_nested_zero_rounds`, `tests/ptx/test_nbar.py`
   `test_nested_decisions`).
+- P0-6 pass: a variant whose barrier pass is refused for a warp-specialize decision on
+  data, which the shared-memory exchanges carry in the P0 translation, is translated
+  again with the exchanges: the P0 translation runs first, and the pass reads through an
+  exchange only bytes that translation read where its check passed
+  (`tests/ptx/test_nbar.py` `test_decision_through_an_exchange`, `tests/ptx/test_xchg.py`
+  `P0_6`).

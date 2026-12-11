@@ -658,6 +658,15 @@ writer's role stops there, undecided); a write at constant offsets per thread to
 exactly its bytes. The barriers order the role's threads only where they are convergent,
 which P0-6 decides.
 
+The P0-6 pass (`nbar.py`) follows the exchanges the same way where its translation is
+refused for a reason they may carry (a warp-specialize decision on data): the P0
+translation with the exchanges runs first, and the pass, translated again with them,
+reads through an exchange only bytes that translation read for the same warps where its
+check passed (`Facts.xchg_used`, `xchg.check_used`): no asynchronous write (a TMA
+landing included, which the pass does not execute) or other role's write touches those
+anywhere. A branch it takes as a repeated region keeps what both arms agree on, and no
+exchange is read in, or across, a loop it translates by classes.
+
 ## Family conventions
 
 The core takes a policy per family, so that each family's KIR keeps its names and output

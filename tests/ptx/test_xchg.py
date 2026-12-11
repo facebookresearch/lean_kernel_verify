@@ -29,7 +29,7 @@ translate() without the policy key translates such a variant again with exchange
 import sys
 import unittest
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 
 if __package__ in (None, ""):
     sys.dont_write_bytecode = True
@@ -38,7 +38,7 @@ if __package__ in (None, ""):
     sys.modules["lkv_root"] = _root
     __package__ = "lkv_root.tests.ptx"  # noqa: A001
 
-from ...frontend.ptx import expr as E, xchg  # noqa: E402
+from ...frontend.ptx import expr as E, interp, xchg  # noqa: E402
 from .fixtures.kernels import evaluate, kir_errors, run  # noqa: E402
 
 PRE = """
@@ -562,6 +562,29 @@ class Retry(unittest.TestCase):
         (r,) = go(body, exchanges=False).refusals
         self.assertIn("data value from ld.shared.b32", r["msg"])
         self.assertNotIn(NOT_CARRIED, r["msg"])
+
+
+class P0_6(unittest.TestCase):
+    def test_bytes_the_p0_translation_read(self):
+        # the P0-6 pass reads through an exchange only bytes the P0 translation's
+        # exchanges read for the same warps (where its check passed): xchg.check_used
+        def state(who, used):
+            st = xchg.State(who=who)
+            st.used = set(used)
+            return st
+
+        k = SimpleNamespace(xchg_used=xchg.used_bytes(
+            [("default", state((0, 4), [("smem", 1024, 4, 0, 0), ("smem", 1028, 4, 0, 1)]))]))  # fmt: skip
+        self.assertEqual(
+            k.xchg_used, {(0, 4): frozenset(("smem", b) for b in range(1024, 1032))}
+        )
+        xchg.check_used(k, [("default", state((0, 4), [("smem", 1024, 8, 0, 0)])),
+                            ("default:w2-3", state((2, 2), [("smem", 1028, 4, 0, 0)]))])  # fmt: skip
+        for who, used in (((0, 4), [("smem", 1032, 4, 0, 0)]),
+                          ((4, 1), [("smem", 1024, 4, 0, 0)])):  # fmt: skip
+            with self.subTest(who=who), self.assertRaisesRegex(
+                    interp.Unsupported, "is none the P0 translation's exchanges read"):  # fmt: skip
+                xchg.check_used(k, [("r", state(who, used))])
 
 
 class Canon(unittest.TestCase):

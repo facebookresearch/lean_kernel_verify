@@ -246,6 +246,9 @@ class Facts:
     counters: dict = field(default_factory=dict)
     # policy protocols: [(proto.Region, proto.Record)] of the regions the roles reached
     protocols: list = field(default_factory=list)
+    # policy exchanges: {(first warp, warps) of a role's translation: the (region, byte)
+    # it read through an exchange} where check passed (the P0-6 pass's, nbar.py)
+    xchg_used: dict | None = None
 
 
 # Translations with handoff channels per variant: a round's new channels (a role that read
@@ -708,6 +711,7 @@ def _translate(
     if k.exchanges:
         try:
             xchg.check(k, states, mem.arrays)
+            facts.xchg_used = xchg.used_bytes(states)
         except xchg.Protect as p:  # (raised once: with xchg_protect, check refuses)
             again = Facts(entry)
             _translate(again, ptx_text, entry, records,

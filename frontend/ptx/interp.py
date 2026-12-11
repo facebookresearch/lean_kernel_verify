@@ -299,6 +299,10 @@ class Kernel:
     # static bounds of other roles, or asynchronous ones, are assumed to miss: (reading
     # role's (first warp, warps), region, lo, hi)
     xchg_protect: tuple = ()
+    # ... and in the P0-6 pass (nbar.py), the bytes the P0 translation's exchanges read
+    # where its check passed (translate.Facts.xchg_used), the only ones that pass reads
+    # through an exchange (xchg.check_used); None in the P0 translation
+    xchg_used: dict | None = None
 
     @property
     def ncta(self) -> int:

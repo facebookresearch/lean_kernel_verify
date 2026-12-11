@@ -820,12 +820,12 @@ def _table(tr, vals: list):
     return tr.lane_table(vals, "x")
 
 
-def event(tr, i, mn: str) -> None:
+def event(tr, i, mn: str, maybe: bool = False) -> None:
     """An event instruction (Translator.execute): a CTA barrier (recorded; it may order
-    the role's threads), or a shared write the exchanges do not follow
-    (Translator._write_site)."""
+    the role's threads, unless `maybe`: under a data predicate), or a shared write the
+    exchanges do not follow (Translator._write_site)."""
     if mn in _BARRIERS or mn in _ARRIVES or mn.startswith(_REDUCING):
-        return _barrier(tr, i, mn)
+        return _barrier(tr, i, mn, maybe)
     if shared_write(mn) is None:
         return None
     site = tr._write_site(i, mn)
@@ -834,7 +834,7 @@ def event(tr, i, mn: str) -> None:
     return None
 
 
-def _barrier(tr, i, mn: str) -> None:
+def _barrier(tr, i, mn: str, maybe: bool = False) -> None:
     """A CTA barrier: its use recorded (check); one with a constant id that every thread
     of the role runs, without a thread count or with the CTA's or the role's (before a
     split by warps), and no arrive, orders the role's threads (State.barrier)."""
@@ -852,7 +852,7 @@ def _barrier(tr, i, mn: str) -> None:
         cnt = None  # (every thread of the CTA)
     tr.xs.uses.add((bid, cnt, kind, tr.ow0, tr.onw))
     uni, var = tr.split_mask()
-    if kind == "arrive" or bid is None or cnt not in (None, 32 * tr.onw):
+    if kind == "arrive" or bid is None or cnt not in (None, 32 * tr.onw) or maybe:
         return
     if E.is_const(uni, 1) and E.is_const(var, 1):
         tr.xs.fences.add((bid, cnt, kind))
@@ -936,6 +936,40 @@ def check(k, states: list[tuple[str, "State"]], arrays: list) -> None:
                                       f"mbarrier array ({s} + {a}, {n} entries)")  # fmt: skip
     if protect:
         raise Protect(_runs_of(protect))
+
+
+def used_bytes(states: list) -> dict:
+    """{State.who: frozenset of the (region, byte) its exchanges read} (Facts.xchg_used)."""
+    out: dict = {}
+    for _name, st in states:
+        got = {(region, b + j) for region, b, nb, *_ep in st.used for j in range(nb)}
+        out[st.who] = frozenset(got) | out.get(st.who, frozenset())
+    return out
+
+
+def check_used(k, states: list) -> None:
+    """After every role of the P0-6 pass (nbar.py), which follows the exchanges as the
+    P0 translation does but executes no memory event: the bytes each role read through an
+    exchange are among those the P0 translation's exchanges read for the same warps
+    (Kernel.xchg_used), where its check passed (so no other role's write, asynchronous or
+    remote write, TMA landings included, or mbarrier array touches them anywhere), and
+    the barriers that ordered its threads are used nowhere else as check requires; else
+    the variant's P0-6 is refused."""
+    for name, st in states:
+        if not st.used:
+            continue
+        why = _barrier_shared(st, states)
+        if why is not None:
+            raise Unsupported("exchanges", name, why)
+        w0, nw = st.who
+        ok = set().union(*(u for (a, n), u in k.xchg_used.items()
+                           if a < w0 + nw and w0 < a + n))  # fmt: skip
+        miss = sorted((region, b + j) for region, b, nb, *_ep in st.used
+                      for j in range(nb) if (region, b + j) not in ok)  # fmt: skip
+        if miss:
+            raise Unsupported("exchanges", name, f"byte {miss[0][1]} of {miss[0][0]}, "
+                              f"which role {name} reads through an exchange, is none the "
+                              "P0 translation's exchanges read")  # fmt: skip
 
 
 def _runs_of(protect: set) -> tuple:
