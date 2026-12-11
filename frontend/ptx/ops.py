@@ -441,9 +441,10 @@ _ROWS = [
         + [f"tcgen05.dealloc.{c}.sync.aligned" for c in _CTA]
         + [f"tcgen05.relinquish_alloc_permit.{c}.sync.aligned" for c in _CTA]
         + [
-            f"tcgen05.{op}.sync.aligned.{shape}"
-            for op in ("ld", "st")
+            f"tcgen05.{op}.sync.aligned.{shape}{pack}"
+            for op, packed in (("ld", ".pack::16b"), ("st", ".unpack::16b"))
             for shape in ("32x32b", "16x64b", "16x128b", "16x256b", "16x32bx2")
+            for pack in ("", packed)
         ]
         + [
             f"tcgen05.ld.red.sync.aligned.32x32b.{op}{absolute}"

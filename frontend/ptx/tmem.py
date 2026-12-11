@@ -22,10 +22,14 @@ KIR plus `tmem`, `tmem_wait` and `named_bar` events and the top-level `tmem`
 
 Events (the CuTe P1 pass's rules, ops_tmem.py, on PTX):
 
-* tcgen05.ld / tcgen05.st .32x32b.xN: one `tmem` ld/st per issuing warp, every lane of
-  the warp active, the address the same in all its lanes (ISA: .sync.aligned, one taddr):
-  lanes [L, L+32) x columns [C, C+N). One event per warp, or a `for` over the warps when
-  every warp of the role issues it.
+* tcgen05.ld / tcgen05.st: one `tmem` ld/st per issuing warp, every lane of the warp
+  active, the address the same in all its lanes (ISA: .sync.aligned, one taddr): .32x32b.xN
+  lanes [L, L+32) x columns [C, C+N); .16x64b / .16x128b / .16x256b lanes [L, L+16) x
+  2N / 4N / 8N columns; .16x32bx2 two rectangles of lanes [L, L+16) x N columns, the
+  second at the address plus the immediate operand (ISA "Data Movement Shape"); with
+  .pack::16b (ld) or .unpack::16b (st) twice the columns (two 16-bit elements of adjacent
+  columns per register). One event per warp, or a `for` over the warps when every warp of
+  the role issues it.
 * tcgen05.cp (128x256b: 8 columns; 128x128b, 64x128b.warpx2, 32x128b.warpx4: 4; all 128
   lanes, the multicast shapes replicating into every lane quarter) writes; tcgen05.shift
   (never seen in a kernel so far) is a cp writing lanes [0, 128) x [C, C+8), an
@@ -106,6 +110,11 @@ _SYNC_EVENTS = ("arrive", "wait", "commit_arrive")  # order TMEM accesses in P1-
 _NAMED_BARS = ("bar.sync", "bar.arrive", "barrier.sync", "barrier.arrive",
                "barrier.sync.aligned", "barrier.arrive.aligned")  # fmt: skip
 _CP_COLS = {"128x256b": 8, "128x128b": 4, "64x128b": 4, "32x128b": 4}
+# tcgen05.ld/st shapes (ISA "Data Movement Shape"): (lanes from the address's lane, 32-bit
+# columns per repetition xN); 16x32bx2 makes two 16x32b accesses, the second at the address
+# plus its immediate operand
+_LD_ST = {"32x32b": (32, 1), "16x64b": (16, 2), "16x128b": (16, 4), "16x256b": (16, 8),
+          "16x32bx2": (16, 1)}  # fmt: skip
 _BLOCK_SCALED = ("mxf8f6f4", "mxf4", "mxf4nvf4")
 _ALLOC_COLS = (32, 64, 128, 256, 512)
 # The address of the CTA's TMEM allocation (mem.py's base %T:), read back from the slot
@@ -307,17 +316,31 @@ class P1:
 
     # ------------------------------------------------------------- accesses
     def _ld_st(self, tr: interp.Translator, i, mn: str) -> None:
-        inst = mn.split(".")[1]
-        m = re.search(r"\.32x32b\.x(\d+)\b", i.opcode)
-        if m is None or not 1 <= int(m.group(1)) <= 128:
-            tr.fail(i, f"R5: {i.opcode} (only the .32x32b.xN shapes are in the table)")
-        n = int(m.group(1))
-        lane, col = self._addr(tr, i, _mem(i), f"tcgen05.{inst}")
+        inst, what = mn.split(".")[1], f"tcgen05.{mn.split('.')[1]}"
+        m = re.search(r"\.(32x32b|16x64b|16x128b|16x256b|16x32bx2)\.x(\d+)\b", i.opcode)
+        if m is None or not 1 <= int(m.group(2)) <= 128:
+            tr.fail(
+                i, f"R5: {i.opcode} (shapes in the table: {sorted(_LD_ST)}, x1 to x128)"
+            )
+        nlanes, per = _LD_ST[m.group(1)]
+        # .pack::16b / .unpack::16b: each 32-bit register holds the 16-bit elements of two
+        # adjacent columns
+        packed = re.search(r"\.(un)?pack::16b\b", i.opcode) is not None
+        ncols = int(m.group(2)) * per * (2 if packed else 1)
+        coords = self._addr(tr, i, _mem(i), what)
+        if (
+            m.group(1) == "16x32bx2"
+        ):  # the second access at the address + immHalfSplitoff
+            imm = next((x[1] for x in i.operands if x[0] == "imm"), None)
+            if imm is None:
+                tr.fail(i, f"R5: {i.opcode} without its immediate offset")
+            coords += self._addr(tr, i, _mem(i), what, plus=imm)
         loc = tr.loc()
-        _per_warp(tr, [lane, col], lambda v, w, j: {
+        _per_warp(tr, coords, lambda v, w, j: {
             "op": "event", "ev": "tmem", "inst": inst, "warp": j(w),
-            "rects": [_rect("data", inst == "st", v[0], 32, v[1], n, j)], "site": "", "loc": loc,
-        }, f"tcgen05.{inst}")  # fmt: skip
+            "rects": [_rect("data", inst == "st", v[k], nlanes, v[k + 1], ncols, j)
+                      for k in range(0, len(v), 2)], "site": "", "loc": loc,
+        }, what)  # fmt: skip
 
     def _cp(self, tr: interp.Translator, i, mn: str) -> None:
         if mn.startswith("tcgen05.shift."):
@@ -395,9 +418,12 @@ class P1:
             n = tr.full_warps(act, "tcgen05.alloc")
             self._role(tr).allocs[id(i)] = (n, u[2], tr.loc())
 
-    def _addr(self, tr: interp.Translator, i, op, what: str, sf: bool = False) -> list:
+    def _addr(
+        self, tr: interp.Translator, i, op, what: str, sf: bool = False, plus: int = 0
+    ) -> list:
         """[lane, column] (i32) of the TMEM address operand [a + off] (ISA: lane in bits
-        31-16, column in 15-0); an SF address without its byte bits 30-31."""
+        31-16, column in 15-0), plus `plus` (16x32bx2's second access); an SF address
+        without its byte bits 30-31."""
         a = tr.k.mem.address(tr, op)
         if isinstance(a, interp.Data) or a is None:
             origin = a.origin if a is not None else "an undefined register"
@@ -410,6 +436,8 @@ class P1:
             from .mem import peel  # (it imports this module)
 
             p = peel(a)
+            if p is None and E.width(a) == 32:
+                p = peel(_low32(a))  # 64-bit arithmetic on the 32-bit address
             if p is None or p[0][2] != TMEM_BASE or E.reserved(p[1]):
                 tr.fail(
                     i,
@@ -421,6 +449,8 @@ class P1:
         self._role(tr).accessed = True
         self._role(tr).bases.add(kind)
         a = E.resize(a, 32, False)
+        if plus:
+            a = E.bin("add", a, E.const(plus, 32))
         if sf:
             a = E.bin("and", a, E.const(0x3FFFFFFF, 32))
         return [E.bin("lshr", a, E.const(16, 32)), E.bin("and", a, E.const(0xFFFF, 32))]
@@ -468,6 +498,28 @@ class P1:
 
 
 # ------------------------------------------------------------------ helpers
+
+
+def _low32(e):
+    """A 32-bit expression equal to e (32 bits) with its truncations of 64-bit sums,
+    differences and products taken apart (trunc(x op y) = trunc(x) op trunc(y) modulo 2^32,
+    trunc(ext(x)) = x), so that a TMEM address LLVM computes as trunc(zext(base + o) + p)
+    reads as base + o + trunc(p): the same 32 bits."""
+    if e[0] == "trunc" and E.width(e) == 32:
+        return _low32_of(e[2])
+    kids = E.children(e)
+    return E.rebuild(e, [_low32(x) for x in kids]) if kids else e
+
+
+def _low32_of(x):
+    """The low 32 bits of the 64-bit expression x (_low32)."""
+    if E.is_const(x):
+        return E.const(x[2], 32)
+    if x[0] == "bin" and x[2] in ("add", "sub", "mul"):
+        return E.bin(x[2], _low32_of(x[3]), _low32_of(x[4]))
+    if x[0] == "ext" and E.width(x[3]) == 32:
+        return _low32(x[3])
+    return E.trunc(_low32(x), 32) if E.width(x) > 32 else _low32(x)
 
 
 def _r10(translators: list, roles: list) -> None:

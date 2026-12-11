@@ -358,7 +358,10 @@ a TMEM address is absolute or the allocation's address (an `ld.shared.{b,u,s}32`
 
 | Instruction | P1 event | Issuing |
 |---|---|---|
-| `tcgen05.ld/st.sync.aligned.32x32b.xN [taddr]` | `tmem` ld/st, `data` lanes [L, L+32) x columns [C, C+N) | one per issuing warp: every lane active, taddr the same in all lanes; other shapes (`16x64b`, `16x128b`, `16x256b`, `16x32bx2`): refused (R5) |
+| `tcgen05.ld/st.sync.aligned.32x32b.xN [taddr]` | `tmem` ld/st, `data` lanes [L, L+32) x columns [C, C+N) | one per issuing warp: every lane active, taddr the same in all lanes |
+| `tcgen05.ld/st.sync.aligned.{16x64b, 16x128b, 16x256b}.xN [taddr]` | `tmem` ld/st, `data` lanes [L, L+16) x columns [C, C+2N), [C, C+4N), [C, C+8N) | as 32x32b |
+| `tcgen05.ld/st.sync.aligned.16x32bx2.xN [taddr], imm` | `tmem` ld/st, two `data` rectangles of lanes [L, L+16) x N columns, the first at taddr, the second at taddr + imm | as 32x32b |
+| the shapes above with `.pack::16b` (ld) or `.unpack::16b` (st) | as without it, with twice the columns (two 16-bit elements of adjacent columns per register) | as 32x32b |
 | `tcgen05.ld.red.sync.aligned.32x32b.xN.{min,max}{.abs}.f32 {d}, {r}, [taddr]` (sm_103) | as `tcgen05.ld` (the cells it loads; `r`, the reduction of each thread's N values, is Data) | as `tcgen05.ld` |
 | `tcgen05.cp.cta_group::{1,2}.{128x256b, 128x128b, 64x128b.warpx2::01_23/02_13, 32x128b.warpx4} [taddr], desc` | `tmem` cp, `data` write, lanes [0, 128) x 8 columns (256b) or 4 | one thread of a one-warp role (an elected lane or one fixed thread) |
 | `tcgen05.shift.cta_group::{1,2}.down [taddr]` | as a cp writing lanes [0, 128) x [C, C+8) (an over-approximation) | as cp |

@@ -654,3 +654,6 @@ First public release.
 - PTX translation: a warp-specialize capture is read through a select of its constant
   offsets, after an asynchronous write that a KIR assume shows misses it, and under loose
   bounds where every thread stores the same bytes (`tests/ptx/test_captures.py`).
+- PTX P1-1: every `tcgen05.ld`/`tcgen05.st` shape (16x64b, 16x128b, 16x256b, 32x32b,
+  16x32bx2, with `.pack::16b`/`.unpack::16b`), and TMEM addresses through 64-bit arithmetic
+  (`tests/ptx/test_tmem.py`).

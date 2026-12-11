@@ -15,7 +15,8 @@ cta_mask, the .collector::a qualifiers) by one thread, named barriers; their ord
 to the mbarrier events; the allocation and the KIR `tmem`; the role split by an mbarrier
 event part of a role issues. Addresses relative to the allocation (either family): the
 allocation's address read back from tcgen05.alloc's slot after a barrier (also by a part of
-the role a split leaves without the allocating warp), plus an offset; a warp id a shuffle
+the role a split leaves without the allocating warp), plus an offset (also through 64-bit
+arithmetic on it); every ld/st shape, with .pack::16b / .unpack::16b; a warp id a shuffle
 broadcasts keeps a loop-carried address per warp. The read is the allocation's address only
 after a sync of every thread that runs its block (no count, or one of at least the role's
 threads before a split; not an arrive, a guarded barrier or a smaller count, a count
@@ -148,6 +149,36 @@ class LdStWait(unittest.TestCase):
         f = p1("    mov.b32 %r32, 7;\n" + red + branch, threads=128)
         self.assertIn("reaches a branch condition", refusal(f))
 
+    def test_shapes(self):
+        # every ld/st shape (ISA "Data Movement Shape") at lane 0, column 64 of one warp:
+        # its rectangles; 16x32bx2's second access at the address plus its immediate (here
+        # 8 columns, or 16 lanes: 1 << 20); .pack::16b / .unpack::16b double the columns
+        shapes = [
+            ("ld.sync.aligned.16x64b.x2.b32 {%r30, %r31}, [%r22]", [(0, 16, 64, 4)]),
+            ("ld.sync.aligned.16x128b.x1.b32 {%r30, %r31}, [%r22]", [(0, 16, 64, 4)]),
+            ("ld.sync.aligned.16x256b.x1.b32 {%r30, %r31, %r32, %r33}, [%r22]", [(0, 16, 64, 8)]),
+            ("ld.sync.aligned.16x32bx2.x2.b32 {%r30, %r31}, [%r22], 8", [(0, 16, 64, 2), (0, 16, 72, 2)]),
+            ("ld.sync.aligned.16x32bx2.x1.b32 {%r30}, [%r22], 1048576", [(0, 16, 64, 1), (16, 16, 64, 1)]),
+            ("ld.sync.aligned.32x32b.x2.pack::16b.b32 {%r30, %r31}, [%r22]", [(0, 32, 64, 4)]),
+            ("ld.sync.aligned.16x64b.x1.pack::16b.b32 {%r30}, [%r22]", [(0, 16, 64, 4)]),
+            ("st.sync.aligned.16x32bx2.x1.b32 [%r22], 8, {%r30}", [(0, 16, 64, 1), (0, 16, 72, 1)]),
+            ("st.sync.aligned.32x32b.x1.unpack::16b.b32 [%r22], {%r30}", [(0, 32, 64, 2)]),
+        ]  # fmt: skip
+        for ins, want in shapes:
+            st = ins.startswith("st")
+            wait = "st" if st else "ld"
+            f = p1(f"""
+    bar.sync 0;
+    mov.b32 %r22, 64;
+    mov.b32 %r30, 0;
+    tcgen05.{ins};
+    tcgen05.wait::{wait}.sync.aligned;""")
+            self.assertEqual(f.refusals, [], ins)
+            ev = events(f, "tmem")
+            self.assertEqual(len(ev), 1, ins)
+            self.assertEqual(rects(ev[0]), [("data", st, *r) for r in want], ins)
+            self.assertEqual(kir_errors(f), [], ins)
+
     def test_one_warp_and_p0(self):
         f = p1(self.BODY)
         ev = events(f, "tmem")
@@ -160,7 +191,7 @@ class LdStWait(unittest.TestCase):
         self.assertEqual([e["ev"] for e in events(p0)], ["bar_init"])
 
     def test_refusals(self):
-        f = p1("    tcgen05.ld.sync.aligned.16x64b.x2.b32 {%r30, %r31}, [%r9];")
+        f = p1("    tcgen05.ld.sync.aligned.16x64b.x256.b32 {%r30, %r31}, [%r9];")
         self.assertIn("R5:", refusal(f))
         f = p1("    tcgen05.ld.sync.aligned.32x32b.x1.b32 {%r30}, [%r1];")
         self.assertIn("R6: tcgen05.ld: an operand varies across the lanes", refusal(f))
@@ -415,6 +446,22 @@ class RelativeAddresses(unittest.TestCase):
                 self.check(
                     p1(self.READ, alloc=self.ALLOC128, threads=128, family=family)
                 )
+
+    def test_64_bit_arithmetic(self):
+        # LLVM's trunc(zext(base + 64) + 2^21 w): the same 32 bits as base + 64 + 2^21 w
+        wide = self.READ.replace(
+            "    add.s32 %r22, %r41, %r21;\n",
+            "    cvt.u64.u32 %rd40, %r41;\n    cvt.u64.u32 %rd41, %r21;\n"
+            "    add.s64 %rd42, %rd40, %rd41;\n    cvt.u32.u64 %r22, %rd42;\n",
+        )
+        self.assertNotEqual(wide, self.READ)
+        self.check(p1(wide, alloc=self.ALLOC128, threads=128, family="ttgir"))
+        # twice the base is no offset from it, at 64 bits too
+        twice = wide.replace(
+            "    add.s64 %rd42, %rd40, %rd41;\n", "    add.s64 %rd42, %rd40, %rd40;\n"
+        )
+        f = p1(twice, alloc=self.ALLOC128, threads=128, family="ttgir")
+        self.assertIn("R1: tcgen05.ld:", refusal(f))
 
     def test_mixed_with_absolute_under_512_columns(self):
         # a 512-column allocation's address is 0, so an address relative to it is the

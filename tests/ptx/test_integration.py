@@ -1128,11 +1128,17 @@ class CuteP1(unittest.TestCase):
                                 jobs=3)  # fmt: skip
 
     def test_refused(self):
-        self.with_tmem("16x64b")  # not translated by the P1 pass (R5)
+        self.with_tmem("32x32b")  # a TMEM address read back from shared memory: R1
+        ptx = self.tmp / "probe_cute.ptx"
+        ptx.write_text(
+            ptx.read_text().replace(
+                "shl.b32 %r5, %r2, 21;", "ld.shared.b32 %r5, [%r3+8];"
+            )
+        )
         variant = self.run_kir()[0]
         refused, other, other3 = variant["p1"]
         self.assertEqual((refused["status"], refused["specs"]), ("refused", ["P1-1"]))
-        self.assertIn("R5", refused["error"])
+        self.assertIn("R1", refused["error"])
         self.assertEqual(
             (other["status"], other["specs"]), ("not_applicable", ["P1-2"])
         )

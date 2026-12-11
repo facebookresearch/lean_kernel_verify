@@ -729,7 +729,10 @@ cols) of the CTA's single allocation (KIR `tmem.cols`). Addresses are absolute
 base read back from `tcgen05.alloc`'s shared-memory slot plus an offset; any column
 count). Every tcgen05.ld/st/cp/mma is one access with exact rectangles, each read or
 written (PTX translation: `ir_ops_ptx.md`, "tcgen05"; legacy CuTe: `ir_ops_cute.md`,
-"P1 slice"): ld/st 32x32b.xN: lanes [L, L+32) x [C, C+N) of the issuing warp; cp
+"P1 slice"): ld/st 32x32b.xN: lanes [L, L+32) x [C, C+N) of the issuing warp, 16x64b,
+16x128b, 16x256b: lanes [L, L+16) x 2N, 4N, 8N columns, 16x32bx2: two rectangles of
+lanes [L, L+16) x N columns, at the address and at the address plus its immediate, twice
+the columns with .pack::16b / .unpack::16b (PTX translation only; legacy CuTe: 32x32b.xN); cp
 (write) 128x256b: lanes [0, 128) x [C, C+8), 128x128b, 64x128b.warpx2, 32x128b.warpx4:
 lanes [0, 128) x [C, C+4) (legacy CuTe: 32x128b.warpx4 only); shift: a cp writing lanes
 [0, 128) x [C, C+8); mma (M and N from the instruction descriptor, legacy CuTe: f32

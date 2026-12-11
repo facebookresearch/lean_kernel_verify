@@ -762,7 +762,9 @@ refinement; `tmem.py` `_orders`). After only a `bar.arrive`, a guarded barrier o
 count, or with the alloc's address register written in between, the load is a plain shared
 load: a TMEM address from it is data (R1). A TMEM address is that base plus an offset,
 carried through loop-carried slots like any address and forwarded whole through
-warp-specialize captures. That the slot holds the address is trust (no other role writes
+warp-specialize captures; a 32-bit address LLVM computes with 64-bit arithmetic on it,
+`trunc(zext(base + o) + p)`, is read as `base + o + trunc(p)` (the same 32 bits:
+truncation distributes over sums, differences and products). That the slot holds the address is trust (no other role writes
 it; `SKILL.md` trust item 5). In a P1-1 pass a shuffle that broadcasts one source lane
 gives that lane's value, an expression of the warp (a TMEM address of each warp's lane
 quarter stays a uniform loop slot plus its warp part), where the P0 pass keeps a lane
