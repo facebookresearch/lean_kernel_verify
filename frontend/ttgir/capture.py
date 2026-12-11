@@ -23,12 +23,13 @@ Two hooks (both documented in references/frontend_ttgir.md):
   run the config `pre_hook` (e.g. TMA descriptor block shapes), then
   `fn.run(..., **config.all_kwargs())`. Heuristics wrappers run unchanged.
 
-A launch returns None, as JITFunction.run does when no kernel is compiled: host code that
-keeps what a launch returns to launch the same CompiledKernel directly later (a bound
-launcher) keeps None and launches through JITFunction.run again, which records it.
-`warmup` calls (`kernel.warmup(...)`) compile without launching, here as on the GPU: they
-are not recorded as launches and return the compiled kernel, with a stand-in CUfunction
-handle (`Functions`). Host code may set function attributes on that handle through the
+A launch returns the kernel it compiled, as JITFunction.run does on the GPU, with a
+stand-in CUfunction handle (`Functions`, as for a warmup's kernel): host code that keeps it
+to launch the same CompiledKernel directly later (a bound launcher: `kernel[grid](...)`,
+or `kernel.run(...)` after `kernel._init_handles()`) launches it as a warmup kernel
+(below). `warmup` calls (`kernel.warmup(...)`) compile without launching, here as on the
+GPU: they are not recorded as launches and return the compiled kernel, with a stand-in
+CUfunction handle. Host code may set function attributes on that handle through the
 driver API (`ctypes.CDLL("libcuda.so.1").cuFuncSetAttribute`, or the library from
 `ctypes.cdll.LoadLibrary`, answered by `_Libcuda`); the attributes the CPU run models are
 recorded and every later launch of that kernel carries them in its LaunchRecord
@@ -183,7 +184,7 @@ LIBCUDA = ("libcuda.so", "libcuda.so.1")
 
 @dataclass
 class Function:
-    """A kernel a `warmup` compiled: its stand-in CUfunction handle, the function
+    """A kernel a `warmup` or a launch compiled: its stand-in CUfunction handle, the function
     attributes the host set on it, by LaunchRecord `func_attributes` entry, and whether
     host code loaded the handle (`_init_handles()`); its compile record (compiles.py)."""
 
@@ -202,7 +203,7 @@ class Function:
 
 @dataclass
 class Functions:
-    """The kernels of the run's warmups, by stand-in handle and by JITFunction kernel-cache
+    """The kernels of the run's warmups and launches, by stand-in handle and by JITFunction kernel-cache
     entry ((id(jit), device key, cache key): later launches with that entry run the same
     compiled kernel, so they get its attributes). One for the run: host code keeps
     handles in module-level caches across inputs."""
@@ -424,6 +425,9 @@ class Capture:
     # The occupancy queries host code made, answered for the modeled GPU (dump.json
     # `inputs[...].host_queries`).
     queries: list = field(default_factory=list)
+    # The kernel the running JITFunction.run launched (what it returns), set by its
+    # _do_compile.
+    launched: Any = None
 
     def __enter__(self):
         self._saved = (
@@ -443,10 +447,15 @@ class Capture:
                     f"{jit.fn.__name__}: c_cache launches bypass JITFunction.run"
                 )
             token = _CALL.set((args, kwargs, grid))
+            capture.launched = None
             try:
-                return orig_run(jit, *args, grid=grid, warmup=warmup, **kwargs)
+                out = orig_run(jit, *args, grid=grid, warmup=warmup, **kwargs)
             finally:
                 _CALL.reset(token)
+            if out is None and not warmup and capture.launched is not None:
+                # the kernel the launch ran, as on the GPU (module doc)
+                out, capture.launched = capture.launched, None
+            return out
 
         def do_compile(
             jit, key, signature, device, device_key, constexprs, options, attrs, warmup
@@ -463,7 +472,7 @@ class Capture:
             ):
                 raise RuntimeError(
                     f"{jit.fn.__name__}: launched after the host loaded the function "
-                    "handle of its warmup kernel (_init_handles()) without setting an "
+                    "handle of its compiled kernel (_init_handles()) without setting an "
                     "attribute through the libcuda stand-in: a driver call the CPU run "
                     "does not see (a libcuda loaded before the host call, cuda-python) "
                     "may have set one"
@@ -477,6 +486,10 @@ class Capture:
             launch.compile_seconds = seconds
             if fn is not None:
                 launch.func_attributes = copy.deepcopy(fn.attributes)
+            else:  # what the launch returns: a later launch of the entry runs it too
+                compile_args = (jit, device_key, signature, constexprs, options, attrs)
+                fn = capture.functions.add(entry, kernel, record, compile_args)
+            capture.launched = fn.kernel
             capture.carry(launch)
             capture.launches.append(launch)
             return None
@@ -706,7 +719,8 @@ class Capture:
     def direct(
         self, fn: Function, grid, function, kernel_metadata, args, via: str
     ) -> None:
-        """A launch of warmup kernel `fn` not made through JITFunction.run: `args` are the
+        """A launch of kernel `fn` (a warmup's or a launch's) not made through
+        JITFunction.run: `args` are the
         launch's arguments by signature entry (via "compiled_kernel": kernel.run or
         kernel[grid]) or its flat parameters as host code encoded them (via "driver").
         Recorded as JITFunction.run would record the same launch: the arguments are
@@ -825,6 +839,13 @@ def _launch(
     tensormaps: tmaps.TensorMaps,
 ) -> Launch:
     names = jit.arg_names
+    # Tuple kernel arguments are flattened to their leaves, named
+    # as Triton names them in the TTGIR (tuple._set_name: `arg.i`, `arg.field` of a named
+    # tuple, nested `arg.i.j`), so that every by-name table (signature, constexprs, attrs,
+    # snapshots, sources, the TTGIR write sets of provenance.written_params) has one entry
+    # per leaf.
+    leaf_names = _leaf_names(jit.fn.__name__, signature, bound)
+    leaves = _leaf_values(leaf_names, bound)
 
     def by_name(paths: dict) -> dict:
         out = {}
@@ -834,31 +855,30 @@ def _launch(
                 # while a compile-stage hook is installed; _pack_args makes it an attr of
                 # no parameter (the hook is in the compile record)
                 continue
-            if len(path) != 1:
+            if path not in leaf_names:
                 raise RuntimeError(
-                    f"{jit.fn.__name__}: tuple kernel arguments are not supported"
+                    f"{jit.fn.__name__}: specialization path {path} is no leaf of the "
+                    "signature"
                 )
-            out[names[path[0]]] = value
+            out[leaf_names[path]] = value
         return out
 
     data = {
         k: v.base if isinstance(v, TensorDescriptor) else v
-        for k, v in bound.items()
+        for k, v in leaves.items()
         if isinstance(v, (torch.Tensor, TensorDescriptor))
     }
-    snapshots = {k: _snapshot(v) for k, v in bound.items()}
+    snapshots = {k: _snapshot(v) for k, v in leaves.items()}
     hinted = {
         k: keys for k, rec in snapshots.items() if (keys := reads.pointees(_ints(rec)))
     }
     return Launch(
         kernel=jit.fn.__name__,
         jit=jit,
-        signature=dict(signature),
+        signature=_flat_signature(signature, leaf_names),
         constexprs={k: _plain(v) for k, v in by_name(constexprs).items()},
         attrs=by_name(attrs),
-        specialization={
-            name: [_plain(x) for x in spec] for name, spec in zip(names, specialization)
-        },
+        specialization=_flat_specialization(names, specialization, leaf_names),
         options={k: _plain(v) for k, v in options.__dict__.items()},
         grid=grid,
         args=snapshots,
@@ -876,7 +896,7 @@ def _launch(
         values=tuple(_detached(v) for v in bound.values()),
         tensormaps={
             k: tensormaps.at_launch(rec)
-            for k, v in bound.items()
+            for k, v in leaves.items()
             if isinstance(v, torch.Tensor)
             and (rec := tensormaps.find(_head(v, tmaps.BLOB_BYTES))) is not None
         },
@@ -1057,12 +1077,96 @@ class _Ptr(int):
         return int(self)
 
 
+def _leaf_names(kernel: str, signature: dict, bound: dict) -> dict:
+    """{path: name} of every leaf of the signature, in the launcher's order (Triton's
+    find_paths_if, as get_kernel_argument_layout): a top-level argument is its own name, a
+    tuple element `name.i` (`name.field` of a named tuple), as tuple._set_name names its
+    TTGIR block arguments. A tensor descriptor inside a tuple is not supported (the
+    launcher expands it in place: make_tensordesc_args)."""
+    out: dict = {}
+
+    def walk(path: tuple, name: str, ty, value) -> None:
+        if not isinstance(ty, tuple):
+            if len(path) > 1 and str(ty).startswith("tensordesc"):
+                raise RuntimeError(
+                    f"{kernel}: a tensor descriptor inside tuple argument {name}: not "
+                    "supported"
+                )
+            out[path] = name
+            return
+        fields = getattr(type(value), "_fields", None)
+        for i, sub in enumerate(ty):
+            walk((*path, i), f"{name}.{fields[i] if fields else i}", sub, value[i])
+
+    for i, ((name, ty), value) in enumerate(zip(signature.items(), bound.values())):
+        walk((i,), name, ty, value)
+    return out
+
+
+def _at(root, path: tuple):
+    """The element of nested tuples `root` at `path`."""
+    for i in path:
+        root = root[i]
+    return root
+
+
+def _leaf_values(leaf_names: dict, bound: dict) -> dict:
+    """{leaf name: bound value} (_leaf_names)."""
+    values = list(bound.values())
+    return {name: _at(values, path) for path, name in leaf_names.items()}
+
+
+def _flat_signature(signature: dict, leaf_names: dict) -> dict:
+    """{leaf name: type} of a signature whose tuple arguments have nested types."""
+    types = list(signature.values())
+    return {name: _at(types, path) for path, name in leaf_names.items()}
+
+
+def _flat_specialization(names: list, specialization, leaf_names: dict) -> dict:
+    """{leaf name: [type, key]}: the binder's (type, key) of a tuple argument holds nested
+    tuples of its leaves' types and keys."""
+    out = {}
+    for path, name in leaf_names.items():
+        if path[0] >= len(specialization):
+            continue
+        ty, key = specialization[path[0]][:2]
+        out[name] = [_plain(_at(ty, path[1:])), _plain(_at(key, path[1:]))]
+    return out
+
+
+def _tuple_leaves(kernel: str, name: str, ty: tuple, value) -> list:
+    """(leaf name, type, value) of a tuple argument as the launcher passes it, depth first
+    (annotate_arguments; constexpr leaves included, the caller drops them), named as
+    _leaf_names names them."""
+    if not isinstance(value, tuple) or len(value) != len(ty):
+        raise RuntimeError(
+            f"{kernel}: tuple argument {name}: value {value!r} does not match its "
+            f"signature {ty}"
+        )
+    fields = getattr(type(value), "_fields", None)
+    out = []
+    for i, (sub, v) in enumerate(zip(ty, value)):
+        leaf = f"{name}.{fields[i] if fields else i}"
+        if isinstance(sub, tuple):
+            out += _tuple_leaves(kernel, leaf, sub, v)
+        elif str(sub).startswith("tensordesc"):
+            raise RuntimeError(
+                f"{kernel}: a tensor descriptor inside tuple argument {name}: not supported"
+            )
+        else:
+            out.append((leaf, sub, v))
+    return out
+
+
 def _detached(v):
     """A bound argument as the launcher reads it at the (skipped) launch, holding no tensor:
     keeping the tensors alive until the dump's compile would change which storage addresses
     later inputs get. A TensorDescriptor is copied because later pre_hooks mutate it."""
     if isinstance(v, torch.Tensor):
         return _Ptr(v.data_ptr())
+    if isinstance(v, tuple):  # a tuple argument: its leaves detached
+        leaves = [_detached(x) for x in v]
+        return type(v)(*leaves) if hasattr(type(v), "_fields") else tuple(leaves)
     if isinstance(v, TensorDescriptor):
         v = copy.copy(v)
         v.base = _Ptr(v.base.data_ptr())
@@ -1185,10 +1289,14 @@ def _device_params(launch: Launch, md, programs: int) -> list:
     params = []
     k = 0  # tensor descriptors so far
     for name, ty in signature.items():
-        if not isinstance(ty, str):
-            raise RuntimeError(
-                f"{launch.kernel}: tuple kernel arguments are not supported"
-            )
+        if isinstance(ty, tuple):  # a tuple argument: one launcher value
+            for leaf, leaf_ty, value in _tuple_leaves(
+                launch.kernel, name, ty, next(values)
+            ):
+                if leaf_ty == "constexpr":
+                    continue
+                params.append(_param(leaf, leaf_ty, value))
+            continue
         if ty.startswith("tensordesc"):
             desc_meta = meta[k] if meta else None
             types = _expand_descriptor(launch.kernel, ty, meta, desc_meta)
@@ -1207,21 +1315,7 @@ def _device_params(launch: Launch, md, programs: int) -> list:
             value = next(values)
             if leaf_ty == "constexpr":
                 continue
-            kind, size, align = _leaf(leaf_ty)
-            if kind == "ptr":  # a tensor (_Ptr) or a decomposed descriptor's base
-                value = 0 if value is None else int(value.data_ptr())
-            elif kind == "scalar":
-                value = _plain(value)
-            params.append(
-                {
-                    "name": leaf,
-                    "type": leaf_ty,
-                    "kind": kind,
-                    "size": size,
-                    "align": align,
-                    "value": value,  # a tensormap: the _tiled_fill record
-                }
-            )
+            params.append(_param(leaf, leaf_ty, value))
     if next(values, values) is not values:
         raise RuntimeError(
             f"{launch.kernel}: more launcher arguments than signature leaves"
@@ -1239,6 +1333,23 @@ def _device_params(launch: Launch, md, programs: int) -> list:
             p.update(value=0)
         params.append(p)
     return params
+
+
+def _param(leaf: str, leaf_ty: str, value) -> dict:
+    """One device parameter of _device_params."""
+    kind, size, align = _leaf(leaf_ty)
+    if kind == "ptr":  # a tensor (_Ptr) or a decomposed descriptor's base
+        value = 0 if value is None else int(value.data_ptr())
+    elif kind == "scalar":
+        value = _plain(value)
+    return {
+        "name": leaf,
+        "type": leaf_ty,
+        "kind": kind,
+        "size": size,
+        "align": align,
+        "value": value,  # a tensormap: the _tiled_fill record
+    }
 
 
 def _check_params(kernel: str, entry: str, params: list, entry_params: list) -> None:

@@ -82,6 +82,7 @@ import hashlib
 import linecache
 import os
 import re
+import tempfile
 import textwrap
 import time
 import tokenize
@@ -392,6 +393,17 @@ class Compiles:
                             names.append(gen.name)
                     continue
                 resolved = path.resolve()
+                if not resolved.is_relative_to(self.root) and resolved.is_relative_to(
+                    Path(tempfile.gettempdir()).resolve()
+                ):
+                    # A jit function a host compiled from text it wrote to a temporary
+                    # file (a host that rewrites a kernel's source before compiling it)
+                    # is recorded like a generated source, from the text Python holds
+                    # for the file.
+                    gen = self._generated(fn, record)
+                    if gen is not None and gen.name not in names:
+                        names.append(gen.name)
+                    continue
                 if resolved not in files and resolved.is_relative_to(self.root):
                     files[resolved] = _file_lines(resolved)
                 if resolved in files and not _compiled_from(fn, files[resolved]):

@@ -139,6 +139,21 @@ def run_copy(x, out, n_ctas=4, how="driver", jit_too=False, misuse=None):
     _driver(kern, n_ctas, params, run)
 
 
+def run_bound(x, out, how, n_ctas=4, misuse=None):
+    # A host that keeps what a launch returns, the compiled kernel, to launch it directly
+    # later: through its runner, or through its launcher (as a host binding its own
+    # launch function does)
+    desc = TensorDescriptor.from_tensor(x, [32, 64])
+    kern = tma_copy[(n_ctas,)](desc, out, out.numel(), BLOCK=32)
+    dst = out.view(-1)[1:] if misuse == "unaligned" else out
+    if how == "subscript":
+        kern[(n_ctas, 1, 1)](desc, dst, out.numel(), 32)
+        return
+    kern._init_handles()
+    kern.run(n_ctas, 1, 1, 0, kern.function, kern.packed_metadata, None, None, None,
+             desc, dst, out.numel(), 32)  # fmt: skip
+
+
 def run_probe(x, BLOCK=128):
     grid = triton.cdiv(x.numel(), BLOCK)
     kern = probe.warmup(x, x.numel(), grid=(grid,), BLOCK=BLOCK)
@@ -195,6 +210,22 @@ class DriverLaunchTest(unittest.TestCase):
                     self.assertEqual(own[k], jit[k], k)
                 # it may write what the JIT launch wrote: tracked as for any launch
                 self.assertEqual(list(own["stale"]), ["out_ptr"])
+
+    def test_the_kernel_a_launch_returns_launches_as_a_warmup_kernel(self):
+        for how in ("subscript", "run"):
+            with self.subTest(how=how):
+                c = case(self.root, "run_bound", "tma_copy", {**COPY, "how": how},
+                         name=f"_{how}")  # fmt: skip
+                jit, own = self.dump(c)["inputs"][0]["launches"]
+                self.assertNotIn("via", jit)
+                self.assertEqual(own["via"], "compiled_kernel")
+                for k in ("spec", "grid", "args", "launch", "config"):
+                    self.assertEqual(own[k], jit[k], k)
+        # arguments the compiled kernel was not specialized for fail the dump
+        c = case(self.root, "run_bound", "tma_copy",
+                 {**COPY, "how": "run", "misuse": "unaligned"}, name="_unaligned")  # fmt: skip
+        with self.assertRaisesRegex(RuntimeError, "specialize the kernel otherwise"):
+            self.dump(c)
 
     def test_occupancy_queries_are_answered_for_the_modeled_gpu(self):
         d = self.dump(case(self.root, "run_copy", "tma_copy", COPY, num_sms=8))

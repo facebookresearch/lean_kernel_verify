@@ -82,6 +82,27 @@ class HostAliasError(Exception):
     pass
 
 
+def _custom_op_body(func):
+    """The Python function the dispatcher runs on a CUDA device for `func`, if `func` is a
+    torch.library.custom_op called through torch.ops (its OpOverloadPacket or one of its
+    OpOverloads), else None."""
+    name = getattr(func, "_qualified_op_name", None)
+    if name is None:
+        packet = getattr(func, "overloadpacket", None)
+        name = getattr(packet, "_qualified_op_name", None)
+    if not isinstance(name, str):
+        return None
+    try:
+        from torch._library.custom_ops import OPDEFS  # noqa: PLC0415
+    except ImportError:
+        return None
+    opdef = OPDEFS.get(name)
+    if opdef is None:
+        return None
+    backend = getattr(opdef, "_backend_fns", {}) or {}
+    return backend.get("cuda") or getattr(opdef, "_init_fn", None)
+
+
 class HostReads(TorchFunctionMode):
     def __init__(self, root: Path):
         super().__init__()
@@ -176,6 +197,16 @@ class HostReads(TorchFunctionMode):
 
     def __torch_function__(self, func, types, args=(), kwargs=None):
         kwargs = kwargs or {}
+        body = _custom_op_body(func)
+        if body is not None:
+            # A torch.library.custom_op called through torch.ops: on the GPU the
+            # dispatcher runs its Python function as the kernel. Run that function with
+            # the host modes still active (this mode is popped while its handler runs,
+            # and torch code inside a call sees no mode), so its placement queries and
+            # host reads are those of the host code around it, as for an entry point
+            # that is itself a custom op (dump.load_entry).
+            with self:
+                return body(*args, **kwargs)
         first = len(self.reads)
         result = func(*args, **kwargs)
         if self._paused:

@@ -177,6 +177,28 @@ def run_stream(x, use, BLOCK=128):
     probe[(triton.cdiv(x.numel(), BLOCK),)](x, x.numel(), BLOCK=BLOCK)
 
 
+def run_side_stream(x, use, BLOCK=128):
+    # A launch on a side stream ordered after the default one, as host code that runs a
+    # serial scan on a high-priority stream does
+    main = torch.cuda.current_stream()
+    side = torch.cuda.Stream(device=1 if use == "device1" else None, priority=-1)
+    side.wait_stream(main)
+    with torch.cuda.stream(side):
+        probe[(triton.cdiv(x.numel(), BLOCK),)](x, x.numel(), BLOCK=BLOCK)
+    main.wait_stream(side)
+
+
+@torch.library.custom_op(f"lkv_test::{__name__}_probe_op", mutates_args=("x",))
+def probe_op(x: torch.Tensor) -> None:
+    # the dispatcher runs this body as the op's kernel: its placement check is the host's
+    assert x.is_cuda
+    probe[(triton.cdiv(x.numel(), 128),)](x, x.numel(), BLOCK=128)
+
+
+def run_custom_op(x):
+    getattr(torch.ops.lkv_test, f"{__name__}_probe_op")(x)
+
+
 def run_device(x, device, BLOCK=128):
     with torch.cuda.device(x.device if device == "own" else device):
         probe[(triton.cdiv(x.numel(), BLOCK),)](x, x.numel(), BLOCK=BLOCK)
@@ -871,12 +893,12 @@ class TtgirFrontendTest(unittest.TestCase):
         self.assertNotIn("host_error", d["inputs"][0])
         self.assertEqual([la["grid"] for la in d["inputs"][0]["launches"]], [[2, 1, 1]])
         self.assert_valid(to_kir.translate(self.out / c["name"] / "dump.json", c))
+        # Synchronize is a no-op of the stand-in (the CPU run
+        # skips every launch); host code that waits for its stream still runs.
+        c = stream_case("synchronize")
+        d = dump.run(c, self.out / c["name"])
+        self.assertNotIn("host_error", d["inputs"][0])
         for use, exc, msg in (
-            (
-                "synchronize",
-                AttributeError,
-                "has only `cuda_stream`, not 'synchronize'",
-            ),
             (
                 "device1",
                 RuntimeError,
@@ -887,6 +909,35 @@ class TtgirFrontendTest(unittest.TestCase):
                 c = stream_case(use)
                 with self.assertRaisesRegex(exc, msg):
                     dump.run(c, self.out / c["name"])
+
+    def test_side_streams(self):
+        # torch.cuda.Stream / torch.cuda.stream / wait_stream on the CPU host: the launch
+        # on the side stream is reported like every launch, in host program order; a side
+        # stream of another device fails the dump
+        def side_case(use):
+            inputs = [{"name": "n256", "args": {"x": {"dtype": "float32", "shape": [256]},
+                                                 "use": use}}]  # fmt: skip
+            return case(self.root, "lkv_test_kernels", "run_side_stream", "probe", inputs,
+                        intended_writes={"x_ptr": "all"}, name=f"test_side_{use}")  # fmt: skip
+
+        c = side_case("own")
+        d = dump.run(c, self.out / c["name"])
+        self.assertNotIn("host_error", d["inputs"][0])
+        self.assertEqual([la["grid"] for la in d["inputs"][0]["launches"]], [[2, 1, 1]])
+        self.assert_valid(to_kir.translate(self.out / c["name"] / "dump.json", c))
+        c = side_case("device1")
+        with self.assertRaisesRegex(RuntimeError, r"has CUDA device 0 only"):
+            dump.run(c, self.out / c["name"])
+
+    def test_custom_op_body_runs_with_the_host_modes(self):
+        # a torch.library.custom_op called through torch.ops: its Python body runs with
+        # the dump's modes active (its is_cuda check sees the case's CUDA tensor)
+        inputs = [{"name": "n256", "args": {"x": {"dtype": "float32", "shape": [256]}}}]
+        c = case(self.root, "lkv_test_kernels", "run_custom_op", "probe", inputs,
+                 intended_writes={"x_ptr": "all"}, name="test_custom_op")  # fmt: skip
+        d = dump.run(c, self.out / c["name"])
+        self.assertNotIn("host_error", d["inputs"][0])
+        self.assertEqual([la["grid"] for la in d["inputs"][0]["launches"]], [[2, 1, 1]])
 
     def test_placement_queries_answer_cuda_for_the_case_tensors(self):
         # Routers validate placement (x.is_cuda, x.device): the case's tensors stand for

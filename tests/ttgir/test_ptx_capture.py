@@ -34,7 +34,7 @@ if __package__ in (None, ""):
     __package__ = "lkv_root.tests.ttgir"  # noqa: A001
 
 from ...frontend.ptx import launch as ptx_launch
-from ...frontend.ttgir import capture, dump
+from ...frontend.ttgir import capture, dump, provenance
 
 KERNELS = """
 import torch
@@ -104,15 +104,35 @@ def map_load(XMap, out_ptr, BM: tl.constexpr, BK: tl.constexpr):
 _BOUND = {}
 
 
-def run_bound(x, BLOCK=128):
+def run_bound(x, BLOCK=128, args="all"):
     # a bound launcher: keeps the launch's CompiledKernel and launches through it later
-    key = (tuple(x.shape), x.dtype)
+    # (its runner takes every argument of the signature, the constexprs too)
+    key = (tuple(x.shape), x.dtype, args)
     bound = _BOUND.get(key)
     if bound is not None:
         return bound(x)
-    compiled = probe[(triton.cdiv(x.numel(), BLOCK),)](x, x.numel(), BLOCK=BLOCK)
+    grid = (triton.cdiv(x.numel(), BLOCK), 1, 1)
+    compiled = probe[grid](x, x.numel(), BLOCK=BLOCK)
     if compiled is not None:
-        _BOUND[key] = lambda t: compiled[(1, 1, 1)](t, t.numel())
+        if args == "all":
+            _BOUND[key] = lambda t: compiled[grid](t, t.numel(), BLOCK)
+        else:  # the constexpr left out: the launcher rejects the call
+            _BOUND[key] = lambda t: compiled[grid](t, t.numel())
+
+
+@triton.jit
+def tuple_copy(io, meta, Config: tl.constexpr):
+    offs = tl.program_id(0) * Config[0] + tl.arange(0, Config[0])
+    v = tl.load(io[0] + offs, mask=offs < meta[0])
+    tl.store(io[1] + offs, v * meta[1], mask=offs < meta[0])
+
+
+def run_tuple(x, out, BLOCK=128):
+    # tuple arguments: two tensors; an int and an int 1 (specialized as a constexpr leaf);
+    # a constexpr tuple
+    tuple_copy[(triton.cdiv(x.numel(), BLOCK),)](
+        (x, out), (x.numel(), 1), Config=(BLOCK, 7)
+    )
 
 
 @triton.jit
@@ -337,16 +357,32 @@ class PtxCaptureTest(unittest.TestCase):
         )
         self.assertEqual(rec["grid"], [3, 1, 1])
 
-    def test_bound_launcher_takes_the_launch_path(self):
-        # the capture's launch returns None (patch 6), so a host that keeps the launch's
-        # CompiledKernel to launch through it later binds nothing: every input launches
-        # through the JIT and is captured
+    def test_bound_launcher_launches_the_kernel_the_launch_returned(self):
+        # the capture's launch returns its CompiledKernel (patch 6): a host that keeps it
+        # launches the second input through its runner, recorded as the same launch
+        # through the JIT would be (patch 17); a runner call short of the signature's
+        # arguments, which the launcher rejects on the GPU, fails the dump
         x = {"dtype": "float32", "shape": [256]}
         c = case(self.root, "run_bound", "probe",
                  [{"name": "first", "args": {"x": x}}, {"name": "second", "args": {"x": x}}])  # fmt: skip
         d, _out = self.dump(c)
-        self.assertEqual([len(i["launches"]) for i in d["inputs"]], [1, 1])
+        (jit,), (own,) = (i["launches"] for i in d["inputs"])
         self.assertTrue(all("host_error" not in i for i in d["inputs"]))
+        self.assertNotIn("via", jit)
+        self.assertEqual(own["via"], "compiled_kernel")
+        for k in (
+            "spec",
+            "grid",
+            "config",
+        ):  # (the inputs' tensors are other allocations)
+            self.assertEqual(own[k], jit[k], k)
+        c = case(self.root, "run_bound", "probe",
+                 [{"name": n, "args": {"x": x, "args": "short"}} for n in ("first", "second")])  # fmt: skip
+        c["name"] = "test_ptx_bound_short"
+        with self.assertRaisesRegex(
+            RuntimeError, "fewer launch arguments than its signature"
+        ):
+            self.dump(c)
 
     def test_host_encoded_tensormap(self):
         # The stand-in records the encoding; the copy launch runs on the CPU (its TTGIR is
@@ -385,6 +421,92 @@ class PtxCaptureTest(unittest.TestCase):
                 ]
                 (xmap,) = [p for p in la["launch"]["params"] if p["name"] == "XMap"]
                 self.assertNotIn("tensormap", xmap)
+
+    def test_tuple_arguments_flattened_to_named_leaves(self):
+        # Tuple kernel arguments: one leaf per element, named as the
+        # TTGIR names them (`arg.i`), in the launcher's order with constexpr leaves dropped
+        c = case(
+            self.root,
+            "run_tuple",
+            "tuple_copy",
+            [
+                {
+                    "name": "partial",
+                    "args": {
+                        "x": {"dtype": "float32", "shape": [300]},
+                        "out": {"dtype": "float32", "shape": [300]},
+                    },
+                }
+            ],
+        )
+        d, out = self.dump(c)
+        ((key, spec),) = d["specs"].items()
+        self.assertEqual(
+            spec["signature"],
+            {
+                "io.0": "*fp32",
+                "io.1": "*fp32",
+                "meta.0": "i32",
+                "meta.1": "constexpr",
+                "Config": "constexpr",
+            },
+        )
+        self.assertEqual(spec["constexprs"], {"meta.1": 1, "Config": [128, 7]})
+        ((la,),) = [inp["launches"] for inp in d["inputs"]]
+        rec = la["launch"]
+        self.assert_matches_ptx(rec, (out / spec["ptx"]).read_text())
+        self.assertEqual(
+            [(p["name"], p["kind"]) for p in rec["params"]],
+            [
+                ("io.0", "ptr"),
+                ("io.1", "ptr"),
+                ("meta.0", "scalar"),  # meta.1 (constexpr) and Config are no parameters
+                ("__global_scratch", "ptr"),
+                ("__profile_scratch", "ptr"),
+            ],
+        )
+        x, o, n = (p["value"] for p in rec["params"][:3])
+        self.assertEqual(
+            (x, o), (la["args"]["io.0"]["data_ptr"], la["args"]["io.1"]["data_ptr"])
+        )
+        self.assertNotEqual(x, o)
+        self.assertEqual(n, 300)
+        self.assertEqual(la["args"]["meta.0"]["value"], 300)
+        # the TTGIR's write set names the same leaf (dump staleness checks match by name)
+        ttgir = (out / spec["ttgir"]).read_text()
+        self.assertEqual(provenance.written_params(ttgir), {"io.1"})
+
+    def test_tuple_leaves_helpers(self):
+        from collections import namedtuple
+
+        Pair = namedtuple("Pair", ["a", "b"])
+        sig = {
+            "x": ("*fp32", ("i32", "constexpr")),
+            "p": ("*fp16", "i64"),
+            "c": "constexpr",
+        }
+        bound = {"x": (0, (5, 1)), "p": Pair(0, 9), "c": 3}
+        names = capture._leaf_names("k", sig, bound)
+        self.assertEqual(
+            list(names.items()),
+            [((0, 0), "x.0"), ((0, 1, 0), "x.1.0"), ((0, 1, 1), "x.1.1"),
+             ((1, 0), "p.a"), ((1, 1), "p.b"), ((2,), "c")],
+        )  # fmt: skip
+        self.assertEqual(
+            capture._flat_signature(sig, names),
+            {"x.0": "*fp32", "x.1.0": "i32", "x.1.1": "constexpr", "p.a": "*fp16",
+             "p.b": "i64", "c": "constexpr"},
+        )  # fmt: skip
+        self.assertEqual(
+            capture._tuple_leaves("k", "p", sig["p"], Pair(0, 9)),
+            [("p.a", "*fp16", 0), ("p.b", "i64", 9)],
+        )
+        with self.assertRaisesRegex(RuntimeError, "descriptor inside tuple"):
+            capture._leaf_names(
+                "k", {"t": ("tensordesc<fp16[64, 64]>",)}, {"t": (None,)}
+            )
+        with self.assertRaisesRegex(RuntimeError, "does not match its signature"):
+            capture._tuple_leaves("k", "x", ("*fp32", "i32"), (0,))
 
     def test_parameters_disagreeing_with_the_ptx_fail(self):
         decls = ptx_launch.ptx_params(

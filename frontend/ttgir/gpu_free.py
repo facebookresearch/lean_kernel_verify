@@ -259,14 +259,68 @@ class DefaultStream:
 
     cuda_stream = 0
 
+    def wait_stream(self, other) -> None:
+        """Ordering against a side stream (SideStream) is a no-op:
+        the CPU run reports every launch on this stream, in host program order."""
+
+    def synchronize(self) -> None:
+        """A no-op. The CPU run skips every launch, so there is
+        nothing to wait for; a host read of data a skipped launch writes is the dump's
+        stale-data check's business (host_reads), with or without this wait."""
+
     def __getattr__(self, name):
         raise AttributeError(
             f"the CPU-only stand-in of torch.cuda.current_stream() has only `cuda_stream`, "
-            f"not {name!r}"
+            f"`wait_stream` and `synchronize`, not {name!r}"
         )
 
 
 DEFAULT_STREAM = DefaultStream()
+
+
+class SideStream:
+    """torch.cuda.Stream on the CPU host. Host code that runs some
+    launches on a side stream (e.g. a high-priority stream for a serial scan) and orders the
+    streams with wait_stream gets a stand-in whose launches are reported, like every launch of
+    the CPU run, on device 0's default stream in host program order (the order of the stream
+    waits the host code issues): each launch is analyzed on its own, and data written by an
+    earlier skipped launch counts as stale for every later launch whatever its stream. Only
+    the handle, wait_stream and the context use (torch.cuda.stream) exist; any other
+    attribute raises."""
+
+    cuda_stream = 0
+
+    def __init__(self, device=None, priority=0, **_kwargs):
+        if device is not None and not _device0(device):
+            raise RuntimeError(
+                f"torch.cuda.Stream(device={device!r}): the CPU-only host has CUDA device 0 only"
+            )
+
+    def wait_stream(self, other) -> None:
+        pass
+
+    def __getattr__(self, name):
+        raise AttributeError(
+            f"the CPU-only stand-in of torch.cuda.Stream has only `cuda_stream` and "
+            f"`wait_stream`, not {name!r}"
+        )
+
+
+class StreamContext:
+    """torch.cuda.stream(s) on the CPU host for a stand-in stream
+    (SideStream, DefaultStream) or None: nothing changes (SideStream)."""
+
+    def __init__(self, stream):
+        if stream is not None and not isinstance(stream, (SideStream, DefaultStream)):
+            raise RuntimeError(
+                f"torch.cuda.stream({stream!r}): not a CPU-run stand-in stream"
+            )
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
 
 
 def _device0(device) -> bool:
@@ -340,4 +394,8 @@ def install(num_sms: int, target: str) -> CudaOnCpu:
     # Stand-ins with only the parts host code may use (see the classes), not torch's types.
     torch.cuda.current_stream = cast(Any, current_stream)
     torch.cuda.device = cast(Any, CudaDevice)
+    torch.cuda.Stream = cast(Any, SideStream)  # side streams (SideStream)
+    torch.cuda.stream = cast(Any, StreamContext)
+    # The CPU run captures no CUDA graph (eager launches only).
+    torch.cuda.is_current_stream_capturing = lambda: False
     return CudaOnCpu()
