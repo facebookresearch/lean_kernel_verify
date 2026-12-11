@@ -1200,6 +1200,106 @@ $L_WAIT:
         )
 
 
+class Views(unittest.TestCase):
+    """kir.md change 31: ttgir_to_kir._views, the written tensors of a launch whose bytes
+    overlap another written tensor's, each a view of its group's first (a global one first)."""
+
+    DKP = {"name": "DKP", "kind": "global", "elem_bytes": 2}
+    DESC = {"name": "desc_dko", "kind": "desc", "elem_bytes": 2}
+
+    @staticmethod
+    def launch(**args):
+        return {"args": args, "launch": {"params": []}}
+
+    @staticmethod
+    def tensor(ptr, shape=(128, 16), strides=(16, 1), elem=2):
+        return {"kind": "tensor", "data_ptr": ptr, "shape": list(shape), "strides": list(strides),
+                "elem_bytes": elem}  # fmt: skip
+
+    def desc(self, ptr, shape=(64, 16)):
+        return {
+            "kind": "desc",
+            "base": self.tensor(ptr),
+            "shape": list(shape),
+            "strides": [16, 1],
+        }
+
+    def views(self, tensors, written, named=(), **args):
+        return ttgir_to_kir._views(
+            "i", self.launch(**args), tensors, written, {}, {}, set(named)
+        )
+
+    def test_overlapping_views(self):
+        both = {"DKP", "desc_dko"}
+        cases = [
+            (1000, {"desc_dko": {"of": "DKP", "offset": 0}}),  # the same base
+            (
+                1000 + 64 * 16 * 2,
+                {"desc_dko": {"of": "DKP", "offset": 1024}},
+            ),  # at row 64
+            (1000 + 128 * 16 * 2, {}),  # past DKP's last element: disjoint
+        ]
+        for base, want in cases:
+            with self.subTest(base=base):
+                got = self.views(
+                    [self.DKP, self.DESC],
+                    both,
+                    DKP=self.tensor(1000),
+                    desc_dko=self.desc(base),
+                )
+                self.assertEqual(got, want)
+        # only written tensors are views (a descriptor the kernel only loads through is none)
+        self.assertEqual(self.views([self.DKP, self.DESC], {"DKP"}, DKP=self.tensor(1000),
+                                    desc_dko=self.desc(1000)), {})  # fmt: skip
+        # two written pointer arguments into one buffer: the later name a view of the first
+        q = {"name": "Q", "kind": "global", "elem_bytes": 2}
+        self.assertEqual(self.views([self.DKP, q], {"DKP", "Q"}, DKP=self.tensor(1000), Q=self.tensor(1000)),
+                         {"Q": {"of": "DKP", "offset": 0}})  # fmt: skip
+
+    def test_input_views(self):
+        # _input: the input's `views`, and a case that gives the view its own region refused
+        c = {"e": "const", "v": 1, "w": 32}
+        tensors = [{**self.DKP, "shape": [c, c], "strides": [c, c], "metadata": False},
+                   {**self.DESC, "shape": [c, c], "strides": [c, c], "metadata": False}]  # fmt: skip
+        launch = {**self.launch(DKP=self.tensor(1000), desc_dko=self.desc(1000 + 2048)),
+                  "grid": [1, 1, 1], "index": 0, "stale": {}}  # fmt: skip
+
+        def run(iw):
+            case = {"inputs": [{"name": "i", "intended_writes": iw}]}
+            return ttgir_to_kir._input("i", {"name": "i", "stale_reads": []}, launch, [], tensors,
+                                       {"constexprs": {}}, case, {"DKP", "desc_dko"}, {})  # fmt: skip
+
+        got = run({"DKP": "all"})
+        self.assertEqual(got["views"], {"desc_dko": {"of": "DKP", "offset": 1024}})
+        self.assertEqual(got["intended_writes"], {"DKP": "all"})
+        # the member the case names is the root: here the descriptor, DKP a view of it
+        got = run({"desc_dko": [[0, 64]]})
+        self.assertEqual(got["views"], {"DKP": {"of": "desc_dko", "offset": -1024}})
+        with self.assertRaisesRegex(ttgir_to_kir.KirError, "input i: intended_writes names DKP, "
+                                    "desc_dko, whose memory overlaps: name one of them") as e:  # fmt: skip
+            run({"DKP": "all", "desc_dko": [[0, 64]]})
+        self.assertEqual(e.exception.kind, "error")
+
+    def test_refusals(self):
+        both = {"DKP", "desc_dko"}
+        wide = {"name": "desc_dko", "kind": "desc", "elem_bytes": 4}
+        for tensors, base, want in (
+            ([self.DKP, wide], 1000, "overlap in memory with different element sizes"),
+            (
+                [self.DKP, self.DESC],
+                1001,
+                "overlap in memory with an offset that is no whole element",
+            ),
+        ):
+            with (
+                self.subTest(want=want),
+                self.assertRaisesRegex(ttgir_to_kir.KirError, want),
+            ):
+                self.views(
+                    tensors, both, DKP=self.tensor(1000), desc_dko=self.desc(base)
+                )
+
+
 class FrontendNotes(unittest.TestCase):
     """kir.md change 27: the PTX translation's notes (Facts.notes, injected here) reach the
     P0 KIR of each family's writer: TTGIR build_ptx and the CuTe assembly."""

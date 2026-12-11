@@ -30,6 +30,11 @@ tma_store_spill           aligned          PASS PASS PASS PASS PASS
 tma_store_spill           partial_last     PASS PASS PASS PASS PASS
 tma_store_spill           empty_segment    PASS PASS PASS PASS PASS
 tma_store_spill           partial_middle   FAIL PASS FAIL PASS PASS
+desc_view                 split            PASS PASS PASS PASS PASS
+desc_view                 double           PASS PASS FAIL PASS PASS
+desc_view                 offset_view      PASS PASS PASS PASS PASS
+desc_view                 no_views         PASS PASS PASS PASS PASS
+desc_view                 outside          PASS PASS FAIL PASS PASS
 unmasked_load_oob         n256             PASS PASS PASS PASS PASS
 unmasked_load_oob         n200             FAIL PASS PASS PASS PASS
 i32_offset_overflow       fits             PASS PASS PASS PASS PASS

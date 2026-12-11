@@ -741,6 +741,44 @@ MUTATIONS = [
     ),
     ("pipeline_ok", "nested event object", nest_event, "expected 'ev' in"),
     (
+        "desc_view",
+        "a view offset that is no int (KIR change 31)",
+        lambda k: k["case"]["inputs"][0]["views"]["desc_dko"].update(offset="0"),
+        "expected an int (elements)",
+    ),
+    (
+        "desc_view",
+        "a view of no tensor of the KIR",
+        lambda k: k["case"]["inputs"][0]["views"]["desc_dko"].update(of="nope"),
+        "a view and the tensor it is a view of are two tensors of the KIR",
+    ),
+    (
+        "desc_view",
+        "a view of itself",
+        lambda k: k["case"]["inputs"][0]["views"]["desc_dko"].update(of="desc_dko"),
+        "a view and the tensor it is a view of are two tensors of the KIR",
+    ),
+    (
+        "desc_view",
+        "a view of a view",
+        lambda k: k["case"]["inputs"][0]["views"].update(
+            dkp={"of": "desc_dko", "offset": 0}
+        ),
+        "is a view itself",
+    ),
+    (
+        "desc_view",
+        "a view with its own intended_writes",
+        lambda k: k["case"]["inputs"][0]["intended_writes"].update(desc_dko="all"),
+        "a view has no intended_writes of its own",
+    ),
+    (
+        "desc_view",
+        "a view of another element size",
+        lambda k: k["tensors"][1].update(elem_bytes=4),
+        "a view has the element size of the tensor it is a view of",
+    ),
+    (
         "pipeline_ok",
         "frontend notes not a list (KIR change 27)",
         lambda k: k.update(notes={"loc": "k.py:1", "msg": "m"}),

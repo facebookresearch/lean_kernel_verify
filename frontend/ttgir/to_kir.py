@@ -2756,6 +2756,7 @@ def _input(
                 raise KirError(f"input {name}: {problem}")
             metadata[t["name"]] = rec["values"]
     intended = _intended(case, inp, tensors, snap)
+    views = _views(name, launch, tensors, written, desc_bases, values, set(intended))
     return {
         "name": name,
         "params": values,
@@ -2766,7 +2767,66 @@ def _input(
         "flags": {k: v for k, v in spec["constexprs"].items() if isinstance(v, bool)},
         "shapes": shapes,
         "intended_writes": intended,
+        **({"views": views} if views else {}),
     }
+
+
+def _span(t: dict, launch: dict, desc_bases: dict, values: dict,
+          input_name: str) -> tuple[int, int, int] | None:  # fmt: skip
+    """The bytes [lo, hi) of KIR tensor `t`'s elements in a launch and the address of its
+    element 0 (a descriptor's: its global address; its base tensor's for a host one, its
+    pointer argument's for one the kernel builds, the tensormap's), or None (no elements,
+    or not a launch argument's)."""
+    snap = launch["args"]
+    if "origin" in t:  # a tensormap the host encoded into global memory
+        param = t["origin"]["param"]
+        rec = next(p for p in launch["launch"]["params"] if p["name"] == param)[
+            "tensormap"
+        ]
+        kd = ptx_launch.kir_desc(rec, t["elem_bytes"])
+        start, shape, strides = rec["address"], kd["shape"], kd["strides"]
+    elif t["kind"] == "desc" and t["name"] in desc_bases:  # built in the kernel
+        dims = [_host_value(e, values, input_name) for e in t["shape"] + t["strides"]]
+        rank = len(t["shape"])
+        start = snap[desc_bases[t["name"]]]["data_ptr"]
+        shape, strides = dims[:rank], dims[rank:]
+    else:
+        rec = snap.get(t["name"])
+        if rec is None or rec.get("kind") not in ("tensor", "desc"):
+            return None
+        start = (rec["base"] if rec["kind"] == "desc" else rec)["data_ptr"]
+        shape, strides = rec["shape"], rec["strides"]
+    if any(int(d) <= 0 for d in shape):
+        return None
+    e = t["elem_bytes"]
+    steps = [(int(d) - 1) * int(st) for d, st in zip(shape, strides)]
+    lo = start + sum(x for x in steps if x < 0) * e
+    hi = start + (sum(x for x in steps if x > 0) + 1) * e
+    return lo, hi, start
+
+
+def _views(input_name: str, launch: dict, tensors: list, written: set, desc_bases: dict,
+           values: dict, named: set) -> dict:  # fmt: skip
+    """The input's `views` (kir.md change 31, launch.views): the written tensors whose
+    bytes overlap in the launch, each group a view of the member the input's intended_writes
+    names (`named`), else of its first (a global one, then the lowest address). Refused as
+    launch.views refuses."""
+    spans = []
+    for t in tensors:
+        sp = (
+            _span(t, launch, desc_bases, values, input_name)
+            if t["name"] in written
+            else None
+        )
+        if sp is not None:
+            spans.append((t["name"], None, *sp, t["elem_bytes"],
+                          (t["kind"] != "global", sp[2], t["name"])))  # fmt: skip
+    try:
+        return ptx_launch.views(spans, named)
+    except ptx_launch.ViewError as e:
+        raise KirError(
+            f"input {input_name}: {e} (kir.md change 31)", kind=e.kind
+        ) from e
 
 
 def _check_global_tensormap(

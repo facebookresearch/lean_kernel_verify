@@ -13,6 +13,7 @@ descriptors and the tensors behind global addresses. Pure stdlib.
     kir_desc(decoded, elem_bytes) -> {shape, strides, box, elem_bytes, dim0_ratio}
     resolve(address, tensors, desc=None) -> [{tensor, storage, elem_off, match}]
     preferred_cluster(record) -> (preferred, regular) cluster dims | None
+    views(spans, named) -> {view: {of, offset}}  (an input's views, kir.md change 31)
 
 Every refusal raises LaunchError with the reason.
 
@@ -273,6 +274,68 @@ def resolve(address: int, tensors: dict, desc: dict | None = None) -> list:
             }
         )
     return sorted(out, key=lambda c: _MATCH_ORDER[c["match"]])
+
+
+class ViewError(LaunchError):
+    """views()'s refusal: `kind` "gap" (written tensors whose memory overlaps in a way P0-3
+    cannot count in one tensor) or "error" (a case that names several of them)."""
+
+    def __init__(self, msg: str, kind: str = "gap") -> None:
+        super().__init__(msg)
+        self.kind = kind
+
+
+def views(spans: list, named) -> dict:
+    """The `views` of an input (kir.md change 31), from its launch's written tensors:
+    `spans` [(name, storage, lo, hi, start, elem_bytes, order)], storage the memory's
+    identity (its allocation, or None for one address space), [lo, hi) the bytes its
+    elements occupy, start the address of its element 0 and `order` a tie-break. Spans that
+    overlap in one storage form groups (transitively); every other member of a group is a
+    view of its root: the member `named` (the tensors the input's intended_writes names)
+    contains, else the first by order. Returns {view: {"of": root, "offset": its element 0
+    in the root's elements}}. ViewError: a group with several named members, or members of
+    different element sizes or at an offset that is no whole element."""
+    by_storage: dict = {}
+    for s in spans:
+        by_storage.setdefault(s[1], []).append(s)
+    out = {}
+    for ss in by_storage.values():
+        groups: list = []
+        hi = 0
+        for s in sorted(ss, key=lambda s: (s[2], s[6])):
+            if groups and s[2] < hi:
+                groups[-1].append(s)
+                hi = max(hi, s[3])
+            else:
+                groups.append([s])
+                hi = s[3]
+        for g in groups:
+            if len(g) > 1:
+                out |= _group_views(g, named)
+    return out
+
+
+def _group_views(g: list, named) -> dict:
+    names = sorted(s[0] for s in g if s[0] in named)
+    if len(names) > 1:
+        raise ViewError(f"intended_writes names {', '.join(names)}, whose memory overlaps: name "
+                        "one of them, whose region counts the writes of all", "error")  # fmt: skip
+    root = next((s for s in g if s[0] in names), None) or min(g, key=lambda s: s[6])
+    out = {}
+    for s in g:
+        if s is root:
+            continue
+        e = root[5]
+        if s[5] != e or (s[4] - root[4]) % e:
+            why = (
+                "different element sizes"
+                if s[5] != e
+                else "an offset that is no whole element"
+            )
+            raise ViewError(f"the written tensors {s[0]} and {root[0]} overlap in memory with "
+                            f"{why}: P0-3 cannot count their writes in one tensor")  # fmt: skip
+        out[s[0]] = {"of": root[0], "offset": (s[4] - root[4]) // e}
+    return out
 
 
 def preferred_cluster(record: dict) -> tuple | None:

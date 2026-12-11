@@ -422,6 +422,10 @@ structure Input where
   /-- Groups of CTAs (linear indices) that synchronize outside the model, e.g. through a
   protocol region (KIR change 18): each reaches the others (`claimTurnsFeasible`). -/
   syncGroups : List (List Nat) := []
+  /-- Written tensors whose bytes are another written tensor's on this input (KIR change 31):
+  (view, tensor, k), the view's element o is the tensor's element o + k (P0-3 counts the
+  writes of both in the tensor's coverage). -/
+  views : List (String × String × Int) := []
   deriving Repr
 
 /-- The elision flags this input sets, e.g. `["FULL_TILES"]`: if any, the compiled variant

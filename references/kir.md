@@ -405,6 +405,15 @@ follow items 1 to 3, 6 and 8.
     lane quarter q (`ir_ops_ptx.md`, "tcgen05"). ld/st rects of 16 lanes (the .16xNb
     shapes) were already valid. Layer 2 needs no change: P1-1 compares rects pair by pair
     (`TmemReuse.pipelined`: an M = 64 MMA's D rects meet the next one's at the same rects).
+31. **Views (P0-3).** An input may give `views` {X: {`of`: Y, `offset`: int}}: the written
+    tensors X and Y of this KIR overlap in memory on that input, X's element o is Y's element
+    o + offset (both counted in elements of their one size). P0-3 counts X's writes in Y's
+    coverage, so "exactly once" holds across both, and X needs no `intended_writes` entry
+    on that input (`frontend/kir.py` rejects one, and a view of a view, distinct element
+    sizes or a view of an input tensor). The PTX translation's TTGIR assembly (also the
+    raw-PTX frontend's) emits them from the launch's addresses (`frontend_ttgir.md`;
+    `launch.views`: overlapping written tensors are a group, the others views of the one
+    the input's intended_writes names, else of the first).
 
 32. **Handoff reads at the most recent recorded wait, shown by the barrier ledgers.** A
     `handoff_get` (change 17) reads the value recorded at the putters' k-th `arrive` on s for

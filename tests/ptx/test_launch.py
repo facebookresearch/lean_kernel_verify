@@ -39,6 +39,8 @@ from ...frontend.ptx.launch import (  # noqa: E402
     LaunchError,
     ptx_params,
     resolve,
+    ViewError,
+    views,
 )
 from .fixtures.tmaps import CUTE442, DRIVER, expected  # noqa: E402
 
@@ -491,3 +493,42 @@ class ResolveTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ViewsTest(unittest.TestCase):
+    """views(): written tensors whose bytes overlap in one storage, each a view of its
+    group's root (kir.md change 31)."""
+
+    @staticmethod
+    def span(name, lo, n, storage=None, eb=2, order=0):
+        return (name, storage, lo, lo + n * eb, lo, eb, order)
+
+    def test_groups_and_roots(self):
+        a, b = self.span("a", 0, 100, order=0), self.span("b", 64, 10, order=1)
+        self.assertEqual(views([a, b], set()), {"b": {"of": "a", "offset": 32}})
+        self.assertEqual(
+            views([a, b], {"b"}), {"a": {"of": "b", "offset": -32}}
+        )  # named root
+        # transitive: c overlaps b only; d is disjoint; another storage never overlaps
+        c, d = self.span("c", 80, 10, order=2), self.span("d", 200, 4, order=3)
+        self.assertEqual(views([a, b, c, d], set()), {"b": {"of": "a", "offset": 32},
+                                                       "c": {"of": "a", "offset": 40}})  # fmt: skip
+        other = self.span("e", 0, 100, storage=7, order=4)
+        self.assertEqual(views([a, other], set()), {})
+        self.assertEqual(
+            views([a, self.span("f", 200, 1, order=1)], set()), {}
+        )  # [0, 200): disjoint
+
+    def test_refusals(self):
+        a = self.span("a", 0, 100)
+        cases = [
+            ([a, self.span("b", 64, 10, order=1)], {"a", "b"},
+             "intended_writes names a, b, whose memory overlaps", "error"),
+            ([a, self.span("b", 64, 10, eb=4, order=1)], set(), "different element sizes", "gap"),
+            ([a, self.span("b", 65, 10, order=1)], set(), "an offset that is no whole element", "gap"),
+        ]  # fmt: skip
+        for spans, named, want, kind in cases:
+            with self.subTest(want=want), self.assertRaisesRegex(ViewError, want) as e:
+                views(spans, named)
+            self.assertEqual(e.exception.kind, kind)
+            self.assertIsInstance(e.exception, LaunchError)

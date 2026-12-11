@@ -24,7 +24,10 @@ P0-3 covers the inputs that set no elision flag (`Input.elisions`); on the other
 violations and notes are P0-5's (MaskElision).
 
 Elements are identified by their element offset (sum of coordinate x stride), so two
-writes collide exactly when they hit the same memory.
+writes collide exactly when they hit the same memory. A written tensor that is a view of
+another one on an input (KIR change 31, `Input.views`: a TMA descriptor over the buffer a
+pointer argument also writes) counts as that tensor: its element o is the tensor's element
+o + k, and it needs no intended region of its own, so "exactly once" holds across both.
 
 On an input with an out-of-bounds metadata load (P0-1) or an assumption that does not
 hold (KIR `assume`) some role traces stop early; P0-3 is then undecided (Check.lean) and
@@ -64,18 +67,32 @@ def targets (h : Host) : Array Target :=
     let elems := info.cartesian coords
     pure { t, elems, set := Std.HashSet.ofArray (elems.map (·.1)) }
 
-/-- The input names output tensor `t` in `intended_writes` (with a region or `unchecked`). -/
-def HasIntent (h : Host) (t : TensorInfo) : Prop :=
-  t.decl.role = .output → h.input.intended_writes.any (·.1 == t.decl.name) = true
+/-- The tensor `t` is a view of on this input, and the offset of its elements there (KIR
+change 31). -/
+def viewOf (h : Host) (t : Nat) : Option (Nat × Int) := do
+  let (_, y, k) ← h.input.views.find? (·.1 == h.tensors[t]!.decl.name)
+  let u ← h.tensorIdx[y]?
+  pure (u, k)
 
-/-- Elements one event writes: (tensor, plain store?, (offset, row) pairs). -/
+/-- The input names output tensor `t` in `intended_writes` (with a region or `unchecked`), or
+`t` is a view of another tensor on it (KIR change 31). -/
+def HasIntent (h : Host) (t : TensorInfo) : Prop :=
+  t.decl.role = .output →
+    (h.input.intended_writes.any (·.1 == t.decl.name) || h.input.views.any (·.1 == t.decl.name)) = true
+
+/-- Elements one event writes: (tensor, plain store?, (offset, row) pairs), those of a view in
+the tensor it is a view of (`viewOf`). -/
 def writes (h : Host) (e : TEvent) : Option (Nat × Bool × Array (Int × Int)) :=
   let lanes (t : Nat) (offs : Offs) := offs.mapArray fun o => (o, h.tensors[t]!.rowOf o)
+  let moved (t : Nat) (xs : Array (Int × Int)) : Nat × Array (Int × Int) :=
+    match viewOf h t with
+    | some (u, k) => (u, xs.map fun x => (x.1 + k, h.tensors[u]!.rowOf (x.1 + k)))
+    | none => (t, xs)
   match e.ev with
-  | .gstore t offs => some (t, true, lanes t offs)
-  | .tmaStore t cs => some (t, true, h.tensors[t]!.tmaElems cs)
-  | .gatomic t offs => some (t, false, lanes t offs)
-  | .tmaReduce t cs => some (t, false, h.tensors[t]!.tmaElems cs)
+  | .gstore t offs => let m := moved t (lanes t offs); some (m.1, true, m.2)
+  | .tmaStore t cs => let m := moved t (h.tensors[t]!.tmaElems cs); some (m.1, true, m.2)
+  | .gatomic t offs => let m := moved t (lanes t offs); some (m.1, false, m.2)
+  | .tmaReduce t cs => let m := moved t (h.tensors[t]!.tmaElems cs); some (m.1, false, m.2)
   | _ => none
 
 /-- A plain store writes only intended elements of its tensor (if that has a target). -/
@@ -150,21 +167,29 @@ instance (r : Run) : Decidable (Holds r) := by unfold Holds; infer_instance
 /-- `decide (WriteOk h tgs e)` from the written offsets alone, without the rows `writes` pairs
 them with (`writeOkB_iff`). -/
 def writeOkB (h : Host) (tgs : Array Target) (e : TEvent) : Bool :=
+  let within (t : Nat) (all : (Int → Bool) → Bool) : Bool :=
+    let (u, k) := (viewOf h t).getD (t, 0)
+    match tgs.find? (·.t == u) with
+    | some g => all fun o => g.set.contains (o + k)
+    | none => true
   match e.ev with
-  | .gstore t offs =>
-    match tgs.find? (·.t == t) with
-    | some g => offs.all (g.set.contains ·)
-    | none => true
-  | .tmaStore t cs =>
-    match tgs.find? (·.t == t) with
-    | some g => (h.tensors[t]!.tmaElems cs).all fun x => g.set.contains x.1
-    | none => true
+  | .gstore t offs => within t offs.all
+  | .tmaStore t cs => within t ((h.tensors[t]!.tmaElems cs).map (·.1)).all
   | _ => true
 
 theorem writeOkB_iff (h : Host) (tgs : Array Target) (e : TEvent) :
     writeOkB h tgs e = true ↔ WriteOk h tgs e := by
   cases hev : e.ev <;> simp only [writeOkB, WriteOk, writes, hev] <;>
-    (try split) <;> (try simp only [Array.all_eq_true', Offs.all_eq_true]) <;> simp
+    (try (rename_i t _
+          rcases hv : viewOf h t with _ | ⟨u, k⟩ <;>
+            simp only [Option.getD_none, Option.getD_some])) <;>
+    (try split) <;> (try simp only [Array.all_eq_true', Offs.all_eq_true]) <;> simp <;>
+    (try (constructor
+          · intro H _ _ _ hm he _; subst he; exact H _ hm
+          · intro H x hm; exact H _ _ x hm rfl rfl)) <;>
+    (try (constructor
+          · intro H _ _ _ _ hm he _; subst he; exact H _ _ hm
+          · intro H x y hm; exact H _ _ x y hm rfl rfl))
 
 instance (h : Host) (t : TensorInfo) : Decidable (HasIntent h t) := by
   unfold HasIntent; infer_instance
@@ -195,9 +220,10 @@ theorem decide_holds (r : Run) : decide (Holds r) = (r.elided || decide (Ok r)) 
 
 /-! ## Counterexamples and notes -/
 
-/-- Output tensors the input's `intended_writes` does not name. -/
+/-- Output tensors the input's `intended_writes` does not name (and that are no view). -/
 def intentIssues (h : Host) : Array Issue :=
-  (h.tensors.filter fun t => t.decl.role = .output && !h.input.intended_writes.any (·.1 == t.decl.name)).map fun t =>
+  (h.tensors.filter fun t => t.decl.role = .output && !h.input.intended_writes.any (·.1 == t.decl.name)
+      && !h.input.views.any (·.1 == t.decl.name)).map fun t =>
     { loc := "", context := s!"tensor {t.decl.name}",
       msg := "output tensor without an intended_writes entry in this input: give its intended region, or \"unchecked\" to opt out of the coverage check" }
 
@@ -236,7 +262,12 @@ def outsideWrites (h : Host) (tgs : Array Target) (plain : Bool) (e : TEvent) : 
       let outside := xs.filter fun (o, _) => !g.set.contains o
       if p != plain || outside.isEmpty then #[]
       else
-        let msg := s!"{e.ev.opName} {h.tensorName t}: {outside.size} element(s) outside the intended region (rows {runs (dedup (outside.map (·.2)))})"
+        -- (a view's write names the view and the tensor it is a view of, KIR change 31)
+        let own := match e.ev with
+          | .gstore v _ | .tmaStore v _ | .gatomic v _ | .tmaReduce v _ => v
+          | _ => t
+        let what := if own == t then h.tensorName t else s!"{h.tensorName own} (a view of {h.tensorName t})"
+        let msg := s!"{e.ev.opName} {what}: {outside.size} element(s) outside the intended region (rows {runs (dedup (outside.map (·.2)))})"
         #[if plain then msg else msg ++ "; harmless only if the reduction leaves the values there unchanged (e.g. it adds zero)"]
     | none => #[]
   | none => #[]

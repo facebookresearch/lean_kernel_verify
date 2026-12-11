@@ -267,7 +267,11 @@ FAIL:
 These are checked on inputs that are not elided (`Coverage.Ok`; on an elided
 input they are P0-5's). Counts are over all CTAs and roles, so two CTAs writing
 one element is a violation. Writes outside the segment of their work item are
-P0-1.
+P0-1. Two written tensors whose memory overlaps on an input are counted in one: the
+input's `views` (kir.md change 31) make one a view of the other, its element o the
+other's element o + offset (`Coverage.viewOf`), so an element written once through
+each counts twice, and the view needs no intended region of its own (the tensor's
+covers both).
 
 Intended rows are taken as given, not clipped to the tensor's row extent
 (`Coverage.intendedRows`; `frontend/kir.py` checks a listed range only for

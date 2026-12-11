@@ -1,0 +1,369 @@
+{
+ "kir_version": 1,
+ "kernel": "desc_view",
+ "source": "tests/lean/desc_view.kir.json",
+ "ir": "ttgir",
+ "grid": [
+  {
+   "e": "const",
+   "v": 1,
+   "w": 32
+  },
+  {
+   "e": "const",
+   "v": 1,
+   "w": 32
+  },
+  {
+   "e": "const",
+   "v": 1,
+   "w": 32
+  }
+ ],
+ "params": [
+  {
+   "name": "N",
+   "type": "i32"
+  },
+  {
+   "name": "START",
+   "type": "i32"
+  },
+  {
+   "name": "DROW",
+   "type": "i32"
+  }
+ ],
+ "tensors": [
+  {
+   "name": "dkp",
+   "kind": "global",
+   "elem_bytes": 2,
+   "shape": [
+    {
+     "e": "var",
+     "name": "N",
+     "w": 32
+    },
+    {
+     "e": "const",
+     "v": 16,
+     "w": 32
+    }
+   ],
+   "strides": [
+    {
+     "e": "const",
+     "v": 16,
+     "w": 32
+    },
+    {
+     "e": "const",
+     "v": 1,
+     "w": 32
+    }
+   ],
+   "segments": null,
+   "role": "output",
+   "metadata": false
+  },
+  {
+   "name": "desc_dko",
+   "kind": "desc",
+   "elem_bytes": 2,
+   "shape": [
+    {
+     "e": "var",
+     "name": "N",
+     "w": 32
+    },
+    {
+     "e": "const",
+     "v": 16,
+     "w": 32
+    }
+   ],
+   "strides": [
+    {
+     "e": "const",
+     "v": 16,
+     "w": 32
+    },
+    {
+     "e": "const",
+     "v": 1,
+     "w": 32
+    }
+   ],
+   "segments": null,
+   "role": "output",
+   "metadata": false,
+   "box": [
+    64,
+    16
+   ]
+  }
+ ],
+ "barriers": [],
+ "roles": [
+  {
+   "name": "tma",
+   "warps": 1,
+   "threads_per_issue": 1,
+   "body": [
+    {
+     "op": "event",
+     "ev": "tma_store",
+     "desc": "desc_dko",
+     "loc": "desc_view.py:10",
+     "coords": [
+      {
+       "e": "var",
+       "name": "DROW",
+       "w": 32
+      },
+      {
+       "e": "const",
+       "v": 0,
+       "w": 32
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "name": "plain",
+   "warps": 4,
+   "threads_per_issue": 32,
+   "body": [
+    {
+     "op": "event",
+     "ev": "gstore",
+     "tensor": "dkp",
+     "loc": "desc_view.py:20",
+     "offsets": {
+      "t": "bin",
+      "o": "add",
+      "shape": [
+       64,
+       16
+      ],
+      "w": 32,
+      "addr": true,
+      "a": {
+       "t": "bcast",
+       "axis": 1,
+       "shape": [
+        64,
+        16
+       ],
+       "w": 32,
+       "a": {
+        "t": "bin",
+        "o": "mul",
+        "shape": [
+         64,
+         1
+        ],
+        "w": 32,
+        "addr": true,
+        "a": {
+         "t": "expand",
+         "axis": 1,
+         "shape": [
+          64,
+          1
+         ],
+         "w": 32,
+         "a": {
+          "t": "bin",
+          "o": "add",
+          "shape": [
+           64
+          ],
+          "w": 32,
+          "addr": true,
+          "a": {
+           "t": "splat",
+           "shape": [
+            64
+           ],
+           "w": 32,
+           "a": {
+            "e": "var",
+            "name": "START",
+            "w": 32
+           }
+          },
+          "b": {
+           "t": "range",
+           "start": 0,
+           "end": 64,
+           "shape": [
+            64
+           ],
+           "w": 32
+          }
+         }
+        },
+        "b": {
+         "t": "splat",
+         "shape": [
+          64,
+          1
+         ],
+         "w": 32,
+         "a": {
+          "e": "const",
+          "v": 16,
+          "w": 32
+         }
+        }
+       }
+      },
+      "b": {
+       "t": "bcast",
+       "axis": 0,
+       "shape": [
+        64,
+        16
+       ],
+       "w": 32,
+       "a": {
+        "t": "expand",
+        "axis": 0,
+        "shape": [
+         1,
+         16
+        ],
+        "w": 32,
+        "a": {
+         "t": "range",
+         "start": 0,
+         "end": 16,
+         "shape": [
+          16
+         ],
+         "w": 32
+        }
+       }
+      }
+     },
+     "mask": {
+      "t": "splat",
+      "shape": [
+       64,
+       16
+      ],
+      "w": 1,
+      "a": {
+       "e": "const",
+       "v": 1,
+       "w": 1
+      }
+     }
+    }
+   ]
+  }
+ ],
+ "case": {
+  "name": "views",
+  "inputs": [
+   {
+    "name": "split",
+    "params": {
+     "N": 128,
+     "START": 64,
+     "DROW": 0
+    },
+    "intended_writes": {
+     "dkp": "all"
+    },
+    "views": {
+     "desc_dko": {
+      "of": "dkp",
+      "offset": 0
+     }
+    }
+   },
+   {
+    "name": "double",
+    "params": {
+     "N": 96,
+     "START": 32,
+     "DROW": 0
+    },
+    "intended_writes": {
+     "dkp": "all"
+    },
+    "views": {
+     "desc_dko": {
+      "of": "dkp",
+      "offset": 0
+     }
+    }
+   },
+   {
+    "name": "offset_view",
+    "params": {
+     "N": 128,
+     "START": 0,
+     "DROW": 0
+    },
+    "intended_writes": {
+     "dkp": "all"
+    },
+    "views": {
+     "desc_dko": {
+      "of": "dkp",
+      "offset": 1024
+     }
+    }
+   },
+   {
+    "name": "no_views",
+    "params": {
+     "N": 96,
+     "START": 32,
+     "DROW": 0
+    },
+    "intended_writes": {
+     "dkp": [
+      [
+       32,
+       96
+      ]
+     ],
+     "desc_dko": [
+      [
+       0,
+       64
+      ]
+     ]
+    }
+   },
+   {
+    "name": "outside",
+    "params": {
+     "N": 128,
+     "START": 64,
+     "DROW": 0
+    },
+    "intended_writes": {
+     "dkp": [
+      [
+       64,
+       128
+      ]
+     ]
+    },
+    "views": {
+     "desc_dko": {
+      "of": "dkp",
+      "offset": 0
+     }
+    }
+   }
+  ]
+ }
+}

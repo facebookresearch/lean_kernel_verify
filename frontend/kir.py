@@ -133,6 +133,11 @@ Rules of kir.md beyond its field tables, which lean/KV relies on:
   "capacity" {"ctas": int, "clusters": int (optional)} and "sync_groups" (lists of linear CTA
   indices that synchronize outside the model). A KIR with `gclaim` events has a top-level
   "representative" list naming "claims".
+* Views (kir.md, change 31): an input may give "views" {X: {"of": Y, "offset": int}}: the
+  written tensor X's element o is the written tensor Y's element o + offset on that input
+  (two views of one storage; P0-3 counts both in Y). X and Y are distinct tensors of this KIR
+  with one element size, both written; Y is no view itself, and intended_writes does not
+  name X on that input.
 * Frontend notes (kir.md, change 27): an optional top-level "notes", a list of {"loc": string,
   "msg": string}: findings of the frontend that are not violations of a spec and block no
   verdict (a .aligned instruction whose lanes reach it on different paths). Layer 2
@@ -328,7 +333,7 @@ TENSOR_FIELDS = {
 }
 INPUT_REQUIRED = {"name", "params"}
 INPUT_OPTIONAL = {"grid", "metadata", "flags", "shapes", "intended_writes", "capacity",
-                  "sync_groups"}  # fmt: skip
+                  "sync_groups", "views"}  # fmt: skip
 
 
 def is_int(x):
@@ -1714,6 +1719,7 @@ class _Checker:
         if not isinstance(iw, dict):
             self.err(f"{path}.intended_writes", "expected an object")
             return
+        self.views(path, inp.get("views", {}), iw)
         for k, v in iw.items():
             p = f"{path}.intended_writes.{k}"
             t = self.tensors.get(k)
@@ -1736,6 +1742,36 @@ class _Checker:
                         p,
                         f"expected one of {INTENDED_NAMED} or a list of [lo, hi] row ranges",
                     )
+
+    def views(self, path: str, views, iw: dict) -> None:
+        """An input's "views" (kir.md change 31): X -> {"of": Y, "offset": int}, X and Y distinct
+        written tensors of one element size, Y no view, X not in the input's intended_writes."""
+        if not isinstance(views, dict):
+            self.err(f"{path}.views", "expected an object")
+            return
+        for x, v in views.items():
+            p = f"{path}.views.{x}"
+            if not self.keys(p, v, {"of", "offset"}, set()):
+                continue
+            tx, ty = self.tensors.get(x), self.tensors.get(v["of"])
+            if not is_int(v["offset"]):
+                self.err(f"{p}.offset", "expected an int (elements)")
+            elif tx is None or ty is None or x == v["of"]:
+                self.err(
+                    p,
+                    "a view and the tensor it is a view of are two tensors of the KIR",
+                )
+            elif v["of"] in views:
+                self.err(p, f"{v['of']} is a view itself")
+            elif tx.get("elem_bytes") != ty.get("elem_bytes"):
+                self.err(p, "a view has the element size of the tensor it is a view of")
+            elif tx.get("role") == "input" or ty.get("role") == "input":
+                self.err(p, "a view and the tensor it is a view of are written")
+            elif x in iw:
+                self.err(
+                    p,
+                    "a view has no intended_writes of its own (its writes count in its tensor's)",
+                )
 
 
 def labels(k):

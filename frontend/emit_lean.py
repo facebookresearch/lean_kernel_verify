@@ -760,6 +760,14 @@ def text_defs(k):
                 "  syncGroups := "
                 + llist(llist(map(str, g)) for g in inp["sync_groups"])
             )
+        if inp.get("views"):  # KIR change 31
+            out.append(
+                "  views := "
+                + llist(
+                    f"({lstr(x)}, {lstr(v['of'])}, {lint(v['offset'])})"
+                    for x, v in sorted(inp["views"].items())
+                )  # fmt: skip
+            )
         out.append("")
     return out
 

@@ -430,4 +430,6 @@ def input_data(k, inp) -> str:
     d.opt(inp["capacity"] if "capacity" in inp else None,
           lambda c: (d.nat(c["ctas"]), d.opt(c["clusters"] if "clusters" in c else None, d.nat)))  # fmt: skip
     d.seq(inp.get("sync_groups") or [], lambda g: d.seq(g, d.nat))  # change 18
+    d.seq(sorted(inp.get("views", {}).items()),
+          lambda kv: (d.string(kv[0]), d.string(kv[1]["of"]), d.nat(kv[1]["offset"])))  # change 31  # fmt: skip
     return d.text("I")

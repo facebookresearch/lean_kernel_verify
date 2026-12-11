@@ -137,6 +137,13 @@ the patches below do not answer, an error of Triton or of the frontend.
   for outputs with no exactly-once contract (e.g. dQ accumulated by TMA reduce-add).
   Stores through an in-kernel descriptor are writes of its base pointer argument, so
   that argument is the one named (e.g. `dK` for a descriptor `desc_dk` created over it).
+  In the PTX translation, written tensors whose memory overlaps in a launch (a host
+  `TensorDescriptor` over the buffer a pointer argument also writes, two pointer
+  arguments into one buffer) are views of one of them on that input (kir.md change 31):
+  of the one `intended_writes` names, whose region then counts the writes of all, else of
+  a pointer argument first, then the lowest address. Naming two of them is an error;
+  overlapping written tensors of different element sizes, or at an offset that is no whole
+  element, are refused.
 * `work` names, per KIR work field, the Python variable holding it: the TTGIR
   translation finds it by its TTGIR NameLoc, the PTX translation by its assignments in
   the kernel's source and the PTX `.loc` frames, and also accepts load anchors
