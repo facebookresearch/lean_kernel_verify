@@ -1959,13 +1959,16 @@ def _finish(facts, ctx: dict, mem, tensors: dict, sync: dict) -> None:
     facts.meta = {t: tensors[t]["elem_bytes"] for t in sorted(loaded)}
 
 
-def writes(ptx_text: str, entry: str, params: list, module=None) -> list | None:
+def writes(
+    ptx_text: str, entry: str, params: list, module=None, plain=frozenset()
+) -> list | None:
     """The tensors the pass takes as written (module doc "Values"): translate.writes with
     stores of shared memory only ignored and a value loaded with a type of 32 bits or less
-    taken as no pointer; None if unknown. The callers' metadata checks use it too (policy
-    `nb_written`). `module`: ptx_text already parsed (it is only read)."""
+    taken as no pointer, nor one loaded from `plain` tensors (translate.plain_tensors);
+    None if unknown. The callers' metadata checks use it too (policy `nb_written`).
+    `module`: ptx_text already parsed (it is only read)."""
     return T.writes(ptx_text, entry, params, ignore=T.shared_only, narrow=True,
-                    module=module)  # fmt: skip
+                    module=module, plain=plain)  # fmt: skip
 
 
 def _name(family: str, role: str, tr, warps) -> str:

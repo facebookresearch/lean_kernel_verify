@@ -26,6 +26,10 @@ FORWARD_OPS = {
     "tt.expand_dims",
     "ttg.convert_layout",
     "tt.make_tensor_descriptor",
+    # A pointer bitcast keeps its root (Triton stores a bool
+    # through `tt.bitcast %p : !tt.ptr<i1> -> !tt.ptr<i8>`); it was _Unknown, which made the
+    # whole kernel's write set "every pointer argument".
+    "tt.bitcast",
 }
 WRITE_OPS = {
     "tt.store",

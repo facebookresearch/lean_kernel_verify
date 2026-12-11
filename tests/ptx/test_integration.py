@@ -646,6 +646,46 @@ class TtgirProbe(unittest.TestCase):
         self.assertEqual([p["nb_meta"] for p in pols],
                          [frozenset({"x_ptr"})] * 2 + [frozenset()] * 2)  # fmt: skip
 
+    def test_nb_write_set_plain_tensors_from_given_contents(self):
+        """The P0-6 write set's plain tensors (translate.plain_tensors): a stale tensor is
+        not plain, unless the case gives its contents (metadata_contents, trusted as in the
+        P0 translation), which are then judged instead of the recorded ones."""
+        dump = json.loads(self.dump.read_text())
+        for inp in dump["inputs"]:
+            for la in inp["launches"]:
+                la["args"]["x_ptr"]["values"] = [0] * la["args"]["x_ptr"]["shape"][0]
+                la["stale"] = {"x_ptr": [{"launch": 0, "kernel": "w", "param": "out"}]}
+        self.dump.write_text(json.dumps(dump))
+        real, plains = nbar.writes, []
+
+        def spy(text, entry, params, module=None, plain=frozenset()):
+            plains.append(plain)
+            return real(text, entry, params, module, plain)
+
+        with mock.patch.object(nbar, "writes", spy):
+            ttgir_to_kir.translate_nb(self.dump, self.case)
+            ttgir_to_kir.translate_nb(
+                self.dump, {**self.case, "metadata_contents": {"x_ptr": [3, 1]}}
+            )
+        self.assertEqual(plains, [frozenset()] * 2 + [frozenset({"x_ptr"})] * 2)
+
+    def test_flatten_metadata(self):
+        """A contiguous multi-dim metadata tensor at storage offset 0 is seen as the 1-D
+        tensor of its elements; others are left as they are."""
+
+        def rec(shape, strides, off=0):
+            return {"kind": "tensor", "shape": shape, "strides": strides,
+                    "storage_offset": off}  # fmt: skip
+
+        args = {"t": rec([3, 2], [2, 1]), "col": rec([3, 2], [1, 3]),
+                "view": rec([3, 2], [2, 1], off=4), "one": rec([5], [1]),
+                "bcast": rec([1, 4], [9, 1])}  # fmt: skip
+        launches = [({"name": "i"}, {"args": args})]
+        ttgir_to_kir._flatten_metadata(launches, set(args))
+        self.assertEqual({n: (a["shape"], a["strides"]) for n, a in args.items()},
+                         {"t": ([6], [1]), "col": ([3, 2], [1, 3]), "view": ([3, 2], [2, 1]),
+                          "one": ([5], [1]), "bcast": ([1, 4], [9, 1])})  # fmt: skip
+
 
 class MetadataProblems(unittest.TestCase):
     """_metadata_problem: why a launch's tensor cannot be a metadata tensor, with the
@@ -1490,6 +1530,39 @@ class WriteSet(unittest.TestCase):
     def test_loaded_pointer_is_unknown(self):
         loaded = "ld.global.u64 %rd7, [%rd2];\n    st.global.b32 [%rd7], %r1;"
         self.assertIsNone(T.writes(WRITES.replace("LOADED", loaded), "k", PARAMS))
+
+    def test_offset_loaded_from_a_plain_tensor(self):
+        # x + y[0] * 4 with y int64 offsets (TLX `tokens = tl.load(Cu + seq)`): a value
+        # loaded from a plain tensor (plain_tensors) is no pointer, the store's base is x
+        offset = ("ld.global.b64 %rd7, [%rd2];\n    shl.b64 %rd8, %rd7, 2;\n"
+                  "    add.s64 %rd9, %rd1, %rd8;\n    st.global.b32 [%rd9], %r1;")  # fmt: skip
+        text = WRITES.replace("LOADED", offset)
+        self.assertIsNone(T.writes(text, "k", PARAMS))
+        self.assertEqual(T.writes(text, "k", PARAMS, plain={"y"}), ["x"])
+        # a plain tensor the kernel may write is not (its contents are not the recorded
+        # ones): here a store through x + y[0] * 4 may write y too, once y is not plain
+        self.assertEqual(T.writes(text, "k", PARAMS, plain={"x", "y"}), ["x"])
+        both = offset + "\n    st.global.b32 [%rd2+8], %r1;"
+        self.assertIsNone(T.writes(WRITES.replace("LOADED", both), "k", PARAMS,
+                                   plain={"y"}))  # fmt: skip
+
+    def test_plain_tensors(self):
+        def t(lo, values=None, dtype="int64"):
+            a = {"kind": "tensor", "dtype": dtype, "storage": [lo, lo + 64]}
+            return a if values is None else {**a, "values": values}
+
+        base = 1 << 40
+        snap = {"cu": t(base, [0, 328, 656, -1]),  # offsets and a sentinel
+                "tab": t(base + 64, [base + 8]),  # an address of cu's storage
+                "big": t(base + 128, [1 << 33]),  # an address of the CPU run's heap
+                "f": t(base + 192, dtype="float32"),  # contents not recorded
+                "w": t(base + 256, [[1, 2], [3, 4]])}  # fmt: skip
+        self.assertEqual(T.plain_tensors([snap]), {"cu", "w"})
+        # stale in a launch (an earlier launch writes it), or another launch's contents
+        # hold an address: not plain
+        self.assertEqual(T.plain_tensors([snap, snap], [set(), {"cu"}]), {"w"})
+        other = {**snap, "w": t(base + 256, [base + 300])}
+        self.assertEqual(T.plain_tensors([snap, other]), {"cu"})
 
     def test_call_is_unknown(self):
         # A called device function may store anywhere (the op table refuses the call),

@@ -987,6 +987,31 @@ def _ptxas(rec: dict) -> str | None:
         return None
 
 
+def _nb_plain(dump: dict, host_args: list, launches: list, T) -> frozenset:
+    """translate.plain_tensors of a variant's launches (`launches`: (input, arguments)),
+    for the P0-6 write set (translate_nb): integer tensors with recorded contents (`data`)
+    holding no address, which no earlier launch of the run may write (a tensor whose
+    "sources" an earlier launch may address, any of its tensor arguments or storages its
+    integer arguments point into, may hold what that launch writes, which the CPU run
+    skipped)."""
+    may = [dict.fromkeys(_writes(None, la), la.get("kernel", "?"))
+           for inp in dump["inputs"] for la in inp["launches"]]  # fmt: skip
+    snaps, stale = [], []
+    for _n, la_args in launches:
+        snap, old = {}, set()
+        for (name, kind, _i), a in zip(host_args, _flatten(la_args)):
+            if kind != "tensor" or a.get("kind") != "tensor":
+                continue
+            lo, size = a["storage"]
+            snap[name] = {"kind": "tensor", "storage": [lo, lo + size],
+                          **({"values": a["data"]} if "data" in a else {})}  # fmt: skip
+            if _writer(a.get("sources") or [], may):
+                old.add(name)
+        snaps.append(snap)
+        stale.append(old)
+    return T.plain_tensors(snaps, stale)
+
+
 def ptx_writer(case: dict, dump: dict, recs: list, launches: list, las: list):
     """A PtxVariant whose written tensors are the PTX write set (translate.writes) of a
     variant translate_ptx refused, for _check_provenance; None if the PTX does not bound
@@ -1059,7 +1084,8 @@ def translate_nb(case: dict, dump: dict, recs: list, launches: list, las: list,
                        tensors={n: {"elem_bytes": t["elem_bytes"], **t["first"]}
                                 for n, t in v.k.tensors.items()},
                        max_iters=int(case.get("max_iters", 4096)))  # fmt: skip
-        pol["nb_written"] = nbar.writes(text, fn.name, table, module)
+        plain = _nb_plain(dump, v.host_args, launches, T)
+        pol["nb_written"] = nbar.writes(text, fn.name, table, module, plain)
         written = set(pol["nb_written"] or ())
         pol["nb_meta"] = frozenset(n for n in args[0] if all(
             n in a and "data" in a[n] and len(a[n]["shape"]) == 1

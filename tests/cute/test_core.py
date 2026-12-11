@@ -756,6 +756,34 @@ class P1ResultsTest(unittest.TestCase):
             self.assertEqual((written, path.exists()), ([], False))
 
 
+class NbPlainTest(unittest.TestCase):
+    """to_kir._nb_plain: the P0-6 write set's plain tensors of a variant's launches, integer
+    tensors with recorded contents holding no address that no earlier launch may write."""
+
+    def test_plain_tensors(self):
+        from ...frontend.ptx import translate as T  # noqa: PLC0415
+
+        base = 1 << 40
+
+        def t(lo, data=None, sources=()):
+            a = {"kind": "tensor", "dtype": "int64", "shape": [4], "stride": [1],
+                 "storage": [lo, 64], "byte_offset": 0, "sources": [list(x) for x in sources]}  # fmt: skip
+            return a if data is None else {**a, "data": data}
+
+        earlier = {"args": [t(base)], "hinted": []}  # launch 0 may write storage `base`
+        args = [t(base, [0, 3, 7], [(base, 1)]),  # read after launch 0 wrote it: stale
+                t(base + 64, [0, 328, 656, -1], [(base + 64, 1)]),
+                t(base + 128, [base + 70]),  # an address of a launch's tensor
+                t(base + 192, [1 << 33]),  # an address of the CPU run's heap
+                t(base + 256)]  # contents not recorded  # fmt: skip
+        dump = {"inputs": [{"launches": [earlier, {"args": args, "hinted": []}]}]}
+        host_args = [
+            (n, "tensor", k) for k, n in enumerate(["cu", "off", "tab", "big", "f"])
+        ]
+        got = to_kir._nb_plain(dump, host_args, [("a", args)], T)
+        self.assertEqual(got, {"off"})
+
+
 class ViewSpaceTest(unittest.TestCase):
     """Global and generic views computed from data, or of unknown space, are rejected; a
     generic view takes its pointer's space."""

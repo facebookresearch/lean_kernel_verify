@@ -66,6 +66,7 @@ logged.
 """
 
 import argparse
+import copy
 import itertools
 import json
 import math
@@ -1512,6 +1513,7 @@ def build(ttgir: str, dump: dict, key: str, case: dict) -> dict:
         {"name": n, "type": v.type} for n, v in args.items() if v.type in K.INT_WIDTHS
     ]
     tensors = []
+    _flatten_metadata(launches, tr.metadata)
     ranks = _ranks(case, launches, annotations, tr.metadata)
     for name, t in tr.tensors.items():
         if name in args and t["kind"] == "desc":  # host descriptor
@@ -1687,6 +1689,7 @@ def build_ptx(
             metadata.add(seg["offsets"])
     params = [{"name": n, "type": f"i{w}"} for n, w in facts.params.items()]
     tensors = []
+    _flatten_metadata(launches, metadata)
     ranks = _ranks(case, launches, annotations, metadata)
     for name, eb in elem_bytes.items():
         rank = ranks[name]
@@ -1890,6 +1893,13 @@ def build_nb(
     launches = _launches(dump, key)
     if geometry is not None:
         launches = _geometry_launches(launches, geometry)
+    # A contiguous integer tensor of several dims with recorded
+    # contents may be a metadata tensor of the P0-6 KIR too, as its 1-D view (as
+    # _flatten_metadata lets it be one in the P0 translation; on a copy of the records,
+    # which the other passes read as they are).
+    launches = copy.deepcopy(launches)
+    _flatten_metadata(launches, {n for n, a in launches[0][1]["args"].items()
+                                 if a.get("kind") == "tensor" and "values" in a})  # fmt: skip
     spec = dump["specs"][key]
     snap0 = launches[0][1]["args"]
     records = [la["launch"] for _, la in launches]
@@ -1905,7 +1915,20 @@ def build_nb(
                    tensors={n: {"elem_bytes": a["elem_bytes"]} for n, a in snap0.items()
                             if a["kind"] == "tensor"},
                    data_pred_ok=_unchecked_everywhere(case, launches))  # fmt: skip
-    pol["nb_written"] = nbar.writes(text, fn.name, pol["params"], module)
+    # A tensor whose contents the case gives (metadata_contents:
+    # the contents of a stale tensor, trusted as in the P0 translation) is judged by those
+    # contents, as the recorded contents of a tensor no skipped launch writes are
+    snaps, stale = [], []
+    for inp, la in launches:
+        snap, old = dict(la["args"]), {n for n, w in la["stale"].items() if w}
+        for n, a in la["args"].items():
+            if a.get("kind") == "tensor" and (g := _given(case, inp, n)) is not None:
+                snap[n] = {**a, "values": list(g)}
+                old.discard(n)
+        snaps.append(snap)
+        stale.append(old)
+    plain = T.plain_tensors(snaps, stale)
+    pol["nb_written"] = nbar.writes(text, fn.name, pol["params"], module, plain)
     written = set(pol["nb_written"] or ())
     pol["nb_meta"] = frozenset(
         n for n, a in snap0.items()
@@ -2564,6 +2587,27 @@ def _document(dump: dict, key: str, case: dict, ir: str, target: str, params: li
     }
 
 
+def _flatten_metadata(launches: list, metadata) -> None:
+    """A metadata tensor of several dims, contiguous (row-major strides) at storage offset
+    0, is its elements in index order: the record of each launch is seen as the 1-D tensor
+    of its numel elements (shape [numel], strides [1]), whose element offsets are the ones
+    the kernel's loads compute from its base (e.g. a [units, 3] work table read at
+    3 * unit + j). The recorded contents are already in that order."""
+    for _inp, la in launches:
+        for n in metadata:
+            rec = la["args"].get(n)
+            if not rec or rec.get("kind") != "tensor" or len(rec["shape"]) < 2:
+                continue
+            shape, strides = rec["shape"], rec["strides"]
+            want, acc = [], 1
+            for d in reversed(shape):
+                want.insert(0, acc)
+                acc *= d
+            if rec.get("storage_offset", 0) != 0 or (list(strides) != want and acc > 1):
+                continue
+            rec["shape"], rec["strides"] = [acc], [1]
+
+
 def _ranks(case: dict, launches: list, annotations: dict, metadata) -> dict:
     """{tensor argument: its KIR rank}, the most dims any launch of the specialization passes
     it with: one compiled kernel may be launched with a pointer argument's tensor of another
@@ -2582,7 +2626,9 @@ def _ranks(case: dict, launches: list, annotations: dict, metadata) -> dict:
                 )
     ranks = {}
     for n, seen in shapes.items():
-        ranks[n] = max(len(s) for _i, s in seen)
+        # A 0-dim tensor (e.g. a bool flag torch.empty(()))
+        # is seen with one dim of extent 1 (_as_rank), as the KIR needs non-empty shapes.
+        ranks[n] = max(1, max(len(s) for _i, s in seen))
         bad = [s for _i, s in seen if len(s) != 1]
         if n in metadata and bad:
             raise KirError(f"metadata tensor {n} must be 1-D (shape {bad[0]})")

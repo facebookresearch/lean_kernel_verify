@@ -480,6 +480,29 @@ class MetadataTest(unittest.TestCase):
         with self.assertRaisesRegex(to_kir.KirError, "i_ptr shares storage with o_ptr"):
             build(ttgir(self.ARGS, self.READ + self.WRITE_O), self.snap(4096 + 8))
 
+    def test_contiguous_multi_dim_metadata_is_its_elements(self):
+        # a contiguous [2, 2] table at storage offset 0 is its elements in index order, the
+        # element offsets the kernel's loads compute: the 1-D tensor of its 4 elements
+        snap = self.snap(8192)
+        snap["i_ptr"] = tensor(4096, [2, 2], values=[0, 0, 0, 0])
+        kir = build(ttgir(self.ARGS, self.READ + self.WRITE_O), snap)
+        self.assertEqual(kir_contract.validate(kir), [])
+        (t,) = [t for t in kir["tensors"] if t["name"] == "i_ptr"]
+        self.assertEqual((t["metadata"], len(t["shape"])), (True, 1))
+        # column-major strides are not index order: refused
+        snap["i_ptr"] = {**snap["i_ptr"], "strides": [1, 2]}
+        with self.assertRaisesRegex(to_kir.KirError, "metadata tensor i_ptr"):
+            build(ttgir(self.ARGS, self.READ + self.WRITE_O), snap)
+
+    def test_zero_dim_tensor_argument(self):
+        # a 0-dim tensor (a flag torch.empty(())) has one dim of extent 1 in the KIR
+        snap = self.snap(8192)
+        snap["o_ptr"] = {**tensor(8192, [1]), "shape": [], "strides": []}
+        kir = build(ttgir(self.ARGS, self.READ + self.WRITE_O), snap)
+        self.assertEqual(kir_contract.validate(kir), [])
+        (t,) = [t for t in kir["tensors"] if t["name"] == "o_ptr"]
+        self.assertEqual(len(t["shape"]), 1)
+
     def test_strided_metadata_is_refused(self):
         # Contents are recorded in index order, loads index by offset.
         snap = self.snap(8192)
@@ -1152,6 +1175,15 @@ class ProvenanceTest(unittest.TestCase):
         return provenance.written_params(
             ttgir(self.ARGS, self.ASM.format(TEXT=text, PURE=pure))
         )
+
+    def test_store_through_a_pointer_bitcast(self):
+        # Triton stores a bool through `tt.bitcast %p : !tt.ptr<i1> -> !tt.ptr<i8>`: the
+        # store's root is the bitcast's
+        body = """    %b = tt.bitcast %x_ptr : !tt.ptr<i32> -> !tt.ptr<i8> loc(#loc4)
+    %c1_i8 = arith.constant 1 : i8 loc(#loc4)
+    tt.store %b, %c1_i8 : !tt.ptr<i8> loc(#loc4)
+"""
+        self.assertEqual(provenance.written_params(ttgir(self.ARGS, body)), {"x_ptr"})
 
     def test_side_effecting_inline_asm(self):
         store = "{ .reg .pred p; setp.ne.b32 p, $2, 0; @p st.global.b32 [$1+4], $2; mov.u32 $0, 0; }"

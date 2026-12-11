@@ -148,6 +148,7 @@ with frontend/kir.py.
 """
 
 import argparse
+import bisect
 import importlib.util
 import json
 import re
@@ -1119,7 +1120,13 @@ def _tma_write(mn: str) -> bool:
 
 
 def writes(
-    ptx_text: str, entry: str, params: list, ignore=None, narrow=False, module=None
+    ptx_text: str,
+    entry: str,
+    params: list,
+    ignore=None,
+    narrow=False,
+    module=None,
+    plain=frozenset(),
 ) -> list | None:
     """The tensors a kernel may write, for the stale-data checks of a variant the
     translation refused (the write set from the PTX, else every pointer argument): the
@@ -1129,12 +1136,48 @@ def writes(
     of a device function may store anywhere; of the refused rows only try_wait/test_wait,
     which read shared memory, are known to write nothing): then any argument may be
     written. `ignore(i)`: instructions the caller knows write no tensor; `narrow`: a value
-    loaded with a type of 32 bits or less is no pointer (P0-6's write set, nbar.py).
-    `module`: ptx_text already parsed (it is only read)."""
+    loaded with a type of 32 bits or less is no pointer (P0-6's write set, nbar.py);
+    `plain`: tensors a value loaded from holds no pointer (plain_tensors). `module`:
+    ptx_text already parsed (it is only read)."""
     module = module or parse.parse(ptx_text)
     fn = module.function(entry)
     shared = {v.name for v in module.vars + fn.vars if v.space == "shared"}
-    return function_writes(fn, shared, params, ignore, narrow)
+    return function_writes(fn, shared, params, ignore, narrow, plain)
+
+
+def plain_tensors(snapshots: list, stale: list | tuple = ()) -> frozenset:
+    """The tensors whose contents hold no pointer in every launch (writes' `plain`): per
+    launch, its argument snapshot (frontend/ttgir/capture.py: `storage` byte range,
+    `values` the recorded contents of an integer tensor) records the tensor's contents,
+    they are the kernel's (not `stale`: per launch, the tensors an earlier launch may
+    write, which the CPU run skipped), and none of them is an address: inside the storage
+    of a tensor of one of the launches, or at least 2^32 (the CPU run's addresses; a
+    pointer to a storage no launch passes). So a 64-bit value a kernel loads from one is an
+    offset, an index or a flag, never a pointer (int64 `cu_seqlens`)."""
+    spans = sorted({tuple(a["storage"]) for snap in snapshots for a in snap.values()
+                    if a.get("kind") == "tensor"})  # fmt: skip
+    starts = [lo for lo, _hi in spans]
+
+    def address(v: int) -> bool:
+        k = bisect.bisect_right(starts, v) - 1
+        return v >= 1 << 32 or (k >= 0 and v < spans[k][1])
+
+    out = None
+    for k, snap in enumerate(snapshots):
+        old = set(stale[k]) if k < len(stale) else set()
+        got = {n for n, a in snap.items()
+               if a.get("kind") == "tensor" and n not in old and "values" in a
+               and not any(address(v) for v in _ints(a["values"]))}  # fmt: skip
+        out = got if out is None else out & got
+    return frozenset(out or ())
+
+
+def _ints(v):
+    if isinstance(v, list):
+        for x in v:
+            yield from _ints(x)
+    elif isinstance(v, int):
+        yield v
 
 
 def shared_only(i) -> bool:
@@ -1148,10 +1191,11 @@ def shared_only(i) -> bool:
 
 
 def function_writes(
-    fn, shared: set, params: list, ignore=None, narrow=False
+    fn, shared: set, params: list, ignore=None, narrow=False, plain=frozenset()
 ) -> list | None:
     """writes() of the parsed function `fn`, `shared` the names of its shared-memory
-    symbols."""
+    symbols. A `plain` tensor the kernel may write is not plain (its contents in the
+    launch are not the recorded ones): the set shrinks to a fixed point."""
     try:
         for i in fn.instructions():
             if ignore is not None and ignore(i):  # the caller knows it writes no tensor
@@ -1163,7 +1207,17 @@ def function_writes(
     except ops.UnknownInstruction:
         return None
     table = {p["ptx"]: p for p in params}
-    bases = _Bases(fn, table, shared, narrow)
+    plain = set(plain)
+    while True:
+        out = _writes(fn, table, shared, narrow, frozenset(plain), params)
+        if out is None or not plain & set(out):
+            return out
+        plain -= set(out)
+
+
+def _writes(fn, table: dict, shared: set, narrow: bool, plain: frozenset, params: list):
+    """function_writes with `plain` fixed."""
+    bases = _Bases(fn, table, shared, narrow, plain)
     scratch = {p["name"] for p in params if p.get("scratch")}
     replaced = set().union(*(bases.of(i.operands[1]) for i, mn in bases.instrs
                              if mn.startswith("tensormap.replace.global_address")))  # fmt: skip
@@ -1209,10 +1263,13 @@ class _Bases:
     """Per register, the pointers its value may derive from: the union of its operands'
     over every instruction writing it (flow-insensitive, so an over-approximation), to a
     fixed point. A pointer parameter or field is its tensor, a shared symbol _SHARED, a
-    loaded 64-bit value or any other symbol _UNKNOWN; scalars and narrower loads none."""
+    loaded 64-bit value or any other symbol _UNKNOWN; scalars and narrower loads none, nor
+    a value loaded from `plain` tensors only (plain_tensors)."""
 
-    def __init__(self, fn, table: dict, shared: set, narrow: bool = False):
+    def __init__(self, fn, table: dict, shared: set, narrow: bool = False,
+                 plain: frozenset = frozenset()):  # fmt: skip
         self.fn, self.table, self.shared, self.narrow = fn, table, shared, narrow
+        self.plain = plain
         self.regs: dict = {}
         self.instrs = [(i, ops.mnemonic(i.opcode)) for i in fn.instructions()]
         changed = True
@@ -1254,6 +1311,11 @@ class _Bases:
                 <= 32
             ):
                 wide = set()
+            if wide and self.plain and mn.startswith("ld"):
+                mem = next((op for op in i.operands if op[0] == "mem"), None)
+                got = self.of(mem) if mem is not None else set()
+                if got and got <= self.plain:  # (the bases grow to a fixed point)
+                    wide = set()
             return [(r, {_UNKNOWN} if r in wide else set()) for r in ds]
         got = set().union(*(self.of(op) for op in i.operands[1:]))
         return [(r, got) for r in ds]
