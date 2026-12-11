@@ -195,6 +195,18 @@ shrunk_shift              shrunk_still_wraps FAIL PASS PASS PASS PASS
 shrunk_shift              shrunk_mul       UNDECIDED PASS PASS PASS PASS
 shrunk_shift              lanes_shrunk     UNDECIDED PASS PASS PASS PASS
 shrunk_shift              lanes_one_certain FAIL PASS PASS PASS PASS
+# The same through the `let`s that bind the shifted operand and its constants (a PTX
+# translation binds `x + c`, and the selects of constants LLVM makes for a table of offsets, to
+# variables): not decided (table_shrunk; bound_twice: a variable several lets bind counts the
+# most of them; loop_let: the lets in a loop body; past_budget: the constant behind a select
+# tree of 512 variable reads, past the 256 variables followed); certain with a plain constant,
+# or if even the negative constant wraps.
+shrunk_shift_let          table_shrunk     UNDECIDED PASS PASS PASS PASS
+shrunk_shift_let          plain_constant   FAIL PASS PASS PASS PASS
+shrunk_shift_let          shrunk_still_wraps FAIL PASS PASS PASS PASS
+shrunk_shift_let          bound_twice      UNDECIDED PASS PASS PASS PASS
+shrunk_shift_let          loop_let         UNDECIDED PASS PASS PASS PASS
+shrunk_shift_let          past_budget      UNDECIDED PASS PASS PASS PASS
 # Address overflow on the lanes an access uses: a lossy addr trunc on a lane the mask turns off,
 # in a select arm the lane does not choose, or in the scalar of a splat no lane uses (also
 # through a broadcast) is no violation; on a used lane it is certain, but for a trunc of a

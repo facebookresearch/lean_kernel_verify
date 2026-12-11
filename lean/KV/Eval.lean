@@ -189,29 +189,56 @@ negative `c` is written as `c mod 2^d`, with bits `d..w-1` clear and bit `d - 1`
 the same value of the shift's result. The shift may then wrap where the source's does not:
 `(x + 16776704) << 8` for the source's `(x - 512) * 256`, x = 512. A wrap of such a shift is not
 certain if one of the representatives of its operand modulo `2^d` that the shrunk constants
-allow shifts without one. -/
+allow shifts without one. The constants are found through the operand's expression and the
+`let`s that bind its variables, at any depth of the role's code (a PTX translation binds
+`x + c` and the selects of constants LLVM makes for a table of offsets to variables); where
+that search needs more than 256 variables followed, the wrap is not certain either. -/
 
 /-- The constant `v` at width `w` looks shrunk to `d` demanded bits: bits `d..w-1` clear and bit
 `d - 1` set (`v - 2^d` in the source). -/
 def shrunkConst (d w : Nat) (v : Int) : Bool :=
   0 < d && d < w && (let u := v % 2 ^ w; 2 ^ (d - 1) ≤ u && u < 2 ^ d)
 
+/-- The expressions the `let`s of `ss` bind each variable to (each of them, for a variable
+several `let`s bind). -/
+partial def letDefs (ss : List Stmt) (m : Std.HashMap String (List Expr) := {}) :
+    Std.HashMap String (List Expr) :=
+  ss.foldl (fun m s => match s with
+    | .«let» x e _ => m.insert x (e :: m.getD x [])
+    | .«for» _ _ _ _ body _ | .«while» _ body _ _ => letDefs body m
+    | .«if» _ t e _ => letDefs e (letDefs t m)
+    | _ => m) m
+
+/-- `shrunkIn` with a budget (the state: the variables left to follow, and whether one was
+left unfollowed for want of it). -/
+partial def shrunkInB (d : Nat) (defs : Std.HashMap String (List Expr)) : Expr → StateM (Nat × Bool) Nat
+  | .const v w => pure (if shrunkConst d w v then 1 else 0)
+  | .var x _ => do
+    if (← get).1 = 0 then
+      modify fun (n, _) => (n, true)
+      return 0
+    modify fun (n, out) => (n - 1, out)
+    (defs.getD x []).foldlM (fun n e => return max n (← shrunkInB d defs e)) 0
+  | .bin .add a b _ _ | .bin .sub a b _ _ => return (← shrunkInB d defs a) + (← shrunkInB d defs b)
+  | .select _ a b _ => return max (← shrunkInB d defs a) (← shrunkInB d defs b)
+  | _ => pure 0
+
 /-- The most shrunk constants (`shrunkConst d`) that an evaluation of `e` adds into its value,
-through `add`, `sub` and the chosen operand of a `select`. -/
-def shrunkIn (d : Nat) : Expr → Nat
-  | .const v w => if shrunkConst d w v then 1 else 0
-  | .bin .add a b _ _ | .bin .sub a b _ _ => shrunkIn d a + shrunkIn d b
-  | .select _ a b _ => max (shrunkIn d a) (shrunkIn d b)
-  | _ => 0
+through `add`, `sub`, the chosen operand of a `select` and the `let`s that bind its variables
+(`defs`, the role's `letDefs`: the most of a variable's `let`s), or `none` where that needs more
+than 256 variables followed (a constant may lie past them: a wrap is then not certain). -/
+def shrunkIn (d : Nat) (e : Expr) (defs : Std.HashMap String (List Expr) := {}) : Option Nat :=
+  let (n, _, out) := (shrunkInB d defs e).run (256, false)
+  if out then none else some n
 
 /-- `shrunkIn` of a tensor expression (its shape operations are transparent). -/
-def tShrunkIn (d : Nat) : TExpr → Nat
-  | .full v _ w => if shrunkConst d w v then 1 else 0
-  | .splat a _ _ => shrunkIn d a
-  | .bcast a _ _ _ | .expand a _ _ _ => tShrunkIn d a
-  | .bin .add a b _ _ _ | .bin .sub a b _ _ _ => tShrunkIn d a + tShrunkIn d b
-  | .select _ a b _ _ => max (tShrunkIn d a) (tShrunkIn d b)
-  | _ => 0
+def tShrunkIn (d : Nat) (defs : Std.HashMap String (List Expr) := {}) : TExpr → Option Nat
+  | .full v _ w => some (if shrunkConst d w v then 1 else 0)
+  | .splat a _ _ => shrunkIn d a defs
+  | .bcast a _ _ _ | .expand a _ _ _ => tShrunkIn d defs a
+  | .bin .add a b _ _ _ | .bin .sub a b _ _ _ => return (← tShrunkIn d defs a) + (← tShrunkIn d defs b)
+  | .select _ a b _ _ => return max (← tShrunkIn d defs a) (← tShrunkIn d defs b)
+  | _ => some 0
 
 /-! ## Zero-extended terms (P0-1 lossy trunc)
 
@@ -807,11 +834,20 @@ structure St where
   is a model limit, with its message (in a witness KIR, KIR change 23, also claims of words
   left out of the schedule: reading one stops the role). -/
   poison : Std.HashMap String String := {}
+  /-- The role's `letDefs`, made at the first wrap of a shift that needs them. -/
+  letDefs : Option (Std.HashMap String (List Expr)) := none
   /-- Under `Ctx.prof`: expression nodes evaluated, and per statement loc (executions, nodes). -/
   evals : Nat := 0
   profLoc : Std.HashMap String (Nat × Nat) := {}
 
 abbrev M := ReaderT Ctx (EStateM EvalError St)
+
+/-- The role's `letDefs` (`St.letDefs`: made once per role run, at the first wrap of a shift). -/
+def roleLetDefs : M (Std.HashMap String (List Expr)) := do
+  if let some m := (← get).letDefs then return m
+  let m := letDefs (← read).role.body
+  modify fun st => { st with letDefs := some m }
+  return m
 
 /-- KIR change 18: the relay map's marker that a role putting channel `chan` is blocked at a
 take (`evalCta`); no real slot has field 2^20. -/
@@ -920,10 +956,12 @@ def evalExpr (loc : Loc) : Expr → M Val
     | none => throwK loc .limit s!"division by zero: {o.name}({x.toInt}, 0)"
     | some r =>
       if addr && !(← read).quiet && wraps o x y r then
+        let defs ← roleLetDefs
         let sure := match shiftOf o b.constOf a.constOf w with
           | some (k, left) =>
-            let n := shrunkIn (w - k) (if left then a else b)
-            !(0 < n && shrunkFits w k n (if left then x else y).toInt)
+            match shrunkIn (w - k) (if left then a else b) defs with
+            | some n => !(0 < n && shrunkFits w k n (if left then x else y).toInt)
+            | none => false
           | none => true
         emit loc (.overflow s!"{o.name}({x.toInt}, {y.toInt})" r.toInt w sure)
       pure ⟨w, r⟩
@@ -1135,9 +1173,10 @@ def evalTExprC (loc : Loc) (care : Option (Array Bool)) : TExpr → M TVal
         -- representatives shifts without a wrap (`shrunkFits`)
         match shiftOf o b.constOf a.constOf w with
         | some (k, left) =>
-          let n := tShrunkIn (w - k) (if left then a else b)
-          let sureAt (i : Nat) : Bool := used i &&
-            wraps o x[i]! y[i]! r[i]! && !(0 < n && shrunkFits w k n (if left then x[i]! else y[i]!).toInt)
+          let n := tShrunkIn (w - k) (← roleLetDefs) (if left then a else b)
+          let sureAt (i : Nat) : Bool := used i && wraps o x[i]! y[i]! r[i]! && match n with
+            | some n => !(0 < n && shrunkFits w k n (if left then x[i]! else y[i]!).toInt)
+            | none => false
           match (List.range r.size).find? sureAt with
           | some i => emit loc (.overflow s!"{o.name}({x[i]!.toInt}, {y[i]!.toInt})" r[i]!.toInt w true)
           | none => emit loc (.overflow s!"{o.name}({p.toInt}, {q.toInt})" z.toInt w false)

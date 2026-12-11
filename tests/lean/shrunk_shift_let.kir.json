@@ -1,0 +1,1139 @@
+{
+ "kir_version": 1,
+ "kernel": "shrunk_shift_let",
+ "source": "tests/lean/shrunk_shift_let.kir.json",
+ "ir": "ptx",
+ "grid": [
+  {
+   "e": "const",
+   "v": 1,
+   "w": 32
+  },
+  {
+   "e": "const",
+   "v": 1,
+   "w": 32
+  },
+  {
+   "e": "const",
+   "v": 1,
+   "w": 32
+  }
+ ],
+ "params": [
+  {
+   "name": "X",
+   "type": "i32"
+  },
+  {
+   "name": "MODE",
+   "type": "i32"
+  }
+ ],
+ "tensors": [
+  {
+   "name": "out",
+   "kind": "global",
+   "elem_bytes": 2,
+   "shape": [
+    {
+     "e": "const",
+     "v": 8192,
+     "w": 32
+    }
+   ],
+   "strides": [
+    {
+     "e": "const",
+     "v": 1,
+     "w": 32
+    }
+   ],
+   "segments": null,
+   "role": "output",
+   "metadata": false
+  }
+ ],
+ "barriers": [],
+ "roles": [
+  {
+   "name": "w",
+   "warps": 1,
+   "threads_per_issue": 1,
+   "body": [
+    {
+     "op": "if",
+     "cond": {
+      "e": "cmp",
+      "o": "eq",
+      "a": {
+       "e": "var",
+       "name": "MODE",
+       "w": 32
+      },
+      "b": {
+       "e": "const",
+       "v": 0,
+       "w": 32
+      },
+      "w": 1
+     },
+     "then": [
+      {
+       "op": "let",
+       "var": "k0",
+       "expr": {
+        "e": "select",
+        "c": {
+         "e": "cmp",
+         "o": "eq",
+         "a": {
+          "e": "var",
+          "name": "X",
+          "w": 32
+         },
+         "b": {
+          "e": "const",
+          "v": 1053,
+          "w": 32
+         },
+         "w": 1
+        },
+        "a": {
+         "e": "const",
+         "v": 1047523,
+         "w": 32
+        },
+        "b": {
+         "e": "const",
+         "v": -1037,
+         "w": 32
+        },
+        "w": 32
+       },
+       "loc": "shrunk_shift_let.py:3"
+      },
+      {
+       "op": "let",
+       "var": "s0",
+       "expr": {
+        "e": "bin",
+        "o": "add",
+        "a": {
+         "e": "var",
+         "name": "k0",
+         "w": 32
+        },
+        "b": {
+         "e": "var",
+         "name": "X",
+         "w": 32
+        },
+        "w": 32,
+        "addr": true
+       },
+       "loc": "shrunk_shift_let.py:3"
+      },
+      {
+       "op": "let",
+       "var": "o0",
+       "expr": {
+        "e": "bin",
+        "o": "shl",
+        "a": {
+         "e": "var",
+         "name": "s0",
+         "w": 32
+        },
+        "b": {
+         "e": "const",
+         "v": 12,
+         "w": 32
+        },
+        "w": 32,
+        "addr": true
+       },
+       "loc": "shrunk_shift_let.py:3"
+      },
+      {
+       "op": "event",
+       "ev": "gstore",
+       "loc": "shrunk_shift_let.py:3",
+       "tensor": "out",
+       "offsets": {
+        "t": "splat",
+        "a": {
+         "e": "bin",
+         "o": "and",
+         "a": {
+          "e": "var",
+          "name": "o0",
+          "w": 32
+         },
+         "b": {
+          "e": "const",
+          "v": 8191,
+          "w": 32
+         },
+         "w": 32
+        },
+        "shape": [
+         1
+        ],
+        "w": 32
+       },
+       "mask": null
+      }
+     ],
+     "else": [
+      {
+       "op": "if",
+       "cond": {
+        "e": "cmp",
+        "o": "eq",
+        "a": {
+         "e": "var",
+         "name": "MODE",
+         "w": 32
+        },
+        "b": {
+         "e": "const",
+         "v": 1,
+         "w": 32
+        },
+        "w": 1
+       },
+       "then": [
+        {
+         "op": "let",
+         "var": "k1",
+         "expr": {
+          "e": "const",
+          "v": 2097152,
+          "w": 32
+         },
+         "loc": "shrunk_shift_let.py:5"
+        },
+        {
+         "op": "let",
+         "var": "s1",
+         "expr": {
+          "e": "bin",
+          "o": "add",
+          "a": {
+           "e": "var",
+           "name": "k1",
+           "w": 32
+          },
+          "b": {
+           "e": "var",
+           "name": "X",
+           "w": 32
+          },
+          "w": 32,
+          "addr": true
+         },
+         "loc": "shrunk_shift_let.py:5"
+        },
+        {
+         "op": "let",
+         "var": "o1",
+         "expr": {
+          "e": "bin",
+          "o": "shl",
+          "a": {
+           "e": "var",
+           "name": "s1",
+           "w": 32
+          },
+          "b": {
+           "e": "const",
+           "v": 12,
+           "w": 32
+          },
+          "w": 32,
+          "addr": true
+         },
+         "loc": "shrunk_shift_let.py:5"
+        },
+        {
+         "op": "event",
+         "ev": "gstore",
+         "loc": "shrunk_shift_let.py:5",
+         "tensor": "out",
+         "offsets": {
+          "t": "splat",
+          "a": {
+           "e": "bin",
+           "o": "and",
+           "a": {
+            "e": "var",
+            "name": "o1",
+            "w": 32
+           },
+           "b": {
+            "e": "const",
+            "v": 8191,
+            "w": 32
+           },
+           "w": 32
+          },
+          "shape": [
+           1
+          ],
+          "w": 32
+         },
+         "mask": null
+        }
+       ],
+       "else": [
+        {
+         "op": "if",
+         "cond": {
+          "e": "cmp",
+          "o": "eq",
+          "a": {
+           "e": "var",
+           "name": "MODE",
+           "w": 32
+          },
+          "b": {
+           "e": "const",
+           "v": 2,
+           "w": 32
+          },
+          "w": 1
+         },
+         "then": [
+          {
+           "op": "let",
+           "var": "k2",
+           "expr": {
+            "e": "const",
+            "v": 1047523,
+            "w": 32
+           },
+           "loc": "shrunk_shift_let.py:7"
+          },
+          {
+           "op": "let",
+           "var": "s2",
+           "expr": {
+            "e": "bin",
+            "o": "add",
+            "a": {
+             "e": "var",
+             "name": "k2",
+             "w": 32
+            },
+            "b": {
+             "e": "var",
+             "name": "X",
+             "w": 32
+            },
+            "w": 32,
+            "addr": true
+           },
+           "loc": "shrunk_shift_let.py:7"
+          },
+          {
+           "op": "let",
+           "var": "o2",
+           "expr": {
+            "e": "bin",
+            "o": "shl",
+            "a": {
+             "e": "var",
+             "name": "s2",
+             "w": 32
+            },
+            "b": {
+             "e": "const",
+             "v": 12,
+             "w": 32
+            },
+            "w": 32,
+            "addr": true
+           },
+           "loc": "shrunk_shift_let.py:7"
+          },
+          {
+           "op": "event",
+           "ev": "gstore",
+           "loc": "shrunk_shift_let.py:7",
+           "tensor": "out",
+           "offsets": {
+            "t": "splat",
+            "a": {
+             "e": "bin",
+             "o": "and",
+             "a": {
+              "e": "var",
+              "name": "o2",
+              "w": 32
+             },
+             "b": {
+              "e": "const",
+              "v": 8191,
+              "w": 32
+             },
+             "w": 32
+            },
+            "shape": [
+             1
+            ],
+            "w": 32
+           },
+           "mask": null
+          }
+         ],
+         "else": [
+          {
+           "op": "if",
+           "cond": {
+            "e": "cmp",
+            "o": "eq",
+            "a": {
+             "e": "var",
+             "name": "MODE",
+             "w": 32
+            },
+            "b": {
+             "e": "const",
+             "v": 4,
+             "w": 32
+            },
+            "w": 1
+           },
+           "then": [
+            {
+             "op": "for",
+             "var": "j4",
+             "lb": {
+              "e": "const",
+              "v": 0,
+              "w": 32
+             },
+             "ub": {
+              "e": "const",
+              "v": 1,
+              "w": 32
+             },
+             "step": {
+              "e": "const",
+              "v": 1,
+              "w": 32
+             },
+             "loc": "shrunk_shift_let.py:13",
+             "body": [
+              {
+               "op": "let",
+               "var": "k4",
+               "expr": {
+                "e": "const",
+                "v": 1047523,
+                "w": 32
+               },
+               "loc": "shrunk_shift_let.py:14"
+              },
+              {
+               "op": "let",
+               "var": "s4",
+               "expr": {
+                "e": "bin",
+                "o": "add",
+                "a": {
+                 "e": "var",
+                 "name": "k4",
+                 "w": 32
+                },
+                "b": {
+                 "e": "var",
+                 "name": "X",
+                 "w": 32
+                },
+                "w": 32,
+                "addr": true
+               },
+               "loc": "shrunk_shift_let.py:14"
+              },
+              {
+               "op": "let",
+               "var": "o4",
+               "expr": {
+                "e": "bin",
+                "o": "shl",
+                "a": {
+                 "e": "var",
+                 "name": "s4",
+                 "w": 32
+                },
+                "b": {
+                 "e": "const",
+                 "v": 12,
+                 "w": 32
+                },
+                "w": 32,
+                "addr": true
+               },
+               "loc": "shrunk_shift_let.py:14"
+              },
+              {
+               "op": "event",
+               "ev": "gstore",
+               "loc": "shrunk_shift_let.py:14",
+               "tensor": "out",
+               "offsets": {
+                "t": "splat",
+                "a": {
+                 "e": "bin",
+                 "o": "and",
+                 "a": {
+                  "e": "var",
+                  "name": "o4",
+                  "w": 32
+                 },
+                 "b": {
+                  "e": "const",
+                  "v": 8191,
+                  "w": 32
+                 },
+                 "w": 32
+                },
+                "shape": [
+                 1
+                ],
+                "w": 32
+               },
+               "mask": null
+              }
+             ]
+            }
+           ],
+           "else": [
+            {
+             "op": "if",
+             "cond": {
+              "e": "cmp",
+              "o": "eq",
+              "a": {
+               "e": "var",
+               "name": "MODE",
+               "w": 32
+              },
+              "b": {
+               "e": "const",
+               "v": 5,
+               "w": 32
+              },
+              "w": 1
+             },
+             "then": [
+              {
+               "op": "let",
+               "var": "k5_0",
+               "expr": {
+                "e": "const",
+                "v": 1047523,
+                "w": 32
+               },
+               "loc": "shrunk_shift_let.py:16"
+              },
+              {
+               "op": "let",
+               "var": "d0",
+               "expr": {
+                "e": "const",
+                "v": 0,
+                "w": 32
+               },
+               "loc": "shrunk_shift_let.py:16"
+              },
+              {
+               "op": "let",
+               "var": "d1",
+               "expr": {
+                "e": "select",
+                "c": {
+                 "e": "cmp",
+                 "o": "eq",
+                 "a": {
+                  "e": "var",
+                  "name": "X",
+                  "w": 32
+                 },
+                 "b": {
+                  "e": "const",
+                  "v": 0,
+                  "w": 32
+                 },
+                 "w": 1
+                },
+                "a": {
+                 "e": "var",
+                 "name": "d0",
+                 "w": 32
+                },
+                "b": {
+                 "e": "var",
+                 "name": "d0",
+                 "w": 32
+                },
+                "w": 32
+               },
+               "loc": "shrunk_shift_let.py:16"
+              },
+              {
+               "op": "let",
+               "var": "d2",
+               "expr": {
+                "e": "select",
+                "c": {
+                 "e": "cmp",
+                 "o": "eq",
+                 "a": {
+                  "e": "var",
+                  "name": "X",
+                  "w": 32
+                 },
+                 "b": {
+                  "e": "const",
+                  "v": 0,
+                  "w": 32
+                 },
+                 "w": 1
+                },
+                "a": {
+                 "e": "var",
+                 "name": "d1",
+                 "w": 32
+                },
+                "b": {
+                 "e": "var",
+                 "name": "d1",
+                 "w": 32
+                },
+                "w": 32
+               },
+               "loc": "shrunk_shift_let.py:16"
+              },
+              {
+               "op": "let",
+               "var": "d3",
+               "expr": {
+                "e": "select",
+                "c": {
+                 "e": "cmp",
+                 "o": "eq",
+                 "a": {
+                  "e": "var",
+                  "name": "X",
+                  "w": 32
+                 },
+                 "b": {
+                  "e": "const",
+                  "v": 0,
+                  "w": 32
+                 },
+                 "w": 1
+                },
+                "a": {
+                 "e": "var",
+                 "name": "d2",
+                 "w": 32
+                },
+                "b": {
+                 "e": "var",
+                 "name": "d2",
+                 "w": 32
+                },
+                "w": 32
+               },
+               "loc": "shrunk_shift_let.py:16"
+              },
+              {
+               "op": "let",
+               "var": "d4",
+               "expr": {
+                "e": "select",
+                "c": {
+                 "e": "cmp",
+                 "o": "eq",
+                 "a": {
+                  "e": "var",
+                  "name": "X",
+                  "w": 32
+                 },
+                 "b": {
+                  "e": "const",
+                  "v": 0,
+                  "w": 32
+                 },
+                 "w": 1
+                },
+                "a": {
+                 "e": "var",
+                 "name": "d3",
+                 "w": 32
+                },
+                "b": {
+                 "e": "var",
+                 "name": "d3",
+                 "w": 32
+                },
+                "w": 32
+               },
+               "loc": "shrunk_shift_let.py:16"
+              },
+              {
+               "op": "let",
+               "var": "d5",
+               "expr": {
+                "e": "select",
+                "c": {
+                 "e": "cmp",
+                 "o": "eq",
+                 "a": {
+                  "e": "var",
+                  "name": "X",
+                  "w": 32
+                 },
+                 "b": {
+                  "e": "const",
+                  "v": 0,
+                  "w": 32
+                 },
+                 "w": 1
+                },
+                "a": {
+                 "e": "var",
+                 "name": "d4",
+                 "w": 32
+                },
+                "b": {
+                 "e": "var",
+                 "name": "d4",
+                 "w": 32
+                },
+                "w": 32
+               },
+               "loc": "shrunk_shift_let.py:16"
+              },
+              {
+               "op": "let",
+               "var": "d6",
+               "expr": {
+                "e": "select",
+                "c": {
+                 "e": "cmp",
+                 "o": "eq",
+                 "a": {
+                  "e": "var",
+                  "name": "X",
+                  "w": 32
+                 },
+                 "b": {
+                  "e": "const",
+                  "v": 0,
+                  "w": 32
+                 },
+                 "w": 1
+                },
+                "a": {
+                 "e": "var",
+                 "name": "d5",
+                 "w": 32
+                },
+                "b": {
+                 "e": "var",
+                 "name": "d5",
+                 "w": 32
+                },
+                "w": 32
+               },
+               "loc": "shrunk_shift_let.py:16"
+              },
+              {
+               "op": "let",
+               "var": "d7",
+               "expr": {
+                "e": "select",
+                "c": {
+                 "e": "cmp",
+                 "o": "eq",
+                 "a": {
+                  "e": "var",
+                  "name": "X",
+                  "w": 32
+                 },
+                 "b": {
+                  "e": "const",
+                  "v": 0,
+                  "w": 32
+                 },
+                 "w": 1
+                },
+                "a": {
+                 "e": "var",
+                 "name": "d6",
+                 "w": 32
+                },
+                "b": {
+                 "e": "var",
+                 "name": "d6",
+                 "w": 32
+                },
+                "w": 32
+               },
+               "loc": "shrunk_shift_let.py:16"
+              },
+              {
+               "op": "let",
+               "var": "d8",
+               "expr": {
+                "e": "select",
+                "c": {
+                 "e": "cmp",
+                 "o": "eq",
+                 "a": {
+                  "e": "var",
+                  "name": "X",
+                  "w": 32
+                 },
+                 "b": {
+                  "e": "const",
+                  "v": 0,
+                  "w": 32
+                 },
+                 "w": 1
+                },
+                "a": {
+                 "e": "var",
+                 "name": "d7",
+                 "w": 32
+                },
+                "b": {
+                 "e": "var",
+                 "name": "d7",
+                 "w": 32
+                },
+                "w": 32
+               },
+               "loc": "shrunk_shift_let.py:16"
+              },
+              {
+               "op": "let",
+               "var": "d9",
+               "expr": {
+                "e": "select",
+                "c": {
+                 "e": "cmp",
+                 "o": "eq",
+                 "a": {
+                  "e": "var",
+                  "name": "X",
+                  "w": 32
+                 },
+                 "b": {
+                  "e": "const",
+                  "v": 0,
+                  "w": 32
+                 },
+                 "w": 1
+                },
+                "a": {
+                 "e": "var",
+                 "name": "d8",
+                 "w": 32
+                },
+                "b": {
+                 "e": "var",
+                 "name": "d8",
+                 "w": 32
+                },
+                "w": 32
+               },
+               "loc": "shrunk_shift_let.py:16"
+              },
+              {
+               "op": "let",
+               "var": "k5",
+               "expr": {
+                "e": "select",
+                "c": {
+                 "e": "cmp",
+                 "o": "eq",
+                 "a": {
+                  "e": "var",
+                  "name": "X",
+                  "w": 32
+                 },
+                 "b": {
+                  "e": "const",
+                  "v": 0,
+                  "w": 32
+                 },
+                 "w": 1
+                },
+                "a": {
+                 "e": "var",
+                 "name": "d9",
+                 "w": 32
+                },
+                "b": {
+                 "e": "var",
+                 "name": "k5_0",
+                 "w": 32
+                },
+                "w": 32
+               },
+               "loc": "shrunk_shift_let.py:16"
+              },
+              {
+               "op": "let",
+               "var": "s5",
+               "expr": {
+                "e": "bin",
+                "o": "add",
+                "a": {
+                 "e": "var",
+                 "name": "k5",
+                 "w": 32
+                },
+                "b": {
+                 "e": "var",
+                 "name": "X",
+                 "w": 32
+                },
+                "w": 32,
+                "addr": true
+               },
+               "loc": "shrunk_shift_let.py:17"
+              },
+              {
+               "op": "let",
+               "var": "o5",
+               "expr": {
+                "e": "bin",
+                "o": "shl",
+                "a": {
+                 "e": "var",
+                 "name": "s5",
+                 "w": 32
+                },
+                "b": {
+                 "e": "const",
+                 "v": 12,
+                 "w": 32
+                },
+                "w": 32,
+                "addr": true
+               },
+               "loc": "shrunk_shift_let.py:17"
+              },
+              {
+               "op": "event",
+               "ev": "gstore",
+               "loc": "shrunk_shift_let.py:17",
+               "tensor": "out",
+               "offsets": {
+                "t": "splat",
+                "a": {
+                 "e": "bin",
+                 "o": "and",
+                 "a": {
+                  "e": "var",
+                  "name": "o5",
+                  "w": 32
+                 },
+                 "b": {
+                  "e": "const",
+                  "v": 8191,
+                  "w": 32
+                 },
+                 "w": 32
+                },
+                "shape": [
+                 1
+                ],
+                "w": 32
+               },
+               "mask": null
+              }
+             ],
+             "else": [
+              {
+               "op": "let",
+               "var": "k3",
+               "expr": {
+                "e": "const",
+                "v": 1047523,
+                "w": 32
+               },
+               "loc": "shrunk_shift_let.py:10"
+              },
+              {
+               "op": "let",
+               "var": "k3",
+               "expr": {
+                "e": "const",
+                "v": 1048576,
+                "w": 32
+               },
+               "loc": "shrunk_shift_let.py:9"
+              },
+              {
+               "op": "let",
+               "var": "s3",
+               "expr": {
+                "e": "bin",
+                "o": "add",
+                "a": {
+                 "e": "var",
+                 "name": "k3",
+                 "w": 32
+                },
+                "b": {
+                 "e": "var",
+                 "name": "X",
+                 "w": 32
+                },
+                "w": 32,
+                "addr": true
+               },
+               "loc": "shrunk_shift_let.py:11"
+              },
+              {
+               "op": "let",
+               "var": "o3",
+               "expr": {
+                "e": "bin",
+                "o": "shl",
+                "a": {
+                 "e": "var",
+                 "name": "s3",
+                 "w": 32
+                },
+                "b": {
+                 "e": "const",
+                 "v": 12,
+                 "w": 32
+                },
+                "w": 32,
+                "addr": true
+               },
+               "loc": "shrunk_shift_let.py:11"
+              },
+              {
+               "op": "event",
+               "ev": "gstore",
+               "loc": "shrunk_shift_let.py:11",
+               "tensor": "out",
+               "offsets": {
+                "t": "splat",
+                "a": {
+                 "e": "bin",
+                 "o": "and",
+                 "a": {
+                  "e": "var",
+                  "name": "o3",
+                  "w": 32
+                 },
+                 "b": {
+                  "e": "const",
+                  "v": 8191,
+                  "w": 32
+                 },
+                 "w": 32
+                },
+                "shape": [
+                 1
+                ],
+                "w": 32
+               },
+               "mask": null
+              }
+             ],
+             "loc": "shrunk_shift_let.py:1"
+            }
+           ],
+           "loc": "shrunk_shift_let.py:1"
+          }
+         ],
+         "loc": "shrunk_shift_let.py:1"
+        }
+       ],
+       "loc": "shrunk_shift_let.py:1"
+      }
+     ],
+     "loc": "shrunk_shift_let.py:1"
+    }
+   ]
+  }
+ ],
+ "case": {
+  "name": "shrunk_let",
+  "inputs": [
+   {
+    "name": "table_shrunk",
+    "params": {
+     "X": 1053,
+     "MODE": 0
+    },
+    "intended_writes": {
+     "out": "unchecked"
+    }
+   },
+   {
+    "name": "plain_constant",
+    "params": {
+     "X": 1,
+     "MODE": 1
+    },
+    "intended_writes": {
+     "out": "unchecked"
+    }
+   },
+   {
+    "name": "shrunk_still_wraps",
+    "params": {
+     "X": 525341,
+     "MODE": 2
+    },
+    "intended_writes": {
+     "out": "unchecked"
+    }
+   },
+   {
+    "name": "bound_twice",
+    "params": {
+     "X": 0,
+     "MODE": 3
+    },
+    "intended_writes": {
+     "out": "unchecked"
+    }
+   },
+   {
+    "name": "loop_let",
+    "params": {
+     "X": 1053,
+     "MODE": 4
+    },
+    "intended_writes": {
+     "out": "unchecked"
+    }
+   },
+   {
+    "name": "past_budget",
+    "params": {
+     "X": 1053,
+     "MODE": 5
+    },
+    "intended_writes": {
+     "out": "unchecked"
+    }
+   }
+  ]
+ }
+}

@@ -132,8 +132,9 @@ any event (`Bounds.EventOk`):
 UNDECIDED (a `not decided` line, Bounds.lean `undecided`): the wrap of an `addr`
 shift by a constant k (`shl`, or `mul` by `2^k`) at width w whose operand adds
 constants with bits `w-k..w-1` clear and bit `w-k-1` set, through add, sub and
-select operands, when the operand less `j·2^(w-k)` for some j up to their number
-shifts without a wrap (on every lane that wraps). LLVM writes a negative constant
+select operands and the `let`s that bind its variables (a variable several `let`s
+bind counts the most of them), when the operand less `j·2^(w-k)` for some j up to
+their number shifts without a wrap (on every lane that wraps). LLVM writes a negative constant
 whose high bits no use demands that way (`x - 512` before `* 256` at i32 as
 `x + 16776704`): the PTX cannot tell it from the constant as written, which would
 wrap (Eval.lean, "Shrunk constants"). Also a lossy `addr` trunc to width w of a value
@@ -1846,8 +1847,9 @@ with at least one note, whatever their outcome (a PASS can have notes).
   of a global access, a lane its mask turns off counts no overflow, nor does the
   scalar operand of a `splat` none of whose lanes the access uses (Eval.lean
   `evalTExprC`); a wrap in a `let` counts on every lane. A shift whose operand
-  adds a constant LLVM may have shrunk to the bits the shift keeps is not decided
-  (P0-1), and so is a lossy trunc of a value that adds zero-extended terms of the
+  adds a constant LLVM may have shrunk to the bits the shift keeps (in its expression
+  or a `let` of one of its variables, also in a loop body; one whose search needs more than
+  256 variables followed counts as such) is not decided (P0-1), and so is a lossy trunc of a value that adds zero-extended terms of the
   trunc's width when, with one of those terms read as signed, the value fits
   (LLVM widens a term with `zext` where every use reads only the low bits: a
   64-bit induction variable plus `zext(base)` for the source's 32-bit `base + i`).
