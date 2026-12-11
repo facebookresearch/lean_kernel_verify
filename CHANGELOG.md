@@ -675,3 +675,10 @@ First public release.
 - PTX translation: the `let`s nothing reads are dropped before the metadata tensors are
   collected, so a loop slot of an integer load that only reaches data makes no metadata
   tensor (`tests/ptx/test_mem.py` `test_loop_slot_of_a_data_load`).
+- PTX translation: handoff records of several words. A record put (`st.shared.v{2,4}` of one
+  value per word, or a `stmatrix.m8n8.x1` whose lanes all address one 16-byte row) at a
+  constant offset or one with static bounds makes a ring candidate of its bytes, one element
+  per word; its reads (`ld.shared.v{2,4}`, an `ldmatrix.m8n8.x1` of the row, a 32-bit load of
+  one word) are ring loads. In the translation with channels it is one `handoff_put` and
+  `handoff_get` per word with the element's `index` (KIR changes 17, 22 unchanged). Before,
+  such values stayed Data to the reader (`tests/ptx/test_handoffs.py` `Records`).

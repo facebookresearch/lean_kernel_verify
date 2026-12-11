@@ -240,10 +240,12 @@ class Kernel:
     # get -> the roles loading them (Translator._handoff_load, the first translation),
     # and in the translation with channels (translate.py) each channel's name ->
     # (region, lo, hi, putter role, n): n the elements of a ring (4 bytes each, read and
-    # written one at a time at a dynamic index), 0 for one value in every word. A ring's
-    # bytes are those of the stores at a dynamic offset with static bounds
-    # (handoff_rings, Translator._ring_rows), its loads by the constant of their offset
-    # (handoff_ring_loads, Translator._ring_load_rows).
+    # written at their index), 0 for one value in every word. A ring's bytes are those of
+    # the stores at a dynamic offset with static bounds (handoff_rings,
+    # Translator._ring_rows) and of the records (several words stored together, at a
+    # constant offset or a dynamic one with static bounds: Translator._record_put), its
+    # loads by the constant of their offset or their bounds (handoff_ring_loads,
+    # Translator._ring_load_rows, Translator._record_get).
     handoff_cands: dict = field(default_factory=dict)
     handoff_loads: dict = field(default_factory=dict)
     handoffs: dict | None = None
@@ -3051,8 +3053,14 @@ class Translator:
             self.k.handoff_cands.setdefault(rows, set()).add(self.name)
             if ring is not None:
                 self.k.handoff_rings.add(ring)
+        rec = self._record_put(i, maybe) if val is None else None
+        if rec is not None:
+            self.k.handoff_cands.setdefault(rec[0], set()).add(self.name)
+            self.k.handoff_rings.add(rec[0])
         handoffs = self.k.handoffs
         if not handoffs:
+            return
+        if rec is not None and self._record_put_event(rec):
             return
         for name, (region, lo, hi, putter, n) in handoffs.items():
             if val is not None and rows == (region, lo, hi) and self.name == putter \
@@ -3102,6 +3110,9 @@ class Translator:
         if handoffs and any(c[3] == self.name for c in handoffs.values()):
             return False
         ok = E.is_const(self.mask, 1) and self.waited
+        rec = self._record_access(i, False) if ok else None
+        if rec is not None:
+            return self._record_get(i, rec)
         rows = self._handoff_rows(i) if ok else None
         ring = self._ring_load_rows(i) if ok and rows is None else None
         if rows is None and ring is None:
@@ -3122,22 +3133,207 @@ class Translator:
             self.write(op[1], E.ext(v, rw, signed) if rw > 32 else v)
         return True
 
+    def _record_access(self, i, put: bool):
+        """(region, offset, words, form) of a record access (frontend_ptx.md, "Handoffs"):
+        several 32-bit words of shared memory written (`put`) or read together at an
+        offset the same in every thread of the role, not depending on the elected lane:
+        `st.shared.v{2,4}` / `ld.shared.v{2,4}.{b,u,s}32` (form "vec", words: the vector
+        length), or a `stmatrix` / `ldmatrix .m8n8.x1.shared.b16` (not `.trans`) whose
+        lanes all address the same 16-byte row (form "mat", 4 words). Else None."""
+        from .mem import peel
+
+        op = "st" if put else "ld"
+        vec = re.fullmatch(rf"{op}\.shared\.v([24])\.[bsu]32", i.opcode)
+        mat = i.opcode == f"{op}matrix.sync.aligned.m8n8.x1.shared.b16"
+        if vec is None and not mat:
+            return None
+        mem = next((x for x in i.operands if x[0] == "mem"), None)
+        a = self.k.mem.address(self, mem) if mem is not None else None
+        p = peel(a) if a is not None and not isinstance(a, Data) else None
+        if p is None or p[0][2][:3] not in ("%s:", "%S:"):
+            return None
+        off = E.resize(p[1], 32, False)
+        u = None if _has_elect(off) else self.uniform(off)
+        if u is None:
+            return None
+        return (
+            self._region(p[0][2][3:]),
+            u,
+            (4 if vec is None else int(vec[1])),
+            ("mat" if mat else "vec"),
+        )
+
+    def _record_rows(self, region: str, off, nbytes: int):
+        """The bytes (region, lo, hi) of the records an access of nbytes at offset `off`
+        may touch: [off, off + nbytes) for a constant offset; for one with static bounds
+        (iv_bounds) [lo, hi - nbytes], each offset lo + nbytes x k (exact), a ring of
+        records [lo, hi). Else None."""
+        if E.is_const(off):
+            return region, off[2], off[2] + nbytes
+        b = self.iv_bounds(off)
+        if b is None or (b[1] - b[0]) % nbytes:
+            return None
+        rel = E.bin("sub", off, E.const(b[0], 32))
+        if E.div_exact(rel, nbytes, self.slot_facts) is None:
+            return None
+        return region, b[0], b[1] + nbytes
+
+    def _word_values(self, i, form: str, words: int):
+        """The value of each 32-bit word a record put writes (_record_access), one value
+        for every thread of the role that executes it: "vec", its source registers, each
+        one value over the role; "mat" (stmatrix .x1, lane t's register is word t % 4 of
+        row t / 4, and every row goes to the one 16-byte row its lanes address), word w is
+        the register of lanes 4 k + w (k = 0 .. 7), one value over those lanes of every
+        warp. A value with an elect symbol or Data is none. Else None."""
+        src = i.operands[1] if len(i.operands) == 2 else None
+        if (
+            src is None
+            or src[0] != "vec"
+            or len(src[1]) != (1 if form == "mat" else words)
+        ):
+            return None
+        vals = [self.operand_value(op, 32) for op in src[1]]
+        if any(v is None or isinstance(v, Data) for v in vals):
+            return None
+        vals = [E.resize(v, 32, False) if E.width(v) != 32 else v for v in vals]
+        if any(_has_elect(v) for v in vals):
+            return None
+        if form == "vec":
+            out = [self.uniform(v) for v in vals]
+            return None if any(v is None for v in out) else out
+        out = []
+        for w in range(words):
+            got = set()
+            for warp in range(self.w0, self.w0 + self.nw):
+                got.update(
+                    self._warp_instances(
+                        vals[0], warp, tuple(4 * k + w for k in range(8))
+                    )
+                )
+            if len(got) != 1 or E.thread_varying(next(iter(got))):
+                return None
+            out.append(next(iter(got)))
+        return out
+
+    def _record_put(self, i, maybe: bool):
+        """A record put (frontend_ptx.md, "Handoffs"): a record access (_record_access) of
+        every thread of the role, under no mask (`maybe`: under a data predicate), whose
+        words each hold one value (_word_values), at a constant offset or one with static
+        bounds (_record_rows): ((region, lo, hi), offset, [value per word]). Every
+        translation records its bytes as a ring candidate (Kernel.handoff_rings): a ring of
+        (hi - lo) / 4 elements, word w of the record at offset o being element
+        (o - lo) / 4 + w. Else None."""
+        if maybe or not E.is_const(self.mask, 1):
+            return None
+        got = self._record_access(i, True)
+        if got is None:
+            return None
+        region, off, words, form = got
+        vals = self._word_values(i, form, words)
+        rows = self._record_rows(region, off, 4 * words) if vals is not None else None
+        return None if rows is None else (rows, off, vals)
+
+    def _record_put_event(self, rec) -> bool:
+        """In the translation with channels: a record put of exactly a ring channel's bytes
+        by its putter is one `handoff_put` per word, word w with `index` (offset - lo) / 4
+        + w (exact: _record_rows); False for any other record put (a write that may touch
+        a channel: the caller's _handoff_clobber)."""
+        (region, lo, hi), off, vals = rec
+        for name, (cregion, clo, chi, putter, n) in (self.k.handoffs or {}).items():
+            if (cregion, clo, chi) != (region, lo, hi) or putter != self.name or not n:
+                continue
+            base = E.div_exact(E.bin("sub", off, E.const(lo, 32)), 4, self.slot_facts)
+            if base is None:
+                return False
+            base = E.resize(base, 32)
+            for w, v in enumerate(vals):
+                idx = E.bin("add", base, E.const(w, 32)) if w else base
+                self.emit({"op": "event", "ev": "handoff_put", "chan": name,
+                           "value": self.json(v), "index": self.json(idx)})  # fmt: skip
+            return True
+        return False
+
+    def _record_get(self, i, rec) -> bool:
+        """A record read (_record_access) under no mask after an mbarrier wait of the
+        role (the caller's checks): the first translation records the bytes it reads from
+        the constant c of its offset's top-level sum, [c, c + 4 words) (as _ring_load_rows:
+        the offset itself if constant, else the element a strength-reduced pointer starts
+        at), among the ring loads; in the translation with channels, a read of a ring channel
+        holding those bytes is one `handoff_get` per word, word w of element
+        (offset - lo) / 4 + w (exact, else no get), after a KIR assume that the words lie in
+        the ring unless the offset's static bounds (_record_rows) show it: "vec"
+        destination w holds word w, the "mat" destination of lane t holds word t % 4
+        (ldmatrix .x1 of one row). False otherwise (the destinations stay Data)."""
+        from .sync import top_const
+
+        region, off, words, form = rec
+        nbytes = 4 * words
+        c = top_const(off)
+        rows = (region, c, c + nbytes)
+        handoffs = self.k.handoffs
+        if handoffs is None:
+            self.k.handoff_ring_loads.setdefault(rows, set()).add(self.name)
+            return False
+        b = self._record_rows(region, off, nbytes)
+        dst = i.operands[0]
+        regs = dst[1] if dst[0] == "vec" else [dst]
+        if len(regs) != (1 if form == "mat" else words) or any(
+            r[0] != "reg" for r in regs
+        ):
+            return False
+        for name, (cregion, lo, hi, _putter, n) in handoffs.items():
+            if not n or cregion != region or not (lo <= rows[1] and rows[2] <= hi):
+                continue
+            base = E.div_exact(E.bin("sub", off, E.const(lo, 32)), 4, self.slot_facts)
+            if base is None:
+                return False
+            base = E.resize(base, 32)
+            if b is None or not (lo <= b[1] and b[2] <= hi):
+                inside = E.bin("and", E.cmp("sge", base, E.const(0, 32)),
+                               E.cmp("sle", base, E.const(n - words, 32)))  # fmt: skip
+                self.assume(
+                    inside,
+                    f"a read of the handoff ring {name} is {words} of its {n} elements",
+                )
+            got = []
+            for w in range(words):
+                get = {"op": "event", "ev": "handoff_get", "chan": name, "var": self.fresh("handoff"),
+                       "index": self.json(E.bin("add", base, E.const(w, 32)) if w else base)}  # fmt: skip
+                self.emit(get)
+                got.append(E.var(get["var"], 32))
+            if form == "mat":  # lane t holds word t % 4
+                q = E.bin("and", E.LANE, E.const(3, 32))
+                v = got[3]
+                for w in (2, 1, 0):
+                    v = E.select(E.cmp("eq", q, E.const(w, 32)), got[w], v)
+                got = [v]
+            signed = i.opcode.endswith(".s32")
+            for r, v in zip(regs, got):
+                rw = _reg_width(self.k.fn.regs.get(r[1], "b32"))
+                self.write(r[1], E.ext(v, rw, signed) if rw > 32 else v)
+            return True
+        return False
+
     def _handoff_get_event(self, i, handoffs: dict, rows, ring) -> dict | None:
         """The `handoff_get` of a handoff load (_handoff_load) in the translation with
         channels, or None (no channel holds its words): of a channel holding its constant
-        words `rows` (every word holds the channel's value), or of the ring whose bytes
-        hold the constant `ring` of its dynamic offset, element `index` = (offset - start)
-        / 4 (exact, else None), under a KIR assume that it is an element of the ring (the
-        load reads the ring only then; KIR change 16), which leaves an input where it is
-        not undecided."""
+        words `rows` (every word holds the channel's value), of the ring whose bytes hold
+        the one constant word `rows` (a word of a record), element (word - start) / 4, or
+        of the ring whose bytes hold the constant `ring` of its dynamic offset, element
+        `index` = (offset - start) / 4 (exact, else None), under a KIR assume that it is
+        an element of the ring (the load reads the ring only then; KIR change 16), which
+        leaves an input where it is not undecided."""
+        word = rows is not None and rows[2] - rows[1] == 4
         for name, (region, lo, hi, _putter, n) in handoffs.items():
-            got = ring if n else rows
+            got = ring if n and ring is not None else (rows if not n or word else None)
             if got is None or got[0] != region or not lo <= got[1] < hi:
                 continue
             if (got[1] - lo) % 4 or got[2] > hi:
                 continue
             get = {"op": "event", "ev": "handoff_get", "chan": name}
-            if n:
+            if n and ring is None:
+                get["index"] = self.json(E.const((got[1] - lo) // 4, 32))
+            elif n:
                 idx = self._ring_index(i, lo)
                 if idx is None:
                     return None

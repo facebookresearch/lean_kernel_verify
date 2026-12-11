@@ -26,9 +26,16 @@ KIR assume that the read's is an element); a counter that is no induction variab
 the ring to the remainder's bounds (7 words), element i itself has no static bounds (no
 ring), nor does element i of a counter whose add a back edge may skip (no induction
 variable); a put after the loop at the counter's exit value is one too; another role's write
-into a ring refuses the second translation.
+into a ring refuses the second translation. Records: four (two) words put together by an
+st.shared.v4 (v2) or a stmatrix .x1 of one row, read by an ld.shared.v4 (v2, a part of
+the record, a 32-bit read of one word) or an ldmatrix .x1, are one element each of a ring
+channel; rows that differ,
+a word that differs between threads or a read at a varying address are no record; another
+role's write into a record refuses; a ring of records, read with static bounds (no assume)
+or without (an assume that the read's words are elements of the ring).
 """
 
+import json
 import sys
 import unittest
 from collections.abc import Iterable, Iterator
@@ -183,10 +190,12 @@ def run(
     ring: str = "",
     wrap: bool = True,
     skip: bool = False,
+    read_step: str = "1",
     **hooks: str,
 ) -> "T.Facts":
     """translate() of BODY; `ring`: partition1's loop is RING_PUTTER with that step (`wrap`
-    false: its element i, not i % 4; `skip`: the counter's add skipped when n == 0)."""
+    false: its element i, not i % 4; `skip`: the counter's add skipped when n == 0);
+    `read_step`: the step of partition0's counter."""
     putter = RING_PUTTER.replace("{step}", ring)
     if not wrap:
         putter = putter.replace(SREM, "    shl.b32 %r58, %r50, 2;\n")
@@ -198,6 +207,9 @@ def run(
     if ring:
         hooks.setdefault("get", RING_GET)
     body = tmpl.format(default=default, **{**WORD, **hooks})
+    body = body.replace(
+        "    add.s32 %r60, %r60, 1;\n", f"    add.s32 %r60, %r60, {read_step};\n"
+    )
     text = f"""
 .version 9.3
 .target sm_100a
@@ -439,6 +451,145 @@ class Handoffs(unittest.TestCase):
         f = run(default="    st.shared.b32 [global_smem+128], %r1;\n")
         self.assertIn("reaches", refusal(f))
         self.assertIn("may overwrite the handoff channel %extern+128", refusal(f))
+
+
+# Records (frontend_ptx.md "Handoffs"): several 32-bit words put and read together, each its
+# own element of a ring channel of the record's bytes.
+V4_PUT = ("    add.s32 %r53, %r51, 7;\n"
+          "    st.shared.v4.b32 [global_smem+128], {%r51, %r53, %r51, %r53};\n")  # fmt: skip
+V4_GET = "    ld.shared.v4.b32 {%r62, %r63, %r64, %r65}, [global_smem+128];\n"
+# stmatrix .x1 whose 8 row addresses are one row: lane t's register is word t % 4, here
+# n + i + t % 4; ldmatrix .x1 of that row gives lane t word t % 4, lane 0's is word 0
+MAT_PUT = ("    and.b32 %r53, %r1, 3;\n    add.s32 %r54, %r51, %r53;\n"
+           "    stmatrix.sync.aligned.m8n8.x1.shared.b16 [global_smem+128], {%r54};\n")  # fmt: skip
+MAT_GET = ("    ldmatrix.sync.aligned.m8n8.x1.shared.b16 {%r63}, [global_smem+128];\n"
+           "    shfl.sync.idx.b32 %r62, %r63, 0, 31, -1;\n")  # fmt: skip
+# a ring of 4 records at 128: element 4 (i % 4) + w (LLVM's i srem 4, shifted by 4)
+REC_RING_PUT = SREM.replace("shl.b32 %r58, %r57, 2", "shl.b32 %r58, %r57, 4") + (
+    "    add.s32 %r59, %r30, %r58;\n"
+    "    st.shared.v4.b32 [%r59+128], {%r51, %r51, %r51, %r51};\n")  # fmt: skip
+REC_RING_GET = RING_GET.replace(
+    "shl.b32 %r68, %r67, 2", "shl.b32 %r68, %r67, 4"
+).replace(
+    "ld.shared.b32 %r62, [%r69+128]",
+    "ld.shared.v4.b32 {%r62, %r63, %r64, %r65}, [%r69+128]",
+)
+
+
+def indices(evs: list[dict]) -> list:
+    """The `index` of each event, its constant where it is one."""
+    return [e["index"].get("v", e["index"]) if "index" in e else None for e in evs]
+
+
+class Records(unittest.TestCase):
+    def check_record(
+        self, f: "T.Facts", words: int, first: int = 0, last: int | None = None
+    ) -> None:
+        """No refusal; partition1's two puts of `words` words each, partition0's gets of
+        elements first .. last - 1 (default: the whole record, or two from `first`)."""
+        self.assertEqual(f.refusals, [])
+        puts, gets = events(f, "handoff_put"), events(f, "handoff_get")
+        self.assertEqual(indices(puts["partition1"]), list(range(words)) * 2)
+        last = last if last is not None else (first + 2 if first else words)
+        self.assertEqual(indices(gets["partition0"]), list(range(first, last)))
+        self.assertEqual({e["chan"] for e in puts["partition1"] + gets["partition0"]},
+                         {"%extern+128"})  # fmt: skip
+        self.assertFalse(puts["partition0"] or gets["partition1"])
+        (store,) = events(f, "gstore")["partition0"]
+        self.assertIn(gets["partition0"][0]["var"], str(store["offsets"]))
+        self.assertEqual([e for e in kir.validate(kir_of(f)) if "handoff" in e], [])
+
+    def test_v4(self) -> None:
+        self.check_record(run(put=V4_PUT, get=V4_GET), 4)
+
+    def test_v2(self) -> None:
+        put = V4_PUT.replace("v4.b32 [global_smem+128], {%r51, %r53, %r51, %r53}",
+                             "v2.b32 [global_smem+128], {%r51, %r53}")  # fmt: skip
+        self.check_record(
+            run(put=put, get="    ld.shared.v2.b32 {%r62, %r63}, [global_smem+128];\n"),
+            2,
+        )
+
+    def test_part_of_a_record(self) -> None:
+        # a v2 read of words 2 and 3 of a v4 record: elements 2 and 3
+        f = run(
+            put=V4_PUT, get="    ld.shared.v2.b32 {%r62, %r63}, [global_smem+136];\n"
+        )
+        self.check_record(f, 4, first=2)
+
+    def test_one_word_of_a_record(self) -> None:
+        # a 32-bit read of word 3 of a v4 record: element 3
+        f = run(put=V4_PUT, get="    ld.shared.b32 %r62, [global_smem+140];\n")
+        self.check_record(f, 4, first=3, last=4)
+
+    def test_values_per_word(self) -> None:
+        f = run(put=V4_PUT, get=V4_GET)
+        vals = [
+            json.dumps(e["value"]) for e in events(f, "handoff_put")["partition1"][:4]
+        ]
+        self.assertEqual(vals[0], vals[2])
+        self.assertEqual(vals[1], vals[3])
+        self.assertNotEqual(vals[0], vals[1])
+
+    def test_matrix(self) -> None:
+        f = run(put=MAT_PUT, get=MAT_GET)
+        self.check_record(f, 4)
+        vals = [
+            json.dumps(e["value"]) for e in events(f, "handoff_put")["partition1"][:4]
+        ]
+        self.assertEqual(len(set(vals)), 4)  # n + i + w: one value per word
+
+    def test_matrix_rows_differ_no_record(self) -> None:
+        # lane t holds t / 4: the 8 rows written to the one row differ, no record
+        put = MAT_PUT.replace("and.b32 %r53, %r1, 3", "shr.u32 %r53, %r1, 2")
+        f = run(put=put, get=MAT_GET)
+        self.assertIn("reaches", refusal(f))
+        self.assertNotIn("handoff", refusal(f))
+
+    def test_varying_word_no_record(self) -> None:
+        put = V4_PUT.replace("{%r51, %r53, %r51, %r53}", "{%r51, %r53, %r1, %r53}")
+        f = run(put=put, get=V4_GET)
+        self.assertIn("reaches", refusal(f))
+        self.assertNotIn("handoff", refusal(f))
+
+    def test_varying_address_no_record(self) -> None:
+        # the reader's address differs between threads: no get, the first refusal stays
+        get = V4_GET.replace("[global_smem+128]", "[%r72+128]")
+        f = run(put=V4_PUT, get=get)
+        self.assertIn("reaches", refusal(f))
+
+    def test_word_of_a_record_overwritten(self) -> None:
+        f = run(
+            put=V4_PUT,
+            get=V4_GET,
+            default="    st.shared.b32 [global_smem+136], %r1;\n",
+        )
+        self.assertIn("may overwrite the handoff channel %extern+128", refusal(f))
+
+    def test_ring_of_records(self) -> None:
+        f = run(put=REC_RING_PUT, get=REC_RING_GET)
+        self.assertEqual(f.refusals, [])
+        puts, gets = (
+            events(f, "handoff_put")["partition1"],
+            events(f, "handoff_get")["partition0"],
+        )
+        self.assertEqual((len(puts), len(gets)), (8, 4))
+        self.assertEqual({e["chan"] for e in puts + gets}, {"%extern+128"})
+        self.assertTrue(all("index" in e for e in puts + gets))
+        # the reader's element has static bounds (j an induction variable >= 0): no assume
+        (role,) = [r for r in f.roles if r["name"] == "partition0"]
+        self.assertFalse([s for s in _exprs(role["body"]) if s.get("op") == "assume"])
+        self.assertEqual([e for e in kir.validate(kir_of(f)) if "handoff" in e], [])
+
+    def test_ring_read_without_bounds_assumes_its_elements(self) -> None:
+        # the reader's counter steps by n (no induction variable): its record has no static
+        # bounds, so the read assumes its 4 words lie in the ring of 16
+        get = REC_RING_GET
+        f = run(put=REC_RING_PUT, get=get, read_step="%r20")
+        self.assertEqual(f.refusals, [])
+        (role,) = [r for r in f.roles if r["name"] == "partition0"]
+        self.assertIn("a read of the handoff ring %extern+128 is 4 of its 16 elements",
+                      [s.get("msg") for s in _exprs(role["body"]) if s.get("op") == "assume"])  # fmt: skip
 
 
 if __name__ == "__main__":

@@ -402,6 +402,24 @@ store of exactly its bytes by its putter is a `handoff_put` with `index` (offset
 that it lies in [0, n) (a read outside the ring stops the role: UNDECIDED). Lean keys a
 ring's values by element, so a put of one element needs no order with a read of another.
 
+A **record** (several words a putter writes together, e.g. a tile's coordinates; a ring of
+records): `st.shared.v{2,4}.{b,u,s}32` at an offset the same in every thread whose source
+registers each hold one value over the role, or a `stmatrix.m8n8.x1.shared.b16` (not
+`.trans`) whose lanes all address one 16-byte row and whose lanes 4k + w (k = 0 .. 7)
+hold one value v_w in every warp (lane t's register is word t % 4 of row t / 4: all eight
+rows are those words), by the putter rule otherwise (`Translator._record_put`). At a
+constant offset its bytes, at a dynamic offset with static bounds [lo, hi - 4W] and every
+offset lo + 4W k (W words), the bytes [lo, hi), are a ring candidate. Its reads are
+`ld.shared.v{2,4}.{b,u,s}32` and `ldmatrix.m8n8.x1.shared.b16` (lane t gets word t % 4 of
+its one row) at an offset the same in every thread, by the load rule, found by the
+constant of the offset's top-level sum as ring loads (`Translator._record_get`), and the
+32-bit loads of one word at a constant offset (a `handoff_get` with that element's
+constant `index`). In the
+second translation a record put of exactly a ring channel's bytes by its putter is one
+`handoff_put` per word, word w with `index` (offset - lo) / 4 + w, and a record read one
+`handoff_get` per word, after a KIR `assume` that its words are elements of the ring
+unless the offset's static bounds show it.
+
 **Basic induction variables** (`Translator.iv_steps`): a loop-carried register that one
 unguarded `add r, r, c` of the loop writes (c an immediate) and that enters the loop with a
 constant value (an integer, or an offset from a slot's base) holds entry + c x t at the
