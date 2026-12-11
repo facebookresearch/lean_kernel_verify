@@ -1121,6 +1121,75 @@ $L_WAIT:
         ):
             cute_to_kir.PtxVariant._clc_inputs(stub, [base], [{}], (1, 1, 1))
 
+    def test_claims(self):
+        # a variant the core translates with claims under the representative schedule
+        # (translate.translate's retry, kir.md change 18): its sync tensors are KIR workspace
+        # tensors with their word width, the KIR says `representative`, and a launch whose
+        # shared memory fits one CTA per SM gets P0-7's co-resident capacity
+        dump = json.loads((self.tmp / "dump.json").read_text())
+        rec = dump["inputs"][0]["launches"][0]["launch_records"][0]
+        rec["smem_dynamic"] = 200000
+        (self.tmp / "dump.json").write_text(json.dumps(dump))
+        real = T.translate
+
+        def claims(*args, **kw):
+            facts = real(*args, **kw)
+            facts.sync, facts.representative = {"m": 32}, ["claims"]
+            return facts
+
+        docs, prepared = [], cute_to_kir._prepared
+
+        def keep(doc, *args, **kw):
+            docs.append(doc)
+            return prepared(doc, *args, **kw)
+
+        with mock.patch.object(T, "translate", claims), \
+                mock.patch.object(cute_to_kir, "_prepared", keep):  # fmt: skip
+            variant, _host = self.run_kir()
+        # (the probe's plain loads and stores of m make the injected sync tensor invalid KIR:
+        # "only sync events access it")
+        self.assertIn("'m' is a sync tensor", variant["error"])
+        k = docs[0]
+        (m,) = k["tensors"]
+        self.assertEqual((m["role"], m["elem_bytes"], m["sync"], m["metadata"]),
+                         ("workspace", 4, {"width": 32}, False))  # fmt: skip
+        self.assertEqual(k["representative"], ["claims"])
+        self.assertEqual([i.get("capacity") for i in k["case"]["inputs"]],
+                         [{"ctas": 2}, None, None])  # fmt: skip
+        # a workspace has no intended writes (the case's `m: all` is dropped)
+        self.assertEqual(
+            [i.get("intended_writes") for i in k["case"]["inputs"]], [{}] * 3
+        )
+
+    def test_claim_only_counter(self):
+        # a sync tensor that only claims name (a work counter no data event touches, not read
+        # as metadata: translate.py gives it no data use) is a KIR tensor all the same, as the
+        # TTGIR assembly declares every sync tensor: a workspace with its word width
+        real = T.translate
+
+        def counter(*args, **kw):
+            facts = real(*args, **kw)
+            facts.sync, facts.representative = {"m": 32}, ["claims"]
+            facts.tensors["m"] = {"uses": [], "elem_bytes": 4, "metadata": False}
+            c32 = lambda v: {"e": "const", "v": v, "w": 32}  # noqa: E731
+            facts.roles[0]["body"] = [
+                {"op": "event", "ev": "gclaim", "tensor": "m", "index": c32(0), "value": c32(1),
+                 "var": "claim1", "w": 32, "loc": "lkv_e2e_probe_cute.py:23"}]  # fmt: skip
+            facts.written = []
+            return facts
+
+        with mock.patch.object(T, "translate", counter):
+            variant, _host = self.run_kir()
+        self.assertNotIn("error", variant)
+        k = json.loads(Path(variant["kir"]).read_text())
+        self.assertEqual(kir.validate(k), [])
+        (m,) = k["tensors"]
+        self.assertEqual(
+            (m["name"], m["kind"], m["role"], m["elem_bytes"], m["sync"], m["metadata"], m["segments"]),
+            ("m", "global", "workspace", 4, {"width": 32}, False, None),
+        )  # fmt: skip
+        self.assertEqual(k["representative"], ["claims"])
+
     def test_write_set(self):
         dump = json.loads((self.tmp / "dump.json").read_text())
         records = [dump["inputs"][0]["launches"][0]["launch_records"][0]]

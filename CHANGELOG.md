@@ -668,3 +668,7 @@ First public release.
 - PTX translation: a CLC try_cancel without `.multicast::cluster::all` in a cluster, issued by
   one fixed CTA of each cluster and queried only there; a peer that waits for a response that
   never lands fails P0-4 (`tests/ptx/test_sync.py`, `tests/lean/cluster_clc_local`).
+- PTX translation: the claims retry (claims under the representative schedule, KIR change
+  18) for CuTe kernels too, whose assembly emits the sync tensors (also a counter that only
+  claims touch), `representative` and P0-7's `capacity` (`tests/ptx/test_proto.py`,
+  `tests/ptx/test_integration.py` `CuteProbe.test_claims`, `test_claim_only_counter`).

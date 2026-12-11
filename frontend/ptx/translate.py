@@ -249,13 +249,13 @@ def translate(ptx_text: str, entry: str, launch_records: list, pol: dict,
               module=None) -> Facts:  # fmt: skip
     """The Facts of one kernel; a refusal stops the variant. `module`: ptx_text already
     parsed (never modified: the translation works on a copy of the entry function). A
-    TLX/Triton variant refused because a data value reaches a root, without the policy
+    variant (either family) refused because a data value reaches a root, without the policy
     gsync (and not opted out of it, `gsync` False), whose entry has a fetch-add the census
     reads as a work claim or a last-arriver ticket, is translated again with gsync and its
     claims under the representative schedule (`auto_claims`): it keeps that translation if
     it has no refusal, else the first refusal with why the claims did not carry it."""
     facts = _translate_once(ptx_text, entry, launch_records, pol, module)
-    if (facts.refusals and pol.get("family") == "ttgir" and "gsync" not in pol
+    if (facts.refusals and pol.get("family") in ("ttgir", "cute") and "gsync" not in pol
             and _DATA_ROOT.search(facts.refusals[0]["msg"])
             and auto_claims(ptx_text, entry, pol, module)):  # fmt: skip
         again = _translate_once(ptx_text, entry, launch_records,

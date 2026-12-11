@@ -1177,13 +1177,18 @@ key is off.
 - *Exchanges*: an `atom.exch` of a sync word is a store of its operand (`gsig`), its old
   value Data (Triton's last arriver resets its ticket word with `tl.atomic_xchg(cnt, 0)`;
   the evaluation checks that the store follows the word's last claim, specs.md "P0-7").
-- *Automatic claims* (TLX/Triton, `translate.translate`): a variant refused because a data
-  value reaches a root, translated without the policy key `gsync` (and not with `gsync`
+- *Automatic claims* (both families, `translate.translate`): a variant refused because a
+  data value reaches a root, translated without the policy key `gsync` (and not with `gsync`
   false), whose entry has a fetch-add the census classifies as a claim or a ticket, is
   translated again with `gsync` and `claims: "representative"`; it keeps that translation if
   it is not refused, else its first refusal with the second's reason. Every PASS of such a
   KIR is reported UNDECIDED (`PASS on one feasible schedule only`), every FAIL is
-  witnessed by the representative schedule (specs.md "P0-7").
+  witnessed by the representative schedule (specs.md "P0-7"). A CuTe variant's KIR gets its
+  sync tensors as workspace tensors (no `intended_writes` entry; also a counter that only
+  claims touch, as the TTGIR assembly declares every sync tensor), `representative`, and
+  P0-7's `capacity` where the launch's dynamic shared memory fits one CTA per SM
+  (`cute/to_kir.PtxVariant.assemble`, also for its P1 KIR); protocol regions in a CuTe
+  kernel are refused (gap).
 - *Relay channels* (case `relay_channels: [{symbol, start, slots, stride, name?}]`): a shared
   array region (`symbol` a regex of the shared symbol, from byte `start`) of `slots` slots of
   `stride` bytes, written once per slot and CTA (a claim ring): a st.shared to slot k is an

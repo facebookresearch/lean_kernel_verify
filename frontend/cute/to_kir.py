@@ -608,6 +608,7 @@ class PtxVariant(Variant):
         self.case, self.rec, self.launched = case, rec, launched
         self.dump_sms = dump.get("num_sms")  # (CLC: _clc_inputs)
         self.clc_tensors: list = []  # Facts.clc: sync.clc_tensors (_clc_inputs)
+        self.sync: dict = {}  # Facts.sync: {sync tensor: word bits} (policy gsync)
         self.dsl_version = dump["dsl"]["version"]
         self.cls = rec["callable"].rsplit(".", 1)[-1]
         self.notes = case.get("kernels", {}).get(self.cls, {})
@@ -660,6 +661,19 @@ class PtxVariant(Variant):
             inp["params"].update(_record_values(table, record, facts.params))
             inp["params"].update(vals)
             inp["grid"] = record["grid"]
+        if facts.protocols:
+            raise Unsupported("gsync", "protocols", "protocol regions in a CuTe kernel (gap: "
+                              "the outcome tables are the TTGIR assembly's)")  # fmt: skip
+        self.sync = dict(facts.sync)
+        for inp, record in zip(inputs, records) if facts.sync else ():
+            # a sync tensor is a workspace, no output; P0-7's co-resident capacity
+            # (kir.md change 18) where the shared memory fits one CTA per SM
+            if "intended_writes" in inp:  # (a copy: the inputs share the notes' dict)
+                inp["intended_writes"] = {t: w for t, w in inp["intended_writes"].items()
+                                          if t not in facts.sync}  # fmt: skip
+            smem = int(record.get("smem_dynamic") or 0)
+            if smem and _ptx("sync").MAX_SHARED_MEM // smem == 1:
+                inp["capacity"] = {"ctas": int(self.dump_sms or 0)}
         if facts.clc:  # one input per CLC schedule (ptx/sync.py with_clc)
             inputs = self._clc_inputs(inputs, records, facts.cluster)
         host = {n for n, d in self.descs.items() if d["kind"] != "bulk"}
@@ -667,13 +681,34 @@ class PtxVariant(Variant):
                   "body": reroll(_innermost_first(r["body"], host))} for r in facts.roles]  # fmt: skip
         grid = [E.to_json(E.const(g, 32)) for g in records[0]["grid"]]
         self.values = values
-        return self.document("ptx", facts.target, grid, facts.barriers, roles, inputs)
+        doc = self.document("ptx", facts.target, grid, facts.barriers, roles, inputs)
+        if (
+            facts.representative
+        ):  # kir.md change 18: claims on the representative schedule
+            doc["representative"] = list(facts.representative)
+        return doc
 
     def tensors(self) -> list:
+        out = super().tensors()
+        # a sync tensor that only sync events name (a work counter only claims touch: no data
+        # use, not read as metadata) is declared all the same, as the TTGIR assembly declares
+        # every sync tensor (Facts.sync), where Variant.tensors skips a tensor with no use
+        have = {t["name"] for t in out}
+        for name in self.sync:
+            if name in have or name not in self.k.tensors:
+                continue
+            k = self.k.tensors[name]
+            shape, strides = self._storage(k)
+            out.append({"name": name, "kind": "global", "elem_bytes": k["elem_bytes"],
+                        "shape": [E.to_json(x) for x in shape], "strides": [E.to_json(x) for x in strides],
+                        "segments": None, "role": "workspace", "metadata": False})  # fmt: skip
+        for t in out:
+            w = self.sync.get(t["name"])
+            if w:  # kir.md change 18: a sync tensor (Facts.sync, policy gsync)
+                t.update(role="workspace", metadata=False, segments=None, elem_bytes=w // 8,
+                         sync={"width": w})  # fmt: skip
         return (
-            super().tensors()
-            + [self._desc(n, d) for n, d in self.descs.items()]
-            + self.clc_tensors
+            out + [self._desc(n, d) for n, d in self.descs.items()] + self.clc_tensors
         )
 
     def _clc_inputs(self, inputs: list, records: list, cluster: tuple) -> list:

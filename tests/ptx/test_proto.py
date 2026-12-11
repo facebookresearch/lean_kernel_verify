@@ -544,7 +544,17 @@ class Tickets(unittest.TestCase):
     def test_refused_at_a_data_root_translated_again_with_claims(self) -> None:
         self.claimed(self.ticket())
         self.claimed(self.ticket(LAST_MOD))
-        # opted out of gsync: no retry; a CuTe variant: no retry
+        # a CuTe variant too (its assembly takes the sync tensors and `representative`:
+        # tests/ptx/test_integration.py CuteProbe.test_claims)
+        body = TICKET.replace("LAST", LAST_ARRIVER).replace("RESET", "")
+        f = run(body, family="cute", ptrs=("cnt", "out"), scalars=(), threads=32)
+        self.assertEqual(
+            (f.refusals, f.sync, f.representative), ([], {"cnt": 32}, ["claims"])
+        )
+        (c,) = events(f, "gclaim")
+        self.assertEqual((c["tensor"], c["value"]["v"]), ("cnt", 1))
+        self.assertEqual(kir_errors(f), [])
+        # opted out of gsync: no retry
         (r,) = self.ticket(gsync=False).refusals
         self.assertIn("(slice soundness)", r["msg"])
         self.assertNotIn("translated again", r["msg"])
