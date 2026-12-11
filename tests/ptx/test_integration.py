@@ -1691,6 +1691,12 @@ class WriteSet(unittest.TestCase):
         self.assertEqual(T.plain_tensors([snap, snap], [set(), {"cu"}]), {"w"})
         other = {**snap, "w": t(base + 256, [base + 300])}
         self.assertEqual(T.plain_tensors([snap, other]), {"cu"})
+        # storages that overlap (one inside another's), below 2^32 so only the spans decide:
+        # a value in the outer storage past the inner one's end is an address
+        nest = {"outer": {"kind": "tensor", "dtype": "int64", "storage": [4096, 65536]},
+                "inner": {"kind": "tensor", "dtype": "int64", "storage": [8192, 8256]},
+                "p": t(65536, [16384]), "q": t(65600, [100])}  # fmt: skip
+        self.assertEqual(T.plain_tensors([nest]), {"q"})
 
     def test_call_is_unknown(self):
         # A called device function may store anywhere (the op table refuses the call),

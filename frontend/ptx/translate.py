@@ -150,6 +150,7 @@ with frontend/kir.py.
 import argparse
 import bisect
 import importlib.util
+import itertools
 import json
 import re
 import sys
@@ -1157,10 +1158,13 @@ def plain_tensors(snapshots: list, stale: list | tuple = ()) -> frozenset:
     spans = sorted({tuple(a["storage"]) for snap in snapshots for a in snap.values()
                     if a.get("kind") == "tensor"})  # fmt: skip
     starts = [lo for lo, _hi in spans]
+    # the furthest end of the spans that start at or below each start: storages may overlap
+    # (one inside another), so the span starting nearest below a value need not hold it
+    reach = list(itertools.accumulate((hi for _lo, hi in spans), max))
 
     def address(v: int) -> bool:
         k = bisect.bisect_right(starts, v) - 1
-        return v >= 1 << 32 or (k >= 0 and v < spans[k][1])
+        return v >= 1 << 32 or (k >= 0 and v < reach[k])
 
     out = None
     for k, snap in enumerate(snapshots):
