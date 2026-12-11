@@ -19,7 +19,8 @@ Registers are mutable slots, not SSA values: `env` maps each register to
   * Data(origin): a value the model drops (floats, shared-memory contents, data loads,
     an address transformed by more than adds and selects, e.g. a tcgen05 smem
     descriptor: its value depends on where the buffer is; but not a mask that keeps the
-    bits the symbol's alignment does not fix, cluster.masked).
+    bits the symbol's alignment does not fix, cluster.masked; AddrBits keeps such an
+    address's expression for the bit operations that may give the address back).
     Data reaching a root (an event operand, a branch condition, an address, a predicate,
     a barrier field, a work anchor) is the slice soundness error, named by its origin.
     WarpData is Data known to be the same in all lanes of each warp (a vote.sync of
@@ -164,11 +165,12 @@ class WarpData(Data):
 
 @dataclass(frozen=True)
 class AddrBits(Data):
-    """Data that is a shared-memory address under bit operations, in a P1-2 pass, a
-    translation with handoff channels (Translator.write) or one with counter words (KIR
-    change 35): shifts
-    and and / or / xor carry its expression `expr` on (Translator._value), so that a
-    swizzle of the address can give an exact address again (bulk.unswizzle); everything
+    """Data that is an address under bit operations, `expr` the register's value at its
+    width: shifts, and / or / xor, integer cvt and mov packs carry it on (Translator._value,
+    _from_bits) and the warp-specialize captures store it (_capture_values), so that a
+    swizzle of a shared-memory address in a P1-2 pass, a translation with handoff channels
+    or one with counter words (KIR change 35; bulk.unswizzle) or bits that all come back to
+    their places (expr.unsplit) can give an exact address again; everything
     else reads it as data."""
 
     expr: tuple = ()
@@ -3087,6 +3089,8 @@ class Translator:
         known = 0
         for op in elems:
             v = self.operand_value(op, w)
+            if isinstance(v, AddrBits):  # an address's bits (an i64's half): exact
+                v = v.expr
             if not isinstance(v, Data):
                 v = self.uniform(E.resize(v, w, False) if E.width(v) != w else v)
             if (
@@ -3961,7 +3965,10 @@ class Translator:
     def write(self, reg: str, v) -> None:
         """Assign a register at its declared width (a narrower or wider value is extended
         or truncated by the callers' types; here only zero-extended or truncated)."""
-        if not isinstance(v, Data):
+        if isinstance(v, AddrBits):
+            if E.width(v.expr) != _reg_width(self.k.fn.regs.get(reg, "b32")):
+                v = Data(v.origin)  # (AddrBits holds the register's value at its width)
+        elif not isinstance(v, Data):
             w = _reg_width(self.k.fn.regs.get(reg, "b32"))
             if E.width(v) != w:
                 v = E.resize(v, w, False)
@@ -3970,10 +3977,12 @@ class Translator:
             # on where the buffer is, which the model does not know; but the peer-bit
             # mask of a CTA pair's barrier names the pair's even CTA (cluster.py), a mask
             # that keeps every bit the symbol's alignment does not fix only clears offset
-            # bits (cluster.masked), and in a P1-2 pass, a translation with handoff channels
+            # bits (cluster.masked), in a P1-2 pass, a translation with handoff channels
             # (the footprints of the shared writes, _handoff_clobber) or one with counter
-            # words (the footprints of the writes that may touch them), a swizzle below the
-            # symbol's alignment keeps the address exact (bulk.unswizzle).
+            # words (the footprints of the writes that may touch them) a swizzle below the
+            # symbol's alignment keeps the address exact (bulk.unswizzle), and bits that
+            # only move give the address back where they are all put back in place
+            # (_addr_bits).
             from . import bulk  # (they import this module)
             from .cluster import masked, peer
 
@@ -3989,7 +3998,7 @@ class Translator:
                 peer(self, v)
                 or masked(self, v)
                 or (bulk.unswizzle(self, v) if exact else None)
-                or (AddrBits(origin, v) if exact else Data(origin))
+                or self._addr_bits(v, origin)
             )
         if not isinstance(v, Data):
             v = self.scalarize(v)
@@ -3998,6 +4007,33 @@ class Translator:
                     v, (self.loc(), self.cur.line if self.cur else 0)
                 )
         self.env[reg] = v
+
+    def _addr_bits(self, v, origin: str):
+        """v, an exact value an address's bits make (E.reserved, _transformed): the
+        address itself if v puts all of its bits back in place (E.unsplit: an i64
+        address stored as two i32 halves and put together again), else AddrBits, data
+        that carries v (Translator._result)."""
+        u = E.unsplit(v)
+        if u is not None and not _transformed(u):
+            return u
+        return AddrBits(origin, v)
+
+    def _from_bits(self, r, origin: str):
+        """r, an instruction's result computed from an AddrBits operand of origin
+        `origin`: in a P1-2 or P1-3 pass, a translation with handoff channels or one with
+        counter words r itself (write() takes it as the result of exact operands:
+        bulk.unswizzle); else the address r's bits make (_addr_bits), or AddrBits with that
+        first transformation's origin, as Data keeps it."""
+        from . import bulk  # (it imports this module)
+
+        if (
+            bulk.of(self) is not None
+            or bool(self.k.handoffs)
+            or bool(self.k.counters)
+            or not (E.reserved(r) and _transformed(r))
+        ):
+            return r
+        return self._addr_bits(r, origin)
 
     def operand(self, i, k: int, w: int | None = None, signed: bool = False):
         """Operand k of i as an integer expression of width w (extended by `signed` or
@@ -4173,16 +4209,16 @@ class Translator:
 
     def _result(self, i, mn, base, args, w, signed) -> list:
         """_value's results from its operands `args`: data if an operand is data, else the
-        arithmetic; a swizzle's bit operations on an address (AddrBits: P1-2, handoff
-        channels) are exact, for bulk.unswizzle."""
-        if base in ("shl", "shr", "and", "or", "xor") and any(
-            isinstance(a, AddrBits) for a in args
-        ):
+        arithmetic; bit operations on an address (AddrBits) are exact, for bulk.unswizzle
+        and for the bits put back into the address (_from_bits)."""
+        bits = next((a for a in args if isinstance(a, AddrBits)), None)
+        if base in ("shl", "shr", "and", "or", "xor") and bits is not None:
             ex = [a.expr if isinstance(a, AddrBits) else a for a in args]
             if not any(isinstance(a, Data) for a in ex) and all(
                 E.width(a) == w for a in ex[: 1 if base in ("shl", "shr") else 2]
             ):
-                return [self._arith(i, mn, base, ex, w, signed)]
+                r = self._arith(i, mn, base, ex, w, signed)
+                return [self._from_bits(r, bits.origin)]
         data = next((a for a in args if isinstance(a, Data)), None)
         if data is not None:
             return [self._data(data.origin, args)] * len(_dest_regs(i))
@@ -4336,6 +4372,8 @@ class Translator:
         dst, src = i.operands[0], i.operands[1]
         if dst[0] == "vec":  # unpack: mov.b32 {lo, hi}, x
             x = self.operand(i, 1)
+            bits = x if isinstance(x, AddrBits) else None
+            x = x if bits is None else bits.expr
             out, pos = [], 0
             for op in dst[1]:
                 w = (
@@ -4343,12 +4381,15 @@ class Translator:
                     if op[0] == "reg"
                     else 16
                 )
-                out.append(x if isinstance(x, Data) else
-                           E.trunc(E.bin("lshr", x, E.const(pos, E.width(x))), w))  # fmt: skip
+                v = (x if isinstance(x, Data) else
+                     E.trunc(E.bin("lshr", x, E.const(pos, E.width(x))), w))  # fmt: skip
+                out.append(v if bits is None else self._from_bits(v, bits.origin))
                 pos += w
             return out
         if src[0] == "vec":  # pack: mov.b64 x, {lo, hi}
             vals = [self.operand_value(op) for op in src[1]]
+            bits = next((v for v in vals if isinstance(v, AddrBits)), None)
+            vals = [v.expr if isinstance(v, AddrBits) else v for v in vals]
             if any(isinstance(v, Data) for v in vals):
                 from . import sync  # (it imports this module)
 
@@ -4365,7 +4406,7 @@ class Translator:
             for v in vals:
                 out = E.bin("or", out, E.shl_bits(E.resize(v, w, False), pos))
                 pos += E.width(v)
-            return [out]
+            return [out if bits is None else self._from_bits(out, bits.origin)]
         types = _types(i.opcode)
         return [self.operand(i, 1, types[-1][1] if types else None)]
 
@@ -4380,7 +4421,10 @@ class Translator:
             self.fail(i, "integer cvt with rounding")
         (dk, dw), (sk, sw) = types
         a = self.operand(i, 1)
-        if isinstance(a, Data):
+        bits = a if isinstance(a, AddrBits) else None
+        if bits is not None:  # the conversion of the bits it carries (not the bits)
+            a = bits.expr
+        elif isinstance(a, Data):
             return a
         if mn == "cvt.sat":
             v = E.cvt_sat(a, dw, dk == "s", sw, sk == "s")
@@ -4388,7 +4432,8 @@ class Translator:
             v = E.cvt_int(a, dw, sw, sk == "s")
         reg = _dest_regs(i)[0]
         rw = _reg_width(self.k.fn.regs.get(reg, "b32")) if reg else dw
-        return E.resize(v, rw, dk == "s") if rw > dw else v
+        v = E.resize(v, rw, dk == "s") if rw > dw else v
+        return v if bits is None else self._from_bits(v, bits.origin)
 
     def _setp(self, i, types, ndst=None):
         # The type may precede the comparison: `setp.u32.eq` (Triton's CLC asm). `set`

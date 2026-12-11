@@ -27,7 +27,11 @@ may be elected; a TMA landing through a packed sub-byte descriptor may touch any
 Each arm of an if (on a uniform value or per warp) counts the default's fork barriers
 from the If. The op table's shared-memory writers are all covered: each has a kind of
 interp.SHARED_WRITERS and reaches a capture hook through the dispatch of its class and a
-P1-2 rule (bulk.py).
+P1-2 rule (bulk.py). A pointer captured as two 32-bit halves (AddressHalves: the high
+half an address's bits, interp.AddrBits) is the pointer again where the worker puts the
+halves together (expr.unsplit), a TMA descriptor's address the default wrote in its
+prologue too; halves that do not make the address stay data, and the high half is a
+capture like any other for the writes over it.
 """
 
 import re
@@ -127,8 +131,8 @@ _PREDS = {"early": ("%p5", "%p8"), "default": ("%p5", "%p8"), "late": ("%p10", "
           "after": ("%p10", "%p9")}  # fmt: skip
 
 
-def kernel(cluster: int = 1, text: str = BODY, **hooks: str) -> str:
-    decl = ", ".join(_DECL[k].format(i=i) for i, (k, _n, _v) in enumerate(PARAMS))
+def kernel(cluster: int, text: str, hooks: dict, params: list = PARAMS) -> str:
+    decl = ", ".join(_DECL[k].format(i=i) for i, (k, _n, _v) in enumerate(params))
     body = text.format(**{h: hooks.get(h, "").replace("{one}", _PREDS[h][0]).replace(
         "{elect}", _PREDS[h][1]) for h in _PREDS})  # fmt: skip
     req = f".reqnctapercluster {cluster}, 1, 1\n" if cluster > 1 else ""
@@ -151,18 +155,28 @@ def kernel(cluster: int = 1, text: str = BODY, **hooks: str) -> str:
 
 
 def run(cluster: int = 1, text: str = BODY, **hooks: str) -> "T.Facts":
-    params = []
-    for i, (k, name, v) in enumerate(PARAMS):
+    return run_kernel(cluster, text, hooks)
+
+
+def run_kernel(
+    cluster: int, text: str, hooks: dict, params: list = PARAMS, p1: list | None = None
+) -> "T.Facts":
+    """The kernel of `text` with `hooks` and `params` translated (`p1`: a P1 pass of
+    those specs); a parameter valued "scratch" is Triton's global scratch."""
+    recs = [{"block": [256, 1, 1], "cluster": [cluster, 1, 1], "grid": [2, 1, 1],
+             "params": []}]  # fmt: skip
+    for i, (k, name, v) in enumerate(params):
         p = {"i": i, "ptx": f"k_param_{i}", "name": name, "kind": _KIND[k],
              "size": _SIZE[k], "value": v}  # fmt: skip
-        params.append(p)
-    recs = [{"block": [256, 1, 1], "cluster": [cluster, 1, 1], "grid": [2, 1, 1],
-             "params": params}]  # fmt: skip
+        if v == "scratch":
+            p["value"], p["scratch"] = None, {"bytes": 1024, "align": 128}
+        recs[0]["params"].append(p)
     table = T.param_table(recs, "ttgir", None, [])
-    pol = T.policy(
-        "ttgir", src_root=SRC, params=table, tensors={"x": {"elem_bytes": 4}}
-    )
-    return T.translate(kernel(cluster, text, **hooks), "k", recs, pol)
+    sizes = {"x": 4, "o": 2}
+    tensors = {n: {"elem_bytes": sizes[n]} for _k, n, _v in params if n in sizes}
+    pol = T.policy("ttgir", src_root=SRC, params=table, tensors=tensors,
+                   **({"p1": p1} if p1 else {}))  # fmt: skip
+    return T.translate(kernel(cluster, text, hooks, params), "k", recs, pol)
 
 
 def _statements(stmts: Iterable[dict]) -> Iterator[dict]:
@@ -625,6 +639,193 @@ class Captures(unittest.TestCase):
              if interp.shared_write(k) not in bulk.ELSEWHERE and not reaches_p1_2(k)],
             [],
         )  # fmt: skip
+
+
+# A 64-bit address passed as a capture in two 32-bit halves (LLVM splits a store of a
+# pointer at an offset that is no multiple of 8): the default stores x + 4 (n + 7) as
+# its low half at +32 and its high half (shr.u64 by 32, an address's bits) at +36;
+# partition0 loads both into 64-bit registers and puts them back together.
+_CAPTURE = "    st.shared.b32 [global_smem+32], %r40;\n"
+_USE = ("    ld.shared.b32 %r4, [global_smem+32];\n    barrier.sync 1;\n"
+        "    mul.wide.s32 %rd2, %r4, 4;\n    add.s64 %rd3, %rd1, %rd2;\n")  # fmt: skip
+_ADDR = "    mul.wide.s32 %rd20, %r40, 4;\n    add.s64 %rd21, %rd1, %rd20;\n"
+_SPLIT = _ADDR + ("    shr.u64 %rd22, %rd21, 32;\n    st.shared.b32 [global_smem+36], %rd22;\n"
+                  "    st.shared.b32 [global_smem+32], %rd21;\n")  # fmt: skip
+_JOIN = ("    ld.shared.b32 %rd30, [global_smem+36];\n    ld.shared.b32 %rd31, [global_smem+32];\n"
+         "    barrier.sync 1;\n    shl.b64 %rd32, %rd30, 32;\n    or.b64 %rd3, %rd32, %rd31;\n")  # fmt: skip
+# the halves of a mov unpack, packed again; of two cvts, widened again (the high one
+# sign-extended: its upper bits are shifted out)
+_PACK = _ADDR + ("    mov.b64 {{%r50, %r51}}, %rd21;\n"
+                 "    st.shared.v2.b32 [global_smem+32], {{%r50, %r51}};\n")  # fmt: skip
+_UNPACK = ("    ld.shared.v2.b32 {{%r60, %r61}}, [global_smem+32];\n"
+           "    barrier.sync 1;\n    mov.b64 %rd3, {{%r60, %r61}};\n")  # fmt: skip
+_CVT = _ADDR + ("    cvt.u32.u64 %r50, %rd21;\n    shr.u64 %rd22, %rd21, 32;\n"
+                "    cvt.u32.u64 %r51, %rd22;\n    st.shared.b32 [global_smem+32], %r50;\n"
+                "    st.shared.b32 [global_smem+36], %r51;\n")  # fmt: skip
+_WIDEN = ("    ld.shared.b32 %r60, [global_smem+32];\n"
+          "    ld.shared.b32 %r61, [global_smem+36];\n    barrier.sync 1;\n"
+          "    cvt.u64.u32 %rd30, %r60;\n    cvt.s64.s32 %rd31, %r61;\n"
+          "    shl.b64 %rd32, %rd31, 32;\n    or.b64 %rd3, %rd32, %rd30;\n")  # fmt: skip
+
+
+def halves(store: str = _SPLIT, use: str = _JOIN) -> str:
+    """BODY with the capture of `store` (the default) and `use` (partition0, which
+    stores at the address in %rd3)."""
+    assert _CAPTURE in BODY and _USE in BODY
+    return BODY.replace(_CAPTURE, store).replace(_USE, use)
+
+
+# The default builds an in-kernel descriptor of o (box 64 rows x 32 bf16 columns): its
+# staging buffer at smem+1024 zeroed by warp 0 and filled by thread 0, copied by warp 0 to
+# this CTA's 128 scratch bytes; it passes the descriptor's address in halves at +44 and
+# +48. partition0 puts it back together; its elected lane stores the box at (column 0,
+# row 32) from smem+8192 (TLX's tl.make_tensor_descriptor before tlx.async_tasks()).
+DESC_PARAMS = PARAMS + [("ptr", "o", 0x40000), ("b32", "rows", 70),
+                        ("ptr", "__global_scratch", "scratch")]  # fmt: skip
+_BUILD = """    ld.param.u64 %rd40, [k_param_9];
+    mov.u32 %r60, %ctaid.x;
+    mul.wide.u32 %rd41, %r60, 128;
+    add.s64 %rd42, %rd40, %rd41;
+    ld.param.b32 %r61, [k_param_8];
+    add.s32 %r62, %r30, 1024;
+    shl.b32 %r63, %r1, 2;
+    add.s32 %r64, %r62, %r63;
+    mov.b32 %r65, 0;
+    setp.lt.u32 %p30, %r1, 32;
+    @%p30 st.shared.b32 [%r64], %r65;
+    @!%p5 bra $FILLED;
+    cvt.u64.u32 %rd43, %r62;
+    ld.param.u64 %rd44, [k_param_7];
+    tensormap.replace.tile.global_address.shared::cta.b1024.b64 [%rd43], %rd44;
+    tensormap.replace.tile.rank.shared::cta.b1024.b32 [%rd43], 0x1;
+    tensormap.replace.tile.box_dim.shared::cta.b1024.b32 [%rd43], 0x0, 32;
+    tensormap.replace.tile.box_dim.shared::cta.b1024.b32 [%rd43], 0x1, 64;
+    tensormap.replace.tile.global_dim.shared::cta.b1024.b32 [%rd43], 0x0, 128;
+    tensormap.replace.tile.global_dim.shared::cta.b1024.b32 [%rd43], 0x1, %r61;
+    tensormap.replace.tile.global_stride.shared::cta.b1024.b64 [%rd43], 0x0, 256;
+    tensormap.replace.tile.element_stride.shared::cta.b1024.b32 [%rd43], 0x0, 1;
+    tensormap.replace.tile.elemtype.shared::cta.b1024.b32 [%rd43], 0xa;
+    tensormap.replace.tile.swizzle_mode.shared::cta.b1024.b32 [%rd43], 0x2;
+$FILLED:
+    cvt.u64.u32 %rd45, %r62;
+    @%p30 tensormap.cp_fenceproxy.global.shared::cta.tensormap::generic.release.gpu.sync.aligned [%rd42], [%rd45], 0x80;
+    cvta.global.u64 %rd46, %rd42;
+    shr.u64 %rd47, %rd46, 32;
+    st.shared.b32 [global_smem+48], %rd47;
+    st.shared.b32 [global_smem+44], %rd46;
+"""
+_TMA_STORE = """    ld.shared.b32 %rd50, [global_smem+48];
+    ld.shared.b32 %rd51, [global_smem+44];
+    barrier.sync 1;
+    shl.b64 %rd52, %rd50, 32;
+    or.b64 %rd53, %rd52, %rd51;
+    mov.b32 %r70, 0;
+    mov.b32 %r71, 32;
+    add.s32 %r72, %r30, 8192;
+    elect.sync %r73|%p31, -1;
+    @%p31 cp.async.bulk.tensor.2d.global.shared::cta.bulk_group [%rd53, {{%r70, %r71}}], [%r72];
+    @%p31 cp.async.bulk.commit_group;
+    @%p31 cp.async.bulk.wait_group.read 0;
+"""
+_STORE_X = "    setp.eq.u32 %p4, %r1, 192;\n    @%p4 st.global.b32 [%rd3], %r3;\n"
+
+
+class AddressHalves(unittest.TestCase):
+    """The bits of an address: data at every root (AddrBits), carried through shifts,
+    truncations, extensions, packs and the captures, and the address again where they
+    are all put back in place (expr.unsplit)."""
+
+    def body(self, f: "T.Facts", role: str) -> list:
+        return next(r["body"] for r in f.roles if r["name"] == role)
+
+    def test_put_back_together(self) -> None:
+        # partition0 gets the address the default split, whichever way the halves are
+        # taken apart and put together: the same KIR as with n + 7 itself as the capture
+        whole = "    ld.shared.b64 %rd3, [global_smem+32];\n    barrier.sync 1;\n"
+        want = self.body(run(), "partition0")
+        for name, text in (("shr and or", halves()), ("mov packs", halves(_PACK, _UNPACK)),
+                           ("cvt", halves(_CVT, _WIDEN)), ("one load", halves(use=whole)),
+                           ("stored twice", halves(_SPLIT + _SPLIT))):  # fmt: skip
+            f = run(1, text)
+            self.assertEqual(f.refusals, [], name)
+            self.assertEqual(self.body(f, "partition0"), want, name)
+
+    def test_not_the_address(self) -> None:
+        # bits that do not make the address stay data: a high half of another address,
+        # a shift by 31, a sign-extended low half (its upper bits meet the high half), a
+        # high half cut to 16 bits (cvt converts the bits it carries)
+        cut = _CVT.replace("    st.shared.b32 [global_smem+36], %r51;\n",
+                           "    cvt.u32.u16 %r52, %r51;\n    st.shared.b32 [global_smem+36], %r52;\n")  # fmt: skip
+        self.assertNotEqual(cut, _CVT)
+        for text in (
+            halves(_SPLIT.replace("shr.u64 %rd22, %rd21, 32",
+                                  "add.s64 %rd23, %rd21, 4;\n    shr.u64 %rd22, %rd23, 32")),
+            halves(use=_JOIN.replace("shl.b64 %rd32, %rd30, 32", "shl.b64 %rd32, %rd30, 31")),
+            halves(use=_JOIN.replace("ld.shared.b32 %rd31", "ld.shared.s32 %rd31")),
+            halves(cut, _WIDEN),
+        ):  # fmt: skip
+            f = run(1, text)
+            self.assertIn("data value from an address transformed by ld.shared.b32",
+                          refusal(f))  # fmt: skip
+            self.assertIn("reaches a global address", refusal(f))
+
+    def test_writes_of_the_high_half(self) -> None:
+        # the high half is a capture like any other: one thread's store of it, another
+        # value stored over it before the first fork barrier or an asynchronous landing
+        # leave it unknown; another role's write of it after partition0 read it is
+        # refused; a synchronous write before the store and one beside it change nothing
+        one = "    @{one} st.shared.b32 [global_smem+AT], %r1;\n"
+        for store in (_SPLIT.replace("    st.shared.b32 [global_smem+36]",
+                                     "    @%p5 st.shared.b32 [global_smem+36]"),
+                      _SPLIT + "    st.shared.b32 [global_smem+36], %r1;\n"):  # fmt: skip
+            self.assertIn(UNKNOWN, refusal(run(1, halves(store))))
+        f = run(1, halves(), default=one.replace("AT", "36"))
+        self.assertIn(UNKNOWN, refusal(f))
+        self.assertIn(UNKNOWN, refusal(run(1, halves(), early=tma(0))))
+        f = run(1, halves(), late=one.replace("AT", "36"))
+        self.assertIn(OVERWRITE, refusal(f))
+        for hook, at in (("early", "36"), ("late", "40")):
+            f = run(1, halves(), **{hook: one.replace("AT", at)})
+            self.assertEqual(f.refusals, [], (hook, at))
+
+    def test_descriptor_address(self) -> None:
+        # the descriptor the default wrote in its prologue, reached through the halves:
+        # partition0's TMA store is a gstore of o (P0) and a bulk store reading this CTA's
+        # tensormap in the scratch (P1-2)
+        text = BODY.replace(_CAPTURE, _CAPTURE + _BUILD).replace(_USE + _STORE_X,
+                                                                  _TMA_STORE)  # fmt: skip
+        f = run_kernel(1, text, {}, DESC_PARAMS)
+        self.assertEqual(f.refusals, [])
+        self.assertEqual(f.written, ["o", "x"])
+        evs = [s for s in _statements(self.body(f, "partition0")) if s["op"] == "event"]
+        self.assertEqual([(s["ev"], s.get("tensor")) for s in evs], [("gstore", "o")])
+        g = run_kernel(1, text, {}, DESC_PARAMS, ["P1-2"])
+        self.assertEqual((g.refusals, g.p1), ([], ["P1-2"]))
+        (store,) = [s for s in _statements(self.body(g, "partition0"))
+                    if s["op"] == "event" and s["ev"] == "bulk_store"]  # fmt: skip
+        self.assertEqual(store["tmap"]["base"], "__global_scratch")
+        # the high half of the next 128 bytes': no descriptor this role or the prologue wrote
+        other = text.replace("shr.u64 %rd47, %rd46, 32;",
+                             "add.s64 %rd48, %rd46, 128;\n    shr.u64 %rd47, %rd48, 32;")  # fmt: skip
+        self.assertIn("reaches a TMA descriptor address",
+                      refusal(run_kernel(1, other, {}, DESC_PARAMS)))  # fmt: skip
+
+    def test_bit_moves(self) -> None:
+        a = E.bin("add", E.var("%g:x", 64), E.ext(E.var("n", 32), 64, True))
+        lo = E.ext(E.trunc(a, 32), 64, False)
+        hi = E.ext(E.trunc(E.bin("lshr", a, E.const(32, 64)), 32), 64, False)
+        top = E.bin("shl", hi, E.const(32, 64))
+        for e in (E.bin("or", top, lo), E.bin("add", lo, top), E.bin("xor", top, lo),
+                  E.bin("or", E.bin("and", a, E.const(-1 << 32, 64)),
+                        E.bin("and", a, E.const(0xFFFFFFFF, 64))),
+                  E.bin("or", E.shl_bits(hi, 32), lo)):  # fmt: skip
+            self.assertIs(E.unsplit(e), a)
+        self.assertEqual(E.unsplit(E.bin("lshr", lo, E.const(32, 64))), E.const(0, 64))
+        # bits that meet (an add could carry), are missing, or are not a's in place
+        for e in (E.bin("add", lo, E.bin("shl", hi, E.const(31, 64))), top, lo,
+                  E.bin("or", E.bin("shl", lo, E.const(32, 64)), hi),
+                  E.bin("or", top, E.ext(E.trunc(a, 32), 64, True)), a):  # fmt: skip
+            self.assertIsNone(E.unsplit(e))
 
 
 if __name__ == "__main__":

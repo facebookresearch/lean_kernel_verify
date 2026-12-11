@@ -12,7 +12,9 @@ the real dump (CPU host run, launch capture, compile for sm_100) and checks what
 for the PTX frontend: <spec>.ptx with its sha256 and source paths kept, the compiled
 kernel's metadata per spec, and per launch the LaunchRecord whose device parameters
 (Triton's own expand_signature / wrap_handle_tensordesc, constexprs dropped, the two
-scratch pointers appended) agree with the PTX `.entry` (frontend/ptx/launch.py).
+scratch pointers appended) agree with the PTX `.entry` (frontend/ptx/launch.py). One test
+also translates its kernel's PTX (to_kir.build_ptx): a descriptor address the
+warp-specialize captures carry as two 32-bit halves.
 """
 
 import hashlib
@@ -34,7 +36,7 @@ if __package__ in (None, ""):
     __package__ = "lkv_root.tests.ttgir"  # noqa: A001
 
 from ...frontend.ptx import launch as ptx_launch
-from ...frontend.ttgir import capture, dump, provenance
+from ...frontend.ttgir import capture, dump, provenance, to_kir
 
 KERNELS = """
 import torch
@@ -177,6 +179,26 @@ def run_map(x, out, mode="exact"):
     else:
         copy_map[(1,)](pinned, device_map, N=128)
     map_load[(1,)](device_map, out, BM=64, BK=64)
+
+
+@triton.jit
+def split_capture(out_ptr, meta_ptr, n, BLOCK: tl.constexpr):
+    a_rows = tl.load(meta_ptr)
+    z_desc = tl.make_tensor_descriptor(
+        out_ptr, shape=[n, BLOCK], strides=[BLOCK, 1], block_shape=[BLOCK, BLOCK]
+    )
+    with tlx.async_tasks():
+        with tlx.async_task("default"):
+            pass
+        with tlx.async_task(num_warps=1):
+            tile = tl.zeros([BLOCK, BLOCK], tl.float32) + a_rows
+            z_desc.store([tl.program_id(0) * BLOCK, 0], tile)
+
+
+def run_split(out, BLOCK=32):
+    triton.set_allocator(lambda size, align, stream: torch.empty(size, dtype=torch.int8))
+    meta = torch.full((1,), out.shape[0] - 1, dtype=torch.int32, device=out.device)
+    split_capture[(triton.cdiv(out.shape[0], BLOCK),)](out, meta, out.shape[0], BLOCK=BLOCK)
 """
 
 
@@ -356,6 +378,42 @@ class PtxCaptureTest(unittest.TestCase):
             {"bytes": 3 * gs["size"], "align": gs["align"]},
         )
         self.assertEqual(rec["grid"], [3, 1, 1])
+
+    def test_descriptor_address_captured_in_halves(self):
+        # The warp-specialize captures are packed in order without padding: after the i32
+        # a_rows, the address of the in-kernel descriptor z_desc lands at offset 4, so LLVM
+        # stores it as two 32-bit halves (the high one shifted out of the address) and
+        # partition0 loads both and puts them back together for its TMA store. The PTX
+        # translation gives the address back (frontend_ptx.md "Values and slicing"): the
+        # store is a gstore of out_ptr, not a data value at a TMA descriptor address.
+        c = case(self.root, "run_split", "split_capture",
+                 [{"name": "rows96", "args": {"out": {"dtype": "float32", "shape": [96, 32]}}}])  # fmt: skip
+        c["intended_writes"] = {"out_ptr": "all"}
+        d, out = self.dump(c)
+        (la,) = d["inputs"][0]["launches"]
+        ptx = (out / d["specs"][la["spec"]]["ptx"]).read_text()
+        self.assertRegex(ptx, r"st\.shared\.b32\s+\[global_smem\+4\], %rd\d+;")
+        self.assertRegex(
+            ptx,
+            r"shr\.u64\s+(%rd\d+), %rd\d+, 32;\s+st\.shared\.b32\s+\[global_smem\+8\], \1;",
+        )
+        kir = to_kir.build_ptx(out, d, la["spec"], c)
+
+        def events(x, out: list) -> list:
+            if isinstance(x, dict):
+                if x.get("ev") in ("gload", "gstore"):
+                    out.append((x["ev"], x["tensor"]))
+                for v in x.values():
+                    events(v, out)
+            elif isinstance(x, list):
+                for v in x:
+                    events(v, out)
+            return out
+
+        self.assertEqual(
+            {r["name"]: sorted(set(events(r["body"], []))) for r in kir["roles"]},
+            {"default": [("gload", "meta_ptr")], "partition0": [("gstore", "out_ptr")]},
+        )
 
     def test_bound_launcher_launches_the_kernel_the_launch_returned(self):
         # the capture's launch returns its CompiledKernel (patch 6): a host that keeps it

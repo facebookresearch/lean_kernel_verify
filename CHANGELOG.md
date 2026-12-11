@@ -968,3 +968,15 @@ First public release.
   contents already required), and an initialization arrival must be the slot CTA's own. Such
   waits are now stale (P0-4 FAIL) and such contents absent (P0-2 FAIL), as under traveling
   arrivals they are (`tests/lean/p0_2/remote_skip`, `remote_init`).
+- PTX translation: the bits of an address under bit operations (`interp.AddrBits`, before
+  kept only in P1-2 passes for shared-memory swizzles) are carried in every pass, through
+  shifts, `and`/`or`/`xor`, integer `cvt`, `mov` packs and the warp-specialize captures,
+  and give the address back where they all come back to their places (`expr.unsplit`, an
+  identity of the BitVec arithmetic). A pointer the default role passes to the partitions
+  at a capture offset that is no multiple of 8, which LLVM stores as two 32-bit halves (the
+  high one `shr.u64` of the address) that the worker loads and joins with `shl` and `or`,
+  is that pointer in the worker: e.g. the address of a TMA descriptor the kernel builds in
+  global memory before the warp-specialize region. Before, the high half was data and a
+  TMA store through the joined address was refused ("data value from ld.shared.b32 ...
+  reaches a TMA descriptor address"). Every other use of such bits is data, as before
+  (`tests/ptx/test_captures.py` `AddressHalves`).

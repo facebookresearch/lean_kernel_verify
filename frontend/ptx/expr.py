@@ -775,6 +775,71 @@ def has_data_nodes(e) -> bool:
     return r
 
 
+# -------------------------------------------------------------- bit moves
+
+_BITS: dict = {}
+
+
+def bit_sources(e) -> tuple:
+    """Where each bit of e comes from, low bit first: None for a bit that is 0, else
+    (x, j), bit j of the expression x. Shifts by a constant, zero extensions,
+    truncations, an and with a constant and the or / xor / add of two values no bit of
+    which both may set (an add without carries) move bits without changing them; any
+    other node's bits are its own, (e, j). Exact: bit k of e's value is the bit its
+    entry names."""
+    r = _BITS.get(e)
+    if r is None:
+        r = _BITS[e] = _bit_sources(e)
+    return r
+
+
+def _bit_sources(e) -> tuple:  # noqa: C901 (one case per node that moves bits)
+    w, k = width(e), e[0]
+    own = tuple((e, j) for j in range(w))
+    if k == "const":
+        u = _unsigned(e[2], w)
+        return tuple(x if u >> j & 1 else None for j, x in enumerate(own))
+    if k == "trunc":
+        return bit_sources(e[2])[:w]
+    if k == "ext":  # a sign extension's bits above copy the sign bit: e's own
+        wx = width(e[3])
+        return bit_sources(e[3]) + (own[wx:] if e[2] else (None,) * (w - wx))
+    if k != "bin":
+        return own
+    op, x, y = e[2], e[3], e[4]
+    if op in ("shl", "lshr", "ashr") and is_const(y):
+        s, bx = min(_unsigned(y[2], w), w), bit_sources(x)
+        if op == "shl":
+            return (None,) * s + bx[: w - s]
+        if op == "lshr":
+            return bx[s:] + (None,) * s
+        s = min(s, w - 1)  # the bits above copy x's sign bit: e's own
+        return bx[s:] + own[w - s :]
+    if op == "and" and is_const(y):
+        u = _unsigned(y[2], w)
+        return tuple(b if u >> j & 1 else None for j, b in enumerate(bit_sources(x)))
+    if op in ("or", "xor", "add"):
+        bx, by = bit_sources(x), bit_sources(y)
+        if all(a is None or b is None for a, b in zip(bx, by)):
+            return tuple(b if a is None else a for a, b in zip(bx, by))
+    return own
+
+
+def unsplit(e):
+    """The expression whose bits e moves back into place, every one of them (an i64 put
+    together from its two i32 halves: (hi << 32) | lo), else None; the constant 0 if e
+    has no bit that may be 1. An identity of BitVec arithmetic (bit_sources)."""
+    bits = bit_sources(e)
+    if all(b is None for b in bits):
+        return const(0, width(e))
+    x = bits[0][0] if bits[0] is not None else None
+    if x is None or x is e or width(x) != width(e):
+        return None
+    if all(b is not None and b[0] is x and b[1] == j for j, b in enumerate(bits)):
+        return x
+    return None
+
+
 # ---------------------------------------------------------------- KIR JSON
 
 

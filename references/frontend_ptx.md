@@ -340,7 +340,10 @@ variant must have the same block and cluster.
   a dispatch that may run no round, on its round side, under which the workers load it:
   a store of only some threads may land before another thread's earlier store of the
   bytes, or not happen) and its value is one value in every thread that
-  depends on nothing but the launch (parameters, program id, shared symbols, metadata);
+  depends on nothing but the launch (parameters, program id, shared symbols, metadata;
+  also an address's bits: LLVM stores a pointer at an offset that is no multiple of 8 as
+  two 32-bit halves, the high one shifted out of the address, and a worker that loads
+  both and puts them together gets the address, "Values and slicing");
   otherwise the load is Data as any shared load (so is a worker's load before its region
   in a dispatch that may run no round). A load whose address picks one of up to 8
   constant offsets by conditions the same in every thread of the worker (LLVM's select
@@ -407,10 +410,14 @@ by bit operations). A shared address under a constant mask that keeps every bit 
 symbol's declared alignment 2^k does not fix, (sym + off) & M with M's bits k and up all
 one, is exact: sym + (off & M) (`cluster.masked`; LLVM folds an offset into the address
 before an alignment mask, e.g. (sym + 184995) & -352 with sym aligned to 1024 is sym +
-184992). Nothing is emitted for a value until a root needs it: an event
-operand, a branch condition, an address, a predicate, a barrier field, a work anchor (a
-loop slot's `let`s are bound at every back and exit edge; those nothing reads are dropped
-once the role is translated, translate.py `_drop_dead_lets`).
+184992). An address's bits are data that keeps its exact expression
+(`interp.AddrBits`): shifts, `and`/`or`/`xor`, integer `cvt` and `mov` packs carry it, and
+where the bits all come back to their places in one address (`expr.unsplit`: an i64
+address stored as two i32 halves and put together again, `(hi << 32) | lo`, an identity of
+the BitVec arithmetic) the value is that address again. Nothing is emitted for a value until
+a root needs it: an event operand, a branch condition, an address, a predicate, a barrier
+field, a work anchor (a loop slot's `let`s are bound at every back and exit edge; those
+nothing reads are dropped once the role is translated, translate.py `_drop_dead_lets`).
 Then each thread-uniform subexpression is bound by a `let` at its instruction's location.
 Data that reaches a root refuses the variant (`data value from <origin> reaches <use>
 (slice soundness)`): the frontend never guesses a dropped value (a value handed off
