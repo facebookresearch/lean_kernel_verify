@@ -26,7 +26,10 @@ KIR assume that the read's is an element); a counter that is no induction variab
 the ring to the remainder's bounds (7 words), element i itself has no static bounds (no
 ring), nor does element i of a counter whose add a back edge may skip (no induction
 variable); a put after the loop at the counter's exit value is one too; another role's write
-into a ring refuses the second translation. Records: four (two) words put together by an
+into a ring refuses the second translation. Chains (KIR change 28): a role that reads one
+channel and puts another, read by a third role (three translations; with two rounds the
+third role's read stays Data), and a putter's read of its own channel. Records: four (two)
+words put together by an
 st.shared.v4 (v2) or a stmatrix .x1 of one row, read by an ld.shared.v4 (v2, a part of
 the record, a 32-bit read of one word) or an ldmatrix .x1, are one element each of a ring
 channel; rows that differ,
@@ -324,17 +327,16 @@ class Handoffs(unittest.TestCase):
     def test_kir_valid(self) -> None:
         self.assertEqual([e for e in kir.validate(kir_of(run())) if "handoff" in e], [])
 
-    def test_putter_gets_no_channel(self) -> None:
-        # partition0 also puts a word partition1 reads after its first wait: partition1,
-        # a putter, gets nothing, so the KIR stays valid
+    def test_putter_gets_a_channel(self) -> None:
+        # partition0 also puts a word partition1 reads after a wait (KIR change 28: a
+        # putter may read a channel): both roles get, in a cycle Lean takes as a limit
         f = run(get=WORD["get"] + "    st.shared.b32 [global_smem+132], %r60;\n",
                 put=WORD["put"] + "    ld.shared.b32 %r55, [global_smem+132];\n")  # fmt: skip
-        gets = events(f, "handoff_get") if not f.refusals else {}
-        self.assertFalse(any(gets.get(r) for r in ("partition1",)))
-        if f.refusals:
-            self.assertIn("translated again with the handoff channel(s)", refusal(f))
-        else:
-            self.assertEqual([e for e in kir.validate(kir_of(f)) if "handoff" in e], [])
+        self.assertEqual(f.refusals, [])
+        gets = events(f, "handoff_get")
+        self.assertEqual({e["chan"] for e in gets["partition1"]}, {"%extern+132"})
+        self.assertEqual({e["chan"] for e in gets["partition0"]}, {"%extern+128"})
+        self.assertEqual([e for e in kir.validate(kir_of(f)) if "handoff" in e], [])
 
     def test_signed_load(self) -> None:
         # the 64-bit test of -1 stays (zero-extended, it would fold to false)
@@ -469,6 +471,61 @@ class Handoffs(unittest.TestCase):
         f = run(default="    st.shared.b32 [global_smem+128], %r1;\n")
         self.assertIn("reaches", refusal(f))
         self.assertIn("may overwrite the handoff channel %extern+128", refusal(f))
+
+
+# Chained handoffs (KIR change 28): partition0 reads A (+128) and puts it into B (+132) before
+# its arrive on +80; the default role waits on +80 and stores to x at B. Three translations:
+# the first finds A; with A, partition0's put of B carries a value, so the second finds B.
+CHAIN = {
+    "get": WORD["get"] + "    st.shared.b32 [global_smem+132], %r62;\n",
+    "default": """    mov.u32 %r91, 0;
+$DW:
+    mbarrier.try_wait.parity.shared::cta.b64 %p25, [global_smem+80], %r91;
+    @!%p25 bra $DW;
+    ld.shared.b32 %r90, [global_smem+132];
+    mul.wide.s32 %rd40, %r90, 4;
+    add.s64 %rd41, %rd1, %rd40;
+    setp.eq.u32 %p26, %r1, 0;
+    @%p26 st.global.b32 [%rd41], %r1;
+""",
+}
+
+
+class Chains(unittest.TestCase):
+    def test_chain(self) -> None:
+        f = run(**CHAIN)
+        self.assertEqual(f.refusals, [])
+        puts, gets = events(f, "handoff_put"), events(f, "handoff_get")
+        self.assertEqual({e["chan"] for e in gets["partition0"]}, {"%extern+128"})
+        self.assertEqual({e["chan"] for e in puts["partition0"]}, {"%extern+132"})
+        self.assertEqual({e["chan"] for e in gets["default"]}, {"%extern+132"})
+        # partition0 puts the value it read
+        self.assertIn(
+            gets["partition0"][0]["var"], json.dumps(puts["partition0"][0]["value"])
+        )
+        self.assertEqual([e for e in kir.validate(kir_of(f)) if "handoff" in e], [])
+
+    def test_chain_needs_three_translations(self) -> None:
+        # with two (the rounds before this change) the default role's read of B stays Data
+        with mock.patch.object(T, "_HANDOFF_ROUNDS", 1):
+            f = run(**CHAIN)
+        self.assertIn(
+            "translated again with the handoff channel(s) %extern+128", refusal(f)
+        )
+
+    def test_own_channel(self) -> None:
+        # partition1 reads the word it put, after its wait on +80, and stores to x at it
+        own = ("    ld.shared.b32 %r92, [global_smem+128];\n    mul.wide.s32 %rd42, %r92, 4;\n"
+               "    add.s64 %rd43, %rd1, %rd42;\n    setp.eq.u32 %p27, %r1, 224;\n"
+               "    @%p27 st.global.b32 [%rd43], %r1;\n")  # fmt: skip
+        body = BODY.replace("    add.s32 %r50, %r50, 1;\n    setp.lt.u32 %p21",
+                            own + "    add.s32 %r50, %r50, 1;\n    setp.lt.u32 %p21")  # fmt: skip
+        with mock.patch.object(sys.modules[__name__], "BODY", body):
+            f = run()
+        self.assertEqual(f.refusals, [])
+        gets = events(f, "handoff_get")
+        self.assertEqual({e["chan"] for e in gets["partition1"]}, {"%extern+128"})
+        self.assertEqual([e for e in kir.validate(kir_of(f)) if "handoff" in e], [])
 
 
 # Records (frontend_ptx.md "Handoffs"): several 32-bit words put and read together, each its

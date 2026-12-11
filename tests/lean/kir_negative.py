@@ -520,12 +520,6 @@ MUTATIONS = [
     ),
     (
         "handoff",
-        "a putter that reads a handoff channel",
-        lambda k: role(k, "putter")["body"].append(copy.deepcopy(get_ev(k))),
-        "a role that puts a handoff channel reads one",
-    ),
-    (
-        "handoff",
         "a handoff value of width 64",
         lambda k: put_ev(k).update(value=c(1, 64)),
         "must have w=32",

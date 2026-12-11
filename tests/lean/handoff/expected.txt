@@ -1,0 +1,17 @@
+# Handoff fixtures (kir.md changes 17, 22, 28; written by make_fixtures.py): fixture, input,
+# then the verdicts of P0-1 P0-2 P0-3 P0-4 P0-5 (run_all.sh, section 6). UNDECIDED: a refuted
+# theorem without a certain counterexample (Lean prints `UNDECIDED <input> <spec>` besides the
+# spec's VERDICT line).
+#
+# chain (change 28): mid reads A and puts B = 2 A, sink reads B; mid precedes prod in the role
+# order, Lean runs prod first: the chained values reach sink (ordered), one out of bounds
+# (value_oob: P0-1 FAIL).
+chain                     ordered          PASS PASS PASS PASS PASS
+chain                     value_oob        FAIL PASS PASS PASS PASS
+# own (change 28): sched reads its own channel after its arrive and before its next put
+# (own); a put before that read leaves it the value of the arrive, no longer the channel's: a
+# limit (own_after_put).
+own                       own              PASS PASS PASS PASS PASS
+own                       own_after_put    UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED
+# cycle (change 28): two roles read each other's channels: no role can run first, a limit.
+cycle                     cycle            UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED

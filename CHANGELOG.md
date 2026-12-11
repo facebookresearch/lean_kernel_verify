@@ -690,3 +690,11 @@ First public release.
   constant (taking x >= 0 where x's bounds do not show it: then each put and read of the
   ring assumes it lies in the ring). A ring of 3 records indexed modulo 3 was refused
   (`tests/ptx/test_handoffs.py` `RingBounds`, `Remainders`).
+- Handoffs, KIR change 28: a role may read handoff channels it puts itself or that another
+  role puts, also when it puts channels. Lean runs a putter that reads channels after their
+  other putters (putters that read each other's channels, a cycle, are a limit) and shows a
+  read of the role's own value when it follows the arrive that recorded it and precedes its
+  next put of the element; the PTX translation translates a variant again while a round
+  finds new channels (a role that read one puts another), at most 4 times. Before, a putter's
+  read was invalid KIR (`tests/lean/handoff` `chain`, `own`, `cycle`;
+  `tests/ptx/test_handoffs.py` `Chains`).

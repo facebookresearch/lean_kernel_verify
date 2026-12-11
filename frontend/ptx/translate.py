@@ -236,6 +236,11 @@ class Facts:
     protocols: list = field(default_factory=list)
 
 
+# Translations with handoff channels per variant: a round's new channels (a role that read
+# a channel puts another, KIR change 28) translate it again with them.
+_HANDOFF_ROUNDS = 4
+
+
 class _Handoffs(Exception):
     """A data value reached a root, and some stores may put handoff channels: translate
     again with them (interp.py, frontend_ptx.md "Handoffs")."""
@@ -295,22 +300,30 @@ def _translate_once(ptx_text: str, entry: str, launch_records: list, pol: dict,
     """translate without the retry with claims."""
     facts = Facts(entry)
     run = _translate_gsync if pol.get("gsync") is True else _translate
-    try:
-        guarded(
-            facts,
-            lambda: run(facts, ptx_text, entry, launch_records, pol, None, module),
-        )
-    except _Handoffs as h:
-        facts, channels = Facts(entry), h.channels
-        guarded(
-            facts,
-            lambda: run(facts, ptx_text, entry, launch_records, pol, channels, module),
-        )
-        if facts.refusals:  # the first refusal, and why the channels did not carry it
-            kind = "error" if facts.refusals[0]["kind"] == "error" else h.first.kind
-            facts.refusals = [{"kind": kind, "msg": f"{h.first} (translated again "
-                               f"with the handoff channel(s) {', '.join(h.channels)}: "
-                               f"{facts.refusals[0]['msg']})"}]  # fmt: skip
+    first, channels, last = None, None, None
+    for _ in range(_HANDOFF_ROUNDS + 1):
+        try:
+            guarded(
+                facts,
+                lambda facts=facts, channels=channels: run(
+                    facts, ptx_text, entry, launch_records, pol, channels, module
+                ),
+            )
+            break
+        except _Handoffs as h:
+            first, last = first or h.first, h
+            facts, channels = Facts(entry), h.channels
+    else:  # rounds left new channels untried: that round's refusal stands
+        if last is not None:  # (every round raised _Handoffs)
+            facts.refusals.append({"kind": last.first.kind,
+                                   "msg": f"{last.first} (after {_HANDOFF_ROUNDS} rounds of channels)"})  # fmt: skip
+    if (
+        first is not None and facts.refusals
+    ):  # the first refusal, and why the channels did not carry it
+        kind = "error" if facts.refusals[0]["kind"] == "error" else first.kind
+        facts.refusals = [{"kind": kind, "msg": f"{first} (translated again "
+                           f"with the handoff channel(s) {', '.join(channels or ())}: "
+                           f"{facts.refusals[0]['msg']})"}]  # fmt: skip
     if facts.refusals:
         facts.roles, facts.barriers, facts.tensors, facts.params = [], [], {}, {}
         facts.descs, facts.values, facts.tmem, facts.p1 = {}, [], None, []
@@ -584,9 +597,8 @@ def _translate(
             tree = R.build(cfg, role, spins, delays=True)
             got = _role(k, tree, role.name, warps[0], len(warps), pol, role.gate)
         except interp.DataRoot as e:
-            if handoffs is not None:
-                raise
-            # the later roles' stores may put a handoff channel that carries the value
+            # the later roles' stores may put a handoff channel that carries the value; with
+            # channels, a role that reads one may put another (KIR change 28)
             first = first or e
             continue
         except gsev.Restart:  # more sync tensors: translated again (_translate_gsync)
@@ -603,9 +615,9 @@ def _translate(
     if first is not None:  # (TTGIR partitions: a CuTe role is a range of warps)
         part = pol["roles"] == "partition"
         channels = _channels(k, extern) if part else {}
-        if not channels:
+        if not channels or (handoffs is not None and set(channels) <= set(handoffs)):
             raise first
-        raise _Handoffs(first, channels)
+        raise _Handoffs(first, {**(handoffs or {}), **channels})
     facts.barriers = mem.barriers(translators)
     interp.check_capture_barriers(k, mem.arrays)
     facts.clc = sync.finish(translators)

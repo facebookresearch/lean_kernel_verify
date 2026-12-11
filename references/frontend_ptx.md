@@ -381,10 +381,14 @@ variant is translated again with them (translate.py):
   the warp-specialize captures follow, `st.shared` and `stmatrix` included, and the
   mbarrier arrays) refuses the variant; one whose offsets have no static bounds gets a
   KIR `assume` that its bytes miss the channel;
-* a 32-bit load under no mask of words of a channel by another role after an mbarrier
-  wait of that role (`ld.shared.{b,u,s}32` at an address the same in every thread,
-  `ldmatrix` by the `stmatrix` rule) is a `handoff_get`: its destinations hold the value
-  it binds.
+* a 32-bit load under no mask of words of a channel after an mbarrier wait of the loading
+  role (`ld.shared.{b,u,s}32` at an address the same in every thread, `ldmatrix` by the
+  `stmatrix` rule) is a `handoff_get`: its destinations hold the value it binds. The
+  loading role may put that channel itself or others (kir.md change 28): a role that reads
+  one channel and puts another (a relay of a header from a loader through a second role)
+  lets the translation with channels find new candidates, and the variant is translated
+  again with the larger set while a round adds channels, at most 4 times
+  (`translate._HANDOFF_ROUNDS`; past that the round's refusal stands).
 
 A **ring** (a queue of words a putter fills one at a time, e.g. a work queue indexed by a
 loop counter modulo its length): a `st.shared.{b,u,s}32` by the putter rule at an offset the
@@ -457,8 +461,8 @@ and for the signed ones, x >= 0 taken when x's bounds do not show it (the bounds
 not exact: the accesses assume the ring). A constant entry gives a
 variable entry + step x t over the trips.
 
-A variant the second translation refuses too keeps the first refusal, with the second's
-reason. Whether the value was handed off is decided per input in Lean (kir.md change 17):
+A variant the translations with channels refuse too keeps the first refusal, with the last
+one's reason. Whether the value was handed off is decided per input in Lean (kir.md change 17):
 the get reads the putter's value at the arrive its last wait pairs with, and a run where
 that pairing, or the putter's next put following the get, is not shown is a limit of the
 model. In the P1 pass a partition split by warps names its parts' group (KIR `group`),

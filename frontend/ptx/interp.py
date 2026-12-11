@@ -3187,16 +3187,15 @@ class Translator:
 
     def _handoff_load(self, i, mn: str) -> bool:
         """In the translation with channels: a 32-bit handoff load (_handoff_rows) under no
-        mask of words of a channel, after an mbarrier wait of its own, by a role that puts
-        no channel (KIR change 17: a putter reads none), is a `handoff_get`: every
+        mask of words of a channel, after an mbarrier wait of its own, is a `handoff_get`
+        (also by a role that puts that channel or another: KIR change 28): every
         destination register holds the value it binds (an ld.shared.s32 sign-extends it
-        into a wider register). False otherwise (the destinations stay Data). The first
-        translation records such loads (Kernel.handoff_loads)."""
+        into a wider register). False otherwise (the destinations stay Data). Every
+        translation records such loads (Kernel.handoff_loads), so that one with channels
+        finds the channels of the roles they let put (translate._channels)."""
         if mn != "ld.shared" and not mn.startswith("ldmatrix"):
             return False
         handoffs = self.k.handoffs
-        if handoffs and any(c[3] == self.name for c in handoffs.values()):
-            return False
         ok = E.is_const(self.mask, 1) and self.waited
         rec = self._record_access(i, False) if ok else None
         if rec is not None:
@@ -3205,9 +3204,9 @@ class Translator:
         ring = self._ring_load_rows(i) if ok and rows is None else None
         if rows is None and ring is None:
             return False
+        loads = self.k.handoff_loads if ring is None else self.k.handoff_ring_loads
+        loads.setdefault(rows or ring, set()).add(self.name)
         if handoffs is None:
-            loads = self.k.handoff_loads if ring is None else self.k.handoff_ring_loads
-            loads.setdefault(rows or ring, set()).add(self.name)
             return False
         get = self._handoff_get_event(i, handoffs, rows, ring)
         if get is None:
@@ -3360,9 +3359,9 @@ class Translator:
         c = top_const(off)
         got = self._record_rows(region, off, nbytes)
         handoffs = self.k.handoffs
+        for rows in {(region, c, c + nbytes), *([got[0]] if got else [])}:
+            self.k.handoff_ring_loads.setdefault(rows, set()).add(self.name)
         if handoffs is None:
-            for rows in {(region, c, c + nbytes), *([got[0]] if got else [])}:
-                self.k.handoff_ring_loads.setdefault(rows, set()).add(self.name)
             return False
         b = got[0] if got is not None and got[1] else None
         cands = [(region, c, c + nbytes), *([got[0]] if got else [])]

@@ -118,7 +118,8 @@ Rules of kir.md beyond its field tables, which lean/KV relies on:
   `handoff_get` {"chan": string, "var": string, bound at w=32 like a `let`}, each with an
   optional "index" (w=32 Expr: the element of a ring channel, change 22). The roles
   that put a channel are one role or parts of one (the same role "group", an optional
-  string); a role that puts a channel reads none; every read channel has a putter.
+  string); every read channel has a putter. A role may read channels it or another role
+  puts (change 28; putters that read each other's channels are a limit Lean reports).
 * Global synchronization (kir.md, change 18): a `global` tensor with "sync" {"width": 32|64}
   is a sync tensor: elem_bytes = width / 8, role "workspace", not metadata; only the sync events
   `gsig`, `gwait` and `gclaim` name it (no data event), and those name only sync tensors. Their
@@ -835,8 +836,8 @@ class _Checker:
             self.expr_w(f"{path}.value", s["value"], scope)
 
     def check_handoffs(self, roles):
-        """The putters of a channel: one role or parts of one (a role "group"), which read
-        none; a putter for every read."""
+        """The putters of a channel: one role or parts of one (a role "group"); a putter
+        for every read (a putter may read channels: change 28)."""
 
         def group(ri):
             r = roles[ri] if isinstance(roles[ri], dict) else {}
@@ -846,14 +847,9 @@ class _Checker:
         for ri, put, chan, path in self.handoffs:
             if put and group(putters.setdefault(chan, ri)) != group(ri):
                 self.err(path, f"handoff channel '{chan}' is put by two roles")
-        put_roles = {ri for ri, put, _c, _p in self.handoffs if put}
-        for ri, put, chan, path in self.handoffs:
-            if put:
-                continue
-            if chan not in putters:
+        for _ri, put, chan, path in self.handoffs:
+            if not put and chan not in putters:
                 self.err(path, f"handoff channel '{chan}' is put by no role")
-            elif ri in put_roles:
-                self.err(path, "a role that puts a handoff channel reads one")
 
     def _witness_routed(self, ev) -> bool:
         """`ev` is checked as a witness KIR's event (witness_event): one only a witness KIR

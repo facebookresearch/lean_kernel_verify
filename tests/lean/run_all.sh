@@ -38,10 +38,13 @@
 # 5. The same for every tests/lean/gsync fixture (global synchronization, kir.md change 18;
 #    written by gsync/make_fixtures.py into $LKV_TEST_OUT/gen/gsync) against gsync/expected.txt
 #    (P0-1..P0-5 and P0-7) and gsync/expected_messages.txt.
-# 6. fast_paths.lean: the evaluator's lane loops give what the zips and lane-state loops they
+# 6. The same for every tests/lean/handoff fixture (handoffs through shared memory, kir.md
+#    changes 17, 22, 28; written by handoff/make_fixtures.py into $LKV_TEST_OUT/gen/handoff)
+#    against handoff/expected.txt (P0-1..P0-5) and handoff/expected_messages.txt.
+# 7. fast_paths.lean: the evaluator's lane loops give what the zips and lane-state loops they
 #    replace give, on synthetic operands. Self-checks (lean/KV/SelfCheck.lean, written after the
 #    checks by emit_lean.py --with-selfcheck, so in the same Lean run) on every fixture of
-#    2.-5.: on every input, the evaluation (CTAs in parallel
+#    2.-6.: on every input, the evaluation (CTAs in parallel
 #    tasks, the fast lane loops) gives the same run, event by event, as the sequential one with
 #    the reference loops, every spec's result in the report (from the shared analyses) is
 #    the one computed from scratch, and in every cluster of a P1 KIR the pair searches find
@@ -203,7 +206,7 @@ check_fixtures() {
   done
 }
 
-for sub in p1 p1_2 p1_3 nb gsync; do
+for sub in p1 p1_2 p1_3 nb gsync handoff; do
   python3 -I "$T/$sub/make_fixtures.py" "$OUT/gen/$sub" || bad "$sub/make_fixtures.py"
 done
 check_fixtures "" "$T" P0-1 P0-2 P0-3 P0-4 P0-5
@@ -223,7 +226,11 @@ check_fixtures nb "$OUT/gen/nb" P0-6
 # P0 verdicts, then P0-7, per input against gsync/expected.txt.
 check_fixtures gsync "$OUT/gen/gsync" P0-1 P0-2 P0-3 P0-4 P0-5 P0-7
 
-# 6. self-checks
+# Handoff fixtures (kir.md changes 17, 22, 28; written by handoff/make_fixtures.py): the five P0
+# verdicts per input against handoff/expected.txt.
+check_fixtures handoff "$OUT/gen/handoff" P0-1 P0-2 P0-3 P0-4 P0-5
+
+# 7. self-checks
 "$S/scripts/run_lean_check.sh" "$T/fast_paths.lean" >"$OUT/fast_paths.out" 2>&1 || bad "fast_paths.lean (output in $OUT/fast_paths.out)"
 grep -q "error" "$OUT/fast_paths.out" && bad "fast_paths.lean: errors (output in $OUT/fast_paths.out)"
 

@@ -1,0 +1,3 @@
+# fixture, then a line its report must contain (run_all.sh, section 6).
+own handoff C: a role reads its own value after its next put of the channel (ow.py:14)
+cycle roles [1, 2] read handoff channels each other puts (a cycle: no role runs first; KIR change 28)

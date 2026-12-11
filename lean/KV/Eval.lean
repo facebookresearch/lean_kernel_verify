@@ -1701,9 +1701,11 @@ def Kernel.groupOf (k : Kernel) (ri : Nat) : String :=
   | none => ""
 
 /-- The putter roles of each handoff channel and the order the roles of a CTA run in: the
-putters first, so their records exist when another role reads them. Putters of a channel
-that are not one role group, a channel no role puts, and a putter that reads a channel are
-malformed KIR. -/
+putters first, so their records exist when another role reads them, and a putter that reads
+channels (KIR change 28) after the other putters of those channels, so their records exist
+when it reads them (its own channels' records come from its own arrives). Putters of a
+channel that are not one role group and a channel no role puts are malformed KIR; putters
+that read each other's channels, in a cycle, are a limit (no role can run first). -/
 def handoffPlan (k : Kernel) : Except EvalError (Std.HashMap String (List Nat) × List Nat) := do
   let mut putters : Std.HashMap String (List Nat) := {}
   let mut gets : Array (Nat × String) := #[]
@@ -1719,9 +1721,19 @@ def handoffPlan (k : Kernel) : Except EvalError (Std.HashMap String (List Nat) �
   let isPutter (ri : Nat) : Bool := putters.toList.any (·.2.contains ri)
   for (ri, c) in gets do
     if !putters.contains c then hostErr s!"handoff channel {c} is read by role {ri} and put by none"
-    if isPutter ri then hostErr s!"role {ri} puts a handoff channel and reads channel {c}"
+  -- the other putters of the channels a putter reads run before it
+  let before (ri : Nat) : List Nat :=
+    (gets.toList.filter (·.1 == ri)).flatMap fun (_, c) => (putters.getD c []).filter (· != ri)
   let all := List.range k.roles.length
-  pure (putters, all.filter isPutter ++ all.filter (!isPutter ·))
+  let mut done : List Nat := []
+  let mut todo := all.filter isPutter
+  for _ in all do
+    match todo.find? fun ri => (before ri).all done.contains with
+    | some ri => done := done ++ [ri]; todo := todo.erase ri
+    | none => break
+  unless todo.isEmpty do
+    hostErr s!"roles {todo} read handoff channels each other puts (a cycle: no role runs first; KIR change 28)" .limit
+  pure (putters, done ++ all.filter (!isPutter ·))
 
 /-- What the role traces of a cluster do to the slots of one of its CTAs, per slot key: the
 plain `arrive` events of that CTA's roles (role, trace index, arrivals), whether anything
@@ -1784,8 +1796,9 @@ channel (`pairing`, the putters' group arriving on s), at which the value read w
 so those arrives happened before the read; (2) is not overwritten before it happens: each
 putter's next put of the channel after that arrive follows a wait of the putter that pairs
 with an arrive of the reading role after the read (`pairing` on that wait's slot, the reading
-role's group arriving on it). A read either is not shown for is a model limit (an evaluation
-error). The pairing of each (role, slot) and the puts of each putter are computed once per
+role's group arriving on it). A read of the reading role's own value (KIR change 28) comes
+after that arrive and before its next put of the channel in its trace instead. A read either
+is not shown for is a model limit (an evaluation error). The pairing of each (role, slot) and the puts of each putter are computed once per
 CTA. -/
 def checkHandoffs (k : Kernel) (r : Run) (putters : Std.HashMap String (List Nat)) :
     Except EvalError Unit := do
@@ -1822,6 +1835,13 @@ def checkHandoffs (k : Kernel) (r : Run) (putters : Std.HashMap String (List Nat
       for q in ps do
         let some P := c.roles.find? (·.role == q) | fail "no trace of a putter role"
         let a := ((arrs.find? (·.1 == q)).map (·.2)).getD 0
+        if q == t.role then
+          -- its own value (KIR change 28): read after that arrive, before its next put
+          unless a < p do fail "a role reads its own value before the arrive it recorded it at"
+          if let some n := (puts.getD (q, ch.1, ch.2) #[]).find? (· > a) then
+            unless p < n do
+              fail s!"a role reads its own value after its next put of the channel ({(P.events[n]?.map (·.loc)).getD ""})"
+          continue
         let some n := (puts.getD (q, ch.1, ch.2) #[]).find? (· > a) | continue
         let mut ordered := false
         for w in [a + 1:n] do

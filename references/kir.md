@@ -172,7 +172,7 @@ follow items 1 to 3, 6 and 8.
     on slot s, s the slot of the getter's last `wait` and that wait its k-th on s
     (counting from 0). Lean runs the putters of a CTA before its other roles; the
     roles that put a channel are one role or parts of one, and a role that puts a
-    channel reads none (another part of its role may). An
+    channel reads none (another part of its role may; change 28 lifts this). An
     optional role field `group` names the role a part belongs to (the P1 pass
     splits a role by warps). The value is only taken where the run shows it was
     handed off, else the input is a limit of the model (an evaluation error, every
@@ -342,6 +342,15 @@ follow items 1 to 3, 6 and 8.
     translation emits it for an `mbarrier.inval` of a constant slot, with no runtime
     condition, that ends no private synchronous cycle (`ir_ops_ptx.md`, "mbarriers"; those
     are still elided); the P1 pass still refuses it.
+28. **Chained and own handoffs.** A role may read handoff channels (change 17) that it
+    puts itself or that another role puts, also when it puts channels: a get of its own
+    channel reads the value of its own k-th `arrive` on s, shown handed off when the get
+    follows that arrive and precedes its next put of the element in its trace (a limit
+    otherwise). Lean runs a putter that reads channels after the other putters of those
+    channels (`Eval.lean` `handoffPlan`); putters that read each other's channels, a cycle
+    no role can run first in, are a limit. `frontend/kir.py` no longer refuses a putter's
+    read; the PTX translation finds such channels in further translations (frontend_ptx.md,
+    "Handoffs").
 
 ## Top level
 
