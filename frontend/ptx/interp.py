@@ -196,9 +196,11 @@ class Kernel:
     # the ones that did: tensor -> (opcode, loc) of the first such store
     data_pred_ok: frozenset = frozenset()
     data_pred_writes: dict = field(default_factory=dict)
-    # footprints of the asynchronous or other-CTA shared writes reported so far: a byte
-    # the default stores later is not a known capture there (_capture_clobber)
-    capture_dirty: list = field(default_factory=list)
+    # (footprint, the captures it was assumed to miss) of the asynchronous or other-CTA
+    # shared writes reported so far, by (instruction, role, its warps): a byte the default
+    # stores later is not a known capture there (_capture_clobber, _capture_store); a role
+    # translated again replaces the entries of its writes (the last translation is the KIR's)
+    capture_dirty: dict = field(default_factory=dict)
     # (shared symbol, byte) of the captures a worker read as known (check_capture_barriers;
     # not empty: some worker read a capture, _capture_clobber)
     capture_forwarded: set = field(default_factory=set)
@@ -296,6 +298,18 @@ def _bytes_value(bs: list, w: int):
     for j, b in enumerate(bs[1:], 1):
         v = E.bin("or", v, E.bin("shl", E.ext(b, w, False), E.const(8 * j, w)))
     return v
+
+
+def _select_leaves(e, limit: int) -> list | None:
+    """The constants a tree of selects with constant leaves takes (at most `limit`), or
+    None if e is no such tree."""
+    if e[0] == "select":
+        a = _select_leaves(e[3], limit)
+        if a is None:
+            return None
+        b = _select_leaves(e[4], limit)
+        return None if b is None or len(a) + len(b) > limit else a + b
+    return [e[2]] if E.is_const(e) else None
 
 
 def _launch_only(e, params, created) -> bool:
@@ -2526,11 +2540,12 @@ class Translator:
             a = self.k.mem.address(self, mem) if mem else None
             self._capture_clobber(i, a, access_bytes(i.opcode), checked=True)
             return
-        for k, b in enumerate(where):  # (not over an earlier asynchronous write)
-            dirty = any(
-                _covers(fp, self._region(b[0]), b[1]) for fp in self.k.capture_dirty
-            )
-            caps[b] = None if dirty else vals[k]
+        # Not over an earlier asynchronous write, unless it was assumed to miss the byte
+        # (_capture_assume: the KIR assume holds there or the role stops).
+        for k, b in enumerate(where):
+            hit = any(b not in missed and _covers(fp, self._region(b[0]), b[1])
+                      for fp, missed in self.k.capture_dirty.values())  # fmt: skip
+            caps[b] = None if hit else vals[k]
 
     def _capture_values(self, i, nb: int) -> list | None:
         """The bytes (8-bit expressions, little-endian) a st.shared i writes, if every
@@ -2587,12 +2602,14 @@ class Translator:
             return False  # before its region: the default may have run no round
         mem = next((x for x in i.operands if x[0] == "mem"), None)
         where = self._capture_bytes(i, mem) if mem else None
-        if where is None:
-            return False
         t = i.opcode.rsplit(".", 1)[-1]
         w, signed = int(t[1:]), t[0] == "s"
         dst = i.operands[0]
         regs = [x[1] for x in (dst[1] if dst[0] == "vec" else (dst,))]
+        if where is None:
+            return mem is not None and self._capture_select_load(
+                i, mem, regs, w, signed
+            )
         if any(r is None for r in regs) or len(regs) * w // 8 != len(where):
             return False
         # Forward each destination register of a
@@ -2613,6 +2630,45 @@ class Translator:
             rw = _reg_width(self.k.fn.regs.get(r, "b32"))
             self.write(r, E.ext(v, rw, signed) if rw > w else v)
             self.k.capture_forwarded.update(parts[k])
+        return True
+
+    def _capture_select_load(self, i, mem, regs: list, w: int, signed: bool) -> bool:
+        """_capture_load of an address that picks one of a few constant offsets by
+        conditions that are the same in every thread of the role (LLVM's select of a capture
+        slot by the CTA's cluster rank: `selp off, A, B, rank < 3`): each destination gets
+        the select, by those conditions, of the values stored at the candidates, if every
+        byte of every candidate is a known capture; False (the destinations stay Data)
+        otherwise. Every candidate's bytes count as read (check_capture_barriers)."""
+        caps = self.k.captures
+        if caps is None or any(r is None for r in regs):
+            return False
+        try:
+            sym, off = self.k.mem._smem(self, i, mem)
+        except Unsupported:
+            return False
+        u = self.uniform(off)
+        leaves = _select_leaves(u, 8) if u is not None else None
+        nb = w // 8
+        if not leaves or any(caps.get((sym, c + b)) is None
+                             for c in leaves for b in range(nb * len(regs))):  # fmt: skip
+            return False
+
+        known: dict = caps
+
+        def value(e, k: int):
+            if e[0] == "select":
+                return E.select(e[2], value(e[3], k), value(e[4], k))
+            bs = [known[(sym, e[2] + k * nb + b)] for b in range(nb)]
+            v = _whole(bs, w)
+            return _bytes_value(bs, w) if v is None else v
+
+        for k, r in enumerate(regs):
+            v = value(u, k)
+            rw = _reg_width(self.k.fn.regs.get(r, "b32"))
+            self.write(r, E.ext(v, rw, signed) if rw > w else v)
+        self.k.capture_forwarded.update(
+            (sym, c + b) for c in leaves for b in range(nb * len(regs))
+        )
         return True
 
     def _write_only_output(self, i) -> bool:
@@ -2702,7 +2758,7 @@ class Translator:
     def _region(self, sym: str) -> str:
         return _region(self.k, sym)
 
-    def _footprint(self, a, nbytes: int | None, iv=None):
+    def _footprint(self, a, nbytes: int | None, iv=None, dyn: bool = False):
         """The shared bytes a write of nbytes per executing thread at address a (window
         or generic; a mapa Remote or Peer: its address in that CTA) may touch: (region,
         lo, hi) over the threads of the role that may execute it, whichever lane
@@ -2710,7 +2766,8 @@ class Translator:
         may, ("dyn", region, offset, nbytes) if the offsets have no static bounds
         (_capture_assume), None if the address is no shared symbol plus an offset or its
         offset depends on the elected lane (any byte). `iv`: the bounds of an offset
-        (default `bounds`; P1-2's pruning: bulk._iv)."""
+        (default `bounds`; P1-2's pruning: bulk._iv). `dyn`: the "dyn" form whatever the
+        bounds (_capture_clobber)."""
         from . import cluster  # (it imports this module)
         from .mem import peel
 
@@ -2735,7 +2792,9 @@ class Translator:
             vals = list({id(inst[t]): inst[t] for t in act}.values())
         rs = [(iv or bounds)(v) for v in vals]
         region = self._region(p[0][2][3:])
-        if any(r is None for r in rs):  # (a loop-carried, strength-reduced offset)
+        if dyn or any(
+            r is None for r in rs
+        ):  # (a loop-carried, strength-reduced offset)
             return ("dyn", region, off, nbytes)
         lo, hi = min(r[0] for r in rs), max(r[1] for r in rs)
         return region, lo, hi + nbytes
@@ -2765,10 +2824,29 @@ class Translator:
             self._handoff_clobber(i, fp)
         if caps is None or fp == () or (self.forks > 1 and not remote):
             return
-        if asynchronous or remote:
-            self.k.capture_dirty.append(fp)
+        if (fp is not None and fp[0] != "dyn" and self.k.capture_forwarded
+                and any(v is not None and b is not None and _covers(fp, self._region(b[0]), b[1])
+                        for b, v in caps.items())):  # fmt: skip
+            # interval bounds of a varying offset too wide to keep the write off a capture
+            # some worker read (a ring of DSMEM slots that ends at the captures): assumed
+            # per input to miss it instead; a constant offset over one, or one that varies
+            # by lane under elect.sync (the assume would name the elected lane), stays
+            # refused
+            dfp = self._footprint(a, nbytes, dyn=True)
+            if (
+                dfp is not None
+                and dfp[0] == "dyn"
+                and not E.is_const(dfp[2])
+                and not (_has_elect(self.split_mask()[1]) and E.thread_varying(dfp[2]))
+            ):
+                fp = dfp
+        missed: frozenset = frozenset()
         if fp is not None and fp[0] == "dyn":  # assumed per input instead
-            return self._capture_assume(fp)
+            missed = self._capture_assume(fp)
+        if asynchronous or remote:
+            self.k.capture_dirty[(id(i), self.name, self.w0, self.nw)] = (fp, missed)
+        if fp is not None and fp[0] == "dyn":
+            return None
         hit = [b for b in caps if b is not None
                and (fp is None or _covers(fp, self._region(b[0]), b[1]))]  # fmt: skip
         if self.k.capture_forwarded and (
@@ -2783,16 +2861,18 @@ class Translator:
         for b in hit:
             caps[b] = None
 
-    def _capture_assume(self, fp) -> None:
+    def _capture_assume(self, fp) -> frozenset:
         """A write with offsets `off` (fp: ("dyn", region, off, nbytes)) that no static
         bounds keep off the known captures of its region (a ring-buffer index LLVM
         carries strength-reduced through a loop): a KIR assume (change 16; per executing
         thread) that its bytes miss each run of them, evaluated on every input. A write
         over a capture is no certain violation (it may land after the workers read it),
-        so where the assumption does not hold the role stops there: undecided."""
+        so where the assumption does not hold the role stops there: undecided. Returns
+        the (shared symbol, byte) of the captures it assumes the write misses."""
         _dyn, region, off, nbytes = fp
-        known = sorted(b[1] for b, v in (self.k.captures or {}).items()
-                       if b is not None and v is not None and self._region(b[0]) == region)  # fmt: skip
+        mine = [b for b, v in (self.k.captures or {}).items()
+                if b is not None and v is not None and self._region(b[0]) == region]  # fmt: skip
+        known = sorted(b[1] for b in mine)
         runs: list = []
         for b in known:
             if runs and runs[-1][1] == b:
@@ -2804,6 +2884,7 @@ class Translator:
             below = E.cmp("sle", E.bin("add", o, E.const(nbytes, 64)), E.const(lo, 64))
             self.assume(E.bin("or", below, E.cmp("sge", o, E.const(hi, 64))),
                         f"a shared write misses the warp-specialize captures [{lo}, {hi})")  # fmt: skip
+        return frozenset(mine)
 
     def capture_landing(self, i, a, nbytes: int | None, remote: bool = False) -> None:
         """An asynchronous write of nbytes per issuing thread into shared memory at a (a

@@ -651,3 +651,6 @@ First public release.
   launches leave stale; the P0-6 KIR of a variant whose metadata an earlier launch writes is
   translated again with those tensors as data unless the case gives them
   (`tests/cute/test_core.py`).
+- PTX translation: a warp-specialize capture is read through a select of its constant
+  offsets, after an asynchronous write that a KIR assume shows misses it, and under loose
+  bounds where every thread stores the same bytes (`tests/ptx/test_captures.py`).

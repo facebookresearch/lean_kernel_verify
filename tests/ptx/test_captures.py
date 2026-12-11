@@ -482,6 +482,88 @@ class Captures(unittest.TestCase):
                 run(2, **{hook: red.replace("AT", "128")}).refusals, [], hook
             )
 
+    def test_capture_read_through_a_select(self) -> None:
+        # partition0 reads the capture at +32 or +40 by a condition the same in all its
+        # threads (the CTA's id: LLVM's select of a capture slot by the cluster rank): it
+        # gets the select of the two values; with +40 not stored it is Data
+        text = BODY.replace(
+            "    st.shared.b32 [global_smem+32], %r40;\n",
+            "    st.shared.b32 [global_smem+32], %r40;\n    st.shared.b32 [global_smem+40], %r20;\n",
+        ).replace(
+            "    ld.shared.b32 %r4, [global_smem+32];\n",
+            "    mov.u32 %r60, %ctaid.x;\n    setp.lt.u32 %p30, %r60, 1;\n"
+            "    selp.b32 %r61, 32, 40, %p30;\n    add.s32 %r62, %r30, %r61;\n"
+            "    ld.shared.b32 %r4, [%r62];\n",
+        )  # fmt: skip
+        self.assertEqual(run(1, text).refusals, [])
+        lone = text.replace("    st.shared.b32 [global_smem+40], %r20;\n", "")
+        self.assertIn(UNKNOWN, refusal(run(1, lone)))
+        # both slots count as read: partition1 writing +40 before its second fork
+        # barrier is refused
+        late = "    @{one} st.u32 [%rd9+40], %r1;\n"
+        self.assertIn(OVERWRITE, refusal(run(1, text, late=late)))
+
+    def test_store_after_an_assumed_write_is_a_capture(self) -> None:
+        # the default stores the capture, a bulk copy through a strength-reduced offset is
+        # assumed to miss it, and the default stores it again: still known (the copy
+        # misses it, else the role stops at the assume), so partition0's read is forwarded
+        loop = ("    mov.b32 %r70, 0;\n    mov.b32 %r71, 0;\n$RING:\n"
+                "    add.s32 %r72, %r30, %r71;\n"
+                "    @{elect} cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes "
+                "[%r72], [%rd1], 16, [global_smem+64];\n"
+                "    add.s32 %r71, %r71, 4096;\n    add.s32 %r70, %r70, 1;\n"
+                "    setp.lt.s32 %p11, %r70, %r20;\n    @%p11 bra $RING;\n")  # fmt: skip
+        store = "    st.shared.b32 [global_smem+32], %r40;\n"
+        text = BODY.replace(store, store + loop.replace("{elect}", "%p8") + store)
+        f = run(1, text)
+        self.assertEqual(f.refusals, [])
+        msgs = [
+            s["msg"]
+            for r in f.roles
+            for s in _statements(r["body"])
+            if s["op"] == "assume"
+        ]
+        self.assertIn(
+            "a shared write misses the warp-specialize captures [32, 36)", msgs
+        )
+        # one that may land on it without an assume (static bounds over it) leaves it unknown
+        landing = tma(0).replace("{elect}", "%p8").replace("{", "{{").replace("}", "}}")
+        text = BODY.replace(store, store + landing + store)
+        self.assertIn(UNKNOWN, refusal(run(1, text)))
+
+    def test_loose_bounds_after_a_read_are_assumed(self) -> None:
+        # the other CTA writes at (n & 7) * 4096 - 8128 + global_smem (one thread, or an
+        # elected lane: the offset is the same in every lane): interval bounds [-8128,
+        # 20548) cover the capture partition0 read, though n = 7 puts it at 20544; a KIR
+        # assume that it misses the capture instead of the refusal (per input; the role
+        # stops where it does not hold); a constant offset over it stays refused
+        st = ("    mov.u32 %r50, %cluster_ctarank;\n    xor.b32 %r51, %r50, 1;\n"
+              "    and.b32 %r57, %r20, 7;\n    shl.b32 %r58, %r57, 12;\n"
+              "    add.s32 %r59, %r58, -8128;\n"
+              "    add.s32 %r52, %r30, %r59;\n    mapa.shared::cluster.u32 %r53, %r52, %r51;\n"
+              "    add.s32 %r54, %r30, 64;\n    mapa.shared::cluster.u32 %r55, %r54, %r51;\n"
+              "    @%p10 st.async.shared::cluster.mbarrier::complete_tx::bytes.b32 [%r53], %r1, [%r55];\n")  # fmt: skip
+        for hook, write in (
+            ("late", st),
+            ("after", st),
+            ("late", st.replace("@%p10", "@{elect}")),
+        ):
+            f = run(2, **{hook: write})
+            self.assertEqual(f.refusals, [], hook)
+            msgs = [
+                s["msg"]
+                for r in f.roles
+                for s in _statements(r["body"])
+                if s["op"] == "assume"
+            ]
+            self.assertIn(
+                "a shared write misses the warp-specialize captures [32, 36)", msgs
+            )
+            const = st.replace(
+                "    add.s32 %r52, %r30, %r59;\n", "    add.s32 %r52, %r30, 32;\n"
+            )
+            self.assertIn(OVERWRITE, refusal(run(2, **{hook: const})), hook)
+
     def test_fork_barriers_in_both_arms(self) -> None:
         # the default runs its two fork barriers in both arms of an if, on n (a KIR `if`)
         # or on its warp (masked), and writes the capture in one arm before them: each

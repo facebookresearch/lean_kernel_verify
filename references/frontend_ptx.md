@@ -276,7 +276,11 @@ variant must have the same block and cluster.
   bytes, or not happen) and its value is one value in every thread that
   depends on nothing but the launch (parameters, program id, shared symbols, metadata);
   otherwise the load is Data as any shared load (so is a worker's load before its region
-  in a dispatch that may run no round). Every other write of shared memory
+  in a dispatch that may run no round). A load whose address picks one of up to 8
+  constant offsets by conditions the same in every thread of the worker (LLVM's select
+  of a capture slot by the CTA's cluster rank) gets the select, by those conditions, of
+  the values stored at each, if every byte of each is such a capture (each counts as
+  read). Every other write of shared memory
   reports the bytes it may touch, over the threads that may execute it, whichever lane
   `elect.sync` elects (the bounds of its offsets plus its size; any byte where an offset
   depends on the elected lane): `st.shared` (an unknown address, a condition, a value of a
@@ -297,14 +301,19 @@ variant must have the same block and cluster.
   write before the workers' loads makes the captured bytes it may touch unknown (all of
   them if its address is no shared symbol plus an offset); roles are translated one
   after the other, the default first, so such a write of a byte another role already
-  read refuses the kernel. A write after its role's second fork barrier (counted on its
+  read refuses the kernel, unless its bounds come from a varying offset (not a constant,
+  nor one that varies by lane under `elect.sync`): it is then assumed to miss the known
+  captures, as a write
+  without static bounds below (a ring of DSMEM slots ending where the captures begin has
+  bounds that cover them). A write after its role's second fork barrier (counted on its
   path: each arm of an `if` from the count before it) follows every worker's loads,
   unless it lands in another CTA's shared memory (`st.async`,
   `red.async`, a shared::cluster bulk copy or reduce, a multicast TMA, bulk copy or CLC
   response): no barrier of the CTA orders that one, so it counts wherever it is issued.
   An asynchronous write (a landing, a CLC response) may land after a later store: the
   default records no capture over bytes an earlier asynchronous or remote write may
-  touch. A write whose offsets have no static bounds (an offset LLVM carries
+  touch, but those it was assumed to miss (below; per instruction and role, the role's
+  last translation counting). A write whose offsets have no static bounds (an offset LLVM carries
   strength-reduced through a loop, unrelated to the counter it was derived from) keeps
   the captures under KIR `assume`s (kir.md change 16; `a shared write misses the
   warp-specialize captures [lo, hi)`, per executing thread) that its bytes miss each
