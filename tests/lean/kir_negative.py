@@ -5,7 +5,7 @@
 
 """Negative controls for frontend/kir.py: every mutation of a valid fixture in MUTATIONS
 (and P1_MUTATIONS, P1_2_MUTATIONS, P1_3_MUTATIONS, NB_MUTATIONS) must be rejected with the expected
-message; every mutation in ACCEPTED must stay valid.
+message; every mutation in ACCEPTED (P1_ACCEPTED) must stay valid.
 
     python3 -I kir_negative.py      (exit 1 if some mutation is not handled as expected)
 """
@@ -359,6 +359,21 @@ def drain_arrive(k):  # s2t_drain: the compute role's (2 warps) S_drain arrive
 
 def mma_events(k):  # same_role: the MMA of input mma_d_cp
     return k["roles"][0]["body"][2]["then"][0]
+
+
+def m64(k, a_rects=4):  # same_role's MMA as an M = 64 one: d (and a) per lane quarter
+    e = mma_events(k)
+    d = next(r for r in e["rects"] if r["use"] == "d")
+    a = next(
+        (r for r in e["rects"] if r["use"] == "a"), {**d, "use": "a", "write": False}
+    )
+    quarter = [
+        {"e": "bin", "w": 32, "o": "add", "a": d["lane"], "b": c(32 * q)}
+        for q in range(4)
+    ]
+    e["rects"] = [{**d, "lane": quarter[q], "nlanes": 16} for q in range(4)] + [
+        {**a, "lane": quarter[q], "nlanes": 16} for q in range(a_rects)
+    ]
 
 
 def cp_event(k):  # same_role: the first cp of input cp_cp
@@ -1017,6 +1032,20 @@ P1_MUTATIONS = [
     ),
     (
         "same_role",
+        "an mma with two d rects",
+        lambda k: mma_events(k)["rects"].append(
+            next(r for r in mma_events(k)["rects"] if r["use"] == "d")
+        ),
+        "an mma has exactly one d write",
+    ),
+    (
+        "same_role",
+        "an M = 64 mma with one a read (KIR change 30)",
+        lambda k: m64(k, a_rects=1),
+        "an mma has exactly one d write",
+    ),
+    (
+        "same_role",
         "ld writing",
         lambda k: cp_event(k).update(inst="ld"),
         "an ld has only data reads",
@@ -1362,6 +1391,12 @@ COUNTER_MUTATIONS = [
     ),
 ]
 
+# (P1 fixture, description, mutation): valid P1 KIR after the mutation
+P1_ACCEPTED = [
+    ("same_role", "an M = 64 mma: four d and a rects of 16 lanes (KIR change 30)", m64),
+    ("same_role", "an M = 64 mma without a TMEM A", lambda k: m64(k, a_rects=0)),
+]
+
 
 # The mutation tables, with the directory of their fixtures
 TABLES = (
@@ -1404,17 +1439,18 @@ def main():
         print(
             "kir_negative: NOT REJECTED as expected: pipeline_ok: a P1 event in a P0 KIR"
         )
-    for name, what, mutate in ACCEPTED:
-        k = copy.deepcopy(load("", name))
+    accepted = [("", *a) for a in ACCEPTED] + [("p1", *a) for a in P1_ACCEPTED]
+    for sub, name, what, mutate in accepted:
+        k = copy.deepcopy(load(sub, name))
         mutate(k)
         errors = kir.validate(k)
         if errors:
             failed += 1
-            print(f"kir_negative: REJECTED but valid: {name}: {what}: {errors}")
+            print(f"kir_negative: REJECTED but valid: {sub}/{name}: {what}: {errors}")
     nmut = sum(len(table) for _, table in TABLES) + 1
     print(
-        f"kir_negative: {nmut + len(ACCEPTED) - failed}/{nmut + len(ACCEPTED)} as expected"
-        f" ({nmut} invalid KIR variants rejected with the expected error, {len(ACCEPTED)} valid ones accepted)"
+        f"kir_negative: {nmut + len(accepted) - failed}/{nmut + len(accepted)} as expected"
+        f" ({nmut} invalid KIR variants rejected with the expected error, {len(accepted)} valid ones accepted)"
     )
     return 1 if failed else 0
 

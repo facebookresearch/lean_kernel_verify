@@ -28,15 +28,23 @@ Events (the CuTe P1 pass's rules, ops_tmem.py, on PTX):
   2N / 4N / 8N columns; .16x32bx2 two rectangles of lanes [L, L+16) x N columns, the
   second at the address plus the immediate operand (ISA "Data Movement Shape"); with
   .pack::16b (ld) or .unpack::16b (st) twice the columns (two 16-bit elements of adjacent
-  columns per register). One event per warp, or a `for` over the warps when every warp of
-  the role issues it.
+  columns per register). The 16-lane shapes access lanes [L, L+16): .16x64b
+  columns [C, C+2N), .16x128b [C, C+4N), .16x256b [C, C+8N), and .16x32bx2 the two halves
+  [C, C+N) and [C+S, C+S+N), S its immediate half offset (ISA "Matrix fragments for
+  tcgen05.ld/st"; CUTLASS's SM100 TMEM copy layouts, the data path lanes and bits of each
+  shape). One event per warp, or a `for` over the warps when every warp of
+  the role issues
+  it.
 * tcgen05.cp (128x256b: 8 columns; 128x128b, 64x128b.warpx2, 32x128b.warpx4: 4; all 128
   lanes, the multicast shapes replicating into every lane quarter) writes; tcgen05.shift
   (never seen in a kernel so far) is a cp writing lanes [0, 128) x [C, C+8), an
   over-approximation of the rows it moves (KIR has no shift; a write conflicts wherever
   a read-write does).
 * tcgen05.mma: D (written) 128 lanes x N columns, N / 2 for M = 128 with cta_group::2
-  (CuTe's 2x2 data path layout, ops_tmem._d_cols); A from TMEM (read) 8 columns (every
+  (CuTe's 2x2 data path layout, ops_tmem._d_cols), and for M = 64 with cta_group::1 the
+  lanes [L + 32q, L + 32q + 16) of each lane quarter q, L the address's lane (the half
+  sub-partition layout, CUTLASS's UMMA_1SM M = 64 atom; A from TMEM the same lanes); A
+  from TMEM (read) 8 columns (every
   kind's K per instruction is 256 bits of a row); block-scaled kinds read SFA 4 columns and
   SFB 4 per 128 rows of N, the CuTe DSL's TMEM layouts (wider than the ISA's: the
   max of the two). M and N come from the instruction descriptor's known bits (expr._bit:
@@ -88,8 +96,9 @@ a memory address, or no offset from the allocation's; R2 not exactly one allocat
 in a loop or under a runtime lane condition, or of a non-constant or unsupported column
 count; R3 absolute addresses with an allocation under 512 columns, or absolute and
 relative ones mixed with one (a 512-column allocation's address is 0, so there they are
-one kind: absolute); R5 shapes and kinds outside the above, an unknown or unsupported M/N, a
-block-scaled N over 256, cta_group::2 without a cluster; R6 an ld/st with part of a warp
+one kind: absolute); R5 shapes and kinds outside the above (a .16x32bx2 without its
+immediate half offset), an unknown or unsupported M/N, a block-scaled N over 256,
+cta_group::2 without a cluster; R6 an ld/st with part of a warp
 active, a lane-varying address or under a runtime lane condition, a cp/mma in a role of
 several warps, issued by several threads or with a lane-varying operand; R7 a named
 barrier or tcgen05.wait reached by part of the role, a named barrier id or count that is
@@ -112,10 +121,10 @@ _NAMED_BARS = ("bar.sync", "bar.arrive", "barrier.sync", "barrier.arrive",
                "barrier.sync.aligned", "barrier.arrive.aligned")  # fmt: skip
 _CP_COLS = {"128x256b": 8, "128x128b": 4, "64x128b": 4, "32x128b": 4}
 # tcgen05.ld/st shapes (ISA "Data Movement Shape"): (lanes from the address's lane, 32-bit
-# columns per repetition xN); 16x32bx2 makes two 16x32b accesses, the second at the address
-# plus its immediate operand
-_LD_ST = {"32x32b": (32, 1), "16x64b": (16, 2), "16x128b": (16, 4), "16x256b": (16, 8),
-          "16x32bx2": (16, 1)}  # fmt: skip
+# columns per repetition xN, the largest .xN); 16x32bx2 makes two 16x32b accesses, the
+# second at the address plus its immediate operand
+_LD_ST = {"32x32b": (32, 1, 128), "16x64b": (16, 2, 128), "16x128b": (16, 4, 64),
+          "16x256b": (16, 8, 32), "16x32bx2": (16, 1, 128)}  # fmt: skip
 _BLOCK_SCALED = ("mxf8f6f4", "mxf4", "mxf4nvf4")
 _ALLOC_COLS = (32, 64, 128, 256, 512)
 # The address of the CTA's TMEM allocation (mem.py's base %T:), read back from the slot
@@ -326,11 +335,10 @@ class P1:
     def _ld_st(self, tr: interp.Translator, i, mn: str) -> None:
         inst, what = mn.split(".")[1], f"tcgen05.{mn.split('.')[1]}"
         m = re.search(r"\.(32x32b|16x64b|16x128b|16x256b|16x32bx2)\.x(\d+)\b", i.opcode)
-        if m is None or not 1 <= int(m.group(2)) <= 128:
-            tr.fail(
-                i, f"R5: {i.opcode} (shapes in the table: {sorted(_LD_ST)}, x1 to x128)"
-            )
-        nlanes, per = _LD_ST[m.group(1)]
+        if m is None or not 1 <= int(m.group(2)) <= _LD_ST[m.group(1)][2]:
+            tr.fail(i, f"R5: {i.opcode} (shapes in the table: "
+                       f"{', '.join(f'.{k}.x1-x{v[2]}' for k, v in _LD_ST.items())})")  # fmt: skip
+        nlanes, per, _top = _LD_ST[m.group(1)]
         # .pack::16b / .unpack::16b: each 32-bit register holds the 16-bit elements of two
         # adjacent columns
         packed = re.search(r"\.(un)?pack::16b\b", i.opcode) is not None
@@ -388,9 +396,16 @@ class P1:
                 "R5: tcgen05.mma instruction descriptor whose shape bits are not known",
             )
         m, n = m_f << (7 if bs else 4), n_f << 3
-        if (m, ncta) not in ((128, 1), (128, 2), (256, 2)) or not 8 <= n <= 256:
-            tr.fail(i, f"R5: tcgen05.mma.cta_group::{ncta}.kind::{kind} {m}x{n} (only M = 128 with "
-                       "cta_group::1, M = 128 or 256 with cta_group::2, N <= 256)")  # fmt: skip
+        if (m, ncta) not in (
+            (64, 1),
+            (128, 1),
+            (128, 2),
+            (256, 2),
+        ) or not 8 <= n <= 256:
+            tr.fail(i, f"R5: tcgen05.mma.cta_group::{ncta}.kind::{kind} {m}x{n} (only M = 64 or "
+                       "128 with cta_group::1, M = 128 or 256 with cta_group::2, N <= 256)")  # fmt: skip
+        # M = 64: lanes [L + 32q, +16) of each quarter q (half sub-partitions), else all 128
+        quarters = (0, 32, 64, 96) if m == 64 else None
         lane, col = self._addr(tr, i, i.operands[0], "tcgen05.mma D")
         d_cols = n // 2 if (m, ncta) == (128, 2) else n  # ops_tmem._d_cols
         operands, shapes = [lane, col], [("d", True, d_cols)]
@@ -407,7 +422,9 @@ class P1:
         loc, site = tr.loc(), self._site(tr, i)
         self._one_thread(tr, i, operands, lambda v, j: {
             "op": "event", "ev": "tmem", "inst": "mma", "warp": j(E.const(tr.w0, 32)),
-            "rects": [_rect(u, wr, v[2 * k], 128, v[2 * k + 1], nc, j) for k, (u, wr, nc) in enumerate(shapes)],
+            "rects": [r for k, (u, wr, nc) in enumerate(shapes) for r in (
+                [_rect(u, wr, v[2 * k], 128, v[2 * k + 1], nc, j)] if quarters is None or u == "sf"
+                else [_rect(u, wr, _plus(v[2 * k], q), 16, v[2 * k + 1], nc, j) for q in quarters])],
             **({"cta_mask": j(v[-1])} if mask is not None else {}), "site": site, "loc": loc,
         }, "tcgen05.mma")  # fmt: skip
 
@@ -577,6 +594,11 @@ def _orders(tr: interp.Translator, x, mn: str, written: set) -> bool:
     n = tr.operand(x, k, 32)
     u = None if isinstance(n, interp.Data) else tr.uniform(n)
     return u is not None and E.is_const(u) and u[2] >= 32 * tr.onw
+
+
+def _plus(e, k: int):
+    """The i32 e + k (e for k = 0)."""
+    return e if k == 0 else E.bin("add", e, E.const(k, 32))
 
 
 def _rect(use, write, lane, nlanes, col, ncols, j) -> dict:

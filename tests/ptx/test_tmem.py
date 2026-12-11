@@ -194,9 +194,36 @@ class LdStWait(unittest.TestCase):
         self.assertIsNone(p0.tmem)
         self.assertEqual([e["ev"] for e in events(p0)], ["bar_init"])
 
+    def test_16_lane_shapes(self):
+        # lanes [L, L+16) of the address's lane L; columns per shape and .xN (.pack::16b /
+        # .unpack::16b twice those: CUTLASS's _16b atoms take as many registers); .16x32bx2
+        # two halves, the second at the immediate column offset
+        cases = {
+            "tcgen05.ld.sync.aligned.16x64b.x2.b32 {%r30, %r31}, [%r25];": [(False, 4)],
+            "tcgen05.ld.sync.aligned.16x128b.x1.b32 {%r30, %r31}, [%r25];": [(False, 4)],
+            "tcgen05.ld.sync.aligned.16x256b.x2.pack::16b.b32 {%r30, %r31, %r32, %r33, %r34, %r35, %r36, %r37}, [%r25];": [(False, 32)],
+            "tcgen05.st.sync.aligned.16x256b.x1.b32 [%r25], {%r30, %r31, %r32, %r33};": [(True, 8)],
+            "tcgen05.ld.sync.aligned.16x32bx2.x2.b32 {%r30, %r31}, [%r25], 8;": [(False, 2), (False, 2, 8)],
+            "tcgen05.st.sync.aligned.16x32bx2.x1.unpack::16b.b32 [%r25], 2, {%r30};": [(True, 2), (True, 2, 2)],
+        }  # fmt: skip
+        for inst, want in cases.items():
+            for lane in (0, 16):
+                with self.subTest(inst=inst, lane=lane):
+                    f = p1(f"    mov.b32 %r25, {(lane << 16) | 64};\n    {inst}")
+                    self.assertEqual(f.refusals, [])
+                    (ev,) = events(f, "tmem")
+                    self.assertEqual(rects(ev), [("data", w[0], lane, 16, 64 + (w[2] if len(w) > 2 else 0), w[1])
+                                                 for w in want])  # fmt: skip
+                    self.assertEqual(kir_errors(f), [])
+
     def test_refusals(self):
-        f = p1("    tcgen05.ld.sync.aligned.16x64b.x256.b32 {%r30, %r31}, [%r9];")
-        self.assertIn("R5:", refusal(f))
+        for inst in (
+            "tcgen05.ld.sync.aligned.16x256b.x64.b32 {%r30}, [%r9];",  # over .x32
+            "tcgen05.ld.sync.aligned.16x32bx2.x1.b32 {%r30}, [%r9], %r2;",  # no immediate
+            "tcgen05.st.sync.aligned.16x64b.x256.b32 [%r9], {%r30};",  # over .x128
+        ):
+            with self.subTest(inst=inst):
+                self.assertIn("R5:", refusal(p1("    " + inst)))
         f = p1("    tcgen05.ld.sync.aligned.32x32b.x1.b32 {%r30}, [%r1];")
         self.assertIn("R6: tcgen05.ld: an operand varies across the lanes", refusal(f))
         f = p1("""
@@ -295,6 +322,28 @@ class CpMma(unittest.TestCase):
         )
         self.assertEqual(kir_errors(f), [])
 
+    def test_m64(self):
+        # M = 64, cta_group::1: D (and a TMEM A) in the lanes [L + 32q, +16) of each lane
+        # quarter q (half sub-partitions), L the address's lane
+        for lane in (0, 16):
+            with self.subTest(lane=lane):
+                f = p1(f"""
+    elect.sync %r23|%p13, -1;
+    mov.b32 %r46, 0x4200490;
+    mov.b32 %r42, {lane << 16};
+    mov.b32 %r43, {(lane << 16) | 256};
+    @%p13 tcgen05.mma.cta_group::1.kind::f16 [%r43], %rd5, %rd6, %r46, 1;
+    @%p13 tcgen05.mma.cta_group::1.kind::f16 [%r43], [%r42+8], %rd6, %r46, 1;""")
+                self.assertEqual(f.refusals, [])
+                ss, ts = events(f, "tmem")
+                d = [("d", True, lane + 32 * q, 16, 256, 128) for q in range(4)]
+                self.assertEqual(rects(ss), d)
+                self.assertEqual(
+                    rects(ts),
+                    d + [("a", False, lane + 32 * q, 16, 8, 8) for q in range(4)],
+                )
+                self.assertEqual(kir_errors(f), [])
+
     def test_weight_stationary(self):
         # tcgen05.mma.ws (with its .collector::b<k>::* qualifier): P0 reads it as
         # tcgen05.mma; the P1 pass has no TMEM footprint model for it (R5)
@@ -336,8 +385,8 @@ class CpMma(unittest.TestCase):
         bad = {
             "    @%p12 tcgen05.mma.cta_group::1.kind::f16 [%r9], %rd5, %rd6, %r2, 1;":
                 "R5: tcgen05.mma instruction descriptor whose shape bits are not known",
-            "    mov.b32 %r46, 0x4200490;\n    @%p12 tcgen05.mma.cta_group::1.kind::f16 [%r9], %rd5, %rd6, %r46, 1;":
-                "R5: tcgen05.mma.cta_group::1.kind::f16 64x128",
+            "    mov.b32 %r46, 0x2200490;\n    @%p12 tcgen05.mma.cta_group::1.kind::f16 [%r9], %rd5, %rd6, %r46, 1;":
+                "R5: tcgen05.mma.cta_group::1.kind::f16 32x128",
             "    mov.b32 %r46, 0x8420000;\n    @%p12 tcgen05.mma.cta_group::1.kind::mxf4.block_scale.scale_vec::2X [%r9], %rd5, %rd6, %r46, [%r9], [%r9], 1;":
                 "R5: tcgen05.mma.cta_group::1.kind::mxf4 128x264",
             "    @%p12 tcgen05.cp.cta_group::1.4x256b [%r9], %rd5;": "R5: tcgen05.cp.cta_group::1.4x256b",

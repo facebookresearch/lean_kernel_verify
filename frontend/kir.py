@@ -62,7 +62,8 @@ Rules of kir.md beyond its field tables, which lean/KV relies on:
   `warp` and non-empty `rects` {"use", "write", "lane", "nlanes", "col", "ncols"}
   (lane/col w=32 Exprs; nlanes 16/32/64/128; 1 <= ncols <= 512): ld only data reads,
   st and cp only data writes, mma exactly one d write, at most one a read and zero or
-  two sf reads; a role with a cp or mma event has one warp (the landing rule needs the
+  two sf reads (or four d writes and zero or four a reads, one per lane quarter: M = 64,
+  change 30); a role with a cp or mma event has one warp (the landing rule needs the
   issuing thread). `named_bar` id and count are const Exprs, count a positive multiple
   of 32; `tmem_wait` and `named_bar` flags are booleans; "site" is an optional string.
   In a role of several warps every warp issues each mbarrier event (the CuTe P1 pass
@@ -1222,12 +1223,15 @@ class _Checker:
             self.err(path, f"a {inst} has only data writes")
         if inst == "mma":
             n = {k: sum(u[0] == k for u in uses) for k in RECT_USES}
-            ok = n["data"] == 0 and n["d"] == 1 and n["a"] <= 1 and n["sf"] in (0, 2)
+            # M = 64 (kir.md change 30): d and a are four rects, one per lane quarter
+            ok = n["data"] == 0 and (n["d"], n["a"]) in ((1, 0), (1, 1), (4, 0), (4, 4))
+            ok = ok and n["sf"] in ((0, 2) if n["d"] == 1 else (0,))
             ok = ok and all(w == (k == "d") for k, w in uses)
             if not ok:
                 self.err(
                     path,
-                    "an mma has exactly one d write, at most one a read and zero or two sf reads",
+                    "an mma has exactly one d write, at most one a read and zero or two sf reads "
+                    "(or, M = 64, four d writes and zero or four a reads)",
                 )
         if inst in ("cp", "mma") and self.role_warps not in (1, None):
             self.err(

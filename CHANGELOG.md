@@ -909,3 +909,11 @@ First public release.
   three frontends carry it (`translate.notes_top`). `lkv.py` copies it into each KIR's
   report entry (`frontend_notes`) and lists each note once in report.md ("Frontend
   notes").
+- P1 pass: each tcgen05.ld/st shape accepts at most the PTX ISA's repetition count
+  (`.x128` for `.32x32b`, `.16x64b` and `.16x32bx2`, `.x64` for `.16x128b`, `.x32` for
+  `.16x256b`; a larger one is refused, R5), and MMAs with M = 64 (`tcgen05.mma.cta_group::1`,
+  refused before) are modeled: D is written in the 16 lanes [L + 32q, L + 32q + 16) of
+  each lane quarter q, L the address's lane, and an A in TMEM is read in the same lanes.
+  KIR change 30: a P1 `mma` event may carry four `d` rects (and zero or four `a` rects)
+  of 16 lanes; `frontend/kir.py` accepts exactly these counts, and Layer 2 compares them
+  pair by pair as before.
