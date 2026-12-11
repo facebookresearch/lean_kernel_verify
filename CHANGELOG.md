@@ -713,3 +713,8 @@ First public release.
   also a `handoff_put` and the read a `handoff_get` of the element x (KIR changes 17, 22),
   any other write that may reach the words refused (`tests/ptx/test_handoffs.py`
   `GlobalRings`).
+- PTX translation: a cycle with several entry blocks (an irreducible loop: quack's tile
+  scheduler, a loop entered both at its header and in its body) is made reducible by node
+  splitting before structuring (`cfg.build_split`, shared by the P0 and P1 passes, within a
+  budget of copied instructions). Such a loop was refused (`tests/ptx/test_cfg.py`
+  `test_build_split`, `tests/ptx/test_translate.py` `IrreducibleCycles`).

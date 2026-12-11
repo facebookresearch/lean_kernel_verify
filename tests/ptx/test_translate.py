@@ -945,6 +945,42 @@ J:
 """
 
 
+# A loop entered at two blocks (LLVM merges the try_wait CUTLASS issues before a loop and
+# at the end of each iteration): with n == 0 it starts at $B, else at $A; thread 0 stores
+# x[i] at $A. cfg.build_split copies $A for the entry from outside the cycle.
+TWO_ENTRIES = """
+    mov.u32 %r1, %tid.x;
+    ld.param.u64 %rd1, [k_param_0];
+    ld.param.b32 %r5, [k_param_1];
+    setp.eq.s32 %p3, %r1, 0;
+    mov.u32 %r2, 0;
+    setp.eq.s32 %p1, %r5, 0;
+    @%p1 bra $B;
+$A:
+    mul.wide.u32 %rd2, %r2, 4;
+    add.s64 %rd3, %rd1, %rd2;
+    @%p3 st.global.b32 [%rd3], %r1;
+$B:
+    add.s32 %r2, %r2, 1;
+    setp.lt.s32 %p2, %r2, 4;
+    @%p2 bra $A;
+    ret;
+"""
+
+
+class IrreducibleCycles(unittest.TestCase):
+    def test_cycle_entered_at_two_blocks_is_translated(self):
+        for family in ("ttgir", "cute"):
+            with self.subTest(family):
+                f = run(TWO_ENTRIES, family=family)
+                self.assertEqual(f.refusals, [])
+                self.assertEqual(kir_errors(f), [])
+                for n, want in ((0, [[1], [2], [3]]), (5, [[0], [1], [2], [3]])):
+                    got = [t[2] for t in evaluate(f, {"x.shape.0": 64, "n": n})
+                           if t[0] == "gstore"]  # fmt: skip
+                    self.assertEqual(got, want)
+
+
 class Switches(unittest.TestCase):
     def test_compare_chain(self):
         f = run(SWITCH)

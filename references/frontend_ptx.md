@@ -139,8 +139,17 @@ exit block when no index matched), which goes on to the exit block of the index 
 leaving block set: the same paths. The index is carried out of the loop like any
 register, and the selector is an `if` on it after the loop. A block that leaves a loop
 otherwise (a jump table) and a kernel that already has the selector's names
-(`%__lx<line>_<k>`, `$__lx<line>_<k>`) are refused. Anything else (a guarded `ret`) is
-refused naming the lines. An unguarded `trap`
+(`%__lx<line>_<k>`, `$__lx<line>_<k>`) are refused. A cycle entered other than at its
+header is made reducible by node splitting (`cfg.build_split`, every translation): its
+entries in reverse postorder, the first the header; for each other entry the blocks of the
+cycle it reaches without passing the header are copied (`<block>~<k>`, the same
+instructions) and its predecessors outside the cycle enter the copy, so every path runs
+the same instructions in the same order. LLVM makes such cycles when it merges identical
+blocks: CUTLASS pipelines' `try_wait` before a loop and at the end of each iteration
+(quack's GEMMs), the exits of two inlined spin loops. A loop that then exits to several
+blocks, one of them the start of a path that only returns to its header (a test LLVM rotated
+into one path), gets a copy of that path inside it. More than 64 rounds are refused.
+Anything else (a guarded `ret`) is refused naming the lines. An unguarded `trap`
 ends its block, which goes on at the other successor of its one predecessor, a
 conditional branch, as if the trap were not reached: Triton places a
 `tl.device_assert`'s failing path after the `ret` (`call __assertfail; trap;`, a KIR
@@ -1104,12 +1113,10 @@ the named barriers and the values that decide them.
   per-lane data (e.g. a varlen tile scheduler's warp scan of sequence lengths) keys too.
   A barrier-free If on an exact condition uniform over the role around a loop is
   interp's KIR `if` (else its arms run under the mask), so the loop can be exact.
-- **Shape.** cfg.build's refusal of irreducible flow is answered by node splitting (the
-  blocks entered from outside a cycle other than at its header are copied for those
-  entries, up to the header) and a loop with exits to several blocks by copying a path
-  that only returns to its header (a test LLVM rotated into one path) into the loop; the
-  copies are counted in the KIR's `nbar.split_blocks`. The P0 translation keeps
-  cfg.build's refusals.
+- **Shape.** As in the P0 translation, irreducible flow is made reducible by node
+  splitting and a loop with exits to several blocks gets a copy of a path that only
+  returns to its header (`cfg.build_split`, "Control flow"); the copies are counted in the
+  KIR's `nbar.split_blocks`.
 - **Refusals** (P0-6 UNDECIDED for the variant, `nb_not_checked`): what cfg.py and
   regions.py still refuse (several dispatches, a loop with exits to two blocks, several
   rets; a switch `brx.idx` is `cfg.lower_switches`' compare chain as in the P0
@@ -1331,7 +1338,7 @@ parser cannot read, an internal error): ERROR. Common reasons:
 | Message | Meaning |
 |---|---|
 | `data value from ... reaches ... (slice soundness)` | a dropped value (float, shared or tensor memory contents, a data load) decides an event, a branch, an address or a predicate; the origin names the instruction and line that produced it |
-| `irreducible control flow`, `the loop at ... exit edges`, `N ret/exit`, `guarded ret`, `trap at line N is not reached by one conditional branch` | a control-flow shape outside the supported ones |
+| `irreducible control flow beyond the node splitting budget`, `the loop at ... exit edges`, `N ret/exit`, `guarded ret`, `trap at line N is not reached by one conditional branch` | a control-flow shape outside the supported ones |
 | `warp-specialize dispatch (<item>): ...` | a TLX dispatch that does not match the protocol (a Triton change of its lowering) |
 | `a generic write of shared memory in a warp-specialized kernel`, `atom.shared... in a warp-specialized kernel` | a TLX kernel with a switch-loop dispatch (state bytes) that writes shared memory through `cvta.shared` or a shared atomic (a direct dispatch refuses neither) |
 | `mbarrier.inval of a slot that is not a constant offset, or under a condition ...` | an inval at a dynamic slot, or under a runtime condition (any other is an `inval` event, kir.md change 26) |

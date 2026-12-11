@@ -511,6 +511,51 @@ $A2:
             with self.assertRaisesRegex(cfg.CfgError, "not reached by one conditional"):
                 build(kernel(body))
 
+    def test_build_split(self):
+        # the refusal case below: entered at $A (fall-through) and at $B (the branch); $B
+        # is first in reverse postorder (the header), $A is copied for the entry
+        text = kernel("""
+    setp.eq.u32 %p1, %r1, 0;
+    @%p1 bra $B;
+$A:
+    add.s32 %r2, %r2, 1;
+    @%p2 bra $X;
+$B:
+    add.s32 %r2, %r2, 2;
+    @%p3 bra $A;
+$X:
+    ret;
+""")
+        with self.assertRaisesRegex(cfg.CfgError, "irreducible control flow"):
+            build(text)
+        split = []
+        g = cfg.build_split(parse.parse(text).function("k"), split)
+        self.assertEqual(split, ["$A~1"])
+        self.assertEqual(set(g.loops), {"$B"})
+        self.assertEqual(g.blocks["$A~1"].succs, ("$X", "$B"))
+        self.assertIs(g.blocks["$A~1"].instrs[0], g.blocks["$A"].instrs[0])
+        (entry,) = [b for b, blk in g.blocks.items() if "$A~1" in blk.succs]
+        self.assertEqual(g.blocks[entry].succs, ("$B", "$A~1"))
+        # a reducible CFG is build's
+        g = cfg.build_split(parse.parse(WS_FALL).function("k"), split)
+        self.assertEqual(split, ["$A~1"])
+        # 65 such cycles: beyond the budget of 64 rounds
+        many = "".join(
+            f"""
+    @%p1 bra $B{k};
+$A{k}:
+    add.s32 %r2, %r2, 1;
+    @%p2 bra $X{k};
+$B{k}:
+    add.s32 %r2, %r2, 2;
+    @%p3 bra $A{k};
+$X{k}:
+    add.s32 %r3, %r3, 1;"""
+            for k in range(65)
+        )
+        with self.assertRaisesRegex(cfg.CfgError, "beyond the node splitting budget"):
+            cfg.build_split(parse.parse(kernel(many + "\n    ret;\n")).function("k"))
+
     def test_refusals(self):
         cases = {
             "irreducible control flow": """

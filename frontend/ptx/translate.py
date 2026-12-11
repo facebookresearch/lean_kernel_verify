@@ -553,8 +553,8 @@ def _translate(
         except proto.ProtocolError as e:
             raise interp.Unsupported("protocol", fn.name, str(e)) from None
         fn = proto.rewrite(fn, regions)
-    cfg = C.build(fn)
-    cfg, roles, dispatch = C.roles_split(fn, cfg, pol["family"], C.build)
+    cfg = C.build_split(fn)
+    cfg, roles, dispatch = C.roles_split(fn, cfg, pol["family"], C.build_split)
     locs, srclocs = _locs(fn, pol)
     shared = {v.name for v in module.vars if v.space == "shared"}
     align = {v.name: v.align for v in module.vars + fn.vars if v.space == "shared"}

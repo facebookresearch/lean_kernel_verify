@@ -8,6 +8,7 @@ check, and the roles of a kernel (the Triton warp-specialize dispatch recognizer
 
     lower_switches(fn) -> {id(setp): (n, line)}
                                         build(fn) -> Cfg
+                                        build_split(fn, split) -> Cfg
     roles(cfg, family) -> ([Role], Dispatch or None)
 
 lower_switches (before build): a `brx.idx i, T` over n targets that is not a candidate
@@ -49,6 +50,21 @@ the exit block of the index set last, which the block that left set: the paths a
 same. interp.py carries the index out of the loop like any register and translates the
 selector as an `if` on it. The innermost loop is rewritten first; a block that leaves
 otherwise (a jump table) and names already taken are a CfgError.
+
+Irreducible cycles (build_split; the P0, P1 and P0-6 translations build with it): where
+build refuses a cycle entered other than at its header, the CFG is made reducible by node
+splitting. The cycle's entries are ordered by reverse postorder; the first is the header,
+and for every other entry e the blocks of the cycle reachable from e without passing the
+header are copied (block `<name>~<k>`, the same instruction objects and successors, those
+in the copied set renamed), and e's predecessors outside the cycle enter the copy. Every
+path runs the same instructions in the same order, so the transfer is the same. LLVM makes
+such cycles when it merges two identical blocks, e.g. the try_wait that CUTLASS's pipelines
+issue before a loop and at the end of each iteration (a loop rotated so that both lead to
+its test), or the exits of two inlined spin loops. Then a loop whose exits lead to several
+blocks, one of them the start of a path that only returns to its header (a test LLVM
+rotated into one path of the body), gets a copy of that path (at most 64 blocks, reaching
+neither the loop body nor ret) entered from the loop instead. Up to 64 rounds; the result
+must pass the shape check like any CFG.
 
 roles: a kernel with brx.idx, or (Triton family only) with a loop whose header loads the
 state byte as below and branches on comparing it (with at most 3 worker states LLVM
@@ -402,6 +418,174 @@ def build(fn, check_exits=True):
     cfg = _graph(fn, *_blocks(fn))
     _check_shape(cfg, check_exits)
     return cfg
+
+
+_SPLIT_BUDGET = 64  # node splitting rounds (each removes one irreducible entry)
+
+
+def build_split(fn, split: list | None = None):
+    """build, with a cycle entered other than at its header made reducible by node
+    splitting and a loop whose rotated test leaves it on a path back to its header
+    given a copy of that path (module doc, "Irreducible cycles"); the names of the copied
+    blocks are appended to `split`."""
+    split = [] if split is None else split
+    try:
+        return build(fn)
+    except CfgError as e:
+        if "irreducible control flow" not in str(e):
+            raise
+    blocks, succ = _blocks(fn)
+    entry = next(iter(blocks))
+    for _round in range(_SPLIT_BUDGET):
+        found = _irreducible(fn, entry, succ)
+        if found is not None:
+            cyc, entries, preds = found
+            _split_entries(blocks, succ, cyc, entries, preds, split)
+        elif not _absorb_exits(fn, entry, blocks, succ, split):
+            break
+    else:
+        raise CfgError(
+            f"{fn.name}: irreducible control flow beyond the node splitting budget"
+        )
+    cfg = _graph(fn, blocks, succ)
+    _check_shape(cfg)
+    return cfg
+
+
+def _absorb_exits(fn, entry, blocks, succ, split) -> bool:
+    """One loop that exits to several blocks, one of them the start of a path back to
+    its header (LLVM rotates a loop's test into one path of its body, so that path
+    leaves the natural loop and re-enters it through the old test): copy that path, if it
+    only reaches the header or the loop's other exits, into the loop. True if a loop
+    changed."""
+    loops = _graph(fn, blocks, succ).loops  # no cycle has several entries here
+    index = {b: k for k, b in enumerate(_rpo(fn, entry, succ))}
+    for h, body in loops.items():
+        outs = {x for u in body for x in succ[u] if x not in body}
+        if len(outs) < 2:
+            continue
+        for t in sorted(outs, key=index.__getitem__):
+            path = _back_path(succ, t, h, body, outs - {t})
+            if path is None:
+                continue
+            k = sum(1 for b in blocks if "~" in b) + 1
+            copy = {b: f"{b}~{k}" for b in path}
+            for b in path:
+                blocks[copy[b]] = Block(copy[b], blocks[b].instrs)
+                succ[copy[b]] = tuple(copy.get(x, x) for x in succ[b])
+                split.append(copy[b])
+            for u in body:
+                succ[u] = tuple(copy[t] if x == t else x for x in succ[u])
+            return True
+    return False
+
+
+def _back_path(succ, t, h, body, others):
+    """The blocks reachable from t without passing h or `others`, if all of them stay
+    outside the loop body, none is the ret, and there are at most 64 (cycles among them
+    become loops nested in the loop), else None."""
+    path, todo = [t], [t]
+    while todo:
+        for x in succ[todo.pop()]:
+            if x == h or x in others or x in path:
+                continue
+            if x is None or x in body or not succ.get(x) or len(path) >= 64:
+                return None  # the loop body, ret, or too far: a real exit
+            path.append(x)
+            todo.append(x)
+    return path
+
+
+def _irreducible(fn, entry, succ) -> tuple | None:
+    """(cycle, its entries in reverse postorder, predecessors) of a cycle entered at
+    several blocks (loop nesting forest by recursive strongly connected components:
+    a component entered at one block is a loop; its body without that block is searched
+    again), or None."""
+    rpo = _rpo(fn, entry, succ)
+    index = {b: k for k, b in enumerate(rpo)}
+    preds: dict = {b: set() for b in rpo}
+    for b in rpo:
+        for x in succ[b]:
+            preds[x].add(b)
+
+    def visit(nodes) -> tuple | None:
+        for comp in _sccs(nodes, succ, index):
+            cyc = set(comp)
+            if len(comp) == 1 and comp[0] not in succ[comp[0]]:
+                continue
+            entries = sorted((n for n in cyc if n == entry or preds[n] - cyc),
+                             key=index.__getitem__)  # fmt: skip
+            if len(entries) > 1:
+                return cyc, entries, preds
+            inner = visit(cyc - {entries[0]})
+            if inner is not None:
+                return inner
+        return None
+
+    return visit(set(rpo))
+
+
+def _sccs(nodes: set, succ: dict, index: dict) -> list:
+    """The strongly connected components of the subgraph on `nodes` (iterative Tarjan,
+    roots in reverse postorder)."""
+    num, low, stack, on, out = {}, {}, [], set(), []
+
+    def push(v):
+        num[v] = low[v] = len(num)
+        stack.append(v)
+        on.add(v)
+        return v, iter([x for x in succ[v] if x in nodes])
+
+    for root in sorted(nodes, key=index.__getitem__):
+        if root in num:
+            continue
+        work = [push(root)]
+        while work:
+            v, it = work[-1]
+            for w in it:
+                if w not in num:
+                    work.append(push(w))
+                    break
+                if w in on:
+                    low[v] = min(low[v], num[w])
+            else:
+                work.pop()
+                if work:
+                    u = work[-1][0]
+                    low[u] = min(low[u], low[v])
+                if low[v] == num[v]:
+                    comp = []
+                    while True:
+                        w = stack.pop()
+                        on.discard(w)
+                        comp.append(w)
+                        if w == v:
+                            break
+                    out.append(comp)
+    return out
+
+
+def _split_entries(blocks, succ, cyc, entries, preds, split) -> None:
+    """Make the cycle entered at one block: its first entry in reverse postorder is the
+    header; for every other entry e, the blocks of the cycle reachable from e without
+    passing the header are copied, and e's predecessors outside the cycle enter the
+    copy."""
+    head = entries[0]
+    for e in entries[1:]:
+        part, todo = [e], [e]
+        while todo:
+            for x in succ[todo.pop()]:
+                if x in cyc and x != head and x not in part:
+                    part.append(x)
+                    todo.append(x)
+        k = sum(1 for b in blocks if "~" in b) + 1
+        copy = {b: f"{b}~{k}" for b in part}
+        for b in part:
+            blocks[copy[b]] = Block(copy[b], blocks[b].instrs)
+            succ[copy[b]] = tuple(copy.get(x, x) for x in succ[b])
+            split.append(copy[b])
+        for p in preds[e] - cyc:
+            succ[p] = tuple(copy[e] if x == e else x for x in succ[p])
 
 
 _EXIT_BUDGET = 64  # lower_loop_exits rounds (each rewrites one loop)

@@ -157,7 +157,8 @@ A P0 result depends on exactly these things:
 
 1. the compiler output for the analyzed config (nothing below it is checked): the kernel's
    PTX in the PTX translation (the default), else its IR (`--frontend legacy`; P0-6 reads
-   the PTX in either);
+   the PTX in either), and the PTX translation's control-flow rewrites (a switch's compare
+   chain, a loop's exit selector, node splitting; design.md trust base item 1);
 2. the Lean semantics of each op the frontend extracts (one table per dialect, PTX
    included, written from the PTX ISA and TLX/CuTe docs, the same for every kernel; the
    issue counts of TMA and bulk copies follow what ptxas emits, measured on hardware per
@@ -168,7 +169,7 @@ A P0 result depends on exactly these things:
 5. for P0-6, the barrier pass's uniformity rules (exact thread-index instances;
    shared-memory data at a uniform address written before a synchronization its readers
    passed; a value a spin loop accepted is published once; weak loads of tensors the
-   kernel never writes), its node splitting, the recorded contents of metadata tensors
+   kernel never writes), the recorded contents of metadata tensors
    and, for arrive-based protocols, the lockstep pairing of barrier instances with the
    warp-ahead reading (no role runs a whole instance ahead of the others; `specs.md`
    "P0-6", design.md trust base item 7);

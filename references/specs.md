@@ -697,10 +697,11 @@ selects the known operand, UNDECIDED where a branch reads the unknown one).
 flow outside cfg.py/regions.py (a loop exiting to two blocks, several rets, several
 dispatches; a switch `brx.idx` is lowered to its compare chain as in the P0 translation,
 refused only if its index is not provably in range), a call of a device function, roles
-that are not warp ranges. Irreducible flow (LLVM tail-merges the identical exits of two
-inlined spin loops) is made reducible by node splitting, and a loop whose rotated test
-leaves the natural loop on one path back to its header gets that path copied into the
-loop; the copies are counted in `nbar.split_blocks`. An instruction without an op table
+that are not warp ranges. Irreducible flow (LLVM tail-merges identical blocks, e.g. the
+exits of two inlined spin loops) is made reducible by node splitting, and a loop whose
+rotated test leaves the natural loop on one path back to its header gets that path copied
+into the loop, as in the P0 translation (`frontend_ptx.md`, "Control flow"); the copies are
+counted in `nbar.split_blocks`. An instruction without an op table
 row that may be a barrier or a branch is an ERROR (any other only computes data).
 
 ## P1-1 TMEM reuse ordered (`KV.TmemReuse.Holds`)

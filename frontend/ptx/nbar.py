@@ -123,9 +123,8 @@ an `nb_open` of kind `lane`.
 Control flow outside cfg.py's shape: a switch `brx.idx` (not the dispatch) is
 cfg.lower_switches' compare chain, as in the P0 translation, with the same check that its
 index is provably in range (interp's _switch_index). A cycle entered other than at its
-header (LLVM tail-merges the identical exits of two inlined spin loops) is made reducible
-by node splitting: the blocks entered from outside, up to the header, are copied for those
-entries. Still refused (Facts.refusals, P0-6 UNDECIDED for the variant): other control
+header is made reducible by node splitting (cfg.build_split, as in the P0 translation; the
+copies are Facts.split). Still refused (Facts.refusals, P0-6 UNDECIDED for the variant): other control
 flow outside cfg.py / regions.py (a loop exiting to two blocks, several rets, several
 dispatches, a switch index not provably in range), a call of a device function, roles
 that are not warp ranges; an instruction without an op table row that may be a barrier
@@ -170,7 +169,6 @@ _ROUNDS = 8  # class fixed point of a loop (each class rises at most 3 times)
 # Skip a loop's final round inside an enclosing loop's fixed-point round (_class_loop;
 # tests turn it off to compare the KIRs and count the passes).
 _SKIP_DISCARDED = True
-_SPLIT_BUDGET = 64  # node splitting rounds (each removes one irreducible entry)
 _LOCAL = "%local"  # local memory, as one register of the path signatures
 
 
@@ -1597,167 +1595,6 @@ def _controls(node) -> bool:
 # ---------------------------------------------------------------------------- CFG
 
 
-def _cfg(fn, split: list):
-    """cfg.build, with cycles entered other than at their header made reducible by node
-    splitting (module doc); the copied blocks are appended to `split`."""
-    try:
-        return C.build(fn)
-    except C.CfgError as e:
-        if "irreducible control flow" not in str(e):
-            raise
-    blocks, succ = C._blocks(fn)
-    entry = next(iter(blocks))
-    for _round in range(_SPLIT_BUDGET):
-        found = _irreducible(fn, entry, succ)
-        if found is not None:
-            cyc, entries, preds = found
-            _split_entries(blocks, succ, cyc, entries, preds, split)
-        elif not _absorb_exits(fn, entry, blocks, succ, split):
-            break
-    else:
-        raise C.CfgError(f"{fn.name}: irreducible control flow beyond the node "
-                         "splitting budget")  # fmt: skip
-    cfg = C._graph(fn, blocks, succ)
-    C._check_shape(cfg)
-    return cfg
-
-
-def _absorb_exits(fn, entry, blocks, succ, split) -> bool:
-    """One loop that exits to several blocks, one of them the start of a path back to
-    its header (LLVM rotates a loop's test into one path of its body, so that path
-    leaves the natural loop and re-enters it through the old test): copy that path, if it
-    only reaches the header or the loop's other exits, into the loop. True if a loop
-    changed."""
-    loops = C._graph(fn, blocks, succ).loops  # no cycle has several entries here
-    index = {b: k for k, b in enumerate(C._rpo(fn, entry, succ))}
-    for h, body in loops.items():
-        outs = {x for u in body for x in succ[u] if x not in body}
-        if len(outs) < 2:
-            continue
-        for t in sorted(outs, key=index.__getitem__):
-            path = _back_path(succ, t, h, body, outs - {t})
-            if path is None:
-                continue
-            k = sum(1 for b in blocks if "~" in b) + 1
-            copy = {b: f"{b}~{k}" for b in path}
-            for b in path:
-                blocks[copy[b]] = C.Block(copy[b], blocks[b].instrs)
-                succ[copy[b]] = tuple(copy.get(x, x) for x in succ[b])
-                split.append(copy[b])
-            for u in body:
-                succ[u] = tuple(copy[t] if x == t else x for x in succ[u])
-            return True
-    return False
-
-
-def _back_path(succ, t, h, body, others):
-    """The blocks reachable from t without passing h or `others`, if all of them stay
-    outside the loop body, none is the ret, and there are at most 64 (cycles among them
-    become loops nested in the loop), else None."""
-    path, todo = [t], [t]
-    while todo:
-        for x in succ[todo.pop()]:
-            if x == h or x in others or x in path:
-                continue
-            if x is None or x in body or not succ.get(x) or len(path) >= 64:
-                return None  # the loop body, ret, or too far: a real exit
-            path.append(x)
-            todo.append(x)
-    return path
-
-
-def _irreducible(fn, entry, succ) -> tuple | None:
-    """(cycle, its entries in reverse postorder, predecessors) of a cycle entered at
-    several blocks (loop nesting forest by recursive strongly connected components:
-    a component entered at one block is a loop; its body without that block is searched
-    again), or None."""
-    rpo = C._rpo(fn, entry, succ)
-    index = {b: k for k, b in enumerate(rpo)}
-    preds: dict = {b: set() for b in rpo}
-    for b in rpo:
-        for x in succ[b]:
-            preds[x].add(b)
-
-    def visit(nodes) -> tuple | None:
-        for comp in _sccs(nodes, succ, index):
-            cyc = set(comp)
-            if len(comp) == 1 and comp[0] not in succ[comp[0]]:
-                continue
-            entries = sorted((n for n in cyc if n == entry or preds[n] - cyc),
-                             key=index.__getitem__)  # fmt: skip
-            if len(entries) > 1:
-                return cyc, entries, preds
-            inner = visit(cyc - {entries[0]})
-            if inner is not None:
-                return inner
-        return None
-
-    return visit(set(rpo))
-
-
-def _sccs(nodes: set, succ: dict, index: dict) -> list:
-    """The strongly connected components of the subgraph on `nodes` (iterative Tarjan,
-    roots in reverse postorder)."""
-    num, low, stack, on, out = {}, {}, [], set(), []
-
-    def push(v):
-        num[v] = low[v] = len(num)
-        stack.append(v)
-        on.add(v)
-        return v, iter([x for x in succ[v] if x in nodes])
-
-    for root in sorted(nodes, key=index.__getitem__):
-        if root in num:
-            continue
-        work = [push(root)]
-        while work:
-            v, it = work[-1]
-            for w in it:
-                if w not in num:
-                    work.append(push(w))
-                    break
-                if w in on:
-                    low[v] = min(low[v], num[w])
-            else:
-                work.pop()
-                if work:
-                    u = work[-1][0]
-                    low[u] = min(low[u], low[v])
-                if low[v] == num[v]:
-                    comp = []
-                    while True:
-                        w = stack.pop()
-                        on.discard(w)
-                        comp.append(w)
-                        if w == v:
-                            break
-                    out.append(comp)
-    return out
-
-
-def _split_entries(blocks, succ, cyc, entries, preds, split) -> None:
-    """Make the cycle entered at one block: its first entry in reverse postorder is the
-    header; for every other entry e, the blocks of the cycle reachable from e without
-    passing the header are copied, and e's predecessors outside the cycle enter the
-    copy."""
-    head = entries[0]
-    for e in entries[1:]:
-        part, todo = [e], [e]
-        while todo:
-            for x in succ[todo.pop()]:
-                if x in cyc and x != head and x not in part:
-                    part.append(x)
-                    todo.append(x)
-        k = sum(1 for b in blocks if "~" in b) + 1
-        copy = {b: f"{b}~{k}" for b in part}
-        for b in part:
-            blocks[copy[b]] = C.Block(copy[b], blocks[b].instrs)
-            succ[copy[b]] = tuple(copy.get(x, x) for x in succ[b])
-            split.append(copy[b])
-        for p in preds[e] - cyc:
-            succ[p] = tuple(copy[e] if x == e else x for x in succ[p])
-
-
 # ---------------------------------------------------------------------------- KIR
 
 
@@ -1883,9 +1720,9 @@ def _translate(facts, text, entry, records, pol, module=None, witness=None) -> N
     switches = C.lower_switches(fn)  # as the P0 translation: a switch's compare chain
     facts.target = module.target.removesuffix("a")
     facts.block, facts.cluster = T._launch_dims(fn, records)
-    cfg = _cfg(fn, facts.split)
+    cfg = C.build_split(fn, facts.split)
     cfg, roles, dispatch = C.roles_split(
-        fn, cfg, pol["family"], lambda f: _cfg(f, facts.split)
+        fn, cfg, pol["family"], lambda f: C.build_split(f, facts.split)
     )
     locs, srclocs = T._locs(fn, pol)
     shared = {v.name for v in module.vars if v.space == "shared"}

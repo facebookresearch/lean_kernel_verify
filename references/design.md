@@ -339,6 +339,10 @@ it names in `elision_flags` the flags that select a mask-elided fast path.
    recorded blob no launch wrote (`frontend_ttgir.md` patches 15 and 16): assumed, not
    checked, that the driver encodes exactly the recorded fields for such arguments and
    that the host neither changes nor frees the copy's source before the GPU runs it.
+   The PTX translation's rewrites of the control flow (`cfg.py`: a switch into its compare
+   chain, a loop's exits into one, node splitting of a cycle entered at several blocks:
+   copies of PTX blocks, the same instructions) keep every path's instructions and order,
+   argued in its module doc and tested, not proved.
 2. The op table: one Lean-facing meaning per op, written from the PTX ISA and
    the TLX/CuTe docs (`references/ir_ops_ptx.md` for the PTX translation, else
    `references/ir_ops.md`, `references/ir_ops_cute.md`), identical for every kernel. In
@@ -422,8 +426,7 @@ it names in `elision_flags` the flags that select a mask-elided fast path.
    `specs.md` "P0-6": exact thread-index instances; shared-memory data at a
    uniform address assumed written before a synchronization every reader passed;
    a value a spin loop accepted assumed published once by its producer; weak loads
-   of tensors the kernel never writes), its node splitting (copies of PTX blocks,
-   the same instructions), the recorded contents of metadata tensors (as for P0), and
+   of tensors the kernel never writes), the recorded contents of metadata tensors (as for P0), and
    for arrive-based protocols the lockstep pairing of barrier instances with the
    warp-ahead reading (no role runs a whole instance ahead of the others on a named
    barrier; the summary line counts the arrivals that reading holds or may hold), and
