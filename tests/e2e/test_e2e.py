@@ -322,6 +322,40 @@ ENV = {
 
 
 class Unit(unittest.TestCase):
+    def test_rawptx_case(self):
+        # a case with "frontend": "rawptx" runs the raw-PTX frontend, its report target
+        # from its `arch`; the others keep theirs
+        raw = {"frontend": "rawptx", "arch": "sm_103a"}
+        self.assertEqual(lkv_py.frontend_of(raw), "rawptx")
+        self.assertEqual(lkv_py.frontend_of({"builder": "b.py:f"}), "cute")
+        self.assertEqual(lkv_py.frontend_of({"module": "m"}), "ttgir")
+        self.assertEqual(lkv_py._arch_target(raw), "sm_103")
+        self.assertEqual(lkv_py._arch_target({**raw, "arch": "sm_100a"}), "sm_100")
+        self.assertIsNone(lkv_py._arch_target({"arch": "sm_103a"}))
+        self.assertEqual(
+            lkv_py.translation_of(raw), os.environ.get("LKV_FRONTEND") or "ptx"
+        )
+
+    def test_rawptx_locations_are_ptx_lines(self):
+        # a KIR location `<kernel dir>/<spec>.ptx:<line>` names a line of the PTX the dump
+        # wrote, with the `.loc` file:line in effect there
+        with tempfile.TemporaryDirectory() as d:
+            fe = Path(d)
+            (fe / "k0_k").mkdir()
+            (fe / "k0_k" / "s.ptx").write_text(
+                '.file 1 "/src/a/k.py"\n.loc 1 7 0\n    st.global.b32 [%rd1], %r1;\n'
+                ".loc 1 0 0\n    ret;\n"
+            )
+            src = lkv_py.Sources(None, None, fe)
+            self.assertEqual(src.resolve("k0_k/s.ptx:3"),
+                             (f"{fe}/k0_k/s.ptx:3", "st.global.b32 [%rd1], %r1;    [.loc k.py:7]"))  # fmt: skip
+            self.assertEqual(
+                src.resolve("k0_k/s.ptx:5"), (f"{fe}/k0_k/s.ptx:5", "ret;")
+            )
+            self.assertEqual(src.resolve("k0_k/t.ptx:1"), (None, None))
+            # without the frontend directory a .ptx location resolves as a source file
+            self.assertEqual(lkv_py.Sources(None).resolve("k0_k/s.ptx:3"), (None, None))
+
     def test_notes_are_not_counterexamples(self):
         (inp,) = lkv_py.parse_lean(LEAN_OUT, ONE_INPUT, 1)
         bounds, coverage = inp["specs"]["P0-1"], inp["specs"]["P0-3"]

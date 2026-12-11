@@ -1,0 +1,464 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+#
+# This source code is licensed under the MIT license found in the
+# LICENSE file in the root directory of this source tree.
+
+"""rawptx dump: run the real host code of an embedded-PTX implementation on CPU tensors and
+record every launch it makes (references/frontend_rawptx.md).
+
+    rawptx dump --case CASE.json --out DIR [--src SRC] [--inputs a,b]
+
+The environment is pinned first (frontend/ttgir/host_env.py: variables the exported sources
+read and compiler switches come from the case's `env` only). Then the host patches go in
+(references/frontend_rawptx.md, "Trust base"): the TLX dump's device queries and placement (gpu_free.install:
+torch.cuda.*, CudaOnCpu) for the case's `arch`, the driver stand-in for both bindings
+(driver.py), the ptxas stand-in (ptxas.py), host-read tracking with tensor naming
+(host.py RawReads), and the router module is imported from the export. Each input calls the
+case's entry (the router) with the case's arguments; the host's launches are recorded as
+they happen (driver.Model.on_launch): LaunchRecord (host.complete), argument snapshots,
+the sources of their data (HostReads.launch). An input the host refuses (a `raise` or
+`assert` of the exported sources, host_errors.py) keeps its earlier launches and records the
+refusal; a driver call the stand-in does not model fails the dump.
+
+Writes DIR/dump.json (all inputs and launches, the driver stand-in's records) and per
+launched kernel (PTX entry) a TLX-format dump the to_kir step translates:
+DIR/<kernel dir>/dump.json with one spec per distinct PTX of the entry,
+DIR/<kernel dir>/<spec>.ptx (the PTX the host loaded, its `.target` as the host rewrote it).
+"""
+
+import argparse
+import hashlib
+import json
+import re
+import sys
+import tempfile
+from pathlib import Path
+
+from ..ttgir import host_env
+
+DEFAULT_OUT = Path("/tmp/lkv_out/rawptx")
+TARGETS = {"sm_100": 100, "sm_103": 103}
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--case", required=True, type=Path)
+    ap.add_argument("--out", type=Path)
+    ap.add_argument("--inputs", help="comma-separated subset of input names")
+    ap.add_argument(
+        "--src", type=Path, help="exported source root (overrides src_root)"
+    )
+    args = ap.parse_args()
+    case = json.loads(args.case.read_text())
+    if args.src:
+        case["src_root"] = str(args.src.resolve())
+    out = args.out or DEFAULT_OUT / case["name"]
+    try:
+        run(case, out, set(args.inputs.split(",")) if args.inputs else None)
+    finally:
+        host_env.release()
+
+
+def target_of(case: dict) -> str:
+    m = re.fullmatch(r"sm_(10[03])a?", case.get("arch", ""))
+    if not m:
+        raise SystemExit(f"case arch {case.get('arch')!r}: expected sm_100a or sm_103a")
+    return f"sm_{m[1]}"
+
+
+def run(case: dict, out: Path, wanted: set | None = None) -> dict:  # noqa: C901
+    out.mkdir(parents=True, exist_ok=True)
+    root = Path(case["src_root"]).resolve()
+    target = target_of(case)
+    # The host's file-system caches (assembled cubins under ~/.cache or the temp
+    # directory) start empty and stay in the dump: HOME and TMPDIR are the dump's own.
+    fs = out / "host_fs"
+    for d in ("home", "tmp"):
+        (fs / d).mkdir(parents=True, exist_ok=True)
+    own = {"HOME": str(fs / "home"), "TMPDIR": str(fs / "tmp")}
+    pinned = host_env.pin(case.get("env", {}), [root], own)
+    tempfile.tempdir = None  # re-read from TMPDIR
+    # Imported only now (Triton and torch read their environment at import).
+    import torch  # noqa: F401, PLC0415
+    from triton import knobs  # noqa: PLC0415
+    from triton.backends.nvidia.compiler import get_ptxas  # noqa: PLC0415
+
+    from ..ttgir import case_args, dump as tdump, gpu_free  # noqa: PLC0415
+    from ..ttgir.host_errors import host_rejection  # noqa: PLC0415
+    from . import driver, host, ptxas  # noqa: PLC0415
+
+    driver.ROOT[:] = [root]
+    local = get_ptxas(TARGETS[target])
+    tools = {"ptxas": {"path": local.path, "version": tdump.ptxas_version(local.path)},
+             "cuobjdump": knobs.nvidia.cuobjdump.path}  # fmt: skip
+    model = driver.Model(case["arch"], case["num_sms"], int(case.get("driver_version", 13000)),
+                         tools)  # fmt: skip
+    stand_in = ptxas.Ptxas(
+        model, case["ptxas"] if "ptxas" in case else ptxas.Ptxas.UNSET
+    )
+    mode = gpu_free.install(case["num_sms"], target)
+    _torch_extras(torch)
+    restores = [driver.install_bindings(model), driver.install_ctypes(model),
+                ptxas.install(stand_in)]  # fmt: skip
+    reads = host.RawReads(root)
+    rec = Recorder(model, reads, case.get("family"))
+    model.on_launch = rec.on_launch
+    try:
+        module, entry = tdump.load_entry(case, mode)
+        inputs = []
+        for inp in case["inputs"]:
+            if wanted is not None and inp["name"] not in wanted:
+                continue
+            rec.begin(inp["name"])
+            rejected = None
+            with mode, reads:
+                call = case_args.build_call(case, inp, module)
+                reads.register_case(call)
+                try:
+                    entry(**call)
+                except driver.Unmodeled:
+                    raise
+                except Exception as e:  # noqa: BLE001 - the host refusing an input is a result
+                    if (rejected := host_rejection(e, root)) is None:
+                        raise
+            if model.errors:
+                raise driver.Unmodeled(f"input {inp['name']}: {model.errors[0]}")
+            got = rec.end()
+            if rejected is None and not got["launches"]:
+                rejected = "no launch (the host launched nothing)"
+            if rejected is not None:
+                got["host_error"] = rejected
+                print(
+                    f"[rawptx] the host rejected input {inp['name']}: {rejected}",
+                    file=sys.stderr,
+                )
+            got["stale_reads"] = [{"op": r["op"], "loc": r["loc"], "after": r["after"],
+                                   "sources": r["sources"]} for r in reads.reads]  # fmt: skip
+            inputs.append(got)
+            print(f"[rawptx] {inp['name']}: {len(got['launches'])} launch(es) "
+                  f"{[la['entry'][:60] for la in got['launches']]}", file=sys.stderr)  # fmt: skip
+        tdump.check_exported(root)
+    finally:
+        for r in reversed(restores):
+            r()
+    env = host_env.record(pinned)
+    return write(case, out, model, stand_in, inputs, env, target, rec.records)
+
+
+def _torch_extras(torch) -> None:
+    """Device queries gpu_free does not answer that the embedded-PTX host code makes:
+    `torch.cuda.init` (CUDA is initialized: no-op), `is_current_stream_capturing` (the
+    CPU run captures no graph: False), `get_device_name` (raises: a host that picks its
+    implementation by GPU type reads it from the case's `env`) and torch's raw
+    current-stream query (device 0's default stream, handle 0, as torch.cuda.current_stream
+    answers)."""
+    torch.cuda.init = lambda: None
+    torch.cuda.is_current_stream_capturing = lambda: False
+
+    def name(device=None):
+        raise RuntimeError("torch.cuda.get_device_name is not answered by the CPU-only "
+                           "stand-in (give the host's GPU type in the case's env)")  # fmt: skip
+
+    torch.cuda.get_device_name = name
+
+    def raw_stream(index):
+        if int(index) != 0:
+            raise RuntimeError(f"_cuda_getCurrentRawStream({index}): device 0 only")
+        return 0
+
+    torch._C._cuda_getCurrentRawStream = raw_stream
+
+
+class Recorder:
+    """The launches of the run as the driver stand-in sees them (Model.on_launch)."""
+
+    def __init__(self, model, reads, families=None):
+        self.model, self.reads, self.families = model, reads, families or {}
+        self.records: list = []  # every launch of the run: {input, record, named, sources, hinted}
+        self.current = None
+
+    def begin(self, name: str) -> None:
+        self.current = {"name": name, "launches": [], "queries_from": len(self.model.queries),
+                        "answered_from": len(self.model.answered)}  # fmt: skip
+
+    def on_launch(self, raw: dict) -> None:
+        from . import host  # noqa: PLC0415
+
+        with self.reads.paused():
+            record, named, scalars = host.complete(raw, self.model, self.reads)
+            mod = self.model.modules[record["module"]]
+            fn = mod.entries[record["entry"]]
+            if family_of(mod.ptx, fn, self.families, record["entry"]) == "ttgir" and (
+                _triton_scratch(fn)
+            ):
+                # Triton's trailing global and profile scratch pointers: the first holds
+                # the kernel's in-kernel descriptors (mem.py / tma.py "scratch")
+                record["params"][-2]["scratch"] = True
+                record["params"][-1]["profile_scratch"] = True
+            names = sorted(named)
+            tensors = [named[n] for n in names]
+            hints = [v for _n, v, size in scalars if size == 8]
+            addressed = self.reads.pointees(hints)
+            sources = self.reads.launch(tensors, addressed)
+            args = {n: host.snapshot(t) for n, t in zip(names, tensors)}
+            for n, v, size in scalars:
+                w = max(32, 8 * size)
+                args[n] = {
+                    "kind": "scalar",
+                    "value": v - (1 << w) if v >= 1 << (w - 1) else v,
+                }
+            for p in record[
+                "params"
+            ]:  # off params of interior pointers (mem.py off_param)
+                for x in [p, *p.get("fields", ())]:
+                    r = x.get("resolved")
+                    if r and r["elem_off"]:
+                        args[_off_name(p, x)] = {
+                            "kind": "scalar",
+                            "value": r["elem_off"],
+                        }
+        entry = {"index": len(self.records), "input": self.current["name"], "record": record,
+                 "args": args, "sources": dict(zip(names, sources)),
+                 "hinted": {f"param{p['i']}": addressed for p in record["params"] if addressed}}  # fmt: skip
+        self.records.append(entry)
+        self.current["launches"].append(entry)
+
+    def end(self) -> dict:
+        cur, self.current = self.current, None
+        queries = self.model.queries[cur["queries_from"] :]
+        occupancy = [
+            q
+            for q in queries
+            if q["call"].startswith("cuOccupancyMax") and "model" in q
+        ]
+        return {
+            "name": cur["name"],
+            "launches": [
+                {"index": e["index"], "entry": e["record"]["entry"]}
+                for e in cur["launches"]
+            ],
+            # occupancy queries in the TLX dump's form (lkv.py md_compile lists them)
+            **(
+                {
+                    "host_queries": [
+                        {
+                            **q,
+                            "block": q.get("block", [q.get("threads")]),
+                            "cluster": q.get("cluster"),
+                        }
+                        for q in occupancy
+                    ]
+                }
+                if occupancy
+                else {}
+            ),
+            "driver_queries": queries,
+            "driver_errors": self.model.answered[cur["answered_from"] :],
+        }
+
+
+def _off_name(p: dict, x: dict) -> str:
+    """The KIR param of an interior pointer's element offset (assemble.param_table)."""
+    return f"param{p['i']}.off" if x is p else f"{x['name']}.off"
+
+
+# ------------------------------------------------------------------ output
+
+
+def family_of(ptx: str, fn, overrides: dict, entry: str) -> str:
+    """The PTX core family for a kernel (frontend/ptx/translate.py policy): the case's
+    `family` (by entry name or prefix), else by the producer: NVVM (CuTe DSL) -> "cute",
+    LLVM's NVPTX back end (Triton/TLX) -> "ttgir"; PTX without the header: Triton's two
+    trailing global scratch pointers (`.ptr .global .align 1`) -> "ttgir", else "cute"."""
+    for k, v in (overrides or {}).items():
+        if entry == k or entry.startswith(k):
+            return v
+    head = ptx[:4000]
+    if "Generated by NVIDIA NVVM Compiler" in head:
+        return "cute"
+    if "Generated by LLVM NVPTX Back-End" in head:
+        return "ttgir"
+    tail = [p.decl for p in fn.params[-2:]]
+    if len(tail) == 2 and all(".ptr .global .align 1" in d for d in tail):
+        return "ttgir"
+    return "cute"
+
+
+def writes_of(mod, entry: str, table: list, plain: set) -> list | None:
+    """translate.writes of a kernel, where a 64-bit value loaded from `plain` tensors is no
+    pointer (so `d_key + key_offset[b] * s` keeps the single base d_key); a plain tensor
+    the kernel may write is not plain (translate.function_writes' fixed point)."""
+    from ..ptx import translate as T  # noqa: PLC0415
+
+    return T.writes(mod.ptx, entry, table, module=mod.parsed, plain=frozenset(plain))
+
+
+def _triton_scratch(fn) -> bool:
+    """The entry ends with Triton's two scratch pointers (`.ptr .global .align 1`)."""
+    tail = [p.decl for p in fn.params[-2:]]
+    return len(tail) == 2 and all(".ptr .global .align 1" in d for d in tail)
+
+
+def _short(entry: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_]", "_", entry)[:48]
+
+
+def write(
+    case,
+    out: Path,
+    model,
+    stand_in,
+    inputs: list,
+    env: dict,
+    target: str,
+    records: list,
+) -> dict:
+    """dump.json of the run and one TLX-format dump per kernel (module doc)."""
+    from ..ptx import translate as T  # noqa: PLC0415
+    from . import assemble  # noqa: PLC0415
+
+    kernels: dict = {}  # entry -> {key -> spec}
+    order: list = []
+    for e in records:
+        entry = e["record"]["entry"]
+        mod = model.modules[e["record"]["module"]]
+        if entry not in kernels:
+            kernels[entry] = {}
+            order.append(entry)
+        key = f"{_short(entry)}__{mod.sha256[:10]}"
+        e["spec"] = key
+        e["kdir"] = f"k{order.index(entry)}_{_short(entry)}"
+        specs = kernels[entry]
+        if key not in specs:
+            fn = mod.entries[entry]
+            specs[key] = {"module": mod, "fn": fn, "smem": 0,
+                          "family": family_of(mod.ptx, fn, case.get("family"), entry)}  # fmt: skip
+        st = e["record"]["smem_dynamic"]
+        f = model.functions[e["record"]["function"]]
+        specs[key]["smem"] = max(specs[key]["smem"], st + f.static_smem(model))
+    # write sets (stale data): per launch, the tensors the kernel may write (PTX), None: any
+    writes = []
+    cache: dict = {}
+
+    def writers(sources: list) -> list:
+        return [{"launch": k, **x} for storage, t in sources for k in range(t)
+                for x in writes[k].get(storage, [])]  # fmt: skip
+
+    for e in records:
+        table = assemble.param_table(
+            [e["record"]],
+            model.modules[e["record"]["module"]].entries[e["record"]["entry"]],
+        )
+        mod = model.modules[e["record"]["module"]]
+        k = (
+            mod.sha256,
+            e["record"]["entry"],
+            json.dumps([[p["name"], p["kind"]] for p in table]),
+        )
+        # (contents an earlier launch may write are not the recorded ones)
+        plain = assemble.plain_tensors(e["args"]) - {
+            n for n, src in e["sources"].items() if writers(src)
+        }
+        k = (*k, tuple(sorted(plain)))
+        if k not in cache:
+            try:
+                cache[k] = writes_of(mod, e["record"]["entry"], table, plain)
+            except Exception:  # noqa: BLE001 - an unreadable write set is "any"
+                cache[k] = None
+        w = cache[k]
+        by_storage: dict = {}
+        for name, snap in e["args"].items():
+            if snap["kind"] != "tensor" or (w is not None and name not in w):
+                continue
+            by_storage.setdefault(snap["storage"][0], []).append(
+                {"kernel": e["record"]["entry"], "param": name}
+            )
+        if w is None:
+            for pname, storages in e["hinted"].items():
+                for s in storages:
+                    by_storage.setdefault(s, []).append(
+                        {"kernel": e["record"]["entry"], "param": pname}
+                    )
+        writes.append(by_storage)
+        e["written"] = None if w is None else sorted(w)
+
+    common = {
+        "case": case["name"], "source": case.get("source", case["module"]),
+        "src_root": case["src_root"], "num_sms": case["num_sms"],
+        "target": {"name": target, "arch": TARGETS[target], "max_shared_mem": 232448},
+        "compiler": {"name": "rawptx", "version": "embedded PTX"}, "env": env,
+    }  # fmt: skip
+    for entry in order:
+        kdir = out / f"k{order.index(entry)}_{_short(entry)}"
+        kdir.mkdir(parents=True, exist_ok=True)
+        specs = {}
+        for key, s in kernels[entry].items():
+            mod = s["module"]
+            (kdir / f"{key}.ptx").write_text(mod.ptx)
+            specs[key] = {
+                "kernel": entry, "ptx": f"{key}.ptx", "ptx_sha256": mod.sha256,
+                "signature": {}, "constexprs": {}, "attrs": {}, "specialization": {},
+                "options": {}, "shared_bytes": s["smem"], "tensordesc_meta": None,
+                "global_scratch": None, "profile_scratch_size": 0, "family": s["family"],
+                "ptxas": {"path": mod.how.get("path"), "version": mod.how.get("version")},
+                "loaded": {k: v for k, v in mod.how.items() if k != "ptx"},
+                "target_directive": mod.target,
+            }  # fmt: skip
+        kin = []
+        for inp in inputs:
+            las = []
+            for la in inp["launches"]:
+                e = records[la["index"]]
+                if e["record"]["entry"] != entry:
+                    continue
+                launch = {**e["record"], "kernel": entry,
+                          "ptxas": model.modules[e["record"]["module"]].how.get("version")}  # fmt: skip
+                las.append({
+                    "spec": e["spec"], "index": e["index"], "grid": e["record"]["grid"],
+                    "config": None, "args": e["args"],
+                    "stale": {n: w for n, src in e["sources"].items() if (w := writers(src))},
+                    "launch": launch, "written": e["written"],
+                })  # fmt: skip
+            others = sorted(
+                {records[la["index"]]["record"]["entry"] for la in inp["launches"]}
+                - {entry}
+            )
+            reads = [{"op": r["op"], "loc": r["loc"], "after": r["after"], "writers": w}
+                     for r in inp["stale_reads"] if (w := writers(r["sources"]))]  # fmt: skip
+            x = {
+                "name": inp["name"],
+                "launches": las,
+                "other_launches": others,
+                "stale_reads": reads,
+            }
+            if "host_error" in inp:
+                x["host_error"] = inp["host_error"]
+            elif not las:
+                x["host_error"] = (
+                    f"no launch of {entry} (the host launched: {', '.join(others) or 'nothing'})"
+                )
+            kin.append(x)
+        (kdir / "dump.json").write_text(
+            json.dumps(
+                {**common, "kernel": entry, "specs": specs, "inputs": kin}, indent=1
+            )
+        )
+    top = {
+        **common, "kernel": None, "kernels": [{"entry": k, "dir": f"k{order.index(k)}_{_short(k)}",
+                                               "specs": list(kernels[k])} for k in order],
+        "specs": {}, "inputs": [{k: v for k, v in i.items() if k != "stale_reads"} for i in inputs],
+        "rawptx": {
+            "ptxas_runs": stand_in.runs, "encodes": model.encodes, "queries": model.queries,
+            "driver_errors": model.answered,
+            "modules": {hex(h): {"sha256": m.sha256, "target": m.target, "entries": list(m.entries),
+                                 **{k: v for k, v in m.how.items()}} for h, m in model.modules.items()},
+            "calls": sorted({c for c, _l in model.calls}),
+        },
+    }  # fmt: skip
+    (out / "dump.json").write_text(json.dumps(top, indent=1, default=str))
+    print(f"[rawptx] wrote {out}/dump.json: {len(inputs)} inputs, {len(records)} launches of "
+          f"{len(order)} kernels", file=sys.stderr)  # fmt: skip
+    return top
+
+
+__all__ = ["main", "run", "hashlib"]

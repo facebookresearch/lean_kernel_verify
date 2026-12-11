@@ -112,8 +112,10 @@ python3 -I $S/scripts/lkv.py run CASE.json --src SRC
 python3 -I $S/scripts/lkv.py check K.kir.json... --out DIR   # Layer 2 alone on KIR files (distinct names)
 ```
 
-- The frontend is CuTe if the case has a `builder`, else TLX/Triton (`frontend/ttgir/`,
-  report.json `frontend` "ttgir"). `run` options: `--inputs a,b`, `--target sm_103`
+- The frontend is CuTe if the case has a `builder`, the raw-PTX frontend if it says
+  `"frontend": "rawptx"` (host code that embeds PTX and launches it through the CUDA
+  driver, `frontend/rawptx/`, [frontend_rawptx.md](references/frontend_rawptx.md)), else
+  TLX/Triton (`frontend/ttgir/`, report.json `frontend` "ttgir"). `run` options: `--inputs a,b`, `--target sm_103`
   (TLX/Triton only), `--jobs N` (Lean files at a time and each frontend's to_kir
   processes, one per P0, P0-6 or P1 KIR; default min(8, CPUs); each Lean file gets
   `LKV_LEAN_THREADS` threads, default max(2, CPUs // N)),
@@ -535,7 +537,8 @@ table says when to read each):
 - case file: [cases.md](references/cases.md) (how to write one; examples in
   `tests/e2e/cases/`), with
   its fields per frontend in [frontend_ttgir.md](references/frontend_ttgir.md) "Case
-  file" and [frontend_cute.md](references/frontend_cute.md) "Case files";
+  file", [frontend_cute.md](references/frontend_cute.md) "Case files" and
+  [frontend_rawptx.md](references/frontend_rawptx.md) "Writing a case";
 - Layer 1, PTX (or IR) to KIR: the shared PTX translation (the default of both
   frontends) [frontend_ptx.md](references/frontend_ptx.md) and its op table
   [ir_ops_ptx.md](references/ir_ops_ptx.md); the host adapters (the dump, host patches)
@@ -557,6 +560,7 @@ table says when to read each):
 | [references/kir.md](references/kir.md)                                                    | changing a frontend, writing a `tests/lean` fixture, or debugging `invalid_kir`                                               |
 | [references/frontend_ttgir.md](references/frontend_ttgir.md)                              | writing a TLX/Triton case, or its dump fails or the legacy TTGIR translation refuses (case format, environment pinning, host patches, CLC)                |
 | [references/frontend_cute.md](references/frontend_cute.md)                                | writing a CuTe case or builder, or its dump fails or the legacy CuTe DSL MLIR translation refuses (work anchors, analyzed stage, DSL pin)                          |
+| [references/frontend_rawptx.md](references/frontend_rawptx.md)                            | writing a case for host code that embeds PTX (ptxas at load, the CUDA driver), or its dump fails (the driver and ptxas models, parameter names, limits) |
 | [references/ir_ops.md](references/ir_ops.md), [ir_ops_cute.md](references/ir_ops_cute.md) | in the legacy translations: an op is unknown or refused, or you need the events an op produces and which threads issue them                               |
 | [references/frontend_ptx.md](references/frontend_ptx.md)                                  | a run in the PTX translation (the default): how the PTX becomes roles and events, work anchors, how to read a refusal                     |
 | [references/ir_ops_ptx.md](references/ir_ops_ptx.md)                                      | in the PTX translation: an instruction is unknown or refused, its events and issuing threads (TMA, sub-byte)                  |

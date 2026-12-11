@@ -16,6 +16,10 @@ First public release.
 - Frontends for TLX/Triton (TTGIR) and the CuTe DSL (`nvidia-cutlass-dsl` 4.4.2 and
   4.6.1, the release a case names) that run the kernel's real host code and compiler
   on a CPU and translate the IR to KIR with a fixed op table.
+- A raw-PTX frontend (`frontend/rawptx/`, `references/frontend_rawptx.md`) for host code
+  that embeds PTX, assembles it with ptxas and launches it through the CUDA driver
+  (`cuda.bindings` or ctypes `libcuda`): the host runs on a CPU against a model of the
+  driver and of ptxas, and its launches go through the PTX translation.
 - `scripts/lkv.py`: `run` (case file to report), `check` (the Lean layer on KIR files)
   and `export`; `run` and `export` still need the monorepo LKV is developed in (see the
   README's Status section).

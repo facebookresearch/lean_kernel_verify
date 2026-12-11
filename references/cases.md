@@ -12,7 +12,9 @@ CuTe DSL kernels); each `description` says what its inputs trigger.
 ## Write a new case
 
 Start from the closest case. Formats: TLX/Triton `frontend_ttgir.md`, "Case file"; CuTe
-DSL `frontend_cute.md`, "Case files" (a CuTe case also needs a builder).
+DSL `frontend_cute.md`, "Case files" (a CuTe case also needs a builder); host code that
+embeds PTX `frontend_rawptx.md`, "Writing a case" (a TLX/Triton case with `"frontend":
+"rawptx"` and the device's `arch`).
 
 1. **Source:** the `rev`, the export directory, the repo path, the module and the
    **public host entry point**, so that the real validation, tile tables, grids and flag

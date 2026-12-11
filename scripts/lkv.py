@@ -13,7 +13,10 @@
     python3 -I lkv.py export REV OUT_DIR PATH... [--package-root R]
 
 run    dump with the case's frontend (a buck2 binary: CuTe DSL if the case has a
-       "builder", the binary of its `dsl`, else TTGIR for TLX/Triton; only TTGIR compiles
+       "builder", the binary of its `dsl`; the raw-PTX frontend for `"frontend":
+       "rawptx"`, host code that embeds PTX (references/frontend_rawptx.md: PTX
+       translation only, the target from the case's `arch`); else TTGIR for TLX/Triton;
+       only TTGIR compiles
        for sm_103) -> to_kir ->
        frontend/kir.py -> frontend/emit_lean.py -> scripts/run_lean_check.sh, then
        <out>/report.json and <out>/report.md. Default out:
@@ -326,12 +329,17 @@ def tail(path, n=15):
 
 
 def frontend_of(case):
-    return "cute" if "builder" in case else "ttgir"
+    """The case's frontend: CuTe DSL if it has a "builder", the raw-PTX frontend
+    (references/frontend_rawptx.md) if it says `"frontend": "rawptx"`, else TTGIR."""
+    if "builder" in case:
+        return "cute"
+    return "rawptx" if case.get("frontend") == "rawptx" else "ttgir"
 
 
 # The Layer-1 translation of each family when neither --frontend nor $LKV_FRONTEND names
-# one (references/frontend_ptx.md): the PTX translation for both.
-DEFAULT_TRANSLATION = {"ttgir": "ptx", "cute": "ptx"}
+# one (references/frontend_ptx.md): the PTX translation for all (the raw-PTX frontend has
+# no other).
+DEFAULT_TRANSLATION = {"ttgir": "ptx", "cute": "ptx", "rawptx": "ptx"}
 
 
 def translation_of(case, chosen=None):
@@ -374,6 +382,8 @@ def run_frontend(case_path, case, root, out, inputs, target, jobs=1, p1=True):
     sel = ["--inputs", inputs] if inputs else []
     if frontend_of(case) == "cute":
         kirs, failures = run_cute(case_path, case, root, fe, logs, sel, jobs, p1)
+    elif frontend_of(case) == "rawptx":
+        kirs, failures = run_rawptx(case_path, case, root, fe, logs, sel, jobs)
     else:
         kirs, failures = run_ttgir(case_path, root, fe, logs, sel, target, jobs)
     rejected = [
@@ -501,20 +511,60 @@ def run_ttgir(case_path, root, fe, logs, sel, target, jobs=1):
     return frontend_report(fe / "report.json", logs / "to_kir.log", "TTGIR to_kir")
 
 
+def run_rawptx(case_path, case, root, fe, logs, sel, jobs=1):
+    """The raw-PTX frontend (references/frontend_rawptx.md): its dump, then its to_kir
+    (which reads LKV_P1, as the TTGIR one): frontend_report of the report.json of each
+    kernel directory the dump wrote (the case's `analyze` prefixes only, if it has them)."""
+    for old in fe.glob("k*/*.json"):
+        old.unlink()
+    status = buck_run(
+        "frontend/rawptx:rawptx",
+        ["dump", "--case", case_path, "--src", root, "--out", fe, *sel],
+        logs / "dump.log",
+    )
+    if status != 0:
+        raise RuntimeError(f"rawptx dump failed:\n{tail(logs / 'dump.log')}")
+    buck_run(
+        "frontend/rawptx:rawptx",
+        ["to_kir", "--dump-root", fe, "--case", case_path, "--jobs", jobs],
+        logs / "to_kir.log",
+    )
+    kirs, failures = [], []
+    for k in json.loads((fe / "dump.json").read_text())["kernels"]:
+        if case.get("analyze") and not any(
+            k["entry"].startswith(a) for a in case["analyze"]
+        ):
+            continue
+        got = frontend_report(
+            fe / k["dir"] / "report.json",
+            logs / "to_kir.log",
+            f"rawptx to_kir ({k['dir']})",
+        )
+        kirs += got[0]
+        failures += got[1]
+    return kirs, failures
+
+
 # ------------------------------------------------------------------- Layer 2
 
 
 class Sources:
     """IR loc `path:line` -> (exported file:line, text of that line); a generated source's
-    loc `<name>:line` (`generated`: {name: path of the dump's copy}) -> that copy's line."""
+    loc `<name>:line` (`generated`: {name: path of the dump's copy}) -> that copy's line;
+    with `fe` (the raw-PTX frontend's directory), a PTX line `<kernel dir>/<spec>.ptx:line`
+    -> that line of the PTX the dump wrote, with the `.loc` file:line in effect there."""
 
-    def __init__(self, root, generated=None):
+    def __init__(self, root, generated=None, fe=None):
         self.root = root
         self.generated = generated or {}
         self.files = {}
+        self.fe = fe
+        self.locs = {}
 
     def resolve(self, loc):
         path, _, line = loc.rpartition(":")
+        if self.fe is not None and path.endswith(".ptx") and line.isdigit():
+            return self._ptx_line(path, int(line))
         if not line.isdigit() or (self.root is None and path not in self.generated):
             return None, None
         cands = (
@@ -534,6 +584,35 @@ class Sources:
                 )
                 return f"{cand}:{line}", text
         return None, None
+
+    def _ptx_line(self, path, n):
+        f = self.fe / path
+        if not f.is_file():
+            return None, None
+        if f not in self.files:
+            self.files[f] = f.read_text(errors="replace").splitlines()
+            self.locs[f] = _loc_lines(self.files[f])
+        lines = self.files[f]
+        text = lines[n - 1].strip() if 0 < n <= len(lines) else None
+        src = self.locs[f].get(n)
+        return f"{f}:{n}", (f"{text}    [.loc {src}]" if src and text else text)
+
+
+def _loc_lines(lines):
+    """{PTX line: `file:line` of the .loc in effect there}, from the `.file` table."""
+    files = {}
+    for s in lines:
+        m = re.match(r'\s*\.file\s+(\d+)\s+"([^"]+)"', s)
+        if m:
+            files[m[1]] = m[2].rsplit("/", 1)[-1]
+    out, cur = {}, None
+    for n, s in enumerate(lines, 1):
+        m = re.match(r"\s*\.loc\s+(\d+)\s+(\d+)\s+\d+", s)
+        if m:
+            cur = None if m[2] == "0" else f"{files.get(m[1], m[1])}:{m[2]}"
+        elif cur:
+            out[n] = cur
+    return out
 
 
 REPORT_HEAD = re.compile(r"== .* / input (\S+)( \(flags .*\))?$")
@@ -1931,7 +2010,7 @@ def write_report(report, out):
 def cmd_run(args):
     case_path = Path(args.case).resolve()
     case = json.loads(case_path.read_text())
-    target = args.target or case.get("target", "sm_100")
+    target = args.target or case.get("target") or _arch_target(case) or "sm_100"
     if target not in ("sm_100", "sm_103"):
         die(f"lkv: case target {target!r}: expected sm_100 or sm_103")
     if frontend_of(case) == "cute" and target != "sm_100":
@@ -1939,6 +2018,8 @@ def cmd_run(args):
     translation = translation_of(case, args.frontend)
     if translation not in ("legacy", "ptx"):  # from $LKV_FRONTEND
         die(f"lkv: LKV_FRONTEND={translation!r}: expected legacy or ptx")
+    if frontend_of(case) == "rawptx" and translation != "ptx":
+        die("lkv: the raw-PTX frontend has the PTX translation only")
     if FBCODE is None:
         die(
             f"lkv: run builds the frontend with buck2, so the skill must be inside an "
@@ -1979,13 +2060,23 @@ def cmd_run(args):
             n: out / "frontend" / g["path"]
             for n, g in report.get("generated_sources", {}).items()
         }
+        fe = out / "frontend" if frontend_of(case) == "rawptx" else None
         report["variants"] = layer2(
-            kirs, out, Sources(root, generated), args.jobs, args.timeout
+            kirs, out, Sources(root, generated, fe), args.jobs, args.timeout
         )
     except RuntimeError as e:
         log(str(e))
         report["error"] = str(e)
     return write_report(report, out)
+
+
+def _arch_target(case):
+    """The report target of a raw-PTX case: its `arch` (sm_100a -> sm_100, sm_103a ->
+    sm_103); None for other cases or another arch."""
+    if frontend_of(case) != "rawptx":
+        return None
+    m = re.fullmatch(r"sm_(10[03])a?", case.get("arch", ""))
+    return f"sm_{m[1]}" if m else None
 
 
 def cmd_check(args):
