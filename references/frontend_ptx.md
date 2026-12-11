@@ -640,12 +640,21 @@ dynamic slot or under a runtime condition is refused (`ir_ops_ptx.md`, "mbarrier
   issuing threads, the elected lane of each of several warps, copy exactly the block's
   boxes once each (TLX splits a block over warps 0-1 by the warp index, on the role's one
   mbarrier for a load): one event at the block's origin, its transaction bytes the
-  block's. A TMA store or reduce through a select of two descriptor parameters on a
-  condition that is one value in the role (LLVM merges `if c: store(A, ..) else:
-  store(B, ..)` into one store) is the event on A under c and on B under its negation,
-  each with its descriptor's coordinates, when both are whole-box host descriptors
-  issued by one lane per warp; in the P1-2 pass (the store's source bytes depend on the
-  descriptor), or otherwise, it is refused.
+  block's.
+* **A select of descriptor parameters**: LLVM merges TMA copies that differ in the
+  descriptor (and the coordinates) into one instruction through selects of the
+  descriptors' addresses, nested for an if/elif chain (`if s == 0: load(A, ..) elif s ==
+  1: load(B, ..) else: load(C, ..)`). A select, nested up to 8 deep, of descriptor
+  parameters' addresses (either family) whose conditions are each one value in the role
+  is one arm per leaf, under the conjunction of the conditions on its path, so the arms
+  exclude each other and cover every case (as a global access through selects of tensors,
+  "Memory"). A load, store or reduce through it is, for each arm, the instruction's
+  events through the arm's descriptor (its coordinates, box and transaction bytes,
+  footprint, landing and P1 events, the issuing rules) under the role's mask and the
+  arm's condition; the messages of a block are grouped per arm. Any other select (a
+  thread-varying condition, an arm that is no descriptor parameter) is an unknown
+  provenance, refused, but a TMA store's select of one host and one in-kernel descriptor
+  (`tma._mixed_arms`, P0 only).
 * **CuTe host descriptor**: `tma<k>_<base>` (k: its index among the kernel's tensormap
   parameters; base: the tensor its address lies in), with synthetic params
   `<d>.shape.i`, `<d>.stride.i` valued per launch from the decoded CUtensorMap in the
@@ -932,7 +941,8 @@ lands in each CTA its constant CTA mask names, at the same offset: one such even
 CTA). The landing of a
 TMA or bulk load names its load's mbarrier (`bar`, `idx`: the slot of the one
 `tma_load` the translation emits for it, right after it in the role's trace with only
-its footprint `gload` between), which lets P1-2 order the landing before a later store
+its footprint `gload` between; through a select of descriptors, its arm's, both under the
+arm's condition), which lets P1-2 order the landing before a later store
 through that mbarrier's bytes (`specs.md` P1-2); a cta_group::2 load completing on its
 pair leader's mbarrier names that slot with `leader`, as its `tma_load` does. The messages
 Triton cuts a block into ("TMA descriptors" above) have one `tma_load`, which carries the block's

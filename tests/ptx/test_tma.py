@@ -18,8 +18,12 @@ false, packed Triton and in-kernel descriptors refused), a zero-length tensor's
 descriptor (extents 0, no footprint); a block of several boxes (consecutive messages, or
 one instruction whose elected lanes in two warps issue its boxes: a reduce, and a load on one
 mbarrier, one event at the block's origin; one warp's box, or two at one box, refused); a
-store through a select of two descriptors (each under its side; a thread-varying condition or
-a block of several boxes refused); the issuing threads (elect: one per warp; k = 1, 2 or
+copy through a select of descriptor parameters (Selects: 3 or 4 ways, nested in either arm
+or a branch chain; each arm's events under its condition, with its coordinates, box and
+transaction bytes; a block's messages grouped per arm; a block split over warps; landings
+and bulk stores per arm in a P1 pass, a split store block refused there; CuTe footprints, a
+zero-length descriptor's assert in its arm, several lanes; a thread-varying condition or an
+arm that is no descriptor parameter refused); the issuing threads (elect: one per warp; k = 1, 2 or
 32 lanes of a warp: loads and reduces, tensor and bulk, once per lane with its own
 operands, stores once per distinct (descriptor, coordinates, shared source) or (global
 address, shared source), the cache policy not part of it, as tests/ptx/test_gpu_tma_issue.py
@@ -192,12 +196,15 @@ _OPS = {"add": lambda a, b: a + b, "sub": lambda a, b: a - b, "mul": lambda a, b
         "and": lambda a, b: a & b, "or": lambda a, b: a | b, "shl": lambda a, b: a << b,
         "xor": lambda a, b: a ^ b, "eq": lambda a, b: a == b, "ne": lambda a, b: a != b,
         "slt": lambda a, b: a < b, "sge": lambda a, b: a >= b, "ult": lambda a, b: a < b,
+        "sgt": lambda a, b: a > b, "sle": lambda a, b: a <= b,
         "urem": lambda a, b: a % b, "udiv": lambda a, b: a // b, "lshr": lambda a, b: a >> b}  # fmt: skip
 
 
-def footprints(facts, params, role=0, tables=None):  # noqa: C901 (one case per KIR node and statement)
+def footprints(facts, params, role=0, tables=None, every=False):  # noqa: C901 (one case per KIR node and statement)
     """[(event, tensor or desc, sorted element offsets or coords)] of one role; `tables`:
-    the contents of the tensors it loads from."""
+    the contents of the tensors it loads from; `every`: its other events too, as (event,
+    mbarrier or shared symbol, bytes) (a P1 pass's smem_write and bulk_store among them),
+    and its asserts, as ("assert", message, condition)."""
     env, out = dict(params), []
 
     def ex(e):
@@ -244,7 +251,7 @@ def footprints(facts, params, role=0, tables=None):  # noqa: C901 (one case per 
                 for v in range(ex(s["lb"]), ex(s["ub"]), ex(s["step"])):
                     env[s["var"]] = v
                     go(s["body"])
-            elif s["op"] == "event" and "offsets" in s:
+            elif s["op"] == "event" and "offsets" in s and "tensor" in s:
                 shape = s["offsets"]["shape"]
                 idxs = [()]
                 for n in shape:
@@ -254,6 +261,12 @@ def footprints(facts, params, role=0, tables=None):  # noqa: C901 (one case per 
                 out.append((s["ev"], s["tensor"], sorted(got)))
             elif s["op"] == "event" and "coords" in s:
                 out.append((s["ev"], s["desc"], [ex(c) for c in s["coords"]]))
+            elif every and s["op"] == "event":
+                b = s.get("bytes")
+                out.append((s["ev"], s.get("bar") or s.get("sym"),
+                            ex(b) if isinstance(b, dict) else b))  # fmt: skip
+            elif every and s["op"] == "assert":
+                out.append(("assert", s["msg"], ex(s["cond"])))
 
     go(facts.roles[role]["body"])
     return out
@@ -266,6 +279,19 @@ META = {"address": 0x10000, "host_dtype": 10, "elem_size": 2, "shape": [256, 128
 TTGIR_PARAMS = [("tmap", "desc_x", META), ("b32", "desc_x.shape.0", 256),
                 ("b32", "desc_x.shape.1", 128), ("b64", "desc_x.stride.0", 128),
                 ("b64", "desc_x.stride.1", 1), ("b32", "n", 7)]  # fmt: skip
+
+
+def ttgir_desc(name: str, box: list) -> list:
+    """The params of a TTGIR descriptor `name` of box `box` over a 256 x 128 tensor."""
+    return [("tmap", name, {**META, "box": box}), ("b32", f"{name}.shape.0", 256),
+            ("b32", f"{name}.shape.1", 128), ("b64", f"{name}.stride.0", 128),
+            ("b64", f"{name}.stride.1", 1)]  # fmt: skip
+
+
+def at_n(facts, n: int, every: bool = False) -> list:
+    """footprints() of role 0 with the launch's params and n."""
+    params = {**dict.fromkeys(facts.params, 1), **facts.values[0], "n": n}
+    return footprints(facts, params, every=every)
 
 
 def decoded(
@@ -480,9 +506,7 @@ class HostTtgir(unittest.TestCase):
         # LLVM merges `if n > 3: store(desc_x, ..) else: store(desc_y, ..)` into one store
         # through a select of the two descriptors' addresses (and of the coordinates): the
         # event on each under its side of the condition
-        two = TTGIR_PARAMS + [("tmap", "desc_y", {**META, "box": [64, 16]}),
-                              ("b32", "desc_y.shape.0", 256), ("b32", "desc_y.shape.1", 128),
-                              ("b64", "desc_y.stride.0", 128), ("b64", "desc_y.stride.1", 1)]  # fmt: skip
+        two = TTGIR_PARAMS + ttgir_desc("desc_y", [64, 16])
         sel = (
             "    mov.b32 %r11, k_param_6;\n    cvt.u64.u32 %rd3, %r11;\n"
             "    cvta.param.u64 %rd4, %rd3;\n    setp.gt.s32 %p6, %r5, 3;\n"
@@ -491,22 +515,22 @@ class HostTtgir(unittest.TestCase):
         store = STORE.replace("[%rd2, {%r7, %r5}]", "[%rd5, {%r8, %r5}]")
         f = run(PRE.format(n=5) + TMAP32 + sel + store, two)
         self.assertEqual(f.refusals, [])
-        (s,) = [s for s in statements(f.roles[0]["body"]) if s["op"] == "if"
-                and s["then"] and s["then"][0].get("ev") == "tma_store"]  # fmt: skip
-        self.assertEqual(
-            [s["then"][0]["desc"], s["else"][0]["desc"]], ["desc_x", "desc_y"]
-        )
+        ifs = [s for s in statements(f.roles[0]["body"]) if s["op"] == "if"
+               and s["then"] and s["then"][0].get("ev") == "tma_store"]  # fmt: skip
+        self.assertEqual([s["then"][0]["desc"] for s in ifs], ["desc_x", "desc_y"])
+        self.assertEqual([at_n(f, n) for n in (5, 2)], [[("tma_store", "desc_x", [5, 448])],
+                                                        [("tma_store", "desc_y", [2, 512])]])  # fmt: skip
         self.assertEqual(f.written, ["desc_x", "desc_y"])
         self.assertEqual(kir_errors(f, {}), [])
-        # a thread-varying condition is no select of descriptors; a block of several
-        # boxes behind one is refused
+        # a thread-varying condition is no select of descriptors; desc_y a block of two
+        # boxes, its other message missing, is refused as without a select
         f = run(PRE.format(n=5) + TMAP32 + sel.replace("%r5, 3", "%r1, 3") + store, two)
         self.assertIn("unknown provenance", f.refusals[0]["msg"])
         f = run(
             PRE.format(n=5) + TMAP32 + sel + store, two, blocks={"desc_y": [64, 32]}
         )
-        self.assertIn("select of descriptors desc_x and desc_y other than of two whole-box",
-                      f.refusals[0]["msg"])  # fmt: skip
+        self.assertIn("1 TMA messages of descriptor desc_y before another event, its "
+                      "block [64, 32] has 2", f.refusals[0]["msg"])  # fmt: skip
 
     def test_coordinate_marked_as_address(self):
         body = (
@@ -519,6 +543,297 @@ class HostTtgir(unittest.TestCase):
         nodes = [s["expr"] for s in statements(f.roles[0]["body"]) if s["op"] == "let"]
         nodes += [c for e in events(f, "tma_store") for c in e["coords"]]
         self.assertTrue(any(x.get("o") == "add" and x.get("addr") for x in nodes))
+
+
+# Descriptors desc_x (k_param_0, box [64, 32]), desc_y (k_param_6, [64, 16]), desc_z
+# (k_param_11, [32, 32]) and desc_w (k_param_16, [64, 64]) at %rd2, %rd4, %rd6 and %rd8;
+# n at k_param_5 (%r5).
+FOUR = (TTGIR_PARAMS + ttgir_desc("desc_y", [64, 16]) + ttgir_desc("desc_z", [32, 32])
+        + ttgir_desc("desc_w", [64, 64]))  # fmt: skip
+TMAPS = TMAP32 + "".join(
+    f"    mov.b32 %r{11 + k}, k_param_{6 + 5 * k};\n    cvt.u64.u32 %rd{3 + 2 * k}, "
+    f"%r{11 + k};\n    cvta.param.u64 %rd{4 + 2 * k}, %rd{3 + 2 * k};\n"
+    for k in range(3)
+)
+# The descriptor address %rd22 of `if n == 0: copy(desc_x, ..) elif n == 1: copy(desc_y,
+# ..) ...` as LLVM merges the copies, with the descriptor of each n = 0 .. 4: selects
+# nested in the false arms, three or four ways; nested in both arms; and TLX's branch chain,
+# whose register merges at the join (selects of the translation).
+SELECTS = {
+    "selp3": (["desc_x", "desc_y", "desc_z", "desc_z", "desc_z"], """
+    setp.eq.s32 %p6, %r5, 0;
+    setp.eq.s32 %p7, %r5, 1;
+    selp.b64 %rd21, %rd4, %rd6, %p7;
+    selp.b64 %rd22, %rd2, %rd21, %p6;
+"""),
+    "selp4": (["desc_x", "desc_y", "desc_z", "desc_w", "desc_w"], """
+    setp.eq.s32 %p6, %r5, 0;
+    setp.eq.s32 %p7, %r5, 1;
+    setp.eq.s32 %p8, %r5, 2;
+    selp.b64 %rd20, %rd6, %rd8, %p8;
+    selp.b64 %rd21, %rd4, %rd20, %p7;
+    selp.b64 %rd22, %rd2, %rd21, %p6;
+"""),
+    "tree": (["desc_x", "desc_y", "desc_z", "desc_w", "desc_w"], """
+    setp.lt.s32 %p6, %r5, 2;
+    setp.eq.s32 %p7, %r5, 0;
+    setp.eq.s32 %p8, %r5, 2;
+    selp.b64 %rd20, %rd2, %rd4, %p7;
+    selp.b64 %rd21, %rd6, %rd8, %p8;
+    selp.b64 %rd22, %rd20, %rd21, %p6;
+"""),
+    "branches": (["desc_x", "desc_y", "desc_z", "desc_w", "desc_w"], """
+    setp.eq.s32 %p6, %r5, 0;
+    setp.eq.s32 %p7, %r5, 1;
+    mov.b64 %rd22, %rd2;
+    @%p6 bra $L__join;
+    mov.b64 %rd22, %rd4;
+    @%p7 bra $L__join;
+    setp.eq.s32 %p8, %r5, 2;
+    mov.b64 %rd22, %rd8;
+    @!%p8 bra $L__join;
+    mov.b64 %rd22, %rd6;
+$L__join:
+"""),
+}  # fmt: skip
+# Each descriptor's transaction bytes (P0-4: its KIR box times the element bytes).
+BOX_BYTES = {"desc_x": 4096, "desc_y": 2048, "desc_z": 2048, "desc_w": 8192}
+# The reads of the landings after the wait (tests/ptx/test_tma.py's P1-3 block test).
+READS = (
+    "    mov.b32 %r20, 0;\n{\n    .reg .pred P1;\nWAIT:\n"
+    "    mbarrier.try_wait.parity.shared::cta.b64 P1, [%r2], %r20;\n"
+    "    @!P1 bra.uni WAIT;\n}\n"
+    "    shl.b32 %r21, %r1, 4;\n    add.s32 %r22, %r6, %r21;\n"
+    "    ld.shared.v4.b32 {%r30, %r31, %r32, %r33}, [%r22];\n"
+    "    ld.shared.v4.b32 {%r34, %r35, %r36, %r37}, [%r22+4096];\n"
+)
+
+
+def expect(nbytes: int, p: str = "%p2") -> str:
+    return f"    @{p} mbarrier.arrive.expect_tx.shared::cta.b64 _, [%r2], {nbytes};\n"
+
+
+def through(form: str, c: str = "%r7", dst: str = "%r6") -> str:
+    """The elected lane's TMA `form` through %rd22 at coordinates {c, n}."""
+    return f"    @%p2 {tma_op(form, c=c, src=dst, desc='%rd22')};\n"
+
+
+class Selects(unittest.TestCase):
+    """A TMA copy through a select of descriptor parameters (tma._desc_leaves, _arms): the
+    events of each arm under its condition."""
+
+    def test_load_three_and_four_ways(self):
+        # exactly the arm the select picks runs, its tma_load with its descriptor's
+        # coordinates and box, so its own transaction bytes: the expect_tx of 4096 bytes
+        # matches desc_x's alone (P0-4 decides it per input)
+        for form, (want, sel) in SELECTS.items():
+            with self.subTest(form=form):
+                body = PRE.format(n=5) + TMAPS + sel + expect(4096) + through("load")
+                f = run(body, FOUR)
+                self.assertEqual(f.refusals, [])
+                self.assertEqual(len(events(f, "tma_load")), len(set(want)))
+                self.assertNotIn("tma_load", [s.get("ev") for s in f.roles[0]["body"]])
+                for n, d in enumerate(want):
+                    got = [g for g in at_n(f, n, every=True)
+                           if g[0] in ("expect_tx", "tma_load")]  # fmt: skip
+                    self.assertEqual(
+                        got, [("expect_tx", "mbar_0", 4096), ("tma_load", d, [n, 32])]
+                    )
+                self.assertEqual({d: math.prod(x["box"]) * x["elem_bytes"]
+                                  for d, x in f.descs.items()},
+                                 {d: BOX_BYTES[d] for d in want})  # fmt: skip
+                self.assertEqual(kir_errors(f, {}), [])
+
+    def test_store_and_reduce_four_ways(self):
+        want, sel = SELECTS["selp4"]
+        body = PRE.format(n=5) + TMAPS + sel + through("store") + through("reduce")
+        f = run(body, FOUR)
+        self.assertEqual(f.refusals, [])
+        for n, d in enumerate(want):
+            self.assertEqual(
+                at_n(f, n), [("tma_store", d, [n, 32]), ("tma_reduce", d, [n, 32])]
+            )
+        self.assertEqual(f.written, sorted(BOX_BYTES))
+        self.assertEqual(writes(body, FOUR), sorted(BOX_BYTES))
+        self.assertEqual(kir_errors(f, {}), [])
+
+    def test_refused(self):
+        # a condition that differs between the threads of the role, or an arm that is no
+        # descriptor parameter (an address inside desc_y's bytes, a tensor's address): an
+        # unknown provenance, as before
+        _want, sel = SELECTS["selp4"]
+        other = sel.replace("%rd4, %rd20", "%rd23, %rd20")
+        cases = {"thread-varying": (sel.replace("%r5, 1", "%r1, 1"), FOUR),
+                 "inside desc_y": ("    add.s64 %rd23, %rd4, 64;\n" + other, FOUR),
+                 "a tensor": ("    ld.param.u64 %rd23, [k_param_21];\n" + other,
+                              FOUR + [("ptr", "t", 0x20000)])}  # fmt: skip
+        for what, (s, params) in cases.items():
+            for form in ("load", "store"):
+                with self.subTest(what=what, form=form):
+                    tail = (
+                        expect(4096) + through("load")
+                        if form == "load"
+                        else through("store")
+                    )
+                    f = run(
+                        PRE.format(n=5) + TMAPS + s + tail, params, tensors={"t": 2}
+                    )
+                    msg = f.refusals[0]["msg"]
+                    self.assertIn("unknown provenance", msg)
+                    self.assertIn("a select is translated per arm only over descriptor "
+                                  "parameters", msg)  # fmt: skip
+
+    def test_blocks_in_messages(self):
+        # Triton's messages of a block through the select, a group per arm (_message):
+        # desc_x's block [64, 64] and desc_z's [32, 64] one event each at the first
+        # message, the whole-box desc_y and desc_w an event per message
+        want, sel = SELECTS["selp4"]
+        blocks = {"desc_x": [64, 64], "desc_z": [32, 64]}
+        second = "    add.s32 %r8, %r7, 32;\n    add.s32 %r9, %r6, 4096;\n"
+        body = (PRE.format(n=5) + TMAPS + sel + expect(8192) + through("load") + second
+                + through("load", c="%r8", dst="%r9"))  # fmt: skip
+        f = run(body, FOUR, blocks=blocks)
+        self.assertEqual(f.refusals, [])
+        loads = [[g for g in at_n(f, n) if g[0] == "tma_load"] for n in range(4)]
+        self.assertEqual(loads, [[("tma_load", "desc_x", [0, 32])],
+                                 [("tma_load", "desc_y", [1, 32]), ("tma_load", "desc_y", [1, 64])],
+                                 [("tma_load", "desc_z", [2, 32])],
+                                 [("tma_load", "desc_w", [3, 32]), ("tma_load", "desc_w", [3, 64])]])  # fmt: skip
+        self.assertEqual([f.descs[d]["box"] for d in ("desc_x", "desc_z")],
+                         [[64, 64], [32, 64]])  # fmt: skip
+        self.assertEqual(kir_errors(f, {}), [])
+        # in a P1 pass each message's landing (its hardware box) names the slot, and an
+        # arm's block's tma_load follows its latest landing (_later_landed)
+        f = run(body + READS, FOUR, blocks=blocks, p1=["P1-3"])
+        self.assertEqual(f.refusals, [])
+        got = [[(g[0], g[1], g[2]) if g[0] == "smem_write" else (g[0], g[1])
+                for g in at_n(f, n, every=True) if g[0] in ("smem_write", "tma_load")]
+               for n in range(4)]  # fmt: skip
+        land = [("smem_write", "mbar_0", b) for b in (4096, 2048, 2048, 8192)]
+        self.assertEqual(got, [[land[0], land[0], ("tma_load", "desc_x")],
+                               [land[1], ("tma_load", "desc_y"), land[1], ("tma_load", "desc_y")],
+                               [land[2], land[2], ("tma_load", "desc_z")],
+                               [land[3], ("tma_load", "desc_w"), land[3], ("tma_load", "desc_w")]])  # fmt: skip
+        # a message through another select is no later message of an arm's block, nor
+        # one through the operand register written again with other arms in between
+        f = run(body.replace("[%rd22, {%r8", "[%rd21, {%r8"), FOUR, blocks=blocks)
+        self.assertIn("1 TMA messages of descriptor desc_x before another event",
+                      f.refusals[0]["msg"])  # fmt: skip
+        again = "    selp.b64 %rd22, %rd4, %rd2, %p6;\n    add.s32 %r8"
+        f = run(body.replace("    add.s32 %r8", again), FOUR, blocks=blocks)
+        self.assertIn("TMA message of descriptor desc_x (box [64, 32]) whose block's first "
+                      "message has no arm on that descriptor", f.refusals[0]["msg"])  # fmt: skip
+
+    def test_blocks_split_over_warps(self):
+        # one instruction whose elected lanes in warps 0-1 copy a block's two boxes (TLX's
+        # split by warp parity): per arm one event of the block at its origin
+        # (_threads_block), for a load and a store
+        blocks = {"desc_x": [64, 64], "desc_z": [32, 64]}
+        sel = "    setp.eq.s32 %p6, %r5, 0;\n    selp.b64 %rd22, %rd2, %rd6, %p6;\n"
+        parity = ("    shr.u32 %r14, %r1, 5;\n    and.b32 %r15, %r14, 1;\n"
+                  "    shl.b32 %r16, %r15, 5;\n    add.s32 %r8, %r7, %r16;\n")  # fmt: skip
+        for form, ev in (("load", "tma_load"), ("store", "tma_store")):
+            arrive = expect(8192, "%p1") if form == "load" else \
+                "    @%p1 mbarrier.arrive.shared::cta.b64 _, [%r2];\n"  # fmt: skip
+            body = (
+                PRE.format(n=5) + TMAPS + sel + parity + arrive + through(form, c="%r8")
+            )
+            with self.subTest(form=form):
+                f = run(body, FOUR, blocks=blocks, threads=64)
+                self.assertEqual(f.refusals, [])
+                got = [[g for g in at_n(f, n) if g[0] == ev] for n in range(2)]
+                self.assertEqual(
+                    got, [[(ev, "desc_x", [0, 32])], [(ev, "desc_z", [1, 32])]]
+                )
+                self.assertEqual(kir_errors(f, {}), [])
+                # a P1 pass splits warp 0 off at the thread-0 arrive (tmem.P1.issued): a
+                # load's messages are then each a box of its own (_split_messages), a
+                # store's each its bulk_store, the block no tma_store (a P1 pass's block
+                # split over roles)
+                f = run(body, FOUR, blocks=blocks, threads=64,
+                        p1=["P1-3" if form == "load" else "P1-2"])  # fmt: skip
+                if form == "store":
+                    self.assertEqual(f.refusals, [])
+                    self.assertEqual(events(f, "tma_store"), [])
+                    # (per arm of the select one message in each of the two roles)
+                    self.assertEqual(len(events(f, "bulk_store")), 4)
+                    continue
+                self.assertEqual(f.refusals, [])
+                params = {**dict.fromkeys(f.params, 1), **f.values[0]}
+                boxes = [sorted(g[1] for r in range(len(f.roles))
+                                for g in footprints(f, {**params, "n": n}, r) if g[0] == ev)
+                         for n in range(2)]  # fmt: skip
+                self.assertEqual(boxes, [["box_2B_64x32"] * 2, ["box_2B_32x32"] * 2])
+
+    def test_p1_2_store_per_arm(self):
+        # each arm's bulk_store reads its descriptor's box (P1-2)
+        want, sel = SELECTS["selp4"]
+        groups = (
+            "    cp.async.bulk.commit_group;\n    cp.async.bulk.wait_group.read 0;\n"
+        )
+        f = run(PRE.format(n=5) + TMAPS + sel + through("store") + groups, FOUR,
+                p1=["P1-2"])  # fmt: skip
+        self.assertEqual(f.refusals, [])
+        for n, d in enumerate(want):
+            got = [
+                g for g in at_n(f, n, every=True) if g[0] in ("bulk_store", "tma_store")
+            ]
+            self.assertEqual(
+                got, [("bulk_store", "smem", BOX_BYTES[d]), ("tma_store", d, [n, 32])]
+            )
+
+    def test_cute_footprints_and_arms_that_trap(self):
+        # CuTe descriptors t (over x) and u (over y) chosen by n > 3: per arm a tma_load
+        # and its footprint gload on the arm's base; a zero-length tensor's descriptor, or
+        # a store through a packed format the hardware traps on, asserts false in its arm
+        sel = "    setp.gt.s32 %p9, %r5, 3;\n    selp.b64 %rd9, %rd3, %rd2, %p9;\n"
+        body = (PRE.format(n=2) + TMAP64 + TMAP_U + sel
+                + LOAD.format(nbytes=64).replace("[%rd2,", "[%rd9,"))  # fmt: skip
+        f = run(body, TWO, "cute", TWO_T)
+        self.assertEqual(f.refusals, [])
+        for n, want in ((7, [("tma_load", "tma1_y"), ("gload", "y")]),
+                        (2, [("tma_load", "tma0_x"), ("gload", "x")])):  # fmt: skip
+            got = footprints(f, {**f.values[0], "param2": n})
+            self.assertEqual([g[:2] for g in got], want)
+        self.assertEqual(kir_errors(f, TWO_T), [])
+        null = decoded([1 << 32, 1 << 32], [256], [8, 4], None, address=0)
+        f = run(body, [TWO[0], ("tmap", "u", null), *TWO[2:]], "cute", TWO_T)
+        self.assertEqual(f.refusals, [])
+        for n, fails in ((7, True), (2, False)):
+            got = footprints(f, {**f.values[0], "param2": n}, every=True)
+            asserts = [g[2] for g in got if g[0] == "assert"
+                       and "zero-length tensor's descriptor" in g[1]]  # fmt: skip
+            self.assertEqual(asserts, [0] if fails else [])
+        u4 = packed("16U4_ALIGN16B", [256, 64], [128], [128, 16], address=0x200000)
+        store = (
+            PRE.format(n=2) + TMAP64 + TMAP_U + sel + STORE.replace("[%rd2,", "[%rd9,")
+        )
+        f = run(store, [TWO[0], ("tmap", "u", u4), *TWO[2:]], "cute",
+                {"x": 2, "q": 1, "param3": 4})  # fmt: skip
+        self.assertEqual(f.refusals, [])
+        for n, want in ((7, ([0], [])), (2, ([], ["x"]))):
+            got = footprints(f, {**f.values[0], "param2": n}, every=True)
+            traps = [g[2] for g in got if g[0] == "assert"
+                     and "descriptor: the hardware traps" in g[1]]  # fmt: skip
+            self.assertEqual((traps, [g[1] for g in got if g[0] == "gstore"]), want)
+
+    def test_several_lanes(self):
+        # k = 2 lanes of a warp (CuTe): per arm a load per lane, and a store per distinct
+        # (descriptor, coordinates, source), the arm's descriptor in it: one at the same
+        # coordinates, one per lane at the lane's own (Lanes)
+        sel = "    setp.gt.s32 %p9, %r5, 3;\n    selp.b64 %rd9, %rd3, %rd2, %p9;\n"
+        for form, var, k in (("load", "same", 2), ("store", "same", 1),
+                             ("store", "coord", 2)):  # fmt: skip
+            with self.subTest(form=form, var=var):
+                body = PRE.format(n=2) + TMAP64 + TMAP_U + LANES.format(k=2) + sel
+                body += f"    @%p3 {tma_op(form, desc='%rd9', **VARIANT[var])};\n"
+                f = run(body, TWO, "cute", TWO_T, ptxas=OK)
+                self.assertEqual(f.refusals, [])
+                ev = "gload" if form == "load" else "gstore"
+                for n, base in ((7, "y"), (2, "x")):
+                    got = footprints(f, {**f.values[0], "param2": n})
+                    self.assertEqual([g[1] for g in got if g[0] == ev], [base] * k)
+                self.assertEqual(kir_errors(f, TWO_T), [])
 
 
 def encoded(at=0, elem_bits=16, dims=(384, 1100), box=(64, 128), dtype="BFLOAT16"):

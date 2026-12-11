@@ -766,3 +766,13 @@ First public release.
   the put landed before the read (the slot's phases are the putter's rounds), and the putter's
   next round and next put follow the read (`KV/Spec/Handoff.lean` `asyncUnshown`;
   `tests/lean/handoff` `async_relay`, `async_relay_own`).
+- PTX translation: a TMA load, store or reduce through a select of descriptor parameters,
+  nested up to 8 deep (LLVM merges `if s == 0: load(A, ..) elif s == 1: load(B, ..) else:
+  load(C, ..)` into one instruction through nested selects of the descriptors'
+  addresses), whose conditions are each one value in the role, is for each arm the
+  instruction's events through the arm's descriptor under the conjunction of the
+  conditions on its path: its coordinates, box and transaction bytes, footprint, landing
+  and P1 events, a block's messages grouped per arm, in both families. Before, a load
+  through a select was refused ("TMA descriptor address of unknown provenance"), and a
+  store or reduce was translated only through two whole-box TTGIR descriptors issued by one
+  lane per warp, and refused in the P1-2 pass (`tests/ptx/test_tma.py` `Selects`).

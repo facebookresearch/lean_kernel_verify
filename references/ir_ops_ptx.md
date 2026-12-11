@@ -210,10 +210,11 @@ condition is refused.
 | `cp.async.bulk.prefetch.tensor.<d>d.L2.global` | drop (a tile prefetched into L2: no effect on any spec) |
 | `cp.async.bulk.prefetch.L2.global [g], n` | drop (n bytes of global memory prefetched into L2: no effect on any spec) |
 
-Descriptors, coordinates and footprints: `frontend_ptx.md`, "TMA descriptors". PTX lists
-coordinates innermost first. A footprint is exactly the elements the copy moves: element
-`off + sum (c + i) * stride` for each box index i, masked to `0 <= c + i < extent` in
-every dim (TMA clips there). Transaction bytes: the box times the element bytes,
+Descriptors, coordinates and footprints: `frontend_ptx.md`, "TMA descriptors" (a tensor
+copy through a select of descriptor parameters: each arm's events under its condition).
+PTX lists coordinates innermost first. A footprint is exactly the elements the copy moves:
+element `off + sum (c + i) * stride` for each box index i, masked to `0 <= c + i < extent`
+in every dim (TMA clips there). Transaction bytes: the box times the element bytes,
 out-of-bounds fill included, completing on the mbarrier.
 
 **Issuing threads.** A copy executes on the threads the PTX's own predicates, branches and

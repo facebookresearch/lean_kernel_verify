@@ -100,6 +100,15 @@ Events, by policy `tma` (frontend/cute/ops_mem.py, frontend/ttgir/to_kir.py):
   Bulk copies (both): g2s a `gload` of the n elements and a `tma_load` of the bulk
   descriptor (coordinate: the element offset) on the mbarrier; s2g a `gstore`; reduce a
   `gatomic`. commit_group/wait_group are drops (ops.py).
+Through a select of descriptor parameters (_desc_leaves: nested up to 8 deep, each
+condition one value in the role; LLVM merges `if s == 0: load(A, ..) elif s == 1: load(B,
+..) else: load(C, ..)` into one instruction through nested selects of the descriptors'
+addresses), a TMA load, store or reduce is, for each arm, the events of the instruction
+through the arm's descriptor (coordinates, box, transaction bytes, footprint, landing, P1
+events) under the role's mask and the arm's condition, the conjunction of the conditions
+on its path: the arms exclude each other and cover every case (_arms). A block's messages
+group per arm (_message). Any other select is an unknown provenance, refused, but a store
+through one host and one in-kernel descriptor (_mixed_arms).
 Issuing threads (measured on sm_100a and sm_103a hardware for every
 compiler in ISSUE_PTXAS: tests/ptx/test_gpu_tma_issue.py). An instruction is issued under
 the PTX's own predicates and elect.sync; one that at most one lane of each warp executes
@@ -287,7 +296,7 @@ class Tma:
         self.ptxas = pol.get("ptxas")  # the compiler's V-string: the ISSUE_PTXAS gate
         self.target = pol.get("target")  # "sm_100" / "sm_103": the ISSUE_TARGETS gate
         self.blocks = pol.get("blocks") or {}  # TTGIR descriptor -> block (_messages)
-        self.groups: dict = {}  # id(first message) -> its block's group (_message)
+        self.groups: dict = {}  # (id(first message), arm) -> its block's group (_message)
         self.later: dict = {}  # id(later message) -> id(first message of its block)
         self.pos: dict | None = (
             None  # id(instr) -> (its basic block, its instrs, index)
@@ -364,8 +373,18 @@ class Tma:
     # ------------------------------------------------------------------ TMA
     def _tensor_load(self, tr: Translator, i) -> None:
         """cp.async.bulk.tensor.Nd.shared(::cluster).global.tile.mbarrier::complete_tx::bytes
-        [dst], [tmap, {coords}], [mbar] {, cache-policy}."""
-        d = self._desc(tr, i, i.operands[1])
+        [dst], [tmap, {coords}], [mbar] {, cache-policy}: through its descriptor, or
+        through each arm of a select of descriptor parameters (_arms)."""
+        arms = self._desc_leaves(tr, i.operands[1])
+        if arms is not None:
+            return self._arms(
+                tr, i, arms, lambda d, _a, k: self._load_through(tr, i, d, k)
+            )
+        self._load_through(tr, i, self._desc(tr, i, i.operands[1]))
+
+    def _load_through(self, tr: Translator, i, d: Desc, arm=None) -> None:
+        """The events of a TMA load through descriptor d (_tensor_load); `arm`: the key of
+        d's arm of a select (_arms), which keeps the block of each arm apart (_message)."""
         coords = self._coords(tr, i, d, i.operands[1])
         sym, off, extra = cluster.load_slot(tr, i)  # its cta_mask and leader
         box = d.msg if d.msg is not None else d.box  # its landing: the hardware box
@@ -410,19 +429,22 @@ class Tma:
                              coords=[E.const(0, 32)] * len(d.msg), **extra)  # fmt: skip
             self._landed_on(tr, i, uses)
             return
-        if d.msg is not None and not self._message(tr, i, d, d.msg, coords, (sym, off)):
-            return self._later_landed(tr, i)  # a later message: its first stands for it
+        if d.msg is not None and not self._message(tr, i, d, d.msg, coords, (sym, off),
+                                                   arm):  # fmt: skip
+            # a later message of the block: its first stands for it
+            return self._later_landed(tr, i, arm)
         tr.barrier_event("tma_load", sym, off, "thread", lanes=lanes, desc=d.name,
                          coords=coords, **extra)  # fmt: skip
         self._landed_on(tr, i, uses)
         d.uses.add("tma_load")
         if p12 is not None and d.msg is not None and len(tr.barriers) == uses + 1:
             # (_later_landed: its statement and mbarrier use)
-            self.groups[id(i)]["load"] = (tr.stmts, tr.stmts[-1], tr.barriers[-1])
+            g = self.groups[(id(i), arm)]
+            g["load"] = (tr.stmts, tr.stmts[-1], tr.barriers[-1])
         if self.footprint:
             self._footprint(tr, i, "gload", d, coords, None)
 
-    def _later_landed(self, tr: Translator, j) -> None:
+    def _later_landed(self, tr: Translator, j, arm=None) -> None:
         """In a P1 pass (P1-2, P1-3), the landing of a later message j of a block names the
         block's mbarrier slot, and the statement of the tma_load that carries the block's
         bytes, emitted at the first message, moves after it: so every landing of the block
@@ -431,7 +453,7 @@ class Tma:
         between: StoreReuse.Core.landingLoad), and the bytes reach every message's issue (a
         message no thread executes leaves the event after the last one that lands)."""
         p12 = bulk.of(tr)
-        load = self.groups[self.later[id(j)]].get("load")
+        load = self.groups[(self.later[id(j)], arm)].get("load")
         if p12 is None or load is None:
             return
         stmts, stmt, use = load
@@ -447,9 +469,11 @@ class Tma:
         {, cache-policy}; cp.reduce.async.bulk.tensor.Nd.global.shared::cta.<op>.bulk_group
         likewise."""
         ops_ = i.operands
-        arms = self._desc_arms(tr, ops_[0])
+        arms = self._desc_leaves(tr, ops_[0])
         if arms is not None:
-            return self._store_arms(tr, i, reduce, *arms)
+            return self._arms(
+                tr, i, arms, lambda d, a, k: self._store_through(tr, i, reduce, d, a, k)
+            )
         mixed = self._mixed_arms(tr, i, ops_[0])
         if mixed is not None:
             if bulk.of(tr) is not None:
@@ -516,12 +540,16 @@ class Tma:
         eff = cn if side == 1 else E.not1(cn)
         return eff == cond or E.not1(eff) == E.not1(cond)
 
-    def _store_through(self, tr: Translator, i, reduce: bool, d: "Desc") -> None:
-        """The events of a TMA store or reduce through descriptor d (_tensor_store)."""
+    def _store_through(self, tr: Translator, i, reduce: bool, d: "Desc", addr=None,
+                       arm=None) -> None:  # fmt: skip
+        """The events of a TMA store or reduce through descriptor d (_tensor_store); where
+        d is one arm of a select (_arms), `addr` its address (else the operand's) and `arm`
+        the arm's key (_message)."""
         ops_ = i.operands
+        a = tr.operand_value(ops_[0][1], 64) if addr is None else addr
         coords = self._coords(tr, i, d, ops_[0])
         if (p12 := bulk.of(tr)) is not None:  # P1-2: the store's source
-            tmap = tr.operand_value(ops_[0][1], 64) if d.kind == "kernel" else None
+            tmap = a if d.kind == "kernel" else None
             bulk.store(p12, tr, i, "tensor_reduce" if reduce else "tensor",
                        ops_[1], _hw_bytes(tr, i, d), tmap)  # fmt: skip
         if d.packed and ("reduce" if reduce else "store") not in _PACKED[d.packed][1]:
@@ -545,15 +573,11 @@ class Tma:
                 # stores); the P1 specs read each message's bulk_store above, never the
                 # block's tma_store, which the P0 pass emits
                 return
-            if not self._message(tr, i, d, d.msg, coords, None):
+            if not self._message(tr, i, d, d.msg, coords, None, arm):
                 return  # a later message of a block: its first stands for it
         key = None  # a store several lanes of a warp may execute: the waterfall key
         if self._lanes(tr, i, "TMA reduce" if reduce else "TMA store") and not reduce:
-            key = [
-                tr.operand_value(ops_[0][1], 64),
-                *coords,
-                self.mem.address(tr, ops_[1]),
-            ]
+            key = [a, *coords, self.mem.address(tr, ops_[1])]
         if d.kind == "kernel" or self.footprint:
             self._footprint(tr, i, "gatomic" if reduce else "gstore", d, coords, key)
             return
@@ -563,53 +587,45 @@ class Tma:
         self._issue(tr, i, coords, key, lambda v, j: {
             "op": "event", "ev": ev, "desc": d.name, "coords": [j(c) for c in v], "loc": loc})  # fmt: skip
 
-    def _desc_arms(self, tr: Translator, op):
-        """(c, x, y) if the descriptor operand of op is select(c, x, y) of two descriptor
-        parameters' addresses with c one value in the role (LLVM merges `if c: store(A,
-        ..) else: store(B, ..)` into one store through a select), else None."""
+    def _desc_leaves(self, tr: Translator, op) -> list | None:
+        """[(condition, descriptor parameter)] if the descriptor operand of op is a select,
+        nested up to 8 deep, of descriptor parameters' addresses whose conditions are each
+        one value in the role: in order, one arm per leaf under the conjunction of the
+        conditions on its path, so the arms exclude each other and cover every case
+        (mem.py _select_leaves); else None."""
         v = tr.operand_value(op[1], 64)
-        if isinstance(v, Data) or v[0] != "select":
+        out: list = []
+
+        def leaves(e, cond, depth: int) -> bool:
+            p = _peel(e)
+            if p is not None and p[0][2].startswith("%d:") and E.is_const(p[1], 0):
+                out.append((cond, p[0][2][3:]))
+                return True
+            c = tr.uniform(e[2]) if e[0] == "select" and depth < 8 else None
+            return c is not None and all(leaves(x, E.and1(cond, k), depth + 1)
+                                         for x, k in ((e[3], c), (e[4], E.not1(c))))  # fmt: skip
+
+        if isinstance(v, Data) or v[0] != "select" or not leaves(v, E.TRUE, 0):
             return None
-        c = tr.uniform(v[2])
-        ps = [_peel(x) for x in v[3:5]]
-        if c is None or any(p is None or not p[0][2].startswith("%d:")
-                            or not E.is_const(p[1], 0) for p in ps):  # fmt: skip
-            return None
-        return c, ps[0][0][2][3:], ps[1][0][2][3:]
+        return out
 
-    def _store_arms(self, tr: Translator, i, reduce: bool, c, x: str, y: str) -> None:
-        """A TMA store or reduce through select(c, x, y) of two descriptor parameters: the
-        event on x under c, on y under its negation (each with the coordinates evaluated
-        as for its descriptor), once per issuing thread. Only whole-box host descriptors
-        of the TTGIR convention, outside P1-2 and issued by one lane per warp; else
-        refused."""
-        kind = "reduce" if reduce else "store"
-        ds = [self._host(tr, i, n) for n in (x, y)]
-        why = None
-        if bulk.of(tr) is not None:
-            why = "in the P1-2 pass (gap: its source bytes depend on the descriptor)"
-        elif self.footprint or any(
-            d.msg is not None or d.packed or d.empty for d in ds
-        ):
-            why = "other than of two whole-box descriptors without footprint"
-        elif self._lanes(tr, i, f"TMA {kind}"):
-            why = "that several lanes of a warp may execute"
-        if why:
-            tr.fail(i, f"TMA {kind} through a select of descriptors {ds[0].name} and "
-                       f"{ds[1].name} {why}")  # fmt: skip
-        ev = "tma_reduce" if reduce else "tma_store"
-        cs = [self._coords(tr, i, d, i.operands[0]) for d in ds]
-        for d in ds:
-            d.uses.add(ev)
-        loc, n = tr.loc(), len(cs[0])
-
-        def build(v, j):
-            arm = [{"op": "event", "ev": ev, "desc": d.name, "coords": [j(e) for e in vs],
-                    "loc": loc} for d, vs in zip(ds, (v[1 : 1 + n], v[1 + n :]))]  # fmt: skip
-            return {"op": "if", "cond": j(v[0]), "then": [arm[0]], "else": [arm[1]],
-                    "loc": loc}  # fmt: skip
-
-        self._issue(tr, i, [c, *cs[0], *cs[1]], None, build)
+    def _arms(self, tr: Translator, i, arms: list, emit) -> None:
+        """emit(descriptor, its address, the arm's key) of each arm (condition,
+        descriptor parameter) of a select of descriptor parameters (_desc_leaves), under
+        the role's mask and the arm's condition: the events of the instruction through the
+        descriptor the select picks, and only those. LLVM merges `if s == 0: load(A, ..)
+        elif s == 1: load(B, ..) else: load(C, ..)` into one instruction through nested
+        selects of the descriptors' addresses, as it merges global accesses (mem.py
+        _global_arms)."""
+        saved = tr.mask
+        try:
+            for cond, name in arms:
+                tr.flush()
+                tr.mask = E.and1(saved, cond)
+                emit(self._host_use(tr, i, name), E.var(f"%d:{name}", 64), (cond, name))
+        finally:
+            tr.flush()
+            tr.mask = saved
 
     def _kernel_load(self, tr: Translator, i, d: Desc, coords, slot, lanes) -> None:
         """A TMA load through an in-kernel descriptor (module doc): the footprint gload of
@@ -660,26 +676,31 @@ class Tma:
         return cs
 
     def _message(
-        self, tr: Translator, i, d: Desc, msg: list, coords: list, bar
+        self, tr: Translator, i, d: Desc, msg: list, coords: list, bar, arm=None
     ) -> bool:
         """Triton cuts each block of a descriptor into hardware boxes, one message each
         (frontend/ttgir/to_kir.py _tma_block), which the TTGIR frontend's events stand
         for as one: True for the first message of a block, whose event (box: the block)
         stands for them all; False for a later one of the group the first takes from its
         basic block (_later), which must run under the same mask and mbarrier at another
-        box of the block, else it is refused."""
-        g = self.groups.get(self.later.get(id(i)))
-        if g is None:
+        box of the block, else it is refused. Through a select of descriptors each arm
+        (`arm`: its key, _arms) has its own group."""
+        first = self.later.get(id(i))
+        if first is None:
             left = set(itertools.product(*(range(0, b, m) for b, m in zip(d.box, msg))))
             left.discard((0,) * len(d.box))
             rest = self._later(i, len(left))
             if len(rest) != len(left):
                 tr.fail(i, f"{len(rest) + 1} TMA messages of descriptor {d.name} before "
                            f"another event, its block {d.box} has {len(left) + 1}")  # fmt: skip
-            self.groups[id(i)] = {"tr": tr, "mask": tr.mask, "bar": bar, "coords": coords,
-                                  "left": left}  # fmt: skip
+            self.groups[(id(i), arm)] = {"tr": tr, "mask": tr.mask, "bar": bar,
+                                         "coords": coords, "left": left}  # fmt: skip
             self.later.update((id(j), id(i)) for j in rest)
             return True
+        g = self.groups.get((first, arm))
+        if g is None:
+            tr.fail(i, f"TMA message of descriptor {d.name} (box {msg}) whose block's first "
+                       "message has no arm on that descriptor and condition")  # fmt: skip
         off = [self.mem.minus(c, c0) for c, c0 in zip(coords, g["coords"])]
         at = tuple(o[2] if E.is_const(o) else _rank_const(tr, o) for o in off)
         if not (g["tr"] is tr and g["mask"] is tr.mask and _same(bar, g["bar"])
@@ -823,11 +844,7 @@ class Tma:
             tr.as_int(v, "a TMA descriptor address")
         p = _peel(v)
         if p is not None and p[0][2].startswith("%d:") and E.is_const(p[1], 0):
-            d = self._host(tr, i, p[0][2][3:])
-            if d.empty:
-                tr.require(E.const(0, 1), f"TMA through {d.name}, a zero-length tensor's "
-                           "descriptor (address 0): it accesses address 0")  # fmt: skip
-            return d
+            return self._host_use(tr, i, p[0][2][3:])
         got = self._dyn(tr)["descs"].get(v)
         if got is not None and (
             got[1].open_at(_Ctx.of(tr)) or self._kept_in_loops(tr, i, got)
@@ -856,7 +873,10 @@ class Tma:
                 return pro
         return tr.fail(i, "TMA descriptor address of unknown provenance: neither a "
                           "descriptor parameter nor one this role wrote by "
-                          "tensormap.cp_fenceproxy earlier in the iteration")  # fmt: skip
+                          "tensormap.cp_fenceproxy earlier in the iteration"
+                          + (" (a select is translated per arm only over descriptor "
+                             "parameters, on conditions that are each one value in the "
+                             "role)" if v[0] == "select" else ""))  # fmt: skip
 
     def _kept_in_loops(self, tr: Translator, i, got) -> bool:
         """The in-kernel descriptor got (descriptor, context, its cp_fenceproxy), written
@@ -905,6 +925,15 @@ class Tma:
             except (launch.LaunchError, KeyError, TypeError, StopIteration) as e:
                 tr.fail(i, f"descriptor parameter {ptx}: {type(e).__name__}: {e}")
             self.host[ptx] = d
+        return d
+
+    def _host_use(self, tr: Translator, i, ptx: str) -> Desc:
+        """Descriptor parameter `ptx` as a TMA instruction's operand: a zero-length
+        tensor's null descriptor asserted not issued (module doc)."""
+        d = self._host(tr, i, ptx)
+        if d.empty:
+            tr.require(E.const(0, 1), f"TMA through {d.name}, a zero-length tensor's "
+                       "descriptor (address 0): it accesses address 0")  # fmt: skip
         return d
 
     def _global(self, tr: Translator, i, name: str) -> Desc:

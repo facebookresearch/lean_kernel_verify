@@ -297,7 +297,7 @@ class Captures(unittest.TestCase):
         for packed, want in cases.items():
             got.clear()
             d = ptx_tma.Desc("t", "host", "q", 1, [16, 64], packed=packed)
-            tm = SimpleNamespace(_desc=lambda *a, d=d: d, _coords=lambda *a: [])
+            tm = SimpleNamespace(_coords=lambda *a: [])
             tr = SimpleNamespace(capture_landing=landing)
             i = SimpleNamespace(operands=(None, None, None))
             with (
@@ -305,8 +305,8 @@ class Captures(unittest.TestCase):
                 mock.patch.object(cluster, "_address", lambda *a: None),
                 self.assertRaises(Stop),
             ):
-                ptx_tma.Tma._tensor_load(
-                    cast(ptx_tma.Tma, tm), cast(interp.Translator, tr), i
+                ptx_tma.Tma._load_through(
+                    cast(ptx_tma.Tma, tm), cast(interp.Translator, tr), i, d
                 )
             self.assertEqual(got, [want], packed)
 
