@@ -247,6 +247,34 @@ LOOP:
             f = run(body.replace("LIMIT", limit), family, ptrs=("x", "y"), scalars=())
             self.assertIn("no tensor provenance", f.refusals[0]["msg"])
 
+    def test_nested_selects_between_tensors(self):
+        # LLVM merges `if k == 0: st(x) elif k == 1: st(y) else: st(z)` into one store
+        # through select(k == 0, x, select(k == 1, y, z)): exclusive arms, in order; a
+        # cvta.to.global address is the same global address
+        body = """
+    mov.u32 %r1, %tid.x;
+    mov.u32 %r9, %ctaid.y;
+    ld.param.u64 %rd1, [k_param_0];
+    ld.param.u64 %rd2, [k_param_1];
+    ld.param.u64 %rd6, [k_param_2];
+    cvta.to.global.u64 %rd7, %rd6;
+    setp.eq.s32 %p1, %r9, 0;
+    setp.eq.s32 %p2, %r9, 1;
+    selp.b64 %rd8, %rd2, %rd7, %p2;
+    selp.b64 %rd3, %rd1, %rd8, %p1;
+    mul.wide.u32 %rd4, %r1, 4;
+    add.s64 %rd5, %rd3, %rd4;
+    st.global.b32 [%rd5+64], %r1;
+    ret;
+"""
+        f = run(body, ptrs=("x", "y", "z"), scalars=())
+        self.assertEqual(f.refusals, [])
+        self.assertEqual(sorted(e["tensor"] for e in statements(f.roles[0]["body"])
+                                if e["op"] == "event"), ["x", "y", "z"])  # fmt: skip
+        self.assertEqual(kir_errors(f), [])
+        trace = evaluate(f, {"x": 0, "y": 0, "z": 0}, pid=(0, 1, 0))
+        self.assertEqual({t[1] for t in trace if t[0] == "gstore"}, {"y"})
+
     def test_select_between_tensors_uniform(self):
         # The same select under a condition that is one value in the whole role but not
         # known (here pid.y == 0, as LLVM merges `if pid.y == 0: f(x) else: f(y)`): one

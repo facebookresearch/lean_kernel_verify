@@ -136,6 +136,40 @@ OUT:
                 self.assertEqual(len(waits), 1)
                 self.assertEqual(waits[0].instr.operands[1][1][1], "%r1")
 
+    def test_two_wait_loops_on_one_predicate(self) -> None:
+        # one inline-asm block waits on two barriers with one predicate register (the
+        # MXFP8 GDPA backward PTX): the second loop's try_wait kills the first one's
+        # result before its branch reads it, so both are blocking waits
+        t = tree("""
+    mov.u32 %r1, smem;
+    add.s32 %r3, %r1, 8;
+    mov.b32 %r2, 0;
+{
+.reg .pred c0;
+W0:
+mbarrier.try_wait.parity.shared::cta.b64 c0, [%r1], %r2;
+@!c0 bra.uni W0;
+W1:
+mbarrier.try_wait.parity.shared::cta.b64 c0, [%r3], %r2;
+@!c0 bra.uni W1;
+}
+    ret;
+""")
+        waits = [n for n in t.body if isinstance(n, R.Wait)]
+        self.assertEqual([w.instr.operands[1][1][1] for w in waits], ["%r1", "%r3"])
+        # a read after the loops that the second try_wait's result reaches stays refused
+        with self.assertRaisesRegex(R.RegionError, "only the blocking wait loop"):
+            tree("""
+    mov.u32 %r1, smem;
+    mov.b32 %r2, 0;
+WAIT:
+    mbarrier.try_wait.parity.shared::cta.b64 %p1, [%r1], %r2;
+    @!%p1 bra WAIT;
+    mov.b32 %r4, 1;
+    selp.b32 %r3, 1, 0, %p1;
+    ret;
+""")
+
     def test_wait_result_used_is_refused(self) -> None:
         with self.assertRaisesRegex(R.RegionError, "only the blocking wait loop"):
             tree("""

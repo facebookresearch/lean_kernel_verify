@@ -538,7 +538,7 @@ def _translate(
             raise interp.Unsupported("protocol", fn.name, str(e)) from None
         fn = proto.rewrite(fn, regions)
     cfg = C.build(fn)
-    roles, dispatch = C.roles(cfg, pol["family"])
+    cfg, roles, dispatch = C.roles_split(fn, cfg, pol["family"], C.build)
     locs, srclocs = _locs(fn, pol)
     shared = {v.name for v in module.vars if v.space == "shared"}
     align = {v.name: v.align for v in module.vars + fn.vars if v.space == "shared"}
@@ -568,6 +568,7 @@ def _translate(
                  gate_at=dispatch.gate if dispatch is not None else None,
                  handoffs=handoffs)  # fmt: skip
     k.protocols = {r.k: r for r in regions}
+    k.data_pred_ok = frozenset(pol.get("data_pred_ok") or ())
     spins = None
     if pol.get("gsync") is True:
         k.gsync = gsev.State(fn, pol.get("_sync") or set())
@@ -669,6 +670,29 @@ def _translate(
                 n, {"uses": [], "elem_bytes": mem.tensors[n]["elem_bytes"]}
             )
             t["metadata"] = False
+    _check_write_only(k, mem, loaded)
+
+
+def _check_write_only(k, mem, loaded: set) -> None:
+    """Refuse the kernel if a tensor whose
+    data-predicated st.global ran as if always taken (interp Translator._write_only_output)
+    is also read by it: a load or atomic of it (its uses beyond gstore, TMA footprints
+    included), a metadata read, or a sync word of the gsync policy."""
+    for name, (op, loc) in sorted(k.data_pred_writes.items()):
+        uses = set(mem.tensors.get(name, {}).get("uses", ())) - {"gstore"}
+        why = (
+            f"the kernel also reads it ({', '.join(sorted(uses))})"
+            if uses
+            else "the kernel reads it as metadata"
+            if name in loaded
+            else "it is a sync tensor"
+            if k.gsync is not None and name in k.gsync.sync
+            else None
+        )
+        if why:
+            raise interp.Unsupported(
+                op, loc, f"a st.global under a data predicate to {name}, taken as "
+                f"executed by every thread of its mask, is refused: {why}")  # fmt: skip
 
 
 def role_warps(role, nwarps: int) -> tuple:
@@ -719,6 +743,11 @@ def _role(k, tree, name, w0, nw, pol, gate=None) -> list:
             tr.stmts[:0] = [{"op": "let", "var": f"work_{f}", "expr": {"e": "const", "w": 64, "v": -1}}
                             for f in k.work_fields]  # fmt: skip
         tr.stmts[:0] = cluster.prologue(tr)  # the role's cluster barrier parity
+        # Peek variables: no peek yet (an offset of all ones, phase
+        # 2), so a wait a peek may skip reached with no peek before it breaks its assume
+        tr.stmts[:0] = [{"op": "let", "var": v, "expr": {"e": "const", "w": 32,
+                         "v": 2 if "_ph_" in v else -1}}
+                        for v in sorted(tr.peek_vars)]  # fmt: skip
         if out and _idle(out[-1]) and _idle(tr) and out[-1].w0 + out[-1].nw == tr.w0:
             # warps that only park, split by LLVM's branches: one role
             out[-1].nw += tr.nw

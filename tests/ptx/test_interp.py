@@ -309,8 +309,22 @@ DELAY:
                 [("gstore", "x", [2])],
             )
         # its registers are Data after it
-        f = run(PRE + self.DELAY + "    cvt.u32.u64 %r3, %rd33;\n"
-                + self.STORE.replace("%r1, 0", "%r3, 0"))  # fmt: skip
+        body = (
+            PRE
+            + self.DELAY
+            + "    cvt.u32.u64 %r3, %rd33;\n"
+            + self.STORE.replace("%r1, 0", "%r3, 0")
+        )
+        f = run(body)
+        self.assertIn("reaches the predicate of an event", f.refusals[0]["msg"])
+        # A st.global to a write-only output the policy names
+        # (`data_pred_ok`: `unchecked` in every input) runs as if always taken, by every
+        # thread; another tensor's store stays refused
+        f = run(body, data_pred_ok=["x"])
+        self.assertEqual((f.refusals, kir_errors(f)), ([], []))
+        got = [t for t in evaluate(f, {"n": 3}) if t[0] == "gstore"]
+        self.assertEqual(got, [("gstore", "x", [2] * 128)])  # all 128 threads
+        f = run(body, data_pred_ok=["y"])
         self.assertIn("reaches the predicate of an event", f.refusals[0]["msg"])
 
     def test_other_timed_loops_stay_loops(self):
@@ -384,8 +398,14 @@ DONE:
             [("gatomic", "x", [1]), ("gload", "x", [1]), ("gstore", "x", [2])],
         )
         # its registers are Data after it
-        f = run(PRE + self.POLL + self.STORE.replace("%r1, 0", "%r7, 0"))
+        body = PRE + self.POLL + self.STORE.replace("%r1, 0", "%r7, 0")
+        f = run(body)
         self.assertIn("reaches the predicate of an event", f.refusals[0]["msg"])
+        # Not even for a tensor the policy names write-only: the kernel
+        # reads x (the poll's arrival and loads), so no store to it runs as if taken
+        f = run(body, data_pred_ok=["x"])
+        self.assertIn("st.global under a data predicate to x", f.refusals[0]["msg"])
+        self.assertIn("the kernel also reads it (gatomic, gload)", f.refusals[0]["msg"])
 
     def test_poll_of_an_address_not_accessed_before(self):
         # entered unconditionally (behind a branch on data, its refusal is the branch's)
@@ -785,6 +805,36 @@ LOOP:
         self.assertEqual(w["max_iters"], 77)
         self.assertEqual(kir_errors(f), [])
 
+    def test_loop_carried_data_accumulator(self):
+        # a carried register the body turns into data (a sum of the values of the float
+        # tensor x) is Data at the loop header: the loop translates, and a root the sum
+        # reaches is refused there, not the loop
+        acc = (
+            PRE
+            + """
+    mov.b32 %r3, 0;
+    mov.b32 %r20, 0;
+LOOP:
+    mul.wide.s32 %rd2, %r3, 4;
+    add.s64 %rd3, %rd1, %rd2;
+    ld.global.b32 %r22, [%rd3];
+    add.s32 %r20, %r20, %r22;
+    add.s32 %r3, %r3, 1;
+    setp.lt.s32 %p1, %r3, %r2;
+    @%p1 bra LOOP;
+    STORE
+    ret;
+"""
+        )
+        f = run(acc.replace("STORE", "st.global.b32 [%rd1], %r20;"), floats=("x",))
+        self.assertEqual(f.refusals, [])
+        self.assertEqual(kir_errors(f), [])
+        f = run(acc.replace("STORE", "mul.wide.s32 %rd4, %r20, 4;\n    add.s64 %rd5, %rd1, %rd4;\n"
+                                     "    st.global.b32 [%rd5], %r1;"), floats=("x",))  # fmt: skip
+        self.assertEqual(len(f.refusals), 1)
+        self.assertIn("reaches a global address", f.refusals[0]["msg"])
+        self.assertNotIn("becomes data", f.refusals[0]["msg"])
+
     def test_loop_leaving_to_two_blocks(self):
         # A break (i == n) and the loop's test (i < 10) leave to different blocks, which
         # store at different offsets: the exit selector after the `while` goes to the
@@ -869,6 +919,31 @@ W:
         )
         tlx = run(body)
         self.assertEqual([r["name"] for r in tlx.roles], ["default"])
+
+    def test_partition_refinement_by_a_carried_entry_value(self):
+        # A loop-carried value that starts at a per-warp value (warp w starts at w & 1,
+        # as a CuTe warpgroup starts its pipeline state at its own stage) and decides
+        # the loop's exit: CuTe splits the role into the runs of warps that agree, each
+        # with a uniform loop; Triton keeps one role.
+        body = (
+            PRE
+            + """
+    shr.u32 %r3, %r1, 5;
+    and.b32 %r5, %r3, 1;
+LOOP:
+    add.s32 %r5, %r5, 2;
+    setp.lt.s32 %p1, %r5, 6;
+    @%p1 bra LOOP;
+    st.global.b32 [%rd1], %r5;
+    ret;
+"""
+        )
+        cute = run(body, family="cute")
+        self.assertEqual(
+            [(r["name"], r["warps"]) for r in cute.roles],
+            [("warps0_0", 1), ("warps1_1", 1), ("warps2_2", 1), ("warps3_3", 1)],
+        )
+        self.assertEqual(kir_errors(cute), [])
 
     def test_predicated_metadata_load_stays_in_its_select_arm(self):
         f = run(
@@ -1197,6 +1272,14 @@ class MoreExpansions(unittest.TestCase):
 
     def setUp(self):
         self.rng = random.Random(11)
+
+    def test_narrow_index_of_a_load_is_lowered(self):
+        # a load's index computed at 16 bits: its index is lowered too, so only KIR widths
+        # remain (the load itself is 32 bits wide)
+        idx = E.ext(E.bin("add", E.var("h", 16), E.const(65535, 16)), 64, signed=False)
+        sym = E.lower_narrow(E.load("t", idx, 32))
+        self.assertTrue(all(E.width(x) in E.KIR_WIDTHS for x in _walk(sym)))
+        self.assertEqual(sym[0], "load")
 
     def test_mul_hi_16_and_64_bits(self):
         for w in (16, 64):

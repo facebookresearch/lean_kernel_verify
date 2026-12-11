@@ -1180,6 +1180,36 @@ class WarpSpecialize(unittest.TestCase):
         self.assertIsNone(cfg.roles(build(WS_FALL))[1].gate)
         self.assertTrue(all(r.gate is None for r in cfg.roles(build(WS_FALL))[0]))
 
+    def test_zero_rounds_merged_exit_tail(self):
+        # LLVM merges the zero-round side's exit sequence (exit state, one fork barrier)
+        # with the round side's tail: both sides of the gate meet before ret, so the
+        # default's fork barriers depend on the path, until split_gate_tails copies the
+        # tail for the gate's edge (the same instructions on every path)
+        text = WS_FALL.replace(
+            "    st.shared.b32 [global_smem+24], 33554689;\n",
+            "    ld.param.b32 %r4, [k_param_1];\n    setp.lt.s32 %p3, %r4, 1;\n"
+            "    @%p3 bra $NONE;\n    st.shared.b32 [global_smem+24], 33554689;\n",
+        ).replace(
+            "    st.shared.b32 [global_smem+24], 50529027;\n    barrier.sync 1;\n$RET:\n",
+            "$NONE:\n    st.shared.b32 [global_smem+24], 50529027;\n    barrier.sync 1;\n"
+            "$RET:\n",
+        )
+        with self.assertRaisesRegex(cfg.CfgError, r"\(forks\): .*depend on the path"):
+            cfg.roles(build(text))
+        fn = parse.parse(text).function("k")
+        g, rs, d = cfg.roles_split(fn, cfg.build(fn), "ttgir", cfg.build)
+        gate = holding(g, "@%p3 bra $NONE")
+        self.assertEqual(g.blocks[gate].succs[0], "$NONE__gt1")  # the copy
+        self.assertEqual(d.gate, (gate, g.blocks[gate].succs[1]))
+        self.assertEqual(
+            (d.warps, d.exit_state, d.padding), ({4: 1, 5: 1, 6: 0, 7: 2}, 3, (1, 2))
+        )
+        self.assertEqual(rs[0].succs["$NONE__gt1"], ("$RET",))
+        # nothing to copy: the function is left as it is
+        fn = parse.parse(WS_ZERO).function("k")
+        self.assertEqual(cfg.split_gate_tails(fn), 0)
+        self.assertEqual(cfg.split_gate_tails(parse.parse(WS_FALL).function("k")), 0)
+
     def test_zero_round_refusals(self):
         none = "$NONE:\n    st.shared.b32 [global_smem+24], 50529027;\n    barrier.sync 1;\n"
         cases = [

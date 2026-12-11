@@ -45,7 +45,8 @@ instruction says) becomes a tree of
                             read nowhere else (frontend/cute/ops_mem.py _wait_loops, on the
                             CFG: try_wait may return false spuriously, so only the whole
                             loop is a blocking wait, ISA mbarrier.test_wait/try_wait). Any
-                            other use of try_wait reaches the op table, which refuses it
+                            other use of try_wait reaches the op table, which refuses it,
+                            except a peek (_peeks, `Tree.peeks`)
 
 Structuring: inner loops are collapsed into their headers, so every scope (the role, a
 loop body with back edges as CONTINUE and exit edges as BREAK) is a DAG; an If is
@@ -57,7 +58,7 @@ definition does not kill); interp.py merges at a join and carries around a loop 
 those. `Tree.defs[header]`: the registers a loop's blocks may write.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from types import SimpleNamespace
 
 from . import cfg as C, ops, parse
@@ -120,6 +121,10 @@ class Tree:
     body: list
     live_in: dict  # block -> frozenset of registers
     defs: dict  # loop header -> frozenset of registers its blocks may write
+    # id(peek try_wait) -> its predicate register, and the header
+    # of each Wait a peek's branch skips -> (that predicate, the peeks' lines) (_peeks)
+    peeks: dict = field(default_factory=dict)
+    peek_waits: dict = field(default_factory=dict)
 
 
 class RegionError(Exception):
@@ -137,7 +142,94 @@ def build(cfg, role, spins=None, delays=False):
     defs = {
         h: frozenset(r for b in blk for r in g.writes(b)) for h, blk in g.loops.items()
     }
-    return Tree(body, _liveness(g), defs)
+    return Tree(body, _liveness(g), defs, *_peeks(g))
+
+
+def _peeks(g) -> tuple:
+    """The role's peeks: a `try_wait.parity p, [a], ph` (acquire,
+    the default semantics) outside a wait loop, as CUTLASS's consumer_try_wait /
+    producer_try_acquire emit, whose predicate p every other writer sets to a constant
+    or by another such peek, and which only `@p bra T` branches read, each the last
+    instruction of a block whose fall-through is the header of a Wait whose exit is T
+    (through empty blocks): p decides only whether that wait runs. A peek that succeeds
+    saw the phase complete, so the wait it skips would return at once if it waits on the
+    same mbarrier and phase: interp.py translates the peek as failing (p false) and
+    assumes at each such wait (a KIR assume, evaluated per input) that it waits on the
+    last peek's mbarrier and phase. Anything else stays refused (the op table). Returns
+    ({id(try_wait): p}, {Wait header: (p, the peeks' PTX lines)})."""
+    cands = [(b, i) for b in g.succ for i in g.instrs(b)
+             if ops.mnemonic(i.opcode) == WAIT and i.guard is None
+             and i.operands and i.operands[0][0] == "reg"]  # fmt: skip
+    if not cands:
+        return {}, {}
+    waits = {}
+    for h in g.loops:
+        try:
+            w = _wait(g, h)
+        except RegionError:
+            w = None
+        if w is not None:
+            waits[h] = w
+    in_loop = {id(w.instr) for w in waits.values()}
+    block_of = {id(i): b for b in g.succ for i in g.instrs(b)}
+    by_pred: dict = {}
+    for _b, i in cands:
+        if id(i) not in in_loop:
+            by_pred.setdefault(i.operands[0][1], []).append(i)
+    peeks, peek_waits = {}, {}
+    for p, tws in by_pred.items():
+        ids = {id(i) for i in tws}
+        writers = [i for i in g.fn.instructions() if p in dests(i)]
+        if not all(id(i) in ids or _const_mov(i) for i in writers):
+            continue
+        skipped = []
+        for r in g.readers(p):
+            h = _skipped_wait(g, r, p, block_of, waits)
+            if h is None:
+                break
+            skipped.append(h)
+        else:
+            if not skipped or not all(id(i) in block_of for i in tws):
+                continue
+            for i in tws:
+                peeks[id(i)] = p
+            lines = tuple(sorted(i.line for i in tws))
+            for h in skipped:
+                peek_waits[h] = (p, lines)
+    return peeks, peek_waits
+
+
+def _const_mov(i) -> bool:
+    """`mov.pred p, <immediate>` (unguarded)."""
+    return (
+        i.base == "mov"
+        and i.guard is None
+        and len(i.operands) == 2
+        and i.operands[1][0] == "imm"
+    )
+
+
+def _skipped_wait(g, r, p, block_of, waits):
+    """The header of the Wait that reader r of predicate p skips (`@p bra T` ending its
+    block, whose fall-through is the Wait's header and T its exit, through empty
+    blocks), else None (_peeks)."""
+    if r.base != "bra" or r.guard != (p, False) or id(r) not in block_of:
+        return None
+    b = block_of[id(r)]
+    if g.instrs(b)[-1] is not r:
+        return None
+    succ = g.succ[b]  # (the branch's target block, the fall-through block)
+    if len(succ) != 2 or succ[1] not in waits:
+        return None
+    target, fall = succ
+    end = g.exit.get(fall)
+    seen = set()
+    while end is not None and end != target and end not in seen:
+        seen.add(end)
+        if g.instrs(end) or len(g.succ.get(end, ())) != 1:
+            return None
+        end = g.succ[end][0]
+    return fall if end == target else None
 
 
 class _Graph:
@@ -485,13 +577,32 @@ def _wait(g, h):
             return None
     else:
         return None
-    reads = [i for i in g.readers(pred[1]) if i is not br]
+    reads = [
+        i for i in g.readers(pred[1]) if i is not br and not _killed(g, i, pred[1])
+    ]
     if reads:
         raise RegionError(
             f"{g.fn.name}: the result of the try_wait at line {tw.line} is read at line "
             f"{reads[0].line} (only the blocking wait loop is supported)"
         )
     return Wait(tw, h)
+
+
+def _killed(g, i, reg) -> bool:
+    """An instruction of i's basic block before i writes reg, so no other definition
+    of reg reaches i (e.g. two wait loops of one inline-asm block on one predicate
+    register: `W0: try_wait c0, [a0]; @!c0 bra W0; W1: try_wait c0, [a1]; @!c0 bra W1`)."""
+    pos = getattr(g, "_pos", None)
+    if pos is None:
+        pos = g._pos = {}
+        for b, blk in g.cfg.blocks.items():
+            for k, x in enumerate(blk.instrs):
+                pos[id(x)] = (b, k)
+    at = pos.get(id(i))
+    if at is None:
+        return False
+    b, k = at
+    return any(reg in dests(x) for x in g.cfg.blocks[b].instrs[:k])
 
 
 # --------------------------------------------------------------------- registers

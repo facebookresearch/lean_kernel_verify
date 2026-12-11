@@ -242,6 +242,7 @@ _ROWS = [
             "cvt.sat",
             "cvta.param",
             "cvta.global",
+            "cvta.to.global",
         ],
     ),
     (

@@ -35,6 +35,7 @@ forwarded under it, refused where the decision is data or differs between the de
 threads.
 """
 
+import json
 import sys
 import tempfile
 import unittest
@@ -580,11 +581,18 @@ class Captures(unittest.TestCase):
         self.assertEqual(f.refusals, [])
         self.assertEqual([self.parity(f, n) for n in (0, 1, 2)], [1, 0, 1])
         self.assertEqual(kir_errors(f), [])
-        # its bytes put back together, as before (only the TMEM allocation's address is
-        # forwarded whole, interp._whole): (b0 + (b1 << 8) + ...) & 1
+        # the value read back whole is the stored value itself (interp._whole: not its
+        # bytes put back together), let-bound: (n + 7) & 1
         (w,) = events(f, "wait", "partition0")
-        bytes_ = w["parity"].get("a", {})
-        self.assertEqual((w["parity"].get("o"), bytes_.get("o")), ("and", "add"))
+        self.assertEqual(w["parity"].get("e"), "var")
+        (role,) = [r for r in f.roles if r["name"] == "partition0"]
+        defs = {s["var"]: s["expr"] for s in role["body"] if s.get("op") == "let"}
+        par = defs[w["parity"]["name"]]
+        self.assertEqual((par["o"], par["b"]), ("and", {"e": "const", "w": 32, "v": 1}))
+        val = defs[par["a"]["name"]] if par["a"].get("e") == "var" else par["a"]
+        self.assertEqual(
+            (val["o"], val["a"].get("name"), val["b"].get("v")), ("add", "n", 7)
+        )
         # bytewise: two b8 stores, two b8 loads put back together
         st = "    st.shared.b8 [smem+32], %r40;\n    shr.u32 %r42, %r40, 8;\n" \
              "    st.shared.b8 [smem+33], %r42;\n"  # fmt: skip
@@ -954,12 +962,12 @@ class Switches(unittest.TestCase):
         self.assertIn("not provably in [0, 4)", f.refusals[0]["msg"])
 
     def test_one_target(self):
-        # a table of one target checks its index too: a parameter may be out of [0, 1)
+        # a table of one target checks its index too: a parameter may be out of [0, 1);
+        # without static bounds it is a KIR assert per input
         one = SWITCH.replace(".branchtargets C0, C1, C2, C3;", ".branchtargets C0;")
         f = run(one.replace("and.b32 %r3, %r2, 3;", "ld.param.u32 %r3, [k_param_1];"))
-        self.assertIn(
-            "not provably in [0, 1)", f.refusals[0]["msg"] if f.refusals else ""
-        )
+        self.assertEqual(f.refusals, [])
+        self.assertIn("index in [0, 1)", json.dumps(f.roles))
         f = run(one.replace("and.b32 %r3, %r2, 3;", "mov.u32 %r3, 0;"))
         self.assertEqual(f.refusals, [])
         got = [t[2] for t in evaluate(f, {"x.shape.0": 64}) if t[0] == "gstore"]

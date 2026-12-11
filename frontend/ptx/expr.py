@@ -848,6 +848,9 @@ def lower_narrow(e):  # noqa: C901 (one case per expression kind)
             if _is_narrow(w):
                 raise ExprError(f"{k} of width {w}")
             r = x
+            if k == "load" and has_narrow(x[3][0]):
+                # Lower the index of a load too
+                r = load(x[2], go(x[3][0]), w)
         else:
             raise ExprError(f"unknown expression kind {k}")
         memo[x] = r

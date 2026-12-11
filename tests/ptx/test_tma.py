@@ -617,6 +617,21 @@ class GlobalTensormap(unittest.TestCase):
         self.assertIn("a global write of the kernel has a target of unknown origin",
                       f.refusals[0]["msg"] if f.refusals else "")  # fmt: skip
 
+    def test_in_kernel_descriptor_without_elemtype_is_uint8(self):
+        # Triton writes no elemtype for a uint8 descriptor: the staging buffer's zeroed
+        # field, CU_TENSOR_MAP_DATA_TYPE_UINT8, so 1-byte elements
+        rw = REWRITE.replace(
+            "    tensormap.replace.tile.elemtype.shared::cta.b1024.b32 [%rd15], 0xa;\n",
+            "",
+        )
+        self.assertNotEqual(rw, REWRITE)
+        f = run_rewrite(rw + REWRITE_TMA)
+        self.assertIn("in-kernel descriptor elemtype (1 bytes) differs from dv's elements",
+                      f.refusals[0]["msg"] if f.refusals else "")  # fmt: skip
+        f = run_rewrite(rw + REWRITE_TMA, dv_bytes=1)
+        self.assertEqual(f.refusals, [])
+        self.assertEqual([e["desc"] for e in events(f, "tma_load")], ["box_1B_64x32"])
+
     def test_in_kernel_descriptor_at_a_pointer_param(self):
         # an in-kernel descriptor that cp_fenceproxy writes at offset 0 of a plain pointer
         # parameter (no host record): the in-kernel one, as at the scratch
@@ -666,7 +681,7 @@ REWRITE_TMA = """
 """
 
 
-def run_rewrite(body: str) -> "T.Facts":
+def run_rewrite(body: str, dv_bytes: int = 2) -> "T.Facts":
     pre = ("    mov.u32 %r1, %tid.x;\n    mov.u32 %r2, smem;\n"
            "    ld.param.u64 %rd10, [k_param_0];\n    ld.param.b32 %r5, [k_param_2];\n"
            "    setp.eq.u32 %p1, %r1, 0;\n    elect.sync %r3|%p2, -1;\n"
@@ -676,7 +691,7 @@ def run_rewrite(body: str) -> "T.Facts":
     recs[0]["params"][0]["tensormap"] = encoded()
     table = T.param_table(recs, "ttgir", None, [])
     pol = T.policy("ttgir", src_root=SRC, params=table,
-                   tensors={"XMap": {"elem_bytes": 1}, "dv": {"elem_bytes": 2}})  # fmt: skip
+                   tensors={"XMap": {"elem_bytes": 1}, "dv": {"elem_bytes": dv_bytes}})  # fmt: skip
     return T.translate(kernel(pre + body, params, 32), "k", recs, pol)
 
 

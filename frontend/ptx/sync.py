@@ -103,7 +103,8 @@ arrive) and mbarrier.complete_tx go to cluster.py.
 """
 
 import collections
-from dataclasses import dataclass
+import json
+from dataclasses import dataclass, field
 
 from . import bulk, cluster, expr as E, regions as R
 from .interp import Data, Translator, Unsupported
@@ -149,6 +150,16 @@ def _tcgen05(tr: Translator, i, mn: str) -> None:
     if "cta_group::2" in mn:
         cluster.pair(tr, i, mn)
     if mn.startswith("tcgen05.commit"):
+        v = cluster._address(tr, i.operands[0])
+        if isinstance(v, cluster.Remote) and "multicast" not in mn:
+            # A commit to another CTA's mbarrier
+            # (TLX tcgen05_commit(remote_view(bar, rank))): its one arrival lands on that
+            # CTA's slot, which is the commit_arrive with cta_mask 1 << rank.
+            cluster._several(tr, i, "a tcgen05.commit to a shared::cluster address")
+            sym, off = cluster._symbol_offset(tr, i, v.addr)
+            mask = E.bin("shl", E.const(1, 32), E.resize(v.cta, 32, False))
+            tr.barrier_event("commit_arrive", sym, off, "thread", cta_mask=mask)
+            return
         sym, off = tr.k.mem._smem(tr, i, i.operands[0])
         fields = cluster.commit_fields(tr, i, mn)  # a multicast commit's cta_mask
         tr.barrier_event("commit_arrive", sym, off, "thread", **fields)
@@ -186,6 +197,7 @@ def _clc(tr: Translator, i, mn: str) -> None:
         )
         if len(tr.barriers) > issued:  # some thread issues it: it writes `resp`
             tr.clc_cancels.append((resp, (sym, tr.uniform(off))))
+            _ring_site(tr, i, "try_cancel", resp, (sym, tr.uniform(off)))
         bulk.clc_landed(tr, i, issued)  # P1-3: the response's mbarrier slot
         tr.uses_clc = True
         return
@@ -218,6 +230,7 @@ def _query(tr: Translator, i, reg: str, tok: ClcResponse) -> None:
     its own before the counter advances (a later use must not see the new count)."""
     if not E.is_const(tr.mask, 1):
         tr.fail(i, "a CLC query under a condition (the role queries as a whole)")
+    _ring_site(tr, tok.read[2], "read", tok.read[0])
     name = tr.fresh("clc")
     k = _j("var", name=CLC_K)
     load = _j("load", tensor="__clc_schedule", index=[_j("pid", axis=0), k])
@@ -233,6 +246,143 @@ def _query(tr: Translator, i, reg: str, tok: ClcResponse) -> None:
     tr.env[reg] = ClcResponse(tok.origin, x, pred, tok.read)
     tr.clc_reads.append(tok.read)
     tr.uses_clc = True
+
+
+CLC_TC = "__clc_tc"  # ring mode: the role's try_cancel counter (_ring_site)
+_RESP = 16  # bytes of a CLC response
+
+
+@dataclass
+class RingSite:
+    """A CLC response ring site (_ring_site): a try_cancel or a queried read at the
+    dynamic offset c + rest of shared symbol `sym`; `slots` is the constant node of its
+    assume that finish() sets to the ring's slot count; `bar` the try_cancel's mbarrier
+    (symbol, offset)."""
+
+    kind: str
+    sym: str
+    c: int
+    slots: dict
+    fault: str | None
+    instr: object
+    bar: tuple | None = None
+    # the statements the site emitted (dropped without a ring)
+    stmts: list = field(default_factory=list)
+
+
+def _ring_site(tr: Translator, i, kind: str, address, bar=None) -> None:
+    """A try_cancel or a queried response read at a dynamic offset c + rest of its shared
+    symbol: a response ring (TLX clc_create_context with several stages: the k-th claim
+    uses slot k % S). The role's k-th try_cancel (counter __clc_tc; one issuing thread,
+    its response slot the one of its mbarrier: rest == 2 x the mbarrier's offset in its
+    array) and its k-th query (__clc_k, before it advances) must use slot k mod S, KIR
+    assumes (false on an input: the role stops there, undecided), so that the k-th query
+    of every role reads the response of the k-th try_cancel, as the schedule model hands
+    it out. S, the slot count of the try_cancels' mbarrier array, is set by finish(),
+    which also checks that the sites form one ring. A constant offset is the one-slot
+    model (finish's address check), no site."""
+    if address is None or address[1] is None:
+        return
+    sym, off = address
+    c, rest = tr.k.mem.split_offset(off)
+    if E.is_const(rest, 0) and kind != "try_cancel":
+        return
+    # A try_cancel at a constant offset is a site too, slot 0 of a ring at that constant,
+    # e.g. TLX's first request `clc_producer(clc, 1, k=0)` before the loop that issues
+    # request k + 1 at slot (k + 1) % 2. Without a ring (a one-slot context, several
+    # constants) finish drops it as every site.
+    slots = _j("const", v=1)
+    cnt = _j("var", name=CLC_TC if kind == "try_cancel" else CLC_K)
+    want = _j(
+        "bin", o="mul", a=_j("bin", o="urem", a=cnt, b=slots), b=_j("const", v=_RESP)
+    )
+    cond = {"e": "cmp", "w": 1, "o": "eq", "a": tr.json(E.resize(rest, 32)), "b": want}
+    what = "try_cancel" if kind == "try_cancel" else "query"
+    msg = f"CLC response ring {sym}+{c}: the role's {what} number k uses slot k mod S"
+    site = RingSite(kind, sym, c, slots, None, i, bar, [])
+    tr.clc_ring.append(site)
+    assume = {"op": "assume", "cond": cond, "msg": msg, "loc": tr.loc(i)}
+    if kind == "read":
+        tr.flush()
+        tr.stmts.append(assume)
+        site.stmts.append(assume)
+        return
+    uni, var = tr.split_mask()
+    act = tr.active(var)
+    if act is None or len(act) != 1 or bar is None or bar[1] is None:
+        site.fault = "a try_cancel not issued by one thread at a uniform mbarrier"
+        return
+    cb, brest = tr.k.mem.split_offset(bar[1])
+    pair = {"e": "cmp", "w": 1, "o": "eq", "a": tr.json(E.resize(rest, 32)),
+            "b": tr.json(E.resize(E.bin("mul", brest, E.const(2, E.width(brest))), 32))}  # fmt: skip
+    tr.flush()
+    n0 = len(tr.stmts)
+    tr._emit_under(uni, assume)
+    tr._emit_under(uni, {"op": "assume", "cond": pair, "loc": tr.loc(i),
+                         "msg": f"CLC response ring {sym}+{c}: a try_cancel's response "
+                                "slot is its mbarrier's slot"})  # fmt: skip
+    step = _j("bin", o="add", a=_j("var", name=CLC_TC), b=_j("const", v=1))
+    tr._emit_under(uni, {"op": "let", "var": CLC_TC, "expr": step, "loc": tr.loc(i)})
+    site.stmts.extend(tr.stmts[n0:])
+
+
+def _ring(translators: list):
+    """(fault, ring sites, the try_cancels' mbarrier (symbol, array constant), slot count):
+    the sites must name one ring (symbol and constant), have one role issuing every
+    try_cancel at a dynamic offset (none at a constant one), and complete on one mbarrier
+    array whose slot count S is the run of bar_inits of one source line and count from
+    its constant on, stride 8 (TLX alloc_barriers / clc_create_context)."""
+    sites = [(tr, r) for tr in translators for r in tr.clc_ring]
+    cancels = [(tr, r) for tr, r in sites if r.kind == "try_cancel"]
+    bad = next((r for _tr, r in sites if r.fault), None)
+    if bad is not None:
+        return bad.fault, None, None, None
+    if not cancels:
+        return "no try_cancel at a dynamic offset", None, None, None
+    if len({(r.sym, r.c) for _tr, r in sites}) != 1:
+        return "the ring sites name several rings", None, None, None
+    if len({id(tr) for tr, _r in cancels}) != 1:
+        return "try_cancels in more than one role", None, None, None
+    n_cancels = sum(len(tr.clc_cancels) for tr in translators)
+    if n_cancels != len(cancels):
+        return "a try_cancel at a constant offset beside the ring", None, None, None
+    mbs = {(r.bar[0], top_const(r.bar[1])) for _tr, r in cancels}
+    if len(mbs) != 1:
+        return "the try_cancels complete on several mbarrier arrays", None, None, None
+    ((msym, mc),) = mbs
+    inits = {}
+    for tr in translators:
+        for u in tr.barriers:
+            if u.init is not None and u.sym == msym:
+                inits.setdefault(u.init, (u.key, json_dumps(u.event.get("count"))))
+    if mc not in inits:
+        return (
+            "the ring's mbarrier array has no bar_init at its constant",
+            None,
+            None,
+            None,
+        )
+    n = 1
+    while inits.get(mc + 8 * n) == inits[mc]:
+        n += 1
+    if n < 2:
+        return "the ring's mbarrier array has one slot", None, None, None
+    return None, sites, (msym, mc), n
+
+
+def _drop_stmts(stmts: list, ids: set) -> None:
+    """Remove the statements whose id is in `ids` from `stmts` and the blocks nested in it."""
+    if not ids:
+        return
+    stmts[:] = [s for s in stmts if id(s) not in ids]
+    for s in stmts:
+        for k in ("then", "else", "body"):
+            if isinstance(s.get(k), list):
+                _drop_stmts(s[k], ids)
+
+
+def json_dumps(x) -> str:
+    return json.dumps(x, sort_keys=True)
 
 
 def _response(tr: Translator, i) -> None:
@@ -353,7 +503,8 @@ def finish(translators: list) -> bool:
     """The CLC prologue of every role if some role uses CLC; whether one does. Refused:
     a queried response read from an address no try_cancel writes, or before its role
     waits on one of that address's try_cancel mbarriers; an invalidated slot used outside
-    its elided cycles."""
+    its elided cycles. A response ring (_ring_site, _ring) replaces the address check of
+    its reads by the slot assumes of its sites and a wait on its mbarrier array."""
     _check_invals(translators)
     if not any(tr.uses_clc for tr in translators):
         return False
@@ -361,10 +512,38 @@ def finish(translators: list) -> bool:
     for tr in translators:
         for resp, bar in tr.clc_cancels:
             bars.setdefault(resp, set()).add(bar)
+    ring_sites = any(tr.clc_ring for tr in translators)
+    fault, ring, ring_bars, slots = (
+        _ring(translators) if ring_sites else (None, None, None, None)
+    )
+    if ring is not None:
+        for _tr, r in ring:
+            r.slots["v"] = slots
+    elif ring_sites:
+        # no ring: the sites' assumes and counter steps are dropped, and their reads keep
+        # the address check below (the one-slot model)
+        for tr in translators:
+            _drop_stmts(tr.stmts, {id(x) for r in tr.clc_ring for x in r.stmts or ()})
     for tr in translators:
+        ringed = {id(r.instr) for r in tr.clc_ring if r.kind == "read"}
         for resp, waited, i in tr.clc_reads:
+            if ring is not None and ring_bars is not None and id(i) in ringed:
+                # a read of the ring (its slot assumed at the query): after a wait of its
+                # role on the ring's mbarrier array (flow-insensitive, as below)
+                if not any(
+                    s == ring_bars[0] and o is not None and top_const(o) == ring_bars[1]
+                    for s, o in waited
+                ):
+                    tr.fail(
+                        i,
+                        "CLC response read before a wait on its try_cancel's mbarrier",
+                    )
+                continue
             if resp is None or resp not in bars:
-                tr.fail(i, "CLC response read from an address no try_cancel writes")
+                why = f" (response ring: {fault})" if ring_sites and fault else ""
+                tr.fail(
+                    i, f"CLC response read from an address no try_cancel writes{why}"
+                )
             if not bars[resp] & waited:
                 tr.fail(
                     i, "CLC response read before a wait on its try_cancel's mbarrier"
@@ -372,8 +551,13 @@ def finish(translators: list) -> bool:
     load = _j("load", tensor="__clc_launched", index=[_j("pid", axis=0)])
     launched = {"e": "cmp", "w": 1, "o": "ne", "a": load, "b": _j("const", v=0)}
     for tr in translators:
-        init = {"op": "let", "var": CLC_K, "expr": _j("const", v=0)}
-        tr.stmts = [init, {"op": "if", "cond": launched, "then": tr.stmts, "else": []}]
+        inits = [{"op": "let", "var": CLC_K, "expr": _j("const", v=0)}]
+        if ring is not None:
+            inits.append({"op": "let", "var": CLC_TC, "expr": _j("const", v=0)})
+        tr.stmts = [
+            *inits,
+            {"op": "if", "cond": launched, "then": tr.stmts, "else": []},
+        ]
     return True
 
 

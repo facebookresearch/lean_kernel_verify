@@ -188,7 +188,9 @@ _ELEMTYPE_BYTES = {0: 1, 1: 2, 2: 4, 3: 4, 4: 8, 5: 8, 6: 2, 7: 4, 8: 4, 9: 8, 1
                    11: 4, 12: 4}  # fmt: skip
 _REDUCE_BITS = {"f16": 16, "bf16": 16, "f32": 32, "f64": 64, "u32": 32, "s32": 32,
                 "u64": 64, "s64": 64, "b32": 32, "b64": 64}  # fmt: skip
-_KERNEL_FIELDS = ("global_address", "elemtype")  # required besides per-dim ones
+# Elemtype may stay at the zeroed buffer's 0
+# (CU_TENSOR_MAP_DATA_TYPE_UINT8): Triton writes no elemtype for a uint8 descriptor.
+_KERNEL_FIELDS = ("global_address",)  # required besides per-dim ones
 
 
 @dataclass
@@ -224,18 +226,40 @@ class _Ctx:
     stmts: list
     regions: tuple
     loops: tuple
+    # The uniform condition of each open region (None
+    # for one that is no uniform If branch), from Translator.region_cond.
+    conds: tuple = ()
 
     @staticmethod
     def of(tr: Translator) -> "_Ctx":
-        return _Ctx(tr.stmts, tuple(tr.regions), tuple(tr.loops))
+        rc = getattr(tr, "region_cond", {})
+        conds = tuple(
+            rc.get(r[0]) if isinstance(r, tuple) and isinstance(r[0], int) else None
+            for r in tr.regions
+        )
+        return _Ctx(tr.stmts, tuple(tr.regions), tuple(tr.loops), conds)
 
     def open_at(self, now: "_Ctx") -> bool:
-        """Still current at `now`: the same loop iteration, a branch enclosing `now`."""
-        return (
+        """Still current at `now`: the same loop iteration, a branch enclosing `now` (G3
+        patch: or a branch, on the same side, of another If on the very same uniform
+        condition, e.g. TLX `if is_tail:` writing a tail descriptor and a second
+        `if is_tail:` storing through it)."""
+        if not (
             len(now.loops) == len(self.loops)
             and all(a is b for a, b in zip(self.loops, now.loops))
-            and now.regions[: len(self.regions)] == self.regions
-        )
+        ):
+            return False
+        if now.regions[: len(self.regions)] == self.regions:
+            return True
+        if len(now.regions) < len(self.regions) or not self.conds or not now.conds:
+            return False
+        for k, (a, b) in enumerate(zip(self.regions, now.regions)):
+            if a == b:
+                continue
+            ca, cb = self.conds[k], now.conds[k]
+            if ca is None or cb is None or a[1] != b[1] or not (ca is cb or ca == cb):
+                return False
+        return True
 
 
 @dataclass
@@ -271,6 +295,13 @@ class Tma:
         # the block sets of the function's natural loops that hold a
         # tensormap.cp_fenceproxy (_kept_in_loops)
         self.fence_loops: list | None = None
+        # The in-kernel descriptors the default wrote
+        # before its first fork barrier, outside loops (descriptor address -> Desc), the
+        # worker uses of one (role, loc) and every other tensormap.cp_fenceproxy (role,
+        # loc): _desc, _check_cross
+        self.prologue_descs: dict = {}
+        self.cross_uses: list = []
+        self.late_fences: list = []
         # the kernel's write set (_writes), once `has_written`
         self.written: list | None = None
         self.has_written = False
@@ -362,6 +393,23 @@ class Tma:
             self._landed_on(tr, i, uses)
             d.uses.add("tma_load")
             return
+        if d.msg is not None and tr.k.p1 is not None and self._split_messages(i, d):
+            # In a P1 pass, a block whose
+            # messages are issued by warps the P1 pass put in different roles (TLX splits a
+            # load's block over warps 0-1, and a thread-0 expect_tx splits warp 0 off): each
+            # message on its own, its transaction bytes as a tma_load of the box descriptor
+            # of its hardware box at coordinates 0 (as _kernel_load); its landing is
+            # bulk.landing's above. P1 needs no footprint.
+            name = f"box_{d.elem_bytes}B_{'x'.join(map(str, d.msg))}"
+            strides = [math.prod(d.msg[k + 1 :]) for k in range(len(d.msg))]
+            b = self.bulk.setdefault(name, Desc(name, "box", None, d.elem_bytes, list(d.msg),
+                                                [E.const(x, 64) for x in d.msg],
+                                                [E.const(x, 64) for x in strides]))  # fmt: skip
+            b.uses.add("tma_load")
+            tr.barrier_event("tma_load", sym, off, "thread", lanes=lanes, desc=name,
+                             coords=[E.const(0, 32)] * len(d.msg), **extra)  # fmt: skip
+            self._landed_on(tr, i, uses)
+            return
         if d.msg is not None and not self._message(tr, i, d, d.msg, coords, (sym, off)):
             return self._later_landed(tr, i)  # a later message: its first stands for it
         tr.barrier_event("tma_load", sym, off, "thread", lanes=lanes, desc=d.name,
@@ -402,9 +450,75 @@ class Tma:
         arms = self._desc_arms(tr, ops_[0])
         if arms is not None:
             return self._store_arms(tr, i, reduce, *arms)
+        mixed = self._mixed_arms(tr, i, ops_[0])
+        if mixed is not None:
+            if bulk.of(tr) is not None:
+                tr.fail(i, "TMA store through a select of an in-kernel and a host "
+                           "descriptor in the P1-2 pass (P0 only)")  # fmt: skip
+            saved = tr.mask
+            try:
+                for cond, d in mixed:
+                    tr.mask = E.and1(saved, cond)
+                    self._store_through(tr, i, reduce, d)
+            finally:
+                tr.mask = saved
+            return
         d = self._desc(
             tr, i, ops_[0]
         )  # (a host-encoded one is no store's: _make_global)
+        self._store_through(tr, i, reduce, d)
+
+    def _mixed_arms(self, tr: Translator, i, op):
+        """[(c, D1), (not c, D2)] if the descriptor
+        operand is select(c, x, y) with c one value in the role, one arm a descriptor
+        parameter and the other an in-kernel descriptor this role wrote in the current
+        loop iteration, in the current branch or in one more uniform If branch on the
+        arm's very condition (LLVM merges `if is_tail: store(tail_desc) else:
+        store(desc)` into one store through a select, after `if is_tail: write
+        tail_desc`); else None."""
+        v = tr.operand_value(op[1], 64)
+        if isinstance(v, Data) or v[0] != "select":
+            return None
+        c = tr.uniform(v[2])
+        if c is None:
+            return None
+        out = []
+        for cond, x in ((c, v[3]), (E.not1(c), v[4])):
+            p = _peel(x)
+            if p is not None and p[0][2].startswith("%d:") and E.is_const(p[1], 0):
+                out.append((cond, self._host(tr, i, p[0][2][3:])))
+                continue
+            got = self._dyn(tr)["descs"].get(x)
+            if got is None or not self._written_under(tr, got[1], cond):
+                return None
+            out.append((cond, got[0]))
+        kinds = sorted(d.kind == "kernel" for _c, d in out)
+        return out if kinds == [False, True] else None
+
+    def _written_under(self, tr: Translator, then: "_Ctx", cond) -> bool:
+        """The write context `then` is the current one plus at most one uniform If
+        branch whose condition (by side) is `cond`."""
+        now = _Ctx.of(tr)
+        if not (
+            len(now.loops) == len(then.loops)
+            and all(a is b for a, b in zip(then.loops, now.loops))
+            and then.regions[: len(now.regions)] == now.regions
+        ):
+            return False
+        extra = then.regions[len(now.regions) :]
+        if not extra:
+            return True
+        if len(extra) != 1 or len(then.conds) != len(then.regions):
+            return False
+        cn, side = then.conds[-1], extra[0][1]
+        if cn is None:
+            return False
+        eff = cn if side == 1 else E.not1(cn)
+        return eff == cond or E.not1(eff) == E.not1(cond)
+
+    def _store_through(self, tr: Translator, i, reduce: bool, d: "Desc") -> None:
+        """The events of a TMA store or reduce through descriptor d (_tensor_store)."""
+        ops_ = i.operands
         coords = self._coords(tr, i, d, ops_[0])
         if (p12 := bulk.of(tr)) is not None:  # P1-2: the store's source
             tmap = tr.operand_value(ops_[0][1], 64) if d.kind == "kernel" else None
@@ -561,13 +675,23 @@ class Tma:
             self.later.update((id(j), id(i)) for j in rest)
             return True
         off = [self.mem.minus(c, c0) for c, c0 in zip(coords, g["coords"])]
-        at = tuple(o[2] if E.is_const(o) else None for o in off)
+        at = tuple(o[2] if E.is_const(o) else _rank_const(tr, o) for o in off)
         if not (g["tr"] is tr and g["mask"] is tr.mask and _same(bar, g["bar"])
                 and at in g["left"]):  # fmt: skip
             tr.fail(i, f"TMA message of descriptor {d.name} at {at} (box {msg}) is no "
                        f"other box of its block {d.box} under the same mask and mbarrier")  # fmt: skip
         g["left"].discard(at)
         return False
+
+    def _split_messages(self, i, d: Desc) -> bool:
+        """True where _message would refuse the first message of a
+        block for too few later messages in its basic block (its other messages are issued
+        by other threads: TLX's split of a block over warps)."""
+        if self.later.get(id(i)) is not None or d.msg is None:
+            return False
+        left = set(itertools.product(*(range(0, b, m) for b, m in zip(d.box, d.msg))))
+        left.discard((0,) * len(d.box))
+        return len(self._later(i, len(left))) != len(left)
 
     def _threads_block(self, tr: Translator, d: Desc, msg: list, coords: list):
         """The coordinates of the block, if the statically known issuing threads (one lane
@@ -584,9 +708,11 @@ class Tma:
         offs = []
         for p in pts:
             off = [self.mem.minus(a, b) for a, b in zip(p, pts[0])]
-            if not all(E.is_const(o) for o in off):
+            # Offsets that are one constant for every cluster rank
+            at = [o[2] if E.is_const(o) else _rank_const(tr, o) for o in off]
+            if any(x is None for x in at):
                 return None
-            offs.append(tuple(o[2] for o in off))
+            offs.append(tuple(at))
         lo = tuple(map(min, zip(*offs)))
         rel = [tuple(a - b for a, b in zip(o, lo)) for o in offs]
         boxes = itertools.product(*(range(0, b, m) for b, m in zip(d.box, msg)))
@@ -705,6 +831,23 @@ class Tma:
         # parameter is what the GPU reads there, whatever the host put there first)
         if p is not None and p[0][2].startswith("%g:") and E.is_const(p[1], 0):
             return self._global(tr, i, p[0][2][3:])
+        # A worker, past its first fork barrier, using
+        # a descriptor the default wrote in its prologue (before that barrier, outside
+        # loops; TLX's `tl.make_tensor_descriptor` before `tlx.async_tasks()`, its
+        # address a capture). Its extents and strides must be values of the launch (no
+        # variable of the default's); the kernel is refused at the end if any other
+        # tensormap.cp_fenceproxy runs anywhere (_check_cross): no role rewrites it.
+        # As for a role's own descriptor, the tensormap proxy's ordering is not checked.
+        pro = self.prologue_descs.get(v)
+        if pro is not None and tr.name != "default" and tr.forks >= 1:
+            from .interp import _launch_only  # (as _any_elected)
+
+            exprs = [*pro.shape, *pro.strides, pro.off]
+            if all(_launch_only(e, self.mem.used_params, tr.created) and not any(
+                    not x.startswith("%") and x not in self.mem.used_params
+                    for x in E.free_vars(e)) for e in exprs):  # fmt: skip
+                self.cross_uses.append((tr.name, f"{tr.loc(i)} (PTX line {i.line})"))
+                return pro
         return tr.fail(i, "TMA descriptor address of unknown provenance: neither a "
                           "descriptor parameter nor one this role wrote by "
                           "tensormap.cp_fenceproxy earlier in the iteration")  # fmt: skip
@@ -1080,11 +1223,17 @@ class Tma:
         if (p12 := bulk.of(tr)) is not None:  # P1-2: a tensormap write
             bulk.tmap(p12, tr, i, dst)
         name = f"tmap_{key[0]}_{key[1]}_line{i.line}"
-        self._dyn(tr)["descs"][dst] = (
-            self._kernel_desc(tr, i, name, st.fields),
-            _Ctx.of(tr),
-            i,
-        )
+        desc = self._kernel_desc(tr, i, name, st.fields)
+        self._dyn(tr)["descs"][dst] = (desc, _Ctx.of(tr), i)
+        if (
+            tr.k.captures is not None
+            and tr.name == "default"
+            and not tr.forks
+            and not tr.loops
+        ):
+            self.prologue_descs[dst] = desc  # (_desc)
+        else:
+            self.late_fences.append((tr.name, f"{tr.loc(i)} (PTX line {i.line})"))
 
     def _kernel_desc(self, tr: Translator, i, name: str, f: dict) -> Desc:
         missing = [x for x in _KERNEL_FIELDS if (x, None) not in f]
@@ -1105,7 +1254,7 @@ class Tma:
             ):
                 tr.fail(i, f"in-kernel descriptor with an {x} other than "
                            f"{1 if x == 'element_stride' else 0} (KIR boxes are dense)")  # fmt: skip
-        code = _const(tr, i, f[("elemtype", None)], "elemtype")
+        code = _const(tr, i, f.get(("elemtype", None), zero), "elemtype")
         eb = _ELEMTYPE_BYTES.get(code)
         if eb is None:
             tr.fail(
@@ -1204,11 +1353,25 @@ class Tma:
         self.mem._event(tr, kind, name, off, n)
 
     # ---------------------------------------------------------------- facts
+    def _check_cross(self) -> None:
+        """A worker used a prologue descriptor of the
+        default's (_desc) and some other tensormap.cp_fenceproxy runs: refused (it may
+        rewrite that descriptor)."""
+        if self.cross_uses and self.late_fences:
+            from .interp import Unsupported
+
+            (r, at), (fr, fat) = self.cross_uses[0], self.late_fences[0]
+            raise Unsupported(
+                "tensormap.cp_fenceproxy", fat, f"a descriptor of the default's "
+                f"prologue used by {r} at {at}, and a tensormap.cp_fenceproxy of {fr} "
+                "outside that prologue, which may rewrite it")  # fmt: skip
+
     def facts(self) -> tuple:
         """(descs, values): Facts.descs {name: {kind, base, elem_bytes, box, shape,
         strides, uses}} of the descriptors with KIR events (shape/strides KIR JSON over
         Facts.params; None for a bulk descriptor), and per launch the values of the
         synthetic params."""
+        self._check_cross()
         out = {}
         for d in list(self.host.values()) + list(self.bulk.values()):
             if d.uses:
@@ -1290,6 +1453,25 @@ def _close(stage: dict, span) -> None:
 def _same(a, b) -> bool:
     """Two mbarrier addresses (shared symbol, offset), or two None, are the same."""
     return a is b or (a is not None and b is not None and a[0] == b[0] and a[1] is b[1])
+
+
+def _rank_const(tr: Translator, o) -> int | None:
+    """An offset between two TMA messages of one
+    block that is the same constant for every cluster rank (LLVM writes `(rank // 2) * 128
+    + 64` as `(rank << 6) | 64` next to `(rank << 6) & 0x3f80`), else None. Exact: the
+    rank sub-expression takes exactly the values 0 .. cluster size - 1, and nothing else
+    may stay symbolic."""
+    n = math.prod(tr.k.cluster)
+    if n <= 1:
+        return None
+    rank = tr.sreg("%cluster_ctarank")
+    vals = set()
+    for r in range(n):
+        v = E.subst_node(o, rank, E.const(r, E.width(rank)))
+        if not E.is_const(v):
+            return None
+        vals.add(v[2])
+    return vals.pop() if len(vals) == 1 else None
 
 
 def _const(tr: Translator, i, v, what: str) -> int:

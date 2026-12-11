@@ -188,6 +188,14 @@ class Kernel:
     # byte) -> the byte the default stored there before its first fork barrier (an
     # 8-bit expression), or None if unknown (Translator._capture_store)
     captures: dict | None = None
+    # id(instr) -> (its block's instructions, its index there), made by the first
+    # Translator._warp_load that needs it
+    warp_load_pos: dict | None = None
+    # The policy's `data_pred_ok` (tensors whose
+    # data-predicated st.global runs as if always taken, Translator._write_only_output) and
+    # the ones that did: tensor -> (opcode, loc) of the first such store
+    data_pred_ok: frozenset = frozenset()
+    data_pred_writes: dict = field(default_factory=dict)
     # footprints of the asynchronous or other-CTA shared writes reported so far: a byte
     # the default stores later is not a known capture there (_capture_clobber)
     capture_dirty: list = field(default_factory=list)
@@ -327,6 +335,10 @@ class _Loop:
 
 
 class Translator:
+    # Peeks (regions._peeks) translated as failing, their skipped
+    # waits assumed to match (step, run); the P0-6 pass reads try_waits its own way
+    peeks_model = True
+
     def __init__(self, k: Kernel, tree, w0: int, nw: int, name: str, orig=None):
         self.k, self.tree = k, tree
         self.w0, self.nw, self.name = w0, nw, name
@@ -346,6 +358,9 @@ class Translator:
         # loop-invariant binding
         self.hoist: list = []
         self.regions: list = []  # open If branches: (id(node), side) (barrier keys)
+        # id(If node) -> its uniform condition (tma.py
+        # _Ctx.open_at: a branch of another If on the very same condition, same side)
+        self.region_cond: dict = {}
         self.uconds: list = []  # the conditions of the open uniform If arms (the captures)
         self.gated = False  # in a worker's region under the dispatch's gate (run_gated)
         self.work_scopes: list = [{}]  # work fields defined in each open region
@@ -380,6 +395,12 @@ class Translator:
         self.waited: set = set()  # (symbol, offset) of every mbarrier waited on so far
         self.clc_cancels: list = []  # sync.py: (response address, mbarrier) per try_cancel
         self.clc_reads: list = []  # sync.py: ClcResponse.read of every queried response
+        self.clc_ring: list = []  # sync.py: response ring sites (_ring_site)
+        # Peeks (regions._peeks): the role variables holding the
+        # last peek's mbarrier offset and phase per predicate (translate.py initializes
+        # them), and each predicate's shared symbol
+        self.peek_vars: dict = {}
+        self.peek_sym: dict = {}
         self.invals: list = []  # sync.py: (symbol, offset, instr) of each elided cycle
         self.forks = 0  # fork barriers (barrier.sync 1, the whole CTA) executed so far
         # gsev.py (policy gsync): (statement list, its length) right after the role's last
@@ -891,6 +912,8 @@ class Translator:
                 self.run_loop(node)
             elif isinstance(node, R.Wait):
                 self.cur = node.instr
+                if self.peeks_model and node.header in self.tree.peek_waits:
+                    self._peek_assume(node.instr, *self.tree.peek_waits[node.header])
                 self.k.mem.wait(self, node.instr)
             elif isinstance(node, R.GSpin):
                 from . import gsev  # gsev.py imports this module
@@ -914,6 +937,9 @@ class Translator:
             cls, why = ops.classify(i)
         except ops.UnknownInstruction as e:
             self.fail(i, str(e), kind="error")
+        if cls == "refuse" and self.peeks_model and id(i) in self.tree.peeks:
+            self._peek(i)
+            return
         if cls == "refuse":
             self.fail(i, why)
         if cls == "control":
@@ -928,15 +954,73 @@ class Translator:
         if sites:
             self.work(i, sites)
 
+    def _peek_operands(self, i, what: str) -> tuple:
+        """(shared symbol, 32-bit offset, phase) of a try_wait, thread-uniform, issued by
+        every thread of the role (peeks: _peek, _peek_assume)."""
+        sym, off = self.k.mem._smem(self, i, i.operands[1])
+        parity = self.as_int(self.operand(i, 2, 32), f"the {what} parity")
+        u_off, u_ph = self.uniform(E.resize(off, 32)), self.uniform(parity)
+        if u_off is None or u_ph is None or not E.is_const(self.mask, 1):
+            self.fail(i, f"the mbarrier or phase of a {what} varies across the threads "
+                         "of the role, or it runs under a lane condition")  # fmt: skip
+        return sym, u_off, u_ph
+
+    def _peek(self, i) -> None:
+        """A peek (regions._peeks): translated as failing, its
+        predicate false, so the wait it guards runs; its mbarrier offset and phase are
+        kept in role variables, which each wait it may skip is assumed to match
+        (_peek_assume)."""
+        p = self.tree.peeks[id(i)]
+        sym, off, ph = self._peek_operands(i, "peek try_wait")
+        if self.peek_sym.setdefault(p, sym) != sym:
+            self.fail(i, f"peeks of predicate {p} on two shared symbols")
+        a, b = _peek_names(p)
+        self.peek_vars[a] = self.peek_vars[b] = 32
+        self.emit({"op": "let", "var": a, "expr": self.json(off)})
+        self.emit({"op": "let", "var": b, "expr": self.json(ph)})
+        self.env[p] = E.const(0, 1)
+
+    def _peek_assume(self, i, p: str, lines: tuple) -> None:
+        """At a wait that a peek's branch may skip: assume that it
+        waits on the mbarrier and phase of the last peek of predicate p, which makes a
+        peek that succeeded (the wait skipped) the same as the wait (regions._peeks)."""
+        sym, off, ph = self._peek_operands(i, "wait a peek may skip")
+        if self.peek_sym.get(p, sym) != sym:
+            self.fail(i, f"a wait a peek may skip is on another shared symbol than the "
+                         f"peeks of {p} (PTX lines {list(lines)})")  # fmt: skip
+        a, b = _peek_names(p)
+        self.peek_vars[a] = self.peek_vars[b] = 32
+
+        def eq(x, name):
+            return {"e": "cmp", "w": 1, "o": "eq", "a": self.json(x),
+                    "b": {"e": "var", "w": 32, "name": name}}  # fmt: skip
+
+        cond = {"e": "bin", "w": 1, "o": "and", "a": eq(off, a), "b": eq(ph, b)}
+        self.emit({"op": "assume", "cond": cond,
+                   "msg": f"a wait a peek may skip (peek try_wait at PTX lines "
+                          f"{list(lines)}) waits on that peek's mbarrier and phase"})  # fmt: skip
+
     def _switch_index(self, i, n: int, line: int) -> None:
         """The index of a brx.idx lowered to a compare chain (cfg.lower_switches; i is
         the first case's setp) must lie in [0, n): an index out of range is undefined in
         PTX, and the chain would take the last target."""
         v = self.operand(i, 1, 32)
         r = None if isinstance(v, Data) else E.interval(v)
-        if r is None or r[0] < 0 or r[1] >= n:
-            self.fail(i, f"brx.idx at line {line} over {n} targets: its index is not "
-                         f"provably in [0, {n}) (out of range is undefined in PTX)")  # fmt: skip
+        if r is not None and 0 <= r[0] and r[1] < n:
+            return
+        if r is None and not isinstance(v, Data):
+            # An index without static bounds (e.g.
+            # program_id(0) of a grid the input sizes) is checked per input by a KIR assert:
+            # out of range on an input is a certain error, as the PTX is undefined there.
+            inside = E.bin(
+                "and", E.cmp("sge", v, E.const(0, 32)), E.cmp("slt", v, E.const(n, 32))
+            )
+            self.require(
+                inside, f"brx.idx at line {line} over {n} targets: index in [0, {n})"
+            )
+            return
+        self.fail(i, f"brx.idx at line {line} over {n} targets: its index is not "
+                     f"provably in [0, {n}) (out of range is undefined in PTX)")  # fmt: skip
 
     def predicated(self, i, cls: str) -> None:
         if _carries(ops.mnemonic(i.opcode)):  # CC.CF is not merged per thread
@@ -948,6 +1032,26 @@ class Translator:
                 if self.k.p1 is not None:  # P1-2: a write that may not happen (bulk.py)
                     self.k.p1.execute(self, i, ops.mnemonic(i.opcode), maybe=True)
                 self._shared_drop(i, ops.mnemonic(i.opcode), True)
+                for r in R.dests(i):
+                    self.env[r] = Data(
+                        f"{i.opcode} under a data predicate at {self.loc(i)}"
+                    )
+                return
+            mn = ops.mnemonic(i.opcode)
+            if (
+                cls == "event"
+                and mn.startswith(_DATA_PRED_GLOBAL)
+                and self._write_only_output(i)
+            ):
+                # A st.global under a data predicate
+                # (e.g. TLX's `tl.store(flag, 1, mask=row_overflowed)`) to a tensor the
+                # policy names write-only (`data_pred_ok`: intended writes `unchecked` in
+                # every input) is taken as executed by every thread of the enclosing mask:
+                # P0-1 checks its addresses as if it always ran. translate._translate
+                # refuses the kernel if it reads that tensor in any way (a load, an
+                # atomic, a metadata read, a sync word): only a word nothing reads may
+                # be written more often in the model than on the GPU.
+                self.execute(i, cls)
                 for r in R.dests(i):
                     self.env[r] = Data(
                         f"{i.opcode} under a data predicate at {self.loc(i)}"
@@ -1028,6 +1132,13 @@ class Translator:
         if cu is None:
             self.fail(node.branch, f"{why} differs between the default's threads")
         if not _launch_only(cu, self.k.mem.used_params, self.created):
+            # A gate the default computes through its own
+            # `let`s (e.g. TLX's `expert = sum(pid >= cumsum(cdiv(ends - starts, BM)))`
+            # over a metadata tensor: shfl/redux lanes bound by lets) is the same value
+            # with every such binding replaced by its definition; if that expansion reads
+            # only the launch, the workers evaluate it alike.
+            cu = self._expand_lets(cu)
+        if not _launch_only(cu, self.k.mem.used_params, self.created):
             self.fail(node.branch, f"{why} is no value of the launch (parameters, program "
                                    "id, metadata): the workers cannot evaluate it")  # fmt: skip
         full_then = self.k.mem.cfg.blocks[node.block].succs[0] == gate[1]
@@ -1035,6 +1146,18 @@ class Translator:
         if self.k.gate is not None and self.k.gate != g:
             self.fail(node.branch, f"{why} differs between the parts of the default")
         self.k.gate = g
+
+    def _expand_lets(self, e, rounds: int = 64):
+        """e with every variable this role bound by a `let` (Translator.names, in scope
+        here) replaced by its defining expression, to a fixed point (at most `rounds`
+        substitutions); variables without a binding in scope stay."""
+        rev = {n: x for x, n in self.names.items()}
+        for _ in range(rounds):
+            todo = {v: rev[v] for v in E.free_vars(e) if v in rev}
+            if not todo:
+                break
+            e = E.subst(e, todo)
+        return e
 
     def run_gated(self, seq: list, start: str) -> None:
         """A worker role of a dispatch that may run no round (cfg.Role.gate): its region,
@@ -1170,6 +1293,7 @@ class Translator:
         the count before the If (the captures)."""
         loc = self.loc(node.branch)
         cj = self.json(c)  # before the branches, which may reuse its lets
+        self.region_cond[id(node)] = c
         env0, f0 = self.env, self.forks
         self.uconds.append(c)
         try:
@@ -1402,6 +1526,12 @@ class Translator:
             base = self.k.mem.slot_base(self, v)
             vk = kind or self.kind_of(v)
             part = self._thread_part(v, base) if kind is None and vk != "u" else None
+            if kind is None and vk != "u" and part is None:
+                # An entry value uniform within each warp but not
+                # across the role (CuTe: warpgroup g starts its pipeline state at stage g)
+                # splits the role into warp ranges, as a barrier address or a branch
+                # condition does, so each range carries it in one variable.
+                self.split_per_warp(v)
             s = self.new_slot(v, "u" if part is not None else vk, "c", base, part)
             self.stmts += self.assign(s, v)
             # An offset or an index (LSR: +8 per trip) alike; a family's entries share
@@ -1515,7 +1645,13 @@ class Translator:
                 kinds[k], widened = "data", True  # read after the loop only: Data there
                 continue
             if bad:
-                self.fail(self.cur, f"loop-carried register {carried[k]} becomes data")
+                # A carried register the body turns into data
+                # (an accumulator of data, e.g. TLX's `total_counts += tl.sum(...)` of a
+                # data-dependent count) is Data in every iteration: the loop is translated
+                # again with it Data at the header, so any root it reaches is refused
+                # there (slice soundness) instead of the whole loop here.
+                kinds[k], widened = "data", True
+                continue
             off = self.content(s, v)
             kind = self.join(
                 self.slot_kind(s), self.kind_of(v if s[4] is None else off)
@@ -2285,8 +2421,11 @@ class Translator:
                 return
             if self._handoff_load(i, mn):
                 return
+            kind = (
+                WarpData if self._warp_load(i, mn) or self._warp_float(i, mn) else Data
+            )
             for r in R.dests(i):
-                self.env[r] = Data(f"{i.opcode} at {self.loc(i)}")
+                self.env[r] = kind(f"{i.opcode} at {self.loc(i)}")
             return
         if cls == "event" or mn == "ld.param" or mn.startswith(("mapa", "cvta")):
             self.k.mem.execute(self, i, mn)
@@ -2372,7 +2511,8 @@ class Translator:
             and not self.forks
             and not maybe
             and not self.loops
-            and self.uconds in ([], [self.k.gate])
+            # (a gate given by its expanded lets, record_gate, is compared expanded)
+            and [self._expand_lets(u) for u in self.uconds] in ([], [self.k.gate])
         ):
             uni, var = self.split_mask()
             act = self.active(var)
@@ -2397,16 +2537,33 @@ class Translator:
         src = i.operands[1]
         elems = src[1] if src[0] == "vec" else (src,)
         out = []
+        known = 0
         for op in elems:
             v = self.operand_value(op, w)
-            if isinstance(v, Data):
-                return None
-            v = self.uniform(E.resize(v, w, False) if E.width(v) != w else v)
-            if v is None or not _launch_only(v, self.k.mem.used_params, self.created):
-                return None
+            if not isinstance(v, Data):
+                v = self.uniform(E.resize(v, w, False) if E.width(v) != w else v)
+            if (
+                v is not None
+                and not isinstance(v, Data)
+                and not _launch_only(v, self.k.mem.used_params, self.created)
+            ):
+                v = self._expand_lets(v)  # as record_gate
+            if (
+                v is None
+                or isinstance(v, Data)
+                or not _launch_only(v, self.k.mem.used_params, self.created)
+            ):
+                # An element of a vector store that is
+                # no value of the launch (e.g. the TMEM base read back from tcgen05.alloc's
+                # slot) is an unknown capture, its bytes None; the vector's other elements
+                # stay captures (was: the whole store recorded none). A worker's load of
+                # an unknown byte leaves its register Data (_capture_load).
+                out += [None] * (w // 8)
+                continue
+            known += 1
             out += [E.trunc(E.bin("lshr", v, E.const(8 * b, w)), 8) if w > 8 else v
                     for b in range(w // 8)]  # fmt: skip
-        return out if len(out) == nb else None
+        return out if len(out) == nb and known else None
 
     def _known_load(self, i) -> bool:
         """An ld.shared whose destinations the model knows: a capture (_capture_load) or, in
@@ -2426,7 +2583,7 @@ class Translator:
             return False  # before its region: the default may have run no round
         mem = next((x for x in i.operands if x[0] == "mem"), None)
         where = self._capture_bytes(i, mem) if mem else None
-        if where is None or any(caps.get(b) is None for b in where):
+        if where is None:
             return False
         t = i.opcode.rsplit(".", 1)[-1]
         w, signed = int(t[1:]), t[0] == "s"
@@ -2434,12 +2591,109 @@ class Translator:
         regs = [x[1] for x in (dst[1] if dst[0] == "vec" else (dst,))]
         if any(r is None for r in regs) or len(regs) * w // 8 != len(where):
             return False
+        # Forward each destination register of a
+        # vector ld.shared whose own bytes are all known captures; the others stay Data
+        # (register k holds exactly bytes [k w/8, (k+1) w/8) of the access).
+        nb = w // 8
+        parts = [where[k * nb : (k + 1) * nb] for k in range(len(regs))]
+        known = [all(caps.get(b) is not None for b in p) for p in parts]
+        if not any(known):
+            return False
         for k, r in enumerate(regs):
-            v = _bytes_value([caps[b] for b in where[k * w // 8 : (k + 1) * w // 8]], w)
+            if not known[k]:
+                self.env[r] = Data(f"{i.opcode} at {self.loc(i)}")
+                continue
+            bs = [caps[b] for b in parts[k]]
+            v = _whole(bs, w)  # (the stored value itself: no narrow byte pieces)
+            v = _bytes_value(bs, w) if v is None else v
             rw = _reg_width(self.k.fn.regs.get(r, "b32"))
             self.write(r, E.ext(v, rw, signed) if rw > w else v)
-        self.k.capture_forwarded.update(where)
+            self.k.capture_forwarded.update(parts[k])
         return True
+
+    def _write_only_output(self, i) -> bool:
+        """Whether st.global i stores to a tensor the policy's
+        `data_pred_ok` names (Kernel.data_pred_ok; recorded in Kernel.data_pred_writes for
+        translate._translate's check that the kernel never reads it)."""
+        ok = self.k.data_pred_ok
+        mem = next((x for x in i.operands if x[0] == "mem"), None)
+        if not ok or mem is None or mem[3] is not None:
+            return False
+        from .mem import peel  # (it imports this module)
+
+        a = self.k.mem.address(self, mem)
+        p = None if isinstance(a, Data) else peel(a)
+        if p is None or not p[0][2].startswith("%g:") or p[0][2][3:] not in ok:
+            return False
+        self.k.data_pred_writes.setdefault(
+            p[0][2][3:], (i.opcode, f"{self.loc(i)} (PTX line {i.line})")
+        )
+        return True
+
+    def _warp_float(self, i, mn: str) -> bool:
+        """A floating-point instruction (the op table's
+        drop of floats: arithmetic, comparison, conversion, select) whose register sources
+        are all WarpData or values the same in all lanes of each warp (literals are) has a
+        result the same in all lanes of each warp too: WarpData (a compare of a
+        warp-uniform read-back, _warp_load, branches each warp together)."""
+        if mn.split(".")[0] not in _WARP_FLOAT_OPS or i.guard is not None:
+            return False
+        try:
+            why = ops.classify(i)[1]
+        except ops.UnknownInstruction:
+            return False
+        if not str(why).startswith("floating-point"):
+            return False
+        dsts = set(R.dests(i))
+        for op in i.operands:
+            if op[0] in ("imm", "f32", "f64"):
+                continue
+            if op[0] != "reg":
+                return False
+            if op[1] in dsts and op is i.operands[0]:
+                continue
+            v = self.env.get(op[1])
+            if isinstance(v, WarpData):
+                continue
+            if v is None or isinstance(v, Data):
+                return False
+            if E.thread_varying(v) and self.per_warp(v) is None:
+                return False
+        return True
+
+    def _warp_load(self, i, mn: str) -> bool:
+        """A scalar ld.shared, unguarded, outside any
+        lane condition, of an address the same in every thread, right after an aligned
+        CTA barrier (barrier.sync / bar.sync, the instruction before it in its basic
+        block): the warp leaves the barrier converged and runs the load as one
+        instruction for all its lanes, which read the same bytes, so its value is
+        WarpData (TLX's `if tl.min(a) < 1.0:` reads the reduction back from one shared
+        word after the barrier; a branch on it keeps each warp together, _inert)."""
+        if mn != "ld.shared" or i.guard is not None or ".v" in i.opcode:
+            return False
+        if not E.is_const(self.split_mask()[1], 1):
+            return False
+        mem = next((x for x in i.operands if x[0] == "mem"), None)
+        if mem is None or mem[3] is not None:
+            return False
+        a = self.k.mem.address(self, mem)
+        if isinstance(a, Data) or E.thread_varying(a) or _has_elect(a):
+            return False
+        pos = self.k.warp_load_pos
+        if pos is None:
+            pos = {id(x): (blk.instrs, k) for blk in self.k.mem.cfg.blocks.values()
+                   for k, x in enumerate(blk.instrs)}  # fmt: skip
+            self.k.warp_load_pos = pos
+        at = pos.get(id(i))
+        if at is None or at[1] == 0:
+            return False
+        prev = at[0][at[1] - 1]
+        bar = ops.mnemonic(prev.opcode)
+        return prev.guard is None and bar in (
+            "barrier.sync",
+            "barrier.sync.aligned",
+            "bar.sync",
+        )
 
     def _region(self, sym: str) -> str:
         return _region(self.k, sym)
@@ -2890,7 +3144,8 @@ class Translator:
         if kind == "imm":
             return E.const(op[1], w or 32)
         if kind in ("f32", "f64"):
-            return Data(f"a float literal in {i.opcode} at {self.loc(i)}")
+            # (a literal is the same in every lane, WarpData)
+            return WarpData(f"a float literal in {i.opcode} at {self.loc(i)}")
         v = self.operand_value(op, w)
         if isinstance(v, Data) or w is None or E.width(v) == w:
             return v
@@ -3817,6 +4072,14 @@ def _effects(seq) -> bool:
 
 
 _TMEM_REGISTERS = ("tcgen05.ld.", "tcgen05.st.", "tcgen05.wait::")  # no P0 event
+# Plain global stores to a write-only `unchecked` output
+# run under a data predicate as if always taken (Translator.predicated, _write_only_output).
+_DATA_PRED_GLOBAL = ("st.global",)
+# Float ops whose result is WarpData when every source is
+# (Translator._warp_float)
+_WARP_FLOAT_OPS = frozenset(("setp", "set", "add", "sub", "mul", "fma", "mad", "min", "max",
+                           "neg", "abs", "cvt", "mov", "selp", "rcp", "sqrt", "rsqrt", "ex2",
+                           "lg2", "div", "copysign", "testp"))  # fmt: skip
 
 
 def _register_only(seq, warp: bool) -> bool:
@@ -3877,6 +4140,13 @@ def _fold(op, xs):
     for x in xs[1:]:
         out = E.bin(op, out, x)
     return out
+
+
+def _peek_names(p: str) -> tuple:
+    """The role variables of predicate p's last peek: mbarrier
+    offset, phase (Translator._peek)."""
+    q = p.lstrip("%").replace("%", "_")
+    return f"__peek_off_{q}", f"__peek_ph_{q}"
 
 
 def _has_elect(e) -> bool:

@@ -598,6 +598,29 @@ class Tcgen05(unittest.TestCase):
                 ".multicast::cluster.b64 [%r2], 1;\n", cluster=(1, 1, 1))  # fmt: skip
         self.assertIn("multicast tcgen05.commit outside a cluster", refusal(f))
 
+    def test_commit_to_the_peer_mbarrier(self):
+        # a commit to another CTA's mbarrier (TLX tcgen05_commit(remote_view(bar, rank))):
+        # its one arrival lands on that CTA's slot, the commit_arrive with cta_mask
+        # 1 << rank
+        f = run(PRE + """
+    mapa.shared::cluster.u32 %r11, %r2, %r5;
+    @%p4 tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%r11+8];
+""")  # fmt: skip
+        self.assertEqual(f.refusals, [])
+        (c,) = events(f, "commit_arrive")
+        self.assertEqual(c["bar"], "mbar_8")
+        self.assertEqual(resolved(f, c["cta_mask"]), {"e": "bin", "w": 32, "o": "shl",
+                                                      "a": const(1), "b": PEER})  # fmt: skip
+        self.assertEqual(kir_errors(f), [])
+        # outside a cluster of several CTAs: refused
+        f = run(PRE + """
+    mapa.shared::cluster.u32 %r11, %r2, %r4;
+    @%p4 tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%r11+8];
+""", cluster=(1, 1, 1))  # fmt: skip
+        self.assertIn(
+            "a tcgen05.commit to a shared::cluster address outside a cluster of several "
+            "CTAs", refusal(f))  # fmt: skip
+
 
 S2C = """
     add.s32 %r6, %r2, 1024;
@@ -762,6 +785,46 @@ OK:
         for arm in (tc, shfl):
             f = run(ballot.replace("    trap;\n", arm))
             self.assertEqual((f.refusals, len(events(f, "arrive"))), ([], 1), arm)
+        # A shared word read back right after an aligned CTA barrier, at
+        # an address the same in every thread, unguarded: one instruction per converged
+        # warp, the same in all its lanes (TLX's `if tl.min(a) < 1.0:`); not a guarded
+        # read, one with an instruction between it and the barrier or at a per-thread
+        # address (the refusals below cover the read without a barrier)
+        after = body.replace(
+            "    ld.shared.u32 %r20, [smem+64];\n",
+            "    barrier.sync 0;\n    ld.shared.u32 %r20, [smem+64];\n",
+        )
+        f = run(after.replace("    trap;\n", tc))
+        self.assertEqual((f.refusals, len(events(f, "arrive"))), ([], 1))
+        # a float compare of it with a literal keeps it the same in a warp's lanes; with a
+        # per-thread operand it does not
+        fcmp = after.replace(
+            "    setp.eq.s32 %p5, %r20, 0;\n",
+            "    setp.geu.f32 %p5, %r20, 0f3F800000;\n",
+        )
+        self.assertNotEqual(fcmp, after)
+        f = run(fcmp.replace("    trap;\n", tc))
+        self.assertEqual((f.refusals, len(events(f, "arrive"))), ([], 1))
+        lane = fcmp.replace(
+            "    setp.geu.f32 %p5, %r20, 0f3F800000;\n",
+            "    add.f32 %r28, %r20, %r1;\n    setp.geu.f32 %p5, %r28, 0f3F800000;\n",
+        )
+        f = run(lane.replace("    trap;\n", tc))
+        self.assertIn("reaches a branch condition (slice soundness)", refusal(f))
+        per_thread = after.replace(
+            "    ld.shared.u32 %r20, [smem+64];\n",
+            "    shl.b32 %r25, %r1, 2;\n    add.s32 %r26, %r2, %r25;\n"
+            "    ld.shared.u32 %r20, [%r26+64];\n",
+        )
+        for what in (
+            after.replace("    ld.shared.u32", "    @%p1 ld.shared.u32"),
+            after.replace(
+                "    barrier.sync 0;\n", "    barrier.sync 0;\n    mov.u32 %r27, 0;\n"
+            ),
+            per_thread,
+        ):
+            f = run(what.replace("    trap;\n", tc))
+            self.assertIn("reaches a branch condition (slice soundness)", refusal(f))
         # not under a lane-varying condition on data (the trial would check them under
         # the enclosing mask), nor events, shared stores (a tensormap staging buffer's
         # zeroing: test_tma) or an arm the trial refuses: the branch condition is refused

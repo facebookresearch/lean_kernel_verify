@@ -1663,6 +1663,7 @@ def build_ptx(
                    tensors={n: {"elem_bytes": a["elem_bytes"], "float": a["dtype"].startswith(("float", "bfloat"))}
                             for n, a in snap0.items() if a["kind"] == "tensor"}, blocks=_desc_blocks(launches),
                    work={"fields": list(work), "mode": "gate", "per": per, "sites": sites},
+                   data_pred_ok=_unchecked_everywhere(case, launches),
                    **_gsync_policy(case))  # fmt: skip
     results = None
     if p1:
@@ -1902,7 +1903,8 @@ def build_nb(
     pol = T.policy("ttgir", src_root=dump["src_root"], generated=generated,
                    params=T.param_table(records, "ttgir", fn),
                    tensors={n: {"elem_bytes": a["elem_bytes"]} for n, a in snap0.items()
-                            if a["kind"] == "tensor"})  # fmt: skip
+                            if a["kind"] == "tensor"},
+                   data_pred_ok=_unchecked_everywhere(case, launches))  # fmt: skip
     pol["nb_written"] = nbar.writes(text, fn.name, pol["params"], module)
     written = set(pol["nb_written"] or ())
     pol["nb_meta"] = frozenset(
@@ -2326,6 +2328,20 @@ def translate_nb(dump_path: Path, case: dict, jobs: int = 1) -> dict:
     dump.json for each one the barrier pass translates (translate_all's P0-6 pass, in up
     to `jobs` forked processes)."""
     return _loaded(dump_path, translate_all(dump_path, case, ("nb",), jobs))
+
+
+def _unchecked_everywhere(case: dict, launches: list) -> list:
+    """The tensors whose intended writes are `unchecked`
+    in every input of the launches (its own, else the case's), not sync tensors of the
+    case: the PTX core's `data_pred_ok` (a st.global to one under a data predicate runs as
+    if always taken; the core refuses the kernel if it reads the tensor)."""
+    names = None
+    for inp, _la in launches:
+        per = next((i for i in case["inputs"] if i["name"] == inp["name"]), {})
+        intended = per.get("intended_writes", case.get("intended_writes", {})) or {}
+        mine = {t for t, v in intended.items() if v == "unchecked"}
+        names = mine if names is None else names & mine
+    return sorted((names or set()) - set(case.get("sync_tensors", ())))
 
 
 def _gsync_policy(case: dict) -> dict:

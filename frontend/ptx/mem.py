@@ -451,18 +451,34 @@ class Memory:
         between a shared and a global address is refused (the callers handle one address
         space)."""
         a = tr.as_int(self.address(tr, op), "a global address")
-        if peel(a) is None and peel(_pick_bases(tr, a)) is None:
-            arms = _select_arms(tr, a)
-            if arms is not None:
-                c, x, y = arms
-                gx, gy = self._access(tr, i, x, nbytes), self._access(tr, i, y, nbytes)
-                if (gx is None) != (gy is None):
-                    tr.fail(i, "a generic access through a select between a shared-memory "
-                               "and a global address")  # fmt: skip
-                if gx is None:
-                    return [(None, None)]
-                return [(c, gx), (E.not1(c), gy)]
+        # Nested selects of tensor addresses (LLVM
+        # merges `if k == 0: st(A) elif k == 1: st(B) else: st(C)` into one store through
+        # select(k == 0, A, select(k == 1, B, C))) split into exclusive arms, in order.
+        arms = self._select_leaves(tr, a)
+        if len(arms) > 1:
+            gs = [(c, self._access(tr, i, x, nbytes)) for c, x in arms]
+            if len({g is None for _c, g in gs}) > 1:
+                tr.fail(i, "a generic access through a select between a shared-memory "
+                           "and a global address")  # fmt: skip
+            if gs[0][1] is None:
+                return [(None, None)]
+            return gs
         return [(None, self._access(tr, i, a, nbytes))]
+
+    def _select_leaves(self, tr: Translator, a, depth: int = 0) -> list:
+        """[(condition or None, address)]: a itself, or the arms of a select between tensor
+        addresses (_select_arms) under exclusive conditions, nested selects split too."""
+        if depth > 8 or peel(a) is not None or peel(_pick_bases(tr, a)) is not None:
+            return [(None, a)]
+        s = _select_arms(tr, a)
+        if s is None:
+            return [(None, a)]
+        c, x, y = s
+        out = []
+        for cond, arm in ((c, x), (E.not1(c), y)):
+            for c2, leaf in self._select_leaves(tr, arm, depth + 1):
+                out.append((cond if c2 is None else E.and1(cond, c2), leaf))
+        return out
 
     def _global(self, tr: Translator, i, op, nbytes: int):
         """(tensor, element offset, elements) of a global access of nbytes at operand op,
@@ -540,8 +556,10 @@ class Memory:
             vs = [v[k] for v in vals]
             if any(isinstance(v, Data) for v in vs):
                 tr.env[r[1]] = next(v for v in vs if isinstance(v, Data))
-            else:  # one value per arm: their select
-                v = vs[0] if len(vs) == 1 else E.select(arms[0][0], vs[0], vs[1])
+            else:  # one value per arm: their select (exclusive arms, in order)
+                v = vs[-1]
+                for (c, _g), x in zip(arms[-2::-1], vs[-2::-1]):
+                    v = E.select(c, x, v)
                 tr.write(r[1], _extend(tr, r[1], v, _signed(i.opcode)))
 
     def _load_values(
@@ -747,13 +765,14 @@ class Memory:
 
     # ------------------------------------------------------- address conversion
     def _cvta(self, tr: Translator, i, mn: str) -> None:
-        """cvta.global keeps the address (the global window is the generic one). Between
+        """cvta.global and cvta.to.global keep the address (the global window is the
+        generic one). Between
         a window of shared or local memory and generic addresses (_CVTA) the base changes
         and the offset stays: the same bytes. The issuing CTA's shared memory only: its
         shared::cluster addresses are its shared::cta ones (ISA: Shared Memory window);
         another CTA's (cluster.Remote) is Data, as is a value of another window."""
         v = tr.operand(i, 1, 64)
-        if mn != "cvta.global":
+        if mn not in ("cvta.global", "cvta.to.global"):
             frm, to = _CVTA[mn]
             p = None if isinstance(v, Data) else peel(v)
             if p is None or not p[0][2].startswith(frm):

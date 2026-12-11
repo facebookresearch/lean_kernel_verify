@@ -378,6 +378,7 @@ class _Memory(M.Memory):
 
 
 class _Nb(interp.Translator):
+    peeks_model = False  # try_waits are nondeterministic here
     """interp.Translator with the P0-6 slice: control flow and named barriers only."""
 
     def __init__(self, k, tree, w0: int, nw: int, name: str, ctx: dict, orig=None):
@@ -1875,7 +1876,9 @@ def _translate(facts, text, entry, records, pol, module=None, witness=None) -> N
     facts.target = module.target.removesuffix("a")
     facts.block, facts.cluster = T._launch_dims(fn, records)
     cfg = _cfg(fn, facts.split)
-    roles, dispatch = C.roles(cfg, pol["family"])
+    cfg, roles, dispatch = C.roles_split(
+        fn, cfg, pol["family"], lambda f: _cfg(f, facts.split)
+    )
     locs, srclocs = T._locs(fn, pol)
     shared = {v.name for v in module.vars if v.space == "shared"}
     align = {v.name: v.align for v in module.vars + fn.vars if v.space == "shared"}
@@ -1891,6 +1894,7 @@ def _translate(facts, text, entry, records, pol, module=None, witness=None) -> N
                       switches=switches,
                       captures={} if forwards and dispatch is not None else None,
                       gate_at=dispatch.gate if dispatch is not None else None)  # fmt: skip
+    k.data_pred_ok = frozenset(pol.get("data_pred_ok") or ())
     facts.dispatch = dispatch is not None
     forks = {id(i) for i in fn.instructions() if facts.dispatch and C._is_fork(i)}
     loop_ids: dict = {}

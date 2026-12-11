@@ -150,7 +150,7 @@ of shared memory (cvta.shared) in a kernel with a switch-loop dispatch are refus
 
 import functools
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from itertools import combinations
 
 from . import ops, parse
@@ -282,6 +282,113 @@ def lower_switches(fn) -> dict:
                                         f"@{pk} bra {t}; // case {k} of {x.text}"))  # fmt: skip
     fn.body = body
     return out
+
+
+def gate_tail_refusal(err) -> bool:
+    """err is the refusal split_gate_tails may lift: in the default of a warp-specialize
+    dispatch, the fork barriers executed before a block depend on the path."""
+    s = str(err)
+    return (
+        "warp-specialize dispatch (forks)" in s
+        and "in the default" in s
+        and "depend on the path" in s
+    )
+
+
+def split_gate_tails(fn) -> int:
+    """Tail duplication for item rounds (module doc), in place: Triton lowers an
+    `if pid < n:` around a warp_specialize to a default that branches at G either to its
+    round or to the exit sequence (the exit state's stores, one fork barrier), and LLVM
+    merges that exit sequence with the round side's tail, so the two sides of G meet before
+    ret and _gate finds no gate. For each conditional branch outside every loop whose
+    successor Z is entered from other blocks too and starts a straight chain (one successor
+    per block, no loop, no branch but unconditional `bra`, a fork barrier in it) to the
+    block of the one ret, the chain is copied for G's edge: a new label `<Z>__gt<k>`, fresh
+    copies of the chain's instructions without its `bra`s, then `bra` to the ret block's
+    label; G's branch targets the copy (a fall-through edge: the copy is placed right after
+    G). Every path keeps its instructions, so the transfer is the same; the number of edges
+    redirected (0: fn unchanged)."""
+    blocks, succ = _blocks(fn)
+    cfg = _graph(fn, blocks, succ)
+    looped = set().union(*cfg.loops.values()) if cfg.loops else set()
+    rets = [b for b, blk in cfg.blocks.items()
+            if blk.instrs and blk.instrs[-1].base in ("ret", "exit")]  # fmt: skip
+    if len(rets) != 1 or rets[0].startswith("@"):
+        return 0
+    ret = rets[0]
+    labels = {x.name for x in fn.body if isinstance(x, parse.Label)}
+    # G runs before every fork barrier (item rounds): no block holding one reaches it.
+    after_fork = set()
+    for b in cfg.blocks:
+        if any(_is_fork(i) for i in cfg.blocks[b].instrs):
+            after_fork |= _reach(cfg, b, set())
+    plans = []
+    for g, blk in cfg.blocks.items():
+        last = blk.instrs[-1] if blk.instrs else None
+        if (g in looped or g in after_fork or len(blk.succs) != 2
+                or blk.succs[0] == blk.succs[1]
+                or last is None or last.base != "bra" or last.guard is None):  # fmt: skip
+            continue
+        for side, z in enumerate(blk.succs):
+            chain = _gate_chain(cfg, z, ret, looped)
+            if chain is None or len(cfg.blocks[z].preds) < 2:
+                continue
+            plans.append((g, side, z, chain))
+            break  # one edge per branch
+    done = 0
+    for g, side, z, chain in plans:
+        k = 1
+        while f"{z}__gt{k}" in labels:
+            k += 1
+        name = f"{z}__gt{k}"
+        labels.add(name)
+        body = [replace(i, memo={}) for c in chain for i in cfg.blocks[c].instrs
+                if not (i.base == "bra" and i.guard is None)]  # fmt: skip
+        tail = body[-1] if body else cfg.blocks[g].instrs[-1]
+        copy = [parse.Label(name, tail.line), *body,
+                parse.Instr("bra.uni", (("sym", ret),), None, tail.loc, tail.line, None,
+                            f"bra.uni {ret}; // copy of the tail at {z} for {g}")]  # fmt: skip
+        last = cfg.blocks[g].instrs[-1]
+        at = next(j for j, x in enumerate(fn.body) if x is last)
+        if side == 0:  # the branch target: retarget it, the copy after the last instr
+            fn.body[at] = replace(last, operands=(("sym", name), *last.operands[1:]),
+                                  memo={}, text=f"{last.text} // -> {name}")  # fmt: skip
+            fn.body.extend(copy)
+        else:  # the fall-through: the copy right after G's branch
+            fn.body[at + 1 : at + 1] = copy
+        done += 1
+    return done
+
+
+def roles_split(fn, cfg, family, rebuild):
+    """(cfg, *roles(cfg, family)); where roles refuses what split_gate_tails may lift
+    (gate_tail_refusal), the same for fn after that rewrite, its Cfg from rebuild(fn)."""
+    try:
+        return (cfg, *roles(cfg, family))
+    except CfgError as e:
+        if not gate_tail_refusal(e) or not split_gate_tails(fn):
+            raise
+    cfg = rebuild(fn)
+    return (cfg, *roles(cfg, family))
+
+
+def _gate_chain(cfg, z, ret, looped):
+    """The blocks from z to (not including) the block ret if they form a straight chain
+    holding a fork barrier (split_gate_tails), else None."""
+    chain, b = [], z
+    while b != ret:
+        blk = cfg.blocks[b]
+        if b in looped or b in chain or len(blk.succs) != 1:
+            return None
+        if any(
+            _ends(i) and not (i.base == "bra" and i.guard is None) for i in blk.instrs
+        ):
+            return None
+        chain.append(b)
+        b = blk.succs[0]
+    if not chain or not any(_is_fork(i) for c in chain for i in cfg.blocks[c].instrs):
+        return None
+    return chain
 
 
 def build(fn, check_exits=True):

@@ -44,7 +44,13 @@ if __package__ in (None, ""):
     sys.modules["lkv_root"] = _root
     __package__ = "lkv_root.tests.ptx"  # noqa: A001
 
-from .fixtures.kernels import evaluate, events, kir_errors, run  # noqa: E402
+from .fixtures.kernels import (  # noqa: E402
+    evaluate,
+    events,
+    kir_errors,
+    run,
+    statements,
+)
 
 # thread id, n, the shared array, warp, thread 0, warp 0, the pointer x.
 PRE = """
@@ -146,6 +152,98 @@ class Tcgen05(unittest.TestCase):
             "    @%p12 tcgen05.mma.cta_group::2.kind::f16 [%r20], %rd5, %rd6, %r24, %p14;"
         )
         self.assertIn("cta_group::2", refusal(f))
+
+
+# CUTLASS's peek (consumer_try_wait / producer_try_acquire): a
+# try_wait outside a wait loop whose predicate only guards a branch around the blocking
+# wait on the same mbarrier and phase; the warp-0 guard around it is CuTe's leader test.
+PEEK = """
+    @%p12 mbarrier.init.shared::cta.b64 [%r10], 1;
+    @%p12 mbarrier.arrive.shared::cta.b64 _, [%r10];
+    mov.u32 %r20, 0;
+    mov.pred %p5, -1;
+    @!%p11 bra NOPEEK;
+    mbarrier.try_wait.parity.shared::cta.b64 %p5, [%r10], %r20;
+NOPEEK:
+    @%p5 bra SKIP;
+{
+    .reg .pred P1;
+WAIT:
+    mbarrier.try_wait.parity.shared::cta.b64 P1, [%r10], PH;
+    @!P1 bra.uni WAIT;
+}
+SKIP:
+    mul.wide.s32 %rd2, %r1, 4;
+    add.s64 %rd3, %rd1, %rd2;
+    st.global.b32 [%rd3], %r1;
+"""
+
+
+class Peeks(unittest.TestCase):
+    def test_peek_and_the_wait_it_skips(self):
+        f = sync(PEEK.replace("PH", "%r20"), family="cute")
+        self.assertEqual(f.refusals, [])
+        self.assertEqual(kir_errors(f), [])
+        names = [r["name"] for r in f.roles]
+        self.assertEqual(names, ["warps0_0", "warps1_3"])
+        # warp 0 peeks (taken as failing) and waits, under the assume that the wait is on
+        # the peek's mbarrier and phase; warps 1-3 skip the wait (their predicate is -1).
+        got = [
+            t
+            for t in evaluate(f, {"n": 3, "x": 0}, role=0)
+            if t[0] in ("wait", "assume")
+        ]
+        self.assertEqual([t[0] for t in got], ["wait"])
+        got = [
+            t
+            for t in evaluate(f, {"n": 3, "x": 0}, role=1)
+            if t[0] in ("wait", "assume")
+        ]
+        self.assertEqual(got, [])
+
+    def test_inline_asm_wait_whose_exit_label_is_the_skip_target(self):
+        # CuTe's wait loop: `{ L: try_wait P1; @P1 bra.uni DONE; bra.uni L; DONE: }`; the
+        # branch's target labels the same (empty) position as DONE: one block (cfg alias)
+        body = PEEK.replace("PH", "%r20").replace(
+            "WAIT:\n    mbarrier.try_wait.parity.shared::cta.b64 P1, [%r10], %r20;\n"
+            "    @!P1 bra.uni WAIT;\n}\nSKIP:\n",
+            "LAB_WAIT:\n    mbarrier.try_wait.parity.shared::cta.b64 P1, [%r10], %r20, 10000000;\n"
+            "    @P1 bra.uni DONE;\n    bra.uni LAB_WAIT;\nDONE:\n}\nSKIP:\n",
+        )
+        self.assertIn("bra.uni DONE", body)
+        f = sync(body, family="cute")
+        self.assertEqual(f.refusals, [])
+        got = [
+            t
+            for t in evaluate(f, {"n": 3, "x": 0}, role=0)
+            if t[0] in ("wait", "assume")
+        ]
+        self.assertEqual([t[0] for t in got], ["wait"])
+
+    def test_a_wait_on_another_phase_breaks_the_assume(self):
+        f = sync(PEEK.replace("PH", "1"), family="cute")
+        self.assertEqual(f.refusals, [])
+        got = [
+            t
+            for t in evaluate(f, {"n": 3, "x": 0}, role=0)
+            if t[0] in ("wait", "assume")
+        ]
+        self.assertEqual([t[0] for t in got], ["assume"])  # the role stops there
+        self.assertIn("waits on that peek's mbarrier and phase", got[0][1])
+
+    def test_other_uses_stay_refused(self):
+        body = PEEK.replace("PH", "%r20")
+        for what, b in {
+            "read elsewhere": body.replace("NOPEEK:\n", "NOPEEK:\n    selp.b32 %r21, 1, 0, %p5;\n"
+                                           "    add.s32 %r1, %r1, %r21;\n"),
+            "skips more than the wait": body.replace("SKIP:\n", "    st.global.b32 [%rd1], %r1;\nSKIP:\n"),
+            "negated branch": body.replace("@%p5 bra SKIP", "@!%p5 bra SKIP"),
+            "relaxed peek": body.replace("mbarrier.try_wait.parity.shared::cta.b64 %p5",
+                                         "mbarrier.try_wait.parity.relaxed.cta.shared::cta.b64 %p5"),
+        }.items():  # fmt: skip
+            with self.subTest(what):
+                f = sync(b, family="cute")
+                self.assertIn("try_wait", refusal(f))
 
 
 # Triton's CLC loop: try_cancel by thread 0 (of the CTA ranked 0 in its cluster), wait,
@@ -302,6 +400,132 @@ class Clc(unittest.TestCase):
         self.assertEqual(
             evaluate(g, {"n": 1}, metadata=meta), evaluate(f, {"n": 1}, metadata=meta)
         )
+
+
+# TLX's CLC loop with a two-stage context (clc_create_context(2)): claim k uses response
+# slot k % 2 at smem+16+16 (k % 2) and its mbarrier smem+8 (k % 2), whose phase flips every
+# second claim; the query reads its slot with a counter of its own (a consumer's), and
+# thread 0 stores the tile it returns until the schedule says -1.
+CLC_RING = """
+    @%p12 mbarrier.init.shared::cta.b64 [%r10], 1;
+    @%p12 mbarrier.init.shared::cta.b64 [%r10+8], 1;
+    mov.b32 %r36, 0;
+    mov.b32 %r37, 0;
+LOOP:
+    and.b32 %r50, %r36, 1;
+    shl.b32 %r51, %r50, 4;
+    shl.b32 %r52, %r50, 3;
+    add.s32 %r53, %r10, %r51;
+    add.s32 %r54, %r10, %r52;
+    shr.u32 %r55, %r36, 1;
+    and.b32 %r56, %r55, 1;
+    @%p12 mbarrier.arrive.expect_tx.shared::cta.b64 _, [%r54], 16;
+{
+    .reg .u32 first;
+    .reg .pred pf;
+    .reg .pred pi;
+    mov.u32 first, %cluster_ctaid.x;
+    setp.u32.eq pf, first, 0x0;
+    and.pred pi, %p12, pf;
+    @pi clusterlaunchcontrol.try_cancel.async.shared::cta.mbarrier::complete_tx::bytes.multicast::cluster::all.b128 [%r53+16], [%r54];
+}
+{
+    .reg .pred P1;
+WAIT:
+    mbarrier.try_wait.parity.shared::cta.b64 P1, [%r54], %r56;
+    @!P1 bra.uni WAIT;
+}
+    mov.u32 %r31, 0;
+    mov.u32 %r32, 0;
+{
+    .reg .b128 clc_result;
+    .reg .pred p1;
+    mov.s32 %r31, -1;
+    mov.s32 %r32, -1;
+    and.b32 %r60, %r37, 1;
+    shl.b32 %r61, %r60, 4;
+    add.s32 %r62, %r10, %r61;
+    ld.shared.b128 clc_result, [%r62+16];
+    clusterlaunchcontrol.query_cancel.is_canceled.pred.b128 p1, clc_result;
+    @p1 clusterlaunchcontrol.query_cancel.get_first_ctaid.v4.b32.b128 {%r31, %r32, %r33, _}, clc_result;
+}
+    setp.ne.s32 %p17, %r31, -1;
+    and.pred %p18, %p17, %p12;
+    add.s32 %r34, %r31, %r32;
+    mul.wide.s32 %rd2, %r34, 4;
+    add.s64 %rd3, %rd1, %rd2;
+    @%p18 st.global.b32 [%rd3], %r1;
+    add.s32 %r36, %r36, 1;
+    add.s32 %r37, %r37, 1;
+    @%p17 bra LOOP;
+"""
+
+
+class ClcRing(unittest.TestCase):
+    """A response ring (sync.py _ring_site, _ring): the k-th try_cancel and the k-th query
+    of a role use slot k mod S (KIR assumes), S the try_cancels' mbarrier array's slots."""
+
+    def test_ring(self):
+        f = sync(CLC_RING)
+        self.assertEqual(f.refusals, [])
+        assumes = [s["msg"] for r in f.roles for s in statements(r["body"])
+                   if s["op"] == "assume"]  # fmt: skip
+        self.assertIn("CLC response ring smem+16: the role's try_cancel number k uses slot "
+                      "k mod S", assumes)  # fmt: skip
+        self.assertIn("CLC response ring smem+16: the role's query number k uses slot k mod S",
+                      assumes)  # fmt: skip
+        self.assertEqual(kir_errors(f), [])
+        sched = {(0, 0): 5, (0, 1): 7, (0, 2): 9, (0, 3): -1}
+        trace = evaluate(
+            f, {"n": 1}, metadata={"__clc_launched": [1], "__clc_schedule": sched}
+        )
+        self.assertEqual([t for t in trace if t[0] == "gstore"],
+                         [("gstore", "x", [5]), ("gstore", "x", [7]), ("gstore", "x", [9])])  # fmt: skip
+
+    def test_constant_first_request(self):
+        # TLX's prefetch: request 0 before the loop at the ring's slot 0 (a constant
+        # offset: the role's try_cancel 0), request k + 1 in the loop at slot (k + 1) % 2
+        cancel = CLC_RING[
+            CLC_RING.index("{\n    .reg .u32 first;") : CLC_RING.index(
+                "{\n    .reg .pred P1;"
+            )
+        ]
+        first = ("    @%p12 mbarrier.arrive.expect_tx.shared::cta.b64 _, [%r10], 16;\n"
+                 + cancel.replace("[%r53+16], [%r54]", "[%r10+16], [%r10]"))  # fmt: skip
+        body = CLC_RING.replace(
+            "    mov.b32 %r36, 0;\n", first + "    mov.b32 %r36, 0;\n"
+        )
+        body = body.replace("    and.b32 %r50, %r36, 1;\n",
+                            "    add.s32 %r38, %r36, 1;\n    and.b32 %r50, %r38, 1;\n")  # fmt: skip
+        # the wait is on the slot of request k, k % 2, its phase (k / 2) & 1
+        body = body.replace("[%r54], %r56;", "[%r59], %r56;").replace(
+            "    shr.u32 %r55, %r36, 1;\n",
+            "    and.b32 %r57, %r36, 1;\n    shl.b32 %r58, %r57, 3;\n"
+            "    add.s32 %r59, %r10, %r58;\n    shr.u32 %r55, %r36, 1;\n")  # fmt: skip
+        f = sync(body)
+        self.assertEqual(f.refusals, [])
+        self.assertEqual(kir_errors(f), [])
+        sched = {(0, 0): 5, (0, 1): 7, (0, 2): 9, (0, 3): -1}
+        trace = evaluate(
+            f, {"n": 1}, metadata={"__clc_launched": [1], "__clc_schedule": sched}
+        )
+        self.assertEqual([t for t in trace if t[0] == "gstore"],
+                         [("gstore", "x", [5]), ("gstore", "x", [7]), ("gstore", "x", [9])])  # fmt: skip
+
+    def test_not_a_ring(self):
+        # one mbarrier slot initialized: no ring, so the read keeps the one-slot address
+        # check, which its own counter's address does not pass
+        one = CLC_RING.replace(
+            "    @%p12 mbarrier.init.shared::cta.b64 [%r10+8], 1;\n", ""
+        )
+        self.assertIn("from an address no try_cancel writes (response ring: the ring's "
+                      "mbarrier array has one slot)", refusal(sync(one)))  # fmt: skip
+        # a response slot that is not its mbarrier's: a KIR assume false on every input
+        f = sync(CLC_RING.replace("shl.b32 %r52, %r50, 3;", "mov.b32 %r52, 0;"))
+        self.assertEqual(f.refusals, [])
+        self.assertIn("CLC response ring smem+16: a try_cancel's response slot is its "
+                      "mbarrier's slot", [s["msg"] for r in f.roles for s in statements(r["body"])
+                                          if s["op"] == "assume"])  # fmt: skip
 
 
 # TLX's tlx.async_dot without mBarriers: per iteration a compiler barrier at smem+8 is

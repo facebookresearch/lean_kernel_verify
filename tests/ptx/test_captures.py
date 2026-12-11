@@ -259,6 +259,22 @@ class Captures(unittest.TestCase):
             [r["name"] for r in f.roles], ["default", "partition0", "partition1"]
         )
 
+    def test_vector_capture_with_an_unknown_element(self) -> None:
+        # A vector capture store one of whose elements is no value of the
+        # launch (here a shared read): its other element is still a capture, forwarded;
+        # a worker's read of the unknown element is Data (here an address: refused)
+        text = BODY.replace(
+            "    st.shared.b32 [global_smem+32], %r40;\n",
+            "    ld.shared.b32 %r41, [global_smem+128];\n"
+            "    st.shared.v2.b32 [global_smem+32], {{%r40, %r41}};\n",  # (a format)
+        )
+        self.assertNotEqual(text, BODY)
+        f = run(1, text)
+        self.assertEqual(f.refusals, [])
+        f = run(1, text.replace("ld.shared.b32 %r4, [global_smem+32];",
+                                "ld.shared.b32 %r4, [global_smem+36];"))  # fmt: skip
+        self.assertIn("reaches", refusal(f))
+
     def test_tma_landing(self) -> None:
         # box 64 x 32 bf16 = 4096 bytes from the destination: [0, 4096) holds the capture
         self.check(tma(0), asynchronous=True)
