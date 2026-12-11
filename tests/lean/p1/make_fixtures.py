@@ -1386,6 +1386,56 @@ def cross_warp_mbar():
     )
 
 
+def sync_cycle():
+    """TLX's tlx.async_dot without mBarriers in a loop (kir.md changes 26 and 33): per m-block
+    m, the MMA role (one warp) waits for the reader's release (from m = 1), initializes
+    `sync`, writes cols [0, 32) with an MMA, commits on `sync`, waits for it (parity 0),
+    invalidates it and arrives on `full`; the reader (one warp) waits `full`, loads cols
+    [0, 32) of lane quarter 0, waits for the load and releases. Each m-block is a lifetime of
+    `sync` of its own (a bar_init after the inval: fresh phases), whose commit the MMA role's
+    own wait observes, so the MMA completed before the arrive on `full`. MODE 0 (PASS; before
+    change 33 the second bar_init stopped the evaluation, a model limit); 1 without the wait
+    on `sync` (FAIL: no landed commit completes the MMA before the reader's load); 2 the
+    reader also waits on `sync`: a slot an inval ends that another role uses, a model limit
+    (UNDECIDED), with three m-blocks (a second lifetime) and with one (in a P1 KIR)."""
+    f = "sync_cycle.py"
+    m = var("m")
+    mma_body = [
+        if_(
+            cmp("sge", m, c(1)),
+            [wait("released", parity(b("sub", m, c(1))), f"{f}:10")],
+            [],
+            f"{f}:10",
+        ),
+        ev("bar_init", f"{f}:11", bar="sync", idx=c(0), count=c(1)),
+        mma(0, f"{f}:12", ncols=32),
+        commit("sync", f"{f}:13"),
+        if_(
+            cmp("ne", var("MODE"), c(1)), [wait("sync", c(0), f"{f}:14")], [], f"{f}:14"
+        ),
+        ev("inval", f"{f}:15", bar="sync", idx=c(0)),
+        arrive("full", f"{f}:16"),
+    ]
+    r_body = [
+        wait("full", parity(m), f"{f}:20"),
+        if_(mode_is(2), [wait("sync", c(0), f"{f}:21")], [], f"{f}:21"),
+        tmem("ld", c(0), [rect("data", False, c(0), 32, c(0), 32)], f"{f}:22"),
+        twait(True, f"{f}:23"),
+        arrive("released", f"{f}:24"),
+    ]
+    roles = [
+        role("mma", 1, [for_("m", c(0), var("M"), mma_body, f"{f}:9")]),
+        role("reader", 1, [for_("m", c(0), var("M"), r_body, f"{f}:19")]),
+    ]
+    ins = [
+        inp("cycle", M=3, MODE=0),
+        inp("no_wait", M=3, MODE=1),
+        inp("shared", M=3, MODE=2),
+        inp("shared_once", M=1, MODE=2),
+    ]
+    return kernel("sync_cycle", roles, [("sync", 1), ("full", 1), ("released", 1)], ins)
+
+
 FIXTURES = {
     "s2t_race": lambda: s2t("s2t_race", None),
     "s2t_drain": lambda: s2t("s2t_drain", "fix"),
@@ -1419,6 +1469,7 @@ FIXTURES = {
     "ledger_cycle": ledger_cycle,
     "ldst_runs": ldst_runs,
     "cross_warp_mbar": cross_warp_mbar,
+    "sync_cycle": sync_cycle,
 }
 
 

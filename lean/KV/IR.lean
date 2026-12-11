@@ -123,8 +123,8 @@ its rank in the cluster (`none`: the issuing CTA), `cta_mask` a set of ranks (bi
 inductive Event where
   | bar_init (bar : String) (idx count : Expr) (loc : Loc)
   /-- KIR change 26: `mbarrier.inval` of the slot of the issuing CTA, once per role: the slot's
-  lifetime ends (a later event of the role on it is a kernel error; a `bar_init` would start a
-  second lifetime, which the model does not track: a model limit). -/
+  lifetime ends (a later event of the role on it is a kernel error, a second inval too; a
+  `bar_init` of the role starts its next lifetime, KIR change 33). -/
   | inval (bar : String) (idx : Expr) (loc : Loc)
   /-- `every` (KIR change 24, P1-3 only): when its arrivals happen, every thread of the role
   passed the role's events before it (every thread issues it, or one lane of each warp right
@@ -390,6 +390,11 @@ structure Kernel where
   a spin accepted are those of the stores its test accepts and claims take the representative
   schedule; Eval.lean `evalWitness` evaluates it, and only its certain findings count. -/
   witness : Bool := false
+  /-- A P1 KIR (top-level `tmem` or `p1`; KIR changes 10, 15): its evaluation stops at a model
+  limit where an `mbarrier.inval` ends a slot another role uses (KIR change 33, Eval.lean
+  `sharedLifetime`). -/
+  p1 : Bool := false
+
   /-- KIR change 29: the KIR's `spins` (spins on shared memory the translation dropped) is
   present: synchronization the role traces do not show, so Eval.lean's `claimQuiet` counts
   no claim as quiet. -/

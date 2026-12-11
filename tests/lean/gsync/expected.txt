@@ -43,6 +43,9 @@ relay                     unwritten        UNDECIDED UNDECIDED UNDECIDED UNDECID
 pingpong                  long             PASS PASS PASS PASS PASS PASS
 # A take of a store that carries data unbinds its variable: its use is a limit of the model.
 stale                     data             UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED
+# A store after the waits of an mbarrier each trip initializes again after its inval (kir.md
+# change 33): each lifetime's wait needs its own arrival, so the store is reached.
+lifetimes                 three_lifetimes  PASS PASS PASS PASS PASS PASS
 # Tickets of the CTAs of a cluster (which reach each other), each taken after the cluster's last
 # synchronization: the claims are quiet, their turns free (quiet; a named barrier of its own,
 # private; a lockstep barrier's instance no other role reaches, lockstep_after); a cluster

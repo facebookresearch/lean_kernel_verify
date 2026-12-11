@@ -82,10 +82,17 @@ stages into copies) keeps the unknown interval of its expression, as without the
 analysis, so its run stays whole as the CuTe frontend's dynamic index over the stages
 keeps it.
 
-mbarrier.inval [a] (KIR has no re-initialization: a slot's phases only count up, so a
-slot initialized again after an inval would look like one barrier whose later waits
-repeat a parity). Accepted only where it ends a private synchronous cycle, which is
-elided: TLX's tlx.async_dot without mBarriers waits for its MMAs on a compiler barrier,
+mbarrier.inval [a] of a constant slot, with no runtime condition (a dynamic slot or a
+runtime condition is refused), is an `inval` event (KIR change 26, once per role): the
+slot's lifetime ends, and a bar_init of the role after it starts the slot's next lifetime,
+a barrier of its own (KIR change 33). Lean decides them (P0-4: a slot only its own role
+uses, whose asynchronous arrivals and TMA bytes its waits observe before the inval; a
+later event of the role on the slot before its next bar_init is a kernel error; a second
+lifetime of a slot another role also uses, and in a P1 KIR an inval of such a slot, is a
+model limit), e.g. Triton's pipelined `tl.dot` loops, which wait for their last MMAs
+after the loop and invalidate the barrier at the end, once per instance of the loop in a
+persistent kernel. The P0 pass removes a private synchronous cycle instead: TLX's
+tlx.async_dot without mBarriers waits for its MMAs on a compiler barrier,
 `init(n); tcgen05.commit; wait(parity 0); inval` in each iteration. The cycle is the
 role's events on the slot (a constant offset) since its last bar_init: that init of a
 constant count n, arrivals (arrive, commit_arrive on the issuing CTA's slot, each of
@@ -97,13 +104,10 @@ nothing is pending when the slot is invalidated: the cycle only orders the role 
 its own arrivals, which no P0 spec sees (P0 has no TMEM), and its events are removed.
 finish() refuses a kernel in which any other event names that slot (another role's, or
 this role's outside such a cycle: an inval does not make a later use valid). The P1
-pass refuses mbarrier.inval (its cycles order the tcgen05 ops P1 checks). Any other inval
-of a constant slot, with no runtime condition, is an `inval` event (KIR change 26, once
-per role): the slot's lifetime ends, and Lean decides it (P0-4: a slot only its own role
-uses, whose asynchronous arrivals and TMA bytes its waits observe before the inval; a
-later event of the role on the slot is a kernel error, a bar_init a second lifetime, a
-model limit), e.g. Triton's pipelined `tl.dot` loops, which wait for their last MMAs
-after the loop and invalidate the barrier at the end.
+pass keeps the cycle and emits its inval: the commit and wait order the role's tcgen05
+ops before what follows (P1-1: a cp/mma completes at a landed later commit of its
+thread), and the object's bytes are shared bytes written outside the events (P1-2,
+P1-3: bulk.fixed).
 
 Cluster scope: barrier.cluster.*, mbarrier.arrive(.expect_tx).shared::cluster (a remote
 arrive) and mbarrier.complete_tx go to cluster.py.
@@ -663,16 +667,23 @@ _ARRIVALS = ("arrive", "commit_arrive")
 
 
 def _inval(tr: Translator, i) -> None:
-    """mbarrier.inval [a]: the end of a private synchronous cycle on a's slot, whose
-    events are removed, else an `inval` event (KIR change 26; module doc)."""
-    if tr.k.p1 is not None:
-        tr.fail(i, "mbarrier.inval in the P1 pass (gap: its cycle orders tcgen05 ops)")
+    """mbarrier.inval [a]: an `inval` event (KIR changes 26 and 33; module doc), but in the
+    P0 pass the end of a private synchronous cycle on a's slot, whose events are removed. The
+    P1 pass keeps the cycle (its commit and wait order the role's tcgen05 ops before what
+    follows, which P1-1 checks) and reports the object's bytes as written outside the events
+    (P1-2, P1-3: bulk.fixed)."""
     sym, off = tr.k.mem._smem(tr, i, i.operands[0])
     c = tr.uniform(off)
     uni, var = tr.split_mask()
     if c is None or not E.is_const(c) or not E.is_const(uni, 1) or not tr.active(var):
         tr.fail(i, "mbarrier.inval of a slot that is not a constant offset, or under a "
                    "condition that depends on runtime values (or that no thread meets)")  # fmt: skip
+    if tr.k.p1 is not None:
+        if tr.k.p1.bulk is not None:
+            bulk.fixed(tr.k.p1.bulk, tr, tr.k.mem.address(tr, i.operands[0]), 8,
+                       "an mbarrier object (mbarrier.inval)")  # fmt: skip
+        tr.barrier_event("inval", sym, off, "once")
+        return
     mine = [u for u in tr.barriers if u.sym == sym and u.const == c[2]]
     start = max(
         (k for k, u in enumerate(mine) if u.event["ev"] == "bar_init"), default=None

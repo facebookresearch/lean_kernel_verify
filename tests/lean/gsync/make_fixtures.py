@@ -7,8 +7,9 @@
 words (a take of a stored tag, of a tag no CTA stores, of tag 0), co-residency, a take that a
 named barrier keeps its store from (a hang), claims (feasible, a CTA that stops early, CTAs
 that synchronize), last-arriver tickets, claim turns the tagged words may contradict, relay slots (written,
-unwritten), a long take chain, a take of data and tickets of the CTAs of a cluster (quiet claims, none in a KIR that drops a spin
-or after a counter add).
+unwritten), a long take chain, a take of data, a store after the waits of an mbarrier's
+lifetimes and tickets of the CTAs of a cluster (quiet claims, none in a KIR that drops a
+spin or after a counter add).
 
     python3 -I tests/lean/gsync/make_fixtures.py OUT_DIR    (writes OUT_DIR/<fixture>.kir.json)
 
@@ -235,6 +236,24 @@ FIX["stale"] = kernel(
                      take("mail", c(0), 2, "st.py:22", "x"), gstore("out", var("x"), "st.py:23")])])],
     [inp("data", intended_writes={"out": "unchecked"}, capacity={"ctas": 2})],
 )  # fmt: skip
+
+# An mbarrier each trip initializes again after its inval (kir.md change 33): CTA 0's role
+# arrives on it and waits for it T times, then stores the tag CTA 1 takes. Each trip is a
+# lifetime of its own, whose arrival its wait needs: the store is reached (PASS).
+LIFE = [
+    ev("bar_init", "lt.py:11", bar="m", idx=c(0), count=c(1)),
+    ev("arrive", "lt.py:12", bar="m", idx=c(0)),
+    ev("wait", "lt.py:13", bar="m", idx=c(0), parity=c(0)),
+    ev("inval", "lt.py:14", bar="m", idx=c(0)),
+]
+FIX["lifetimes"] = dict(kernel(
+    "lifetimes", 2, ["T"], [tensor("mail", 1, sync=64)],
+    [role("p", 1, [iff(pid_is(0), [{"op": "for", "var": "t", "lb": c(0), "ub": var("T"), "step": c(1),
+                                    "body": LIFE, "loc": "lt.py:10"},
+                                   store("mail", c(0), 1 << 32, "lt.py:15")])]),
+     role("c", 1, [iff(pid_is(1), [take("mail", c(0), 1, "lt.py:20")])])],
+    [inp("three_lifetimes", {"T": 3}, capacity={"ctas": 2})],
+), barriers=[{"name": "m", "count": c(1), "num": c(1)}])  # fmt: skip
 
 
 # Tickets in a cluster (claimQuiet): 4 CTAs in clusters of 2 synchronize on the cluster barrier,

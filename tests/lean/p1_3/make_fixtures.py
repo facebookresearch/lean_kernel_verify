@@ -29,7 +29,8 @@ before a TMA load into its bytes (`timed`); a landing and a store source without
 with the `misses` the frontend gives them (`misses`); a Triton TMA block of two messages whose
 one tma_load follows both landings, or a later landing that names no slot (`block_messages`);
 a 2-CTA response that a split consumer releases from one thread after a named barrier of its
-two roles (`named_release`: exact, none, not exact).
+two roles (`named_release`: exact, none, not exact);
+a slot whose mbarrier is initialized again after its inval per tile (`reinit_slot`).
 """
 
 import sys
@@ -667,9 +668,39 @@ def named_release():
     return k
 
 
+def reinit_slot():
+    """Triton's pipelined loads inside a persistent loop (kir.md change 33): per tile i of T,
+    role w (one warp) initializes `full`, expects 1024 bytes and arrives, issues a 1024-byte
+    TMA load into the slot [0, 1024) (its landing names `full`), waits for it, reads the slot
+    with generic loads, fences, syncs its warp and invalidates `full`. Each tile is a lifetime
+    of `full` of its own, so each landing's load and the wait that shows it complete are those
+    of its lifetime. MODE: 0 (PASS); 1 the last tile reads before its wait (U3: the landing is
+    not shown complete before the read, which its own role issues after the copy)."""
+    f = "reinit_slot.py"
+    last = {"e": "cmp", "o": "eq", "a": var("i"), "b": b("sub", var("T"), c(1)), "w": 1}
+    early = b("and", mode_is(1), last, 1)
+    late = {"e": "bin", "o": "xor", "a": early, "b": c(1, 1), "w": 1}
+    body = [
+        ev("bar_init", f"{f}:3", bar="full", idx=c(0), count=c(1)),
+        ev("expect_tx", f"{f}:4", bar="full", idx=c(0), bytes=c(1024)),
+        arrive("full", f"{f}:4"),
+        landing(c(0), 1024, f"{f}:5"),
+        tma_load(f"{f}:5"),
+        when(early, [read(f"{f}:6", n=32)], f"{f}:6"),
+        wait("full", c(0), f"{f}:7"),
+        when(late, [read(f"{f}:8", n=32)], f"{f}:8"),
+        fence(f"{f}:9"),
+        ev("warp_sync", f"{f}:9"),
+        ev("inval", f"{f}:10", bar="full", idx=c(0)),
+    ]
+    inputs = [inp("lifetimes_3", MODE=0, T=3), inp("read_before_wait_3", MODE=1, T=3)]
+    return kernel("reinit_slot", [role("w", 1, [for_("i", c(0), var("T"), body, f"{f}:2")])],
+                  inputs, ("MODE", "T"), barriers=(("full", 1),))  # fmt: skip
+
+
 def fixtures():
     ks = (slot_reuse(), write_store(), multicast(), remote_read(), lane_identity(), blocked(),
-          timed(), misses(), peer_copy(), block_messages(), named_release())  # fmt: skip
+          timed(), misses(), peer_copy(), block_messages(), named_release(), reinit_slot())  # fmt: skip
     return {k["kernel"]: k for k in ks}
 
 

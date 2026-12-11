@@ -103,3 +103,11 @@ tmem_reuse_tlx         race_one_tile               PASS
 tmem_reuse_tlx         race_three_tiles            FAIL
 ldst_runs              one                         FAIL
 cross_warp_mbar        one                         PASS
+# TLX's synchronous MMA (init, commit, wait, inval of `sync` per m-block; KIR change 33): each
+# m-block a lifetime of `sync` of its own whose landed commit completes the MMA before the
+# release PASS; without the wait FAIL; the reader using `sync` too a model limit (a second
+# lifetime of a shared slot; in a P1 KIR an inval of one) UNDECIDED.
+sync_cycle             cycle                       PASS
+sync_cycle             no_wait                     FAIL
+sync_cycle             shared                      UNDECIDED
+sync_cycle             shared_once                 UNDECIDED

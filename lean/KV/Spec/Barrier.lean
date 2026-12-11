@@ -28,7 +28,9 @@ certain in the extracted model:
   `commit_arrive` in a phase none of its waits observes (all precede the inval), so its
   MMAs may complete after the inval. Its TMA bytes are covered by the clauses above (none
   may land in a phase nobody waits for), and an event after the inval is a kernel error
-  (Eval.lean). A slot other roles use too is not decided (`invalUndecided`).
+  (Eval.lean) until a `bar_init` of the role starts the slot's next lifetime (KIR change 33),
+  a slot of its own here. A slot other roles use too is not decided (`invalUndecided`; with a
+  second lifetime the evaluation stops at a model limit instead, Eval.lean `sharedLifetime`).
 
 The transaction clauses (the last three, `SlotLedger.TxOk`) fail only if they fail under
 every share assignment that fits the lockstep contents (Ledger.lean; the counterexamples

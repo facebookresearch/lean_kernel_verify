@@ -165,7 +165,7 @@ value.
 | `mbarrier.arrive(.expect_tx).shared::cluster`, `mbarrier.complete_tx` | "Thread barriers and clusters" | |
 | `mbarrier.try_wait.parity` as a peek | none (its result false) | `frontend_ptx.md`, "Control flow": the wait it may skip runs, under an assume |
 | `mbarrier.try_wait`, `mbarrier.test_wait` (any other use) | refused | they may return false spuriously; only the whole loop waits |
-| `mbarrier.inval.shared [a]` | the events of the private synchronous cycle it ends are removed, else `inval` (kir.md change 26) | below; a dynamic slot or a runtime condition: refused |
+| `mbarrier.inval.shared [a]` | `inval` (kir.md changes 26, 33); in the P0 pass the events of the private synchronous cycle it ends are removed instead | below; a dynamic slot or a runtime condition: refused |
 | `mbarrier.arrive.relaxed`, `cp.async.mbarrier.arrive.noinc` | refused | not modeled |
 
 `bar(a)`: `a` must peel to a shared symbol plus a byte offset that is the same for every
@@ -185,18 +185,20 @@ wait (ISA mbarrier.test_wait / mbarrier.try_wait). Arrivals: TLX `threads_per_is
 is the gcd of the role's arrive counts (in a P1 pass of their issuing threads:
 `frontend_ptx.md`, "Family conventions") and `n` the count over it.
 
-`mbarrier.inval` (KIR has no re-initialization) is accepted only where it ends a private
-synchronous cycle of its role on a constant slot, which is then elided (TLX's
-`tlx.async_dot` without mBarriers: `init(n); tcgen05.commit; wait(parity 0); inval` in
-each iteration): since the slot's last init, of a constant count n, arrivals of the
+`mbarrier.inval` of a constant slot with no runtime condition is an `inval` event (kir.md
+change 26), which Lean decides (P0-4 and the evaluation: a TMA load's cycle, Triton's
+pipelined `tl.dot` loops waiting for their last MMAs after the loop, a barrier used after
+its inval); a `bar_init` of its role after it starts the slot's next lifetime, a barrier of
+its own (kir.md change 33: Triton's pipelined loops inside a persistent loop initialize and
+invalidate their barriers once per instance); a dynamic slot or a runtime condition is
+refused. The P0 pass elides a private synchronous cycle of its role on a constant slot
+instead (TLX's `tlx.async_dot` without mBarriers: `init(n); tcgen05.commit; wait(parity 0);
+inval` in each iteration): since the slot's last init, of a constant count n, arrivals of the
 issuing CTA (arrive, commit_arrive, each issued once or by statically known threads)
 adding up to exactly n, then one wait of parity 0, all of them and the inval in one KIR
-statement list (no branch or loop between them, a counted loop included). Any other
-event on that slot in the kernel, or a P1 pass, is refused. Any other inval of a constant
-slot with no runtime condition is an `inval` event (kir.md change 26), which Lean decides
-(P0-4 and the evaluation: a TMA load's cycle, Triton's pipelined `tl.dot` loops waiting for
-their last MMAs after the loop, a barrier used after its inval); a dynamic slot or a runtime
-condition is refused.
+statement list (no branch or loop between them, a counted loop included); any other event on
+that slot in the kernel is then refused. The P1 pass keeps the cycle, whose commit and wait
+order the role's tcgen05 ops (P1-1).
 
 ## TMA and bulk copies
 
@@ -279,7 +281,7 @@ shared memory, also give these events in the P1 KIR:
 | `tensormap.cp_fenceproxy` | `tmap_write` per executing warp |
 | `bar.warp.sync -1`, `elect.sync d\|p, -1` (the constant full member mask) executed by every lane of every warp of the role, not under a data predicate | `warp_sync` of the role (kir.md change 20), dropped from a role left with no store and no write; any other mask, a lane condition, part of the role or a data predicate: no event (an order left out) |
 | `st.async`, `red.async`, `red.shared::cluster`, `cp{.reduce}.async.bulk.shared::cluster.shared` into another CTA | `smem_write` (`async`, `cta`: the destination's rank) |
-| `mbarrier.*` (but `mbarrier.inval`, which the P1 pass refuses), `tensormap.replace.*.shared`, `tcgen05.alloc`, `clusterlaunchcontrol.try_cancel` | no event: their bytes must miss every store source: checked statically against a source with static bounds, per input by P1-2 against one without (the store's `misses`, kir.md change 19: undecided, U5, where they meet) |
+| `mbarrier.*` (an `mbarrier.inval` too: the 8 bytes of its object), `tensormap.replace.*.shared`, `tcgen05.alloc`, `clusterlaunchcontrol.try_cancel` | no event: their bytes must miss every store source: checked statically against a source with static bounds, per input by P1-2 against one without (the store's `misses`, kir.md change 19: undecided, U5, where they meet) |
 | a global store or atomic (`gstore`, `gatomic`: `st`, `atom`, `red`, a non-tensor bulk store or reduce) into a buffer that holds a bulk store's tensormap | refused |
 
 P1-3 (`frontend_ptx.md`, "P1-3 pass", kir.md change 24): the events above (the bulk stores'
@@ -449,7 +451,7 @@ of the kernel (policy protocols, `frontend_ptx.md`, "Protocol regions"), a read 
 outcome table `__proto<k>`.
 
 Refuse (a gap naming the instruction): `try_wait`/`test_wait` outside a wait loop (but a
-peek), relaxed arrives, `mbarrier.inval` outside a private synchronous cycle,
+peek), relaxed arrives, `mbarrier.inval` at a dynamic slot or under a runtime condition,
 `cp.async.mbarrier.arrive.noinc`, TMA im2col/gather4/scatter4, `tensormap.replace` in
 global memory, a carry-flag instruction under a predicate, `%warpid`, and a `call` of
 anything but `__assertfail` (a KIR `assert false` where it is reached: Triton's

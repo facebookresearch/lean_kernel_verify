@@ -250,8 +250,8 @@ def G.progress (G : G) : Progress := Id.run do
   blocks := blocks.map fun bs => bs.qsort (·.pos < ·.pos)
   -- arrivals per instance: (position, kind 0 mbarrier slot (cluster, ledger slot) / 1 named
   -- barrier / 2 counter word, resources, amount)
-  let slotOf : Array (Std.HashMap (Nat × Nat × Nat) Nat) := G.clusters.map fun c =>
-    c.L.zipIdx.foldl (init := {}) fun m (l, i) => m.insert (l.slot.cta, l.slot.bar, l.slot.idx) i
+  let slotOf : Array (Std.HashMap SlotKey Nat) := G.clusters.map fun c =>
+    c.L.zipIdx.foldl (init := {}) fun m (l, i) => m.insert l.slot.key i
   let mut arrivals : Array (Array (Nat × Nat × Nat × Nat × Int)) := Array.replicate n #[]
   for (c, ci) in G.run.ctas.zipIdx do
     for t in c.roles do
@@ -259,7 +259,7 @@ def G.progress (G : G) : Progress := Id.run do
       for (e, pos) in t.events.zipIdx do
         if let .arrive s k _ _ := e.ev then
           if let some cl := G.clusterOf[ci]! then
-            if let some si := slotOf[cl]![(s.cta, s.bar, s.idx)]? then
+            if let some si := slotOf[cl]![s.key]? then
               arrivals := arrivals.modify g (·.push (pos, 0, cl, si, k))
   for (b, bi) in G.named.zipIdx do
     for a in b.roles do

@@ -77,7 +77,9 @@ def Host.gRoleName (h : Host) (cid : Nat × Nat × Nat) (g : Nat) : String :=
   let n := max 1 h.kernel.roles.length
   if h.csize ≤ 1 then h.roleName g else s!"{h.roleName (g % n)} of cta {pidStr (h.pidOf cid (g / n))}"
 
-def Host.slotName (h : Host) (s : Slot) : String := s!"{h.barriers[s.bar]!.decl.name}[{s.idx}]"
+/-- "mbar_0[1]", and for a later lifetime (KIR change 33) "mbar_0[1] (lifetime 2)". -/
+def Host.slotName (h : Host) (s : Slot) : String :=
+  s!"{h.barriers[s.bar]!.decl.name}[{s.idx}]" ++ (if s.life == 0 then "" else s!" (lifetime {s.life + 1})")
 
 /-- "cta (x,y,z) slot mbar_0[1]": the slot of a cluster ledger with the CTA that holds it. -/
 def Host.slotCtx (h : Host) (cid : Nat × Nat × Nat) (s : Slot) : String :=

@@ -664,8 +664,10 @@ holds, e.g. a data buffer's, is a kernel error there); a symbol without an array
 use.
 
 Counts must be host values. A private synchronous cycle that `mbarrier.inval` ends (TLX's `tlx.async_dot`
-without mBarriers) is removed from the KIR; any other inval of a constant slot with no
-runtime condition is an `inval` event (`kir.md` change 26), decided in Lean, and one at a
+without mBarriers) is removed from the P0 KIR (the P1 pass keeps it: its commit and wait
+order the role's tcgen05 ops); any other inval of a constant slot with no runtime condition,
+and in the P1 pass every one, is an `inval` event (`kir.md` change 26), decided in Lean, a
+`bar_init` of the role after it starting the slot's next lifetime (change 33), and one at a
 dynamic slot or under a runtime condition is refused (`ir_ops_ptx.md`, "mbarriers").
 
 ## TMA descriptors
@@ -886,7 +888,7 @@ always made).
 One pass decides every spec (`translate.translate_p1`), and one spec's refusal never
 takes another's verdict: a refusal tagged by one spec's rules (R1-R3, R5, R6 and R10
 below for P1-1, `P1-2: ...` for P1-2, `P1-3: ...` for P1-3) leaves that spec refused and
-the pass runs again for the others; one that no spec's rules make (R7, `mbarrier.inval`, a
+the pass runs again for the others; one that no spec's rules make (R7, a
 branch on data, the P0 rules, and a refusal of an event both P1-2 and P1-3 read while both
 are decided) runs each spec alone. A variant without tcgen05 instructions has no P1-1, one
 without a bulk store no P1-2, one without an async-proxy access of shared memory (a TMA or
@@ -1032,7 +1034,8 @@ and 16U6_ALIGN16B put each 8 / 12 packed bytes at the start of 16 shared bytes,
 `warp_sync`s of a role left with no store and no write (they order only its own) and the
 loops and ifs they leave empty (a loop left with `let`s stays: they may carry values out
 of it). Shared bytes written outside the events must not meet a store source: the
-mbarrier objects (8 bytes per initialized slot), tensormap staging buffers
+mbarrier objects (8 bytes per initialized slot, and per slot an `mbarrier.inval` names),
+tensormap staging buffers
 (`tensormap.replace`, 128 bytes), tcgen05.alloc's address slot (4 bytes) and CLC
 responses (16 bytes); a write under a predicate that depends on data must not meet one
 either (it is no event), and neither may a generic write whose lanes depend on runtime
@@ -1075,8 +1078,10 @@ Tagged `R7:` as in the P1-1 pass (the `named_bar` events, the role split): a nam
 barrier reached by part of the role, a named-barrier id or count that is not constant
 (one uniform per warp splits the role), a count that is not a positive multiple of 32,
 an mbarrier wait, arrive or commit under a runtime lane condition in a role of several
-warps. Untagged, so both specs': `mbarrier.inval` (`mbarrier.inval in the P1 pass`: its
-cycle orders the tcgen05 ops P1-1 checks).
+warps. `mbarrier.inval` is an `inval` event in the P1 pass too (`kir.md` change 33; it was
+refused, untagged): a private synchronous cycle stays in the P1 KIR, whose Lean evaluation
+stops at a model limit where another role uses an invalidated slot (e.g. the warps a role
+split off that wait on its cycle's slot).
 
 ### P1-3 pass
 

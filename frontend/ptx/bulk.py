@@ -128,7 +128,7 @@ WARP_SYNC = {"bar.warp.sync": 0, "elect.sync": 1}
 _ACCESSES = ("bulk_store", "smem_write", "tmap_write", "smem_read", "proxy_fence")
 # The kinds of shared-memory writes (interp.shared_write) P1-2 reads elsewhere: a TMA
 # tensor load's landing and a tensormap staging buffer (tensormap.replace) in tma.py,
-# mbarrier objects in finish; mbarrier.inval is refused in a P1 pass (sync.py)
+# mbarrier objects in finish, an mbarrier.inval's object in sync.py (`fixed`)
 ELSEWHERE = ("tma.load", "tensormap.replace", "mbarrier", "mbarrier.inval")
 
 

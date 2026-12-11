@@ -907,7 +907,35 @@ class Inval(unittest.TestCase):
         # later use valid)
         f = sync(CYCLE + init + arrive)
         self.assertIn("events outside a private synchronous cycle use", refusal(f))
-        self.assertIn("in the P1 pass", refusal(sync(CYCLE, family="cute", p1=True)))
+
+    def test_p1_pass_keeps_the_cycle(self):
+        # The P1 pass keeps a private synchronous cycle and emits its inval (KIR change 33):
+        # its commit and wait order the role's tcgen05 ops before what follows, and each
+        # trip's bar_init starts the slot's next lifetime in Lean (tests/lean/p1/sync_cycle).
+        cycle = [("bar_init", "mbar_8", 0), ("commit_arrive", "mbar_8", 0),
+                 ("wait", "mbar_8", 0), ("inval", "mbar_8", 0)]  # fmt: skip
+        for family in ("cute", "ttgir"):
+            with self.subTest(family):
+                f = sync(CYCLE, family=family, p1=True, threads=32)
+                self.assertEqual((f.refusals, len(f.roles)), ([], 1))
+                trace = [t[:3] for t in evaluate(f, {"n": 2}) if t[0] != "gstore"]
+                self.assertEqual(trace, cycle * 2)
+                self.assertEqual(kir_errors(f), [])
+        # a role of several warps whose thread 0 issues the cycle is split by issuing warps
+        # (tmem.py): the other warps' part waits on the slot too, which Lean leaves to a
+        # model limit (a slot an inval ends that another role uses)
+        f = sync(CYCLE, p1=True)
+        self.assertEqual(f.refusals, [])
+        self.assertEqual(
+            [
+                [e["ev"] for e in events(f, role=r["name"]) if e["ev"] != "gstore"]
+                for r in f.roles
+            ],
+            [["bar_init", "commit_arrive", "wait", "inval"], ["wait"]],
+        )
+        # a dynamic slot: refused in the P1 pass too
+        dyn = "    add.s32 %r60, %r10, %r2;\n    @%p12 mbarrier.inval.shared::cta.b64 [%r60];"
+        self.assertIn("not a constant offset", refusal(sync(dyn, p1=True)))
 
 
 class Barriers(unittest.TestCase):

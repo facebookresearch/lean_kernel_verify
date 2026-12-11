@@ -12,7 +12,8 @@ as one `slot` triple, `bulk_store`'s `tmap` object as a pair, `gsig`'s `data_lo`
 `data`, `gwait`'s `target` as `tag` and its `var` and `w` as one optional pair, a
 tensor's `sync` object as its width, `case.elision_flags` as a field of every input,
 an input's `capacity` as a pair and `sync_groups` as `syncGroups`, the top-level
-`tmem.base` as `zeroBase`, and the fields no spec reads, which IR.lean omits:
+`tmem.base` as `zeroBase`, a top-level `tmem` or `p1` (a P1 KIR) as the flag `p1` (change 33),
+and the fields no spec reads, which IR.lean omits:
 `nb_open`'s `kind`, `id`, `count` and `sync`, `nb_rep`'s `why` (for audit),
 `bulk_wait`'s `read`, `gwait`'s `timeout` and `smem_write`'s `mask`, always null).
 
@@ -345,7 +346,32 @@ follow items 1 to 3, 6 and 8.
     using the slot leaves P0-4 not decided there (`Barrier.invalUndecided`). The PTX
     translation emits it for an `mbarrier.inval` of a constant slot, with no runtime
     condition, that ends no private synchronous cycle (`ir_ops_ptx.md`, "mbarriers"; those
-    are still elided); the P1 pass still refuses it.
+    are still elided); the P1 pass still refuses it. Amended (change 33): a `bar_init` of the
+    role after the inval starts the slot's next lifetime, and the P1 pass emits `inval` too.
+33. **mbarrier lifetimes.** A `bar_init` of a slot by a role that invalidated it (change 26)
+    starts the slot's next lifetime: a barrier of its own, with fresh phases (its first wait
+    takes parity 0 or 1 as on a fresh barrier), arrivals and transaction bytes, and an
+    `inval` of its own; an event of the role on the slot between the inval and that
+    `bar_init` stays a kernel error. Lean counts a slot's lifetimes in each role's own order
+    (Eval.lean `Slot.life`) and gives every later lifetime a ledger of its own, after the
+    first lifetimes' slots: P0-2, P0-4 and the P1 specs decide each lifetime as a slot (P0-2:
+    exactly one `bar_init` per lifetime, of the declared count; P0-4: change 26's rule per
+    lifetime, so a commit, or TMA bytes, pending in a phase its lifetime's waits do not observe
+    at the inval FAIL), and the reports name a later lifetime `mbar[i] (lifetime n)`. Where
+    another role's events on the slot cannot be placed, the evaluation stops at a model limit
+    (no spec is decided on the input; Eval.lean `sharedLifetime`): a slot some role
+    invalidates that another role of its cluster also names (any barrier event, `bar_init`
+    included), if the slot is initialized more than once (its inits may be lifetimes apart:
+    which lifetime each of the other role's events falls in is not known) or in a P1 KIR
+    (which side of the inval they fall on is not known, and the P1 specs' happens-before
+    rests on every slot). A P0 KIR's slot with one `bar_init` keeps change 26's rule there
+    (P0-4 not decided on the slot). The PTX translation's P1 pass emits `inval` instead of
+    refusing it, and keeps the private synchronous cycles the P0 pass removes (TLX's
+    `tlx.async_dot` without mBarriers: `init; commit; wait; inval` per iteration), so their
+    commits and waits order the role's tcgen05 ops (P1-1: a landed commit completes the
+    earlier cp/mma). IR.lean's `Kernel` gained the flag `p1`, which `emit_lean.py` sets for
+    a P1 KIR; no JSON change: old KIR stays valid and is decided as before, but a second
+    lifetime no longer stops the evaluation.
 28. **Chained and own handoffs.** A role may read handoff channels (change 17) that it
     puts itself or that another role puts, also when it puts channels: a get of its own
     channel reads the value of its own k-th `arrive` on s, shown handed off when the get
@@ -660,7 +686,7 @@ Tagged by `"ev"`; all carry `loc`.
 
 | ev                             | fields                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
 | ------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `inval`                        | `bar`, `idx` (change 26: `mbarrier.inval` of the issuing CTA's slot, once per role: its lifetime ends) |
+| `inval`                        | `bar`, `idx` (change 26: `mbarrier.inval` of the issuing CTA's slot, once per role: its lifetime ends; a `bar_init` of the role after it starts the next, change 33) |
 | `bar_init`                     | `bar`, `idx`, `count`                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | `arrive`                       | `bar`, `idx`, `n` (arrivals per issuing thread, default 1), `per_warp` (default false), `cta` (optional w=32 Expr: the slot's CTA, by rank; a remote arrive), `every` (optional bool, P1-3 only, change 24: when its arrivals happen every thread of the role passed the role's events before it) |
 | `commit_arrive`                | `bar`, `idx` (completion of the issuing role's prior async MMAs arrives once, asynchronously: some time after the event), `cta_mask` (optional w=32 Expr: arrives once on the slot of every CTA in the mask, bit r = rank r)                                                                                                                                                                                                                                                       |

@@ -380,10 +380,11 @@ def kernelP (fuel : Nat) : P Kernel := do
   let cluster ← list nat
   let cta_threads ← opt nat
   let witness ← bool
+  let p1 ← bool
   let spins ← bool
   finish
   return { kir_version, kernel, source, ir, grid, params, tensors, barriers, roles, tmem, cluster,
-           cta_threads, witness, spins }
+           cta_threads, witness, p1, spins }
 
 def intended : P Intended := do
   match ← nat with

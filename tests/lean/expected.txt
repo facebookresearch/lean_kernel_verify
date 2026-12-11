@@ -157,15 +157,34 @@ cross_role_arming         unordered        PASS PASS PASS UNDECIDED PASS
 cluster_multicast_arming  t3               PASS PASS PASS PASS PASS
 # mbarrier.inval (KIR change 26): a role's commits all observed before its inval PASS; the last
 # commit unobserved P0-4 FAIL; an event or a second inval after it a kernel error; a bar_init
-# after it a second lifetime (model limit); another role using the slot P0-4 not decided; a
-# synchronous arrive after the last wait (nothing pending) PASS.
+# after it starts a second lifetime (KIR change 33; before, a model limit); another role using
+# the slot P0-4 not decided; a synchronous arrive after the last wait (nothing pending) PASS.
 inval_lifetime            observed         PASS PASS PASS PASS PASS
 inval_lifetime            last_unwaited    PASS PASS PASS FAIL PASS
 inval_lifetime            wait_after       FAIL FAIL FAIL FAIL FAIL
 inval_lifetime            inval_twice      FAIL FAIL FAIL FAIL FAIL
-inval_lifetime            reinit           UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED
+inval_lifetime            reinit           PASS PASS PASS PASS PASS
 inval_lifetime            other_role       PASS PASS PASS UNDECIDED PASS
 inval_lifetime            sync_arrive_after PASS PASS PASS PASS PASS
+# A slot initialized again after its inval (KIR change 33), once per tile: each lifetime a
+# barrier of its own (fresh phases, arrivals and bytes) PASS; a parity carried over from the
+# last lifetime (its commit then pending at the inval), a commit or TMA bytes pending at the
+# inval of a later lifetime P0-4 FAIL; a second bar_init in one lifetime, a bar_init of another
+# count, a wait for a phase the lifetime never completes P0-2 FAIL; an event after the inval of
+# a later lifetime a kernel error; another role using the slot, or initializing it besides the
+# invalidating role (before, a certain P0-2 FAIL: two inits, maybe a lifetime apart), a model
+# limit; one bar_init of another role and the inval (one lifetime) PASS.
+inval_reinit              lifetimes        PASS PASS PASS PASS PASS
+inval_reinit              parity_carried   PASS PASS PASS FAIL PASS
+inval_reinit              wait_after_inval FAIL FAIL FAIL FAIL FAIL
+inval_reinit              init_twice       PASS FAIL PASS PASS PASS
+inval_reinit              tma_pending      PASS PASS PASS FAIL PASS
+inval_reinit              other_role       UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED
+inval_reinit              count_mismatch   PASS FAIL PASS PASS PASS
+inval_reinit              hang             PASS FAIL PASS PASS PASS
+inval_reinit              commit_pending   PASS PASS PASS FAIL PASS
+inval_reinit              other_init       UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED
+inval_reinit              init_by_other    PASS PASS PASS PASS PASS
 # An addr shift (shl, or mul by 2^k) that wraps while its operand adds a constant LLVM may
 # have shrunk from a negative one to the bits the shift keeps: not decided if with that
 # constant negative it does not wrap (shrunk_shl, shrunk_mul, lanes_shrunk); certain with a

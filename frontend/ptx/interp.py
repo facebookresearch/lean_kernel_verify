@@ -88,8 +88,8 @@ _MEMO_MAX = 2_000_000
 # dispatches: the warp-specialize captures (Translator._shared_drop and _capture_write;
 # TMA tensor loads in tma.py; mbarrier objects by their arrays, after every role, in
 # check_capture_barriers), the P1-2 events (bulk.execute; TMA tensor loads and
-# tensormap.replace in tma.py, mbarrier objects in bulk.finish; mbarrier.inval is refused
-# in a P1 pass, sync.py) and the tensormap staging buffers (tma.py, tma.CLOSE_ALL).
+# tensormap.replace in tma.py, mbarrier objects in bulk.finish, an mbarrier.inval's object
+# in sync.py) and the tensormap staging buffers (tma.py, tma.CLOSE_ALL).
 # tests/ptx/test_captures.py checks the op table against them and that each kind reaches
 # the captures and P1-2, tests/ptx/test_tma.py that each closes the staging buffers.
 SHARED_WRITERS = (

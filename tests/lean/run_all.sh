@@ -96,12 +96,13 @@ check_theorems() {
 # LEAN (emit_lean.py --with-selfcheck), no DIFF line, each that is not an evaluation error's
 # compared the barrier ledgers (lean/KV/SelfCheck.lean 4.), and with SEARCH (TmemReuse,
 # StoreReuse, ProxyFence)
-# every one of them compared SEARCH.pairs with its reference search (lean/KV/SelfCheck.lean 3.).
+# every one of them compared SEARCH.pairs with its reference search (lean/KV/SelfCheck.lean 3.),
+# but those of the inputs whose evaluation stops with an error (no pairs to search).
 nself=0
 npairs=0
 nledgers=0
 check_self() {
-  local want got n evaluated
+  local want got n evaluated e
   want="$(grep -c '^#eval KV.SelfCheck.run' "$2")"
   got="$(grep -c '^SELFCHECK .* OK' "$3")"
   if (( want != got )) || grep -q '^SELFCHECK .* DIFF' "$3"; then
@@ -114,7 +115,8 @@ check_self() {
   nledgers=$((nledgers + $(grep -oE 'reference helpers in [0-9]+ cluster' "$3" | awk '{s += $4} END {print s + 0}')))
   if [[ -n "${4:-}" ]]; then
     n="$(grep -c "^SELFCHECK .* OK .*$4\.pairs (" "$3")"
-    (( n == got )) || bad "$1: $4.pairs not compared with its reference search on $((got - n)) of $got inputs (output in $3)"
+    e="$(grep -c '^SELFCHECK .* OK (evaluation error: ' "$3")"
+    (( n + e == got )) || bad "$1: $4.pairs not compared with its reference search on $((got - n - e)) of $((got - e)) inputs evaluated (output in $3)"
   fi
   nself=$((nself + want))
   npairs=$((npairs + $(grep '^SELFCHECK .* OK' "$3" | grep -oE '(Reuse|Fence)\.pairs \(' | wc -l)))

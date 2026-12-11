@@ -496,7 +496,7 @@ def build (cl : ClusterTrace) (L : Array SlotLedger) (roleWarps : Array Nat) (ct
   let n := croles.size
   let (named, nwaits) := namedOf croles nr
   let mut accesses : Array Access := #[]
-  let mut plain : Array (Array (Nat × Nat × Nat)) := Array.replicate n #[]
+  let mut plain : Array (Array SlotKey) := Array.replicate n #[]
   for rt in croles do
     let r := rt.role
     let evs := rt.events
@@ -517,11 +517,11 @@ def build (cl : ClusterTrace) (L : Array SlotLedger) (roleWarps : Array Nat) (ct
         accesses := accesses.push { role := r, warp := w, pos, inst, ctas, rects := rs, loc := e.loc, site,
                                     done := doneAt[pos]! }
       | .arrive s _ false _ =>
-        if !(plain[r]!.contains (s.cta, s.bar, s.idx)) then plain := plain.modify r (·.push (s.cta, s.bar, s.idx))
+        if !(plain[r]!.contains s.key) then plain := plain.modify r (·.push s.key)
       | _ => pure ()
   let sizes := croles.map (·.events.size)
   let commitOnly := L.map fun l => l.roles.map fun rs =>
-    !rs.arrivals.isEmpty && !(plain[rs.role]!.contains (l.slot.cta, l.slot.bar, l.slot.idx))
+    !rs.arrivals.isEmpty && !(plain[rs.role]!.contains l.slot.key)
   let warps := (Array.range n).map fun g => roleWarps.getD (g % nr) 1
   let exact := named.map (·.exact ctaThreads)
   let idle := ctaThreads.any (· > 32 * roleWarps.foldl (· + ·) 0)

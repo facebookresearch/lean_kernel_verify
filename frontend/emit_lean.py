@@ -24,8 +24,8 @@ one evaluation of the kernel on the input prints the report (verdicts, counterex
 notes with IR loc; lean/KV/Check.lean, Report.render) and proves, per spec, the theorem
 `KV.Holds .<spec> kernel <input>` or its negation, then prints `THEOREM <input> <spec> PASS|FAIL`.
 A P1 KIR (top-level `tmem` or `p1`, file suffix .p1.json; references/kir.md changes 10,
-15 and 21) has `tmem := some {...}` and `cta_threads := some n` in the kernel and
-`#lkv_check_p1` with its P1 specs (`tmemReuse`, `storeReuse`, `proxyFence`) instead; the output
+15, 21 and 33) has `tmem := some {...}`, `cta_threads := some n` and `p1 := true` in the
+kernel and `#lkv_check_p1` with its P1 specs (`tmemReuse`, `storeReuse`, `proxyFence`) instead; the output
 for a P0 KIR is unchanged; a P0-6 KIR (top-level `nbar`, file suffix .nb.json; change 14)
 `#lkv_check_nb` with P0-6 (`namedBarriers`), a witness KIR (`nbar` `witness` true, file suffix
 .nbw.json; change 23) the same with `witness := true` in the kernel. --legacy-theorems writes the earlier form
@@ -716,6 +716,10 @@ def text_defs(k):
         )
     if "cta_threads" in k:
         out.append(f"  cta_threads := some {k['cta_threads']}")
+    if (
+        "tmem" in k or "p1" in k
+    ):  # change 33: an inval of a slot other roles use is a limit
+        out.append("  p1 := true")
     out += ["  witness := true"] * (
         k.get("nbar", {}).get("witness") is True
     )  # change 23

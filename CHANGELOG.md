@@ -917,3 +917,22 @@ First public release.
   KIR change 30: a P1 `mma` event may carry four `d` rects (and zero or four `a` rects)
   of 16 lanes; `frontend/kir.py` accepts exactly these counts, and Layer 2 compares them
   pair by pair as before.
+- KIR change 33, mbarrier lifetimes: a `bar_init` of a slot by the role that invalidated it
+  starts the slot's next lifetime, a barrier of its own with fresh phases, arrivals and
+  transaction bytes, which P0-2, P0-4 and the P1 specs decide as a slot (reports name it
+  `mbar[i] (lifetime n)`); before, it stopped the evaluation (a model limit, every spec
+  undecided). A commit or TMA bytes pending at the inval of any lifetime, and a wait that
+  carries its parity over from the lifetime before, FAIL P0-4; two inits in one lifetime, or
+  one of another count, FAIL P0-2; an event of the role between the inval and its next
+  `bar_init` stays a kernel error. A slot some role invalidates whose events another role
+  also issues stops the evaluation at a model limit where those events cannot be placed: if
+  the slot is initialized more than once (before, two inits a lifetime apart were a certain
+  P0-2 FAIL) and, in a P1 KIR, always. E.g. Triton's software-pipelined `tl.dot` loops inside
+  a persistent loop, which initialize and invalidate their MMA barrier once per instance
+  (`tests/lean/inval_reinit`; P1-3 and P0-7 over lifetimes: `tests/lean/p1_3/reinit_slot`,
+  `tests/lean/gsync/lifetimes`). The PTX translation's P1 pass emits `mbarrier.inval` (it
+  refused it) and keeps the private synchronous cycles the P0 pass removes (TLX's
+  `tlx.async_dot` without mBarriers), whose commits and waits order the role's tcgen05 ops
+  for P1-1 (`tests/lean/p1/sync_cycle`, `tests/ptx/test_sync.py`
+  `test_p1_pass_keeps_the_cycle`); P1-2 and P1-3 take the inval's 8 bytes as written outside
+  their events (`tests/ptx/test_bulk.py` `test_inval_object`).

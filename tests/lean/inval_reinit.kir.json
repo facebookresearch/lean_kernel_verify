@@ -1,0 +1,948 @@
+{
+ "kir_version": 1,
+ "kernel": "inval_reinit",
+ "source": "tests/lean/inval_reinit.kir.json",
+ "ir": "ptx",
+ "grid": [
+  {
+   "e": "const",
+   "v": 1,
+   "w": 32
+  },
+  {
+   "e": "const",
+   "v": 1,
+   "w": 32
+  },
+  {
+   "e": "const",
+   "v": 1,
+   "w": 32
+  }
+ ],
+ "params": [
+  {
+   "name": "T",
+   "type": "i32"
+  },
+  {
+   "name": "K",
+   "type": "i32"
+  },
+  {
+   "name": "MODE",
+   "type": "i32"
+  }
+ ],
+ "tensors": [
+  {
+   "name": "x",
+   "kind": "desc",
+   "elem_bytes": 2,
+   "shape": [
+    {
+     "e": "const",
+     "v": 64,
+     "w": 64
+    }
+   ],
+   "strides": [
+    {
+     "e": "const",
+     "v": 1,
+     "w": 64
+    }
+   ],
+   "box": [
+    16
+   ],
+   "segments": null,
+   "role": "input",
+   "metadata": false
+  }
+ ],
+ "barriers": [
+  {
+   "name": "done",
+   "count": {
+    "e": "const",
+    "v": 1,
+    "w": 32
+   },
+   "num": {
+    "e": "const",
+    "v": 1,
+    "w": 32
+   }
+  },
+  {
+   "name": "full",
+   "count": {
+    "e": "const",
+    "v": 1,
+    "w": 32
+   },
+   "num": {
+    "e": "const",
+    "v": 1,
+    "w": 32
+   }
+  }
+ ],
+ "roles": [
+  {
+   "name": "mma",
+   "warps": 1,
+   "threads_per_issue": 1,
+   "body": [
+    {
+     "op": "for",
+     "var": "t",
+     "lb": {
+      "e": "const",
+      "v": 0,
+      "w": 32
+     },
+     "ub": {
+      "e": "var",
+      "name": "T",
+      "w": 32
+     },
+     "step": {
+      "e": "const",
+      "v": 1,
+      "w": 32
+     },
+     "body": [
+      {
+       "op": "if",
+       "cond": {
+        "e": "bin",
+        "o": "xor",
+        "a": {
+         "e": "cmp",
+         "o": "eq",
+         "a": {
+          "e": "var",
+          "name": "MODE",
+          "w": 32
+         },
+         "b": {
+          "e": "const",
+          "v": 11,
+          "w": 32
+         },
+         "w": 1
+        },
+        "b": {
+         "e": "const",
+         "v": 1,
+         "w": 1
+        },
+        "w": 1
+       },
+       "then": [
+        {
+         "op": "event",
+         "ev": "bar_init",
+         "loc": "inval_reinit.py:3",
+         "bar": "done",
+         "idx": {
+          "e": "const",
+          "v": 0,
+          "w": 32
+         },
+         "count": {
+          "e": "select",
+          "c": {
+           "e": "bin",
+           "o": "and",
+           "a": {
+            "e": "cmp",
+            "o": "eq",
+            "a": {
+             "e": "var",
+             "name": "MODE",
+             "w": 32
+            },
+            "b": {
+             "e": "const",
+             "v": 7,
+             "w": 32
+            },
+            "w": 1
+           },
+           "b": {
+            "e": "cmp",
+            "o": "eq",
+            "a": {
+             "e": "var",
+             "name": "t",
+             "w": 32
+            },
+            "b": {
+             "e": "const",
+             "v": 1,
+             "w": 32
+            },
+            "w": 1
+           },
+           "w": 1
+          },
+          "a": {
+           "e": "const",
+           "v": 2,
+           "w": 32
+          },
+          "b": {
+           "e": "const",
+           "v": 1,
+           "w": 32
+          },
+          "w": 32
+         }
+        }
+       ],
+       "else": [],
+       "loc": "inval_reinit.py:3"
+      },
+      {
+       "op": "if",
+       "cond": {
+        "e": "bin",
+        "o": "and",
+        "a": {
+         "e": "cmp",
+         "o": "eq",
+         "a": {
+          "e": "var",
+          "name": "MODE",
+          "w": 32
+         },
+         "b": {
+          "e": "const",
+          "v": 4,
+          "w": 32
+         },
+         "w": 1
+        },
+        "b": {
+         "e": "cmp",
+         "o": "eq",
+         "a": {
+          "e": "var",
+          "name": "t",
+          "w": 32
+         },
+         "b": {
+          "e": "const",
+          "v": 1,
+          "w": 32
+         },
+         "w": 1
+        },
+        "w": 1
+       },
+       "then": [
+        {
+         "op": "event",
+         "ev": "bar_init",
+         "loc": "inval_reinit.py:4",
+         "bar": "done",
+         "idx": {
+          "e": "const",
+          "v": 0,
+          "w": 32
+         },
+         "count": {
+          "e": "const",
+          "v": 1,
+          "w": 32
+         }
+        }
+       ],
+       "else": [],
+       "loc": "inval_reinit.py:4"
+      },
+      {
+       "op": "event",
+       "ev": "bar_init",
+       "loc": "inval_reinit.py:5",
+       "bar": "full",
+       "idx": {
+        "e": "const",
+        "v": 0,
+        "w": 32
+       },
+       "count": {
+        "e": "const",
+        "v": 1,
+        "w": 32
+       }
+      },
+      {
+       "op": "event",
+       "ev": "expect_tx",
+       "loc": "inval_reinit.py:6",
+       "bar": "full",
+       "idx": {
+        "e": "const",
+        "v": 0,
+        "w": 32
+       },
+       "bytes": {
+        "e": "const",
+        "v": 32,
+        "w": 32
+       }
+      },
+      {
+       "op": "event",
+       "ev": "tma_load",
+       "loc": "inval_reinit.py:7",
+       "desc": "x",
+       "coords": [
+        {
+         "e": "bin",
+         "o": "mul",
+         "a": {
+          "e": "var",
+          "name": "t",
+          "w": 32
+         },
+         "b": {
+          "e": "const",
+          "v": 16,
+          "w": 32
+         },
+         "w": 32
+        }
+       ],
+       "bar": "full",
+       "idx": {
+        "e": "const",
+        "v": 0,
+        "w": 32
+       }
+      },
+      {
+       "op": "event",
+       "ev": "arrive",
+       "loc": "inval_reinit.py:8",
+       "bar": "full",
+       "idx": {
+        "e": "const",
+        "v": 0,
+        "w": 32
+       }
+      },
+      {
+       "op": "if",
+       "cond": {
+        "e": "bin",
+        "o": "xor",
+        "a": {
+         "e": "bin",
+         "o": "and",
+         "a": {
+          "e": "cmp",
+          "o": "eq",
+          "a": {
+           "e": "var",
+           "name": "MODE",
+           "w": 32
+          },
+          "b": {
+           "e": "const",
+           "v": 5,
+           "w": 32
+          },
+          "w": 1
+         },
+         "b": {
+          "e": "cmp",
+          "o": "eq",
+          "a": {
+           "e": "var",
+           "name": "t",
+           "w": 32
+          },
+          "b": {
+           "e": "bin",
+           "o": "sub",
+           "a": {
+            "e": "var",
+            "name": "T",
+            "w": 32
+           },
+           "b": {
+            "e": "const",
+            "v": 1,
+            "w": 32
+           },
+           "w": 32
+          },
+          "w": 1
+         },
+         "w": 1
+        },
+        "b": {
+         "e": "const",
+         "v": 1,
+         "w": 1
+        },
+        "w": 1
+       },
+       "then": [
+        {
+         "op": "event",
+         "ev": "wait",
+         "loc": "inval_reinit.py:9",
+         "bar": "full",
+         "idx": {
+          "e": "const",
+          "v": 0,
+          "w": 32
+         },
+         "parity": {
+          "e": "const",
+          "v": 0,
+          "w": 32
+         }
+        }
+       ],
+       "else": [],
+       "loc": "inval_reinit.py:9"
+      },
+      {
+       "op": "event",
+       "ev": "inval",
+       "loc": "inval_reinit.py:10",
+       "bar": "full",
+       "idx": {
+        "e": "const",
+        "v": 0,
+        "w": 32
+       }
+      },
+      {
+       "op": "for",
+       "var": "k",
+       "lb": {
+        "e": "const",
+        "v": 0,
+        "w": 32
+       },
+       "ub": {
+        "e": "var",
+        "name": "K",
+        "w": 32
+       },
+       "step": {
+        "e": "const",
+        "v": 1,
+        "w": 32
+       },
+       "body": [
+        {
+         "op": "event",
+         "ev": "commit_arrive",
+         "loc": "inval_reinit.py:12",
+         "bar": "done",
+         "idx": {
+          "e": "const",
+          "v": 0,
+          "w": 32
+         }
+        },
+        {
+         "op": "event",
+         "ev": "wait",
+         "loc": "inval_reinit.py:13",
+         "bar": "done",
+         "idx": {
+          "e": "const",
+          "v": 0,
+          "w": 32
+         },
+         "parity": {
+          "e": "bin",
+          "o": "and",
+          "a": {
+           "e": "select",
+           "c": {
+            "e": "cmp",
+            "o": "eq",
+            "a": {
+             "e": "var",
+             "name": "MODE",
+             "w": 32
+            },
+            "b": {
+             "e": "const",
+             "v": 2,
+             "w": 32
+            },
+            "w": 1
+           },
+           "a": {
+            "e": "bin",
+            "o": "add",
+            "a": {
+             "e": "bin",
+             "o": "mul",
+             "a": {
+              "e": "var",
+              "name": "t",
+              "w": 32
+             },
+             "b": {
+              "e": "var",
+              "name": "K",
+              "w": 32
+             },
+             "w": 32
+            },
+            "b": {
+             "e": "var",
+             "name": "k",
+             "w": 32
+            },
+            "w": 32
+           },
+           "b": {
+            "e": "var",
+            "name": "k",
+            "w": 32
+           },
+           "w": 32
+          },
+          "b": {
+           "e": "const",
+           "v": 1,
+           "w": 32
+          },
+          "w": 32
+         }
+        }
+       ],
+       "loc": "inval_reinit.py:11"
+      },
+      {
+       "op": "if",
+       "cond": {
+        "e": "bin",
+        "o": "and",
+        "a": {
+         "e": "cmp",
+         "o": "eq",
+         "a": {
+          "e": "var",
+          "name": "MODE",
+          "w": 32
+         },
+         "b": {
+          "e": "const",
+          "v": 8,
+          "w": 32
+         },
+         "w": 1
+        },
+        "b": {
+         "e": "cmp",
+         "o": "eq",
+         "a": {
+          "e": "var",
+          "name": "t",
+          "w": 32
+         },
+         "b": {
+          "e": "bin",
+          "o": "sub",
+          "a": {
+           "e": "var",
+           "name": "T",
+           "w": 32
+          },
+          "b": {
+           "e": "const",
+           "v": 1,
+           "w": 32
+          },
+          "w": 32
+         },
+         "w": 1
+        },
+        "w": 1
+       },
+       "then": [
+        {
+         "op": "event",
+         "ev": "wait",
+         "loc": "inval_reinit.py:14",
+         "bar": "done",
+         "idx": {
+          "e": "const",
+          "v": 0,
+          "w": 32
+         },
+         "parity": {
+          "e": "bin",
+          "o": "and",
+          "a": {
+           "e": "var",
+           "name": "K",
+           "w": 32
+          },
+          "b": {
+           "e": "const",
+           "v": 1,
+           "w": 32
+          },
+          "w": 32
+         }
+        }
+       ],
+       "else": [],
+       "loc": "inval_reinit.py:14"
+      },
+      {
+       "op": "if",
+       "cond": {
+        "e": "bin",
+        "o": "and",
+        "a": {
+         "e": "cmp",
+         "o": "eq",
+         "a": {
+          "e": "var",
+          "name": "MODE",
+          "w": 32
+         },
+         "b": {
+          "e": "const",
+          "v": 9,
+          "w": 32
+         },
+         "w": 1
+        },
+        "b": {
+         "e": "cmp",
+         "o": "eq",
+         "a": {
+          "e": "var",
+          "name": "t",
+          "w": 32
+         },
+         "b": {
+          "e": "bin",
+          "o": "sub",
+          "a": {
+           "e": "var",
+           "name": "T",
+           "w": 32
+          },
+          "b": {
+           "e": "const",
+           "v": 1,
+           "w": 32
+          },
+          "w": 32
+         },
+         "w": 1
+        },
+        "w": 1
+       },
+       "then": [
+        {
+         "op": "event",
+         "ev": "commit_arrive",
+         "loc": "inval_reinit.py:15",
+         "bar": "done",
+         "idx": {
+          "e": "const",
+          "v": 0,
+          "w": 32
+         }
+        }
+       ],
+       "else": [],
+       "loc": "inval_reinit.py:15"
+      },
+      {
+       "op": "event",
+       "ev": "inval",
+       "loc": "inval_reinit.py:16",
+       "bar": "done",
+       "idx": {
+        "e": "const",
+        "v": 0,
+        "w": 32
+       }
+      },
+      {
+       "op": "if",
+       "cond": {
+        "e": "bin",
+        "o": "and",
+        "a": {
+         "e": "cmp",
+         "o": "eq",
+         "a": {
+          "e": "var",
+          "name": "MODE",
+          "w": 32
+         },
+         "b": {
+          "e": "const",
+          "v": 3,
+          "w": 32
+         },
+         "w": 1
+        },
+        "b": {
+         "e": "cmp",
+         "o": "eq",
+         "a": {
+          "e": "var",
+          "name": "t",
+          "w": 32
+         },
+         "b": {
+          "e": "bin",
+          "o": "sub",
+          "a": {
+           "e": "var",
+           "name": "T",
+           "w": 32
+          },
+          "b": {
+           "e": "const",
+           "v": 1,
+           "w": 32
+          },
+          "w": 32
+         },
+         "w": 1
+        },
+        "w": 1
+       },
+       "then": [
+        {
+         "op": "event",
+         "ev": "wait",
+         "loc": "inval_reinit.py:17",
+         "bar": "done",
+         "idx": {
+          "e": "const",
+          "v": 0,
+          "w": 32
+         },
+         "parity": {
+          "e": "const",
+          "v": 0,
+          "w": 32
+         }
+        }
+       ],
+       "else": [],
+       "loc": "inval_reinit.py:17"
+      }
+     ],
+     "loc": "inval_reinit.py:2"
+    }
+   ]
+  },
+  {
+   "name": "other",
+   "warps": 1,
+   "threads_per_issue": 1,
+   "body": [
+    {
+     "op": "if",
+     "cond": {
+      "e": "cmp",
+      "o": "eq",
+      "a": {
+       "e": "var",
+       "name": "MODE",
+       "w": 32
+      },
+      "b": {
+       "e": "const",
+       "v": 6,
+       "w": 32
+      },
+      "w": 1
+     },
+     "then": [
+      {
+       "op": "event",
+       "ev": "arrive",
+       "loc": "inval_reinit.py:20",
+       "bar": "done",
+       "idx": {
+        "e": "const",
+        "v": 0,
+        "w": 32
+       }
+      }
+     ],
+     "else": [],
+     "loc": "inval_reinit.py:20"
+    },
+    {
+     "op": "if",
+     "cond": {
+      "e": "bin",
+      "o": "or",
+      "a": {
+       "e": "cmp",
+       "o": "eq",
+       "a": {
+        "e": "var",
+        "name": "MODE",
+        "w": 32
+       },
+       "b": {
+        "e": "const",
+        "v": 10,
+        "w": 32
+       },
+       "w": 1
+      },
+      "b": {
+       "e": "cmp",
+       "o": "eq",
+       "a": {
+        "e": "var",
+        "name": "MODE",
+        "w": 32
+       },
+       "b": {
+        "e": "const",
+        "v": 11,
+        "w": 32
+       },
+       "w": 1
+      },
+      "w": 1
+     },
+     "then": [
+      {
+       "op": "event",
+       "ev": "bar_init",
+       "loc": "inval_reinit.py:21",
+       "bar": "done",
+       "idx": {
+        "e": "const",
+        "v": 0,
+        "w": 32
+       },
+       "count": {
+        "e": "const",
+        "v": 1,
+        "w": 32
+       }
+      }
+     ],
+     "else": [],
+     "loc": "inval_reinit.py:21"
+    }
+   ]
+  }
+ ],
+ "case": {
+  "name": "inval_reinit",
+  "inputs": [
+   {
+    "name": "lifetimes",
+    "params": {
+     "T": 3,
+     "K": 2,
+     "MODE": 0
+    }
+   },
+   {
+    "name": "parity_carried",
+    "params": {
+     "T": 2,
+     "K": 1,
+     "MODE": 2
+    }
+   },
+   {
+    "name": "wait_after_inval",
+    "params": {
+     "T": 2,
+     "K": 2,
+     "MODE": 3
+    }
+   },
+   {
+    "name": "init_twice",
+    "params": {
+     "T": 2,
+     "K": 2,
+     "MODE": 4
+    }
+   },
+   {
+    "name": "tma_pending",
+    "params": {
+     "T": 2,
+     "K": 2,
+     "MODE": 5
+    }
+   },
+   {
+    "name": "other_role",
+    "params": {
+     "T": 2,
+     "K": 2,
+     "MODE": 6
+    }
+   },
+   {
+    "name": "count_mismatch",
+    "params": {
+     "T": 2,
+     "K": 2,
+     "MODE": 7
+    }
+   },
+   {
+    "name": "hang",
+    "params": {
+     "T": 2,
+     "K": 2,
+     "MODE": 8
+    }
+   },
+   {
+    "name": "commit_pending",
+    "params": {
+     "T": 2,
+     "K": 2,
+     "MODE": 9
+    }
+   },
+   {
+    "name": "other_init",
+    "params": {
+     "T": 1,
+     "K": 2,
+     "MODE": 10
+    }
+   },
+   {
+    "name": "init_by_other",
+    "params": {
+     "T": 1,
+     "K": 2,
+     "MODE": 11
+    }
+   }
+  ]
+ }
+}

@@ -13,7 +13,8 @@ extracted model:
 
 * a malformed barrier: C <= 0, a `bar_init` of the slot with another count, or, when some
   role's code initializes the barrier array, a slot with not exactly one `bar_init` in its
-  CTA (used uninitialized, or re-initialized: undefined in PTX);
+  CTA (used uninitialized, or re-initialized: undefined in PTX), per lifetime of the slot (a
+  `bar_init` after its role's `mbarrier.inval` starts the next one, KIR change 33);
 * a hang: a role whose waits need R > K completions (R: the `assumedPhase` of its last
   wait, from the phase classification of Ledger.lean: a stale wait may return at once, so
   it counts at its lower bound; a presumed skip counts at the phase it skips to, because if
@@ -121,7 +122,9 @@ def slotIssues (h : Host) (pid : Nat × Nat × Nat) (L : SlotLedger) : Array Iss
   if L.initDeclared then
     match L.inits[0]?, L.inits[1]? with
     | none, _ => out := out.push (issue L.firstLoc s!"used without a bar_init in this CTA, while the code initializes {h.barriers[L.slot.bar]!.decl.name}: an uninitialized mbarrier")
-    | some (_, l0), some (_, l1) => out := out.push (issue l1 s!"bar_init {L.inits.size} times in this CTA (first at {l0}): re-initializing an mbarrier is undefined")
+    | some (_, l0), some (_, l1) =>
+      let where_ := if L.slot.life == 0 then "CTA" else "lifetime of the slot"
+      out := out.push (issue l1 s!"bar_init {L.inits.size} times in this {where_} (first at {l0}): re-initializing an mbarrier is undefined")
     | _, _ => pure ()
   for (n, loc) in L.inits do
     if n != L.count then out := out.push (issue loc s!"bar_init count {n} != declared count {L.count}")

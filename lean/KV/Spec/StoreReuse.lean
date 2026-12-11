@@ -492,7 +492,7 @@ such load. -/
 def Core.landingLoad (C : Core) (role pos : Nat) (slot : Option Slot)
     (between : Ev → Bool := fun e => match e with | .gload _ _ => true | _ => false) : Option (Nat × Nat) := Id.run do
   let some sl := slot | return none
-  let some si := C.ledger.findIdx? fun l => l.slot.bar == sl.bar && l.slot.idx == sl.idx && l.slot.cta == sl.cta
+  let some si := C.ledger.findIdx? fun l => l.slot.key == sl.key
     | return none
   let L := C.ledger[si]!
   let some rs := L.roles.find? (·.role == role) | return none

@@ -25,15 +25,17 @@ and returns one event trace per (CTA, role).
 * Verdict errors (evaluation stops: every spec's theorem is refuted), each of a kind
   (`ErrKind`, references/specs.md "Evaluation errors"). `kernel`, a certain error of the
   kernel or its host on the input, so every spec FAILs: a failed device `assert`, an mbarrier
-  event of a role on a slot it invalidated or a second `inval` of it (KIR change 26), a barrier
+  event of a role on a slot it invalidated and has not initialized again (a `bar_init` after the
+  inval starts the slot's next lifetime, `Slot.life`, KIR change 33) or a second `inval` of it
+  (KIR change 26), a barrier
   index out of range (with a `place`, KIR change 25: whose address no mbarrier array of the
   symbol holds; one that another array holds is that array's slot, `slotOf`), a `for` that
   starts below its upper bound with a step that is not
   positive (it never ends; with no trips it runs nothing), a negative grid dimension, a
   grid the cluster dims do not divide, an event naming a CTA outside the cluster.
-  `limit`, a known limit of the model, so no spec is decided and it is not an error: a
-  `bar_init` of a slot the role invalidated (a second lifetime, KIR change 26);
-  division or remainder by zero (in a tensor expression on any lane, masked or not; the
+  `limit`, a known limit of the model, so no spec is decided and it is not an error: a slot
+  some role invalidates that another role also names, if it is initialized more than once or
+  in a P1 KIR (`sharedLifetime`, KIR change 33); division or remainder by zero (in a tensor expression on any lane, masked or not; the
   GPU computes an unspecified value, which the kernel may never use). `unexpected`, the
   case or LKV needs a fix, so no spec is decided and it is an ERROR: `while` exceeding
   `max_iters` (a hang of the kernel, or a budget too small for the input), an in-extent
@@ -417,16 +419,26 @@ def Host.syncWidth (h : Host) (t : Nat) : Nat := ((h.tensors[t]?.bind (·.decl.s
 
 /-! ## Traces -/
 
-/-- One mbarrier: barrier array index into `Host.barriers`, element index, and the rank in the
-cluster of the CTA whose shared memory holds it (0 without clusters). -/
+/-- One mbarrier: barrier array index into `Host.barriers`, element index, the rank in the
+cluster of the CTA whose shared memory holds it (0 without clusters), and its lifetime (KIR
+change 33): 0 up to the issuing role's first `mbarrier.inval` of the object, then one more at
+each `bar_init` of that role after an inval of it. A later lifetime is a barrier of its own,
+with fresh phases, arrivals and transaction bytes. -/
 structure Slot where
   bar : Nat
   idx : Nat
   cta : Nat := 0
+  life : Nat := 0
   deriving Inhabited, BEq, DecidableEq
 
-/-- A slot as a map key: (barrier array, index, rank of its CTA). -/
-def Slot.key (s : Slot) : Nat × Nat × Nat := (s.bar, s.idx, s.cta)
+/-- A slot as a map key: (barrier array, index, rank of its CTA, lifetime). -/
+abbrev SlotKey := Nat × Nat × Nat × Nat
+
+def Slot.key (s : Slot) : SlotKey := (s.bar, s.idx, s.cta, s.life)
+
+/-- The mbarrier object a slot names, whatever its lifetime: (barrier array, index, rank of its
+CTA). -/
+def Slot.obj (s : Slot) : Nat × Nat × Nat := (s.bar, s.idx, s.cta)
 
 /-- The thread that executes a P1-2 event, in its CTA: lane `lane` of warp `warp`, or with
 `lane = none` the elected lane of a full-warp elect.sync in that warp (one lane, the same
@@ -627,6 +639,10 @@ structure RoleTrace where
   dirty : Array Word := #[]
   /-- KIR change 25: the barrier indexes the role resolved by their address (St). -/
   placed : Array (Loc × String) := #[]
+  /-- KIR change 33: the mbarrier objects of its CTA (`Slot.obj`) the role invalidated, each with
+  the loc of its first `mbarrier.inval` and, if the role initialized it again after an inval
+  (a second lifetime), of the first such `bar_init`; `checkRun` reads them. -/
+  invals : Array ((Nat × Nat × Nat) × Loc × Option Loc) := #[]
 
 /-- Where a stopped trace stopped: the `assume`'s or the blocked take's loc, else its last
 event's (the `metaOob` event). -/
@@ -743,7 +759,7 @@ structure Ctx where
 
 /-- The handoff records of a CTA (KIR changes 17, 22): ((channel, element), slot key, k) ->
 the element's value at its putter role's k-th `arrive` on the slot (counting from 0). -/
-abbrev Handoffs := Std.HashMap ((String × Int) × (Nat × Nat × Nat) × Nat) Int
+abbrev Handoffs := Std.HashMap ((String × Int) × SlotKey × Nat) Int
 
 /-- A channel element's name in messages: the channel's, with `[index]` but for element 0. -/
 def elemName (c : String × Int) : String := if c.2 == 0 then c.1 else s!"{c.1}[{c.2}]"
@@ -756,15 +772,15 @@ structure St where
   `wait` events so far per slot, the slot of its last wait, and the CTA's handoff records
   (carried from role to role, `eval`). -/
   chans : Std.HashMap (String × Int) Int := {}
-  arrived : Std.HashMap (Nat × Nat × Nat) Nat := {}
-  waited : Std.HashMap (Nat × Nat × Nat) Nat := {}
+  arrived : Std.HashMap SlotKey Nat := {}
+  waited : Std.HashMap SlotKey Nat := {}
   lastWait : Option Slot := none
   /-- KIR change 32: the slots the role waited on, the most recently waited first. -/
   waitOrder : List Slot := []
   records : Handoffs := {}
   /-- KIR change 36: the role's asynchronous puts so far per channel element and destination
   slot. -/
-  asyncPuts : Std.HashMap ((String × Int) × (Nat × Nat × Nat)) Nat := {}
+  asyncPuts : Std.HashMap ((String × Int) × SlotKey) Nat := {}
   /-- KIR change 18: claims made so far per word (the role instance's claim number), the
   role's claims, tagged stores and claimed words (`RoleTrace`), and the CTA's relay slots
   (carried from role to role, `evalCta`). -/
@@ -780,9 +796,13 @@ structure St where
   /-- KIR change 25: the barrier indexes the role resolved by their address (`slotOf`), once
   per loc: the loc and what it addressed (`RoleTrace`). -/
   placed : Array (Loc × String) := #[]
-  /-- KIR change 26: the slots of the issuing CTA the role invalidated (`mbarrier.inval`), with
-  the loc of the inval. -/
+  /-- KIR change 26: the mbarrier objects of the issuing CTA (`Slot.obj`) the role invalidated
+  (`mbarrier.inval`) and has not initialized again since, with the loc of the inval. -/
   invalid : Std.HashMap (Nat × Nat × Nat) Loc := {}
+  /-- KIR change 33: per mbarrier object of the issuing CTA, the role's lifetime of it
+  (`Slot.life`; absent: 0), and per object it invalidated the locs of `RoleTrace.invals`. -/
+  lives : Std.HashMap (Nat × Nat × Nat) Nat := {}
+  invals : Array ((Nat × Nat × Nat) × Loc × Option Loc) := #[]
   /-- Variables of `rget`s of slots no role wrote, or of takes whose store is data: reading one
   is a model limit, with its message (in a witness KIR, KIR change 23, also claims of words
   left out of the schedule: reading one stops the role). -/
@@ -1210,14 +1230,15 @@ def slotAt (loc : Loc) (bar : String) (idx : Expr) (cta : Nat) : M Slot := do
           | none => ""
         throwK loc .kernel s!"barrier index {bar}[{i}] out of range (num {num}){where_}"
 
-/-- The slot an event names (`slotAt`); an event on a slot the role invalidated (KIR change 26)
-is a kernel error: an mbarrier operation other than init on an invalidated object is undefined
-in PTX. -/
+/-- The slot an event names (`slotAt`) in the role's lifetime of it (KIR change 33); an event on
+a slot the role invalidated and has not initialized again (KIR change 26) is a kernel error: an
+mbarrier operation other than init on an invalidated object is undefined in PTX. -/
 def slotOf (loc : Loc) (bar : String) (idx : Expr) (cta : Nat) : M Slot := do
   let s ← slotAt loc bar idx cta
-  if let some l := (← get).invalid[s.key]? then
+  let st ← get
+  if let some l := st.invalid[s.obj]? then
     throwK loc .kernel s!"mbarrier event on {bar}[{s.idx}] after its mbarrier.inval at {l} (no bar_init since; undefined in PTX)"
-  pure s
+  pure { s with life := st.lives.getD s.obj 0 }
 
 /-- The ranks of a CTA mask (`none`: the issuing CTA), ascending. A bit at or above the
 cluster size is a kernel error. -/
@@ -1291,15 +1312,24 @@ partial def stmtsAsyncChans (ss : List Stmt) : List String := ss.foldl (fun acc 
 def execEvent : Event → M Unit
   | .bar_init bar idx count loc => do
     let s ← slotAt loc bar idx (← read).rank
-    if (← get).invalid.contains s.key then
-      throwK loc .limit s!"bar_init of {bar}[{s.idx}] after its mbarrier.inval: a second lifetime of the slot, which the model does not track (KIR change 26)"
-    emit loc (.barInit s (← evalInt loc count))
+    let st ← get
+    -- KIR change 33: an init of an object the role invalidated starts its next lifetime
+    let life := st.lives.getD s.obj 0
+    let life ← if !st.invalid.contains s.obj then pure life else do
+      set { st with invalid := st.invalid.erase s.obj, lives := st.lives.insert s.obj (life + 1),
+                    invals := st.invals.map fun ((o, i, r) : (Nat × Nat × Nat) × Loc × Option Loc) =>
+                      if o == s.obj && r.isNone then (o, i, some loc) else (o, i, r) }
+      pure (life + 1)
+    emit loc (.barInit { s with life } (← evalInt loc count))
   | .inval bar idx loc => do
     let s ← slotAt loc bar idx (← read).rank
-    if let some l := (← get).invalid[s.key]? then
+    let st ← get
+    if let some l := st.invalid[s.obj]? then
       throwK loc .kernel s!"mbarrier.inval of {bar}[{s.idx}], already invalidated at {l} (undefined in PTX)"
-    emit loc (.inval s)
-    modify fun st => { st with invalid := st.invalid.insert s.key loc }
+    emit loc (.inval { s with life := st.lives.getD s.obj 0 })
+    modify fun st => { st with invalid := st.invalid.insert s.obj loc,
+                               invals := if st.invals.any (·.1 == s.obj) then st.invals
+                                 else st.invals.push (s.obj, loc, none) }
   | .arrive bar idx n perWarp cta every loc => do
     let s ← slotOf loc bar idx (← ctaOf loc "arrive" cta)
     let r := (← read).role
@@ -1680,7 +1710,8 @@ def runRoleRun (h : Host) (pid : Nat × Nat × Nat) (ri : Nat) (role : Role) (ra
     (ref : Bool := false) : RoleRun :=
   let trace (s : St) (stopped : Bool) (why : StopWhy) (blocked : Bool) : RoleTrace :=
     { role := ri, events := s.trace, stopped, why, claimed := s.claimed, puts := s.puts,
-      claimWords := s.claimWords, blocked, stores := s.stores, dirty := s.dirty, placed := s.placed }
+      claimWords := s.claimWords, blocked, stores := s.stores, dirty := s.dirty, placed := s.placed,
+      invals := s.invals }
   match runM h pid role true (execBlock role.body) rank records cta relay prof ref with
   | .ok () s => { trace := .ok (trace s false .metaOob false), records := s.records, relay := s.relay,
                   evals := s.evals, profLoc := s.profLoc }
@@ -1849,9 +1880,9 @@ structure SlotUse where
   other : Bool := false
   init : Option Int := none
 
-def slotUses (r : Run) (c : CtaTrace) : Std.HashMap (Nat × Nat × Nat) SlotUse := Id.run do
+def slotUses (r : Run) (c : CtaTrace) : Std.HashMap SlotKey SlotUse := Id.run do
   let cl := r.host.clusterOf c.pid
-  let mut m : Std.HashMap (Nat × Nat × Nat) SlotUse := {}
+  let mut m : Std.HashMap SlotKey SlotUse := {}
   for c' in r.ctas do
     if r.host.clusterOf c'.pid != cl then continue
     for t in c'.roles do
@@ -1921,7 +1952,7 @@ def checkHandoffs (k : Kernel) (r : Run) (putters : Std.HashMap String (List Nat
       for (e, i) in t.events.zipIdx do
         if let .handoffPut ch j none := e.ev then
           puts := puts.insert (t.role, ch, j) ((puts.getD (t.role, ch, j) #[]).push i)
-    let mut memo : Std.HashMap (Nat × (Nat × Nat × Nat)) (Option (String × Array (Nat × Array (Nat × Nat)))) := {}
+    let mut memo : Std.HashMap (Nat × SlotKey) (Option (String × Array (Nat × Array (Nat × Nat)))) := {}
     for (t, p, ch, s, j) in reads do
       let ps := putters.getD ch.1 []
       let opened (why : String) : OpenRead :=
@@ -2416,9 +2447,74 @@ def claimStoreProblems (r : Run) : Array (Word × String) := Id.run do
           out := out.push (w, s!"a store to the claimed word {name} at {e.loc} does not follow the word's last claim in the same role, so a claim may read it")
   return out
 
-/-- The checks of a whole run `r` (`eval`): its handoffs (`checkHandoffs`; `putters` from
-`handoffPlan`) and its claims (`claimsFeasible`, `claimTurnsFeasible`, `claimStoreProblems`). -/
+/-- The mbarrier slot a barrier event acts on (`none` for every other event). -/
+def Ev.barSlot? : Ev → Option Slot
+  | .barInit s _ | .inval s | .arrive s .. | .expectTx s _ | .wait s _ | .tmaLoad _ _ s _ | .landTx s _ => some s
+  | _ => none
+
+/-- KIR change 33: the first mbarrier object a role invalidated whose events (barrier events
+of any role of its cluster, in any of its CTAs) the model cannot place, because another role
+names it too: an object initialized more than once (the inits may be lifetimes apart: which
+lifetime each event of another role falls in, or whether another role's bar_init follows an
+inval, is not known; Eval.lean tracks the lifetimes of an object in each role's own order),
+and with `p1` (a P1 KIR, whose specs rest on the happens-before of every slot) any (which side
+of the inval each event of another role falls on is not known). Its loc (the role's `bar_init`
+after its inval if any, else the inval), context and message: a model limit (`checkRun`). -/
+def sharedLifetime (r : Run) (p1 : Bool) : Option (Loc × String × String) := Id.run do
+  if r.ctas.all (·.roles.all (·.invals.isEmpty)) then return none
+  let h := r.host
+  let name (ri : Nat) : String := (h.kernel.roles[ri]?.map (·.name)).getD s!"#{ri}"
+  -- the clusters' CTAs (indices into `r.ctas`), in the order of their first CTA
+  let mut byCluster : Std.HashMap (Nat × Nat × Nat) Nat := {}
+  let mut clusters : Array (Array Nat) := #[]
+  for (c, i) in r.ctas.zipIdx do
+    match byCluster[h.clusterOf c.pid]? with
+    | some k => clusters := clusters.modify k (·.push i)
+    | none =>
+      byCluster := byCluster.insert (h.clusterOf c.pid) clusters.size
+      clusters := clusters.push #[i]
+  for cl in clusters do
+    let ctas := cl.filterMap (r.ctas[·]?)
+    let objs := ctas.foldl (init := (#[] : Array (Nat × Nat × Nat))) fun acc c =>
+      c.roles.foldl (init := acc) fun acc t => t.invals.foldl (init := acc) fun acc x =>
+        if acc.contains x.1 then acc else acc.push x.1
+    if objs.isEmpty then continue
+    -- per invalidated object: the roles naming it (program id, role) and its bar_inits
+    let mut uses : Std.HashMap (Nat × Nat × Nat) (Array ((Nat × Nat × Nat) × Nat)) := {}
+    let mut inits : Std.HashMap (Nat × Nat × Nat) Nat := {}
+    for c in ctas do
+      for t in c.roles do
+        for e in t.events do
+          if let some s := e.ev.barSlot? then
+            if objs.contains s.obj then
+              let us := uses.getD s.obj #[]
+              if !us.contains (c.pid, t.role) then uses := uses.insert s.obj (us.push (c.pid, t.role))
+              if e.ev matches .barInit .. then inits := inits.insert s.obj (inits.getD s.obj 0 + 1)
+    for c in ctas do
+      for t in c.roles do
+        for (obj, iloc, rloc) in t.invals do
+          let n := inits.getD obj 0
+          let others := (uses.getD obj #[]).filter (· != (c.pid, t.role))
+          if others.isEmpty || !(p1 || 2 ≤ n) then continue
+          let slot := s!"{(h.barriers[obj.1]?.map (·.decl.name)).getD "?"}[{obj.2.1}]"
+          let who := ", ".intercalate (others.toList.map fun (pid, ri) =>
+            if h.csize ≤ 1 then name ri else s!"{name ri} of cta {pidStr pid}")
+          let context := s!"cta {pidStr c.pid} role {name t.role}"
+          let why := "(KIR change 33 decides the lifetimes of a slot only its own role uses)"
+          return some <|
+            if n < 2 then
+              (iloc, context, s!"mbarrier.inval of {slot} in a P1 KIR, a slot that role(s) {who} also use: the order of their events and the inval is not modeled, and the P1 specs rest on it {why}")
+            else match rloc with
+              | some l => (l, context, s!"bar_init of {slot} after its mbarrier.inval at {iloc}: a second lifetime of a slot that role(s) {who} also use, which the model does not track {why}")
+              | none => (iloc, context, s!"mbarrier.inval of {slot}, a slot initialized {n} times that role(s) {who} also use: which lifetime each of their events falls in is not modeled {why}")
+  return none
+
+/-- The checks of a whole run `r` (`eval`): its mbarrier lifetimes (`sharedLifetime`, with
+`Kernel.p1`), its handoffs (`checkHandoffs`; `putters` from `handoffPlan`) and its claims
+(`claimsFeasible`, `claimTurnsFeasible`, `claimStoreProblems`). -/
 def checkRun (k : Kernel) (r : Run) (putters : Std.HashMap String (List Nat)) : Except EvalError Run := do
+  if let some (loc, context, msg) := sharedLifetime r k.p1 then
+    throw { msg, loc, context, kind := .limit }
   let r := if putters.isEmpty then r else { r with opens := checkHandoffs k r putters }
   if let some why := claimsFeasible r then
     throw { msg := s!"the claim assignment is not an outcome of the fetch-adds: {why}",

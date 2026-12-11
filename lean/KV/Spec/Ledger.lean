@@ -125,6 +125,18 @@ wait passes once the arrivals on its slot reach its `assumedPhase` x count. A wa
 blocked when nothing can move never returns in the lockstep model (unless a presumed skip
 it depends on is stale): a hang or a cross-role wait cycle.
 
+Lifetimes (KIR change 33). A `bar_init` of a slot by the role that invalidated it starts the
+slot's next lifetime (Eval.lean `Slot.life`), a barrier of its own: each later lifetime has a
+ledger of its own (after the first lifetimes', in CTA rank, barrier, index and lifetime order),
+with its own count, inits, arrivals, transaction bytes, waits and inval, so P0-2, P0-4 and the
+P1 specs decide it as any slot, and happens-before treats it as one more slot. That is the
+mbarrier semantics: `mbarrier.init` sets the phase, the pending count and the transaction count
+afresh, and the role's events of a lifetime all precede its inval, which precedes the next
+`bar_init` in its program order. Each role counts lifetimes in its own order, so the ledger
+needs every event of the slot to be the invalidating role's: Eval.lean's `sharedLifetime` stops
+the evaluation (a model limit) where another role names a slot initialized more than once, or,
+in a P1 KIR, any slot an inval ends.
+
 Clusters. The ledger is per cluster (one CTA without clusters): its roles are the roles of
 every CTA of the cluster (`ClusterTrace`, role `g` is role `g % n` of the CTA of rank `g / n`)
 and its slots the barrier slots of every CTA, so an arrival, commit or transaction event a
@@ -1490,7 +1502,30 @@ def ledger (h : Host) (c : ClusterTrace) (precise : Bool := false) (ref : Bool :
                       firstLoc := "", inits := #[], arrivals := 0, async := false, expectBytes := 0,
                       tmaBytes := 0, roles := #[], staticWaiters := #[], initDeclared := false,
                       contents := none, txPhases := #[], uncovered := #[], unattributed := #[] }
-  let slot (s : Slot) : Nat := base[s.cta * nb + s.bar]! + s.idx
+  -- KIR change 33: every later lifetime of a slot (a bar_init of its role after an inval) is a
+  -- barrier of its own, after the first lifetimes' slots in (CTA rank, barrier, index,
+  -- lifetime) order
+  let mut later : Std.HashMap SlotKey Nat := {}
+  if roles.any (·.invals.any (·.2.2.isSome)) then
+    let mut keys : Array (Nat × Nat × Nat × Nat) := #[]
+    for rt in roles do
+      for e in rt.events do
+        if let some s := e.ev.barSlot? then
+          if 0 < s.life && !later.contains s.key then
+            later := later.insert s.key 0
+            keys := keys.push (s.cta, s.bar, s.idx, s.life)
+    let lt (a b : Nat × Nat × Nat × Nat) : Bool :=
+      a.1 < b.1 || (a.1 == b.1 && (a.2.1 < b.2.1 || (a.2.1 == b.2.1 &&
+        (a.2.2.1 < b.2.2.1 || (a.2.2.1 == b.2.2.1 && a.2.2.2 < b.2.2.2)))))
+    later := {}
+    for (cta, bi, i, life) in keys.qsort lt do
+      let s : Slot := { bar := bi, idx := i, cta, life }
+      later := later.insert s.key L.size
+      L := L.push { slot := s, count := (h.barriers[bi]?.map (·.count)).getD 0, used := false,
+                    firstLoc := "", inits := #[], arrivals := 0, async := false, expectBytes := 0,
+                    tmaBytes := 0, roles := #[], staticWaiters := #[], initDeclared := false,
+                    contents := none, txPhases := #[], uncovered := #[], unattributed := #[] }
+  let slot (s : Slot) : Nat := if s.life == 0 then base[s.cta * nb + s.bar]! + s.idx else later.getD s.key 0
   let tx (load : Bool) (n : Int) (loc : Loc) (pos : Nat) (rs : RoleSlot) : RoleSlot :=
     { rs with tx := rs.tx.push { load, bytes := n, loc, arrivedBefore := rs.total, pos } }
   -- per barrier array, the kernel's roles that waited on one of its slots in their own CTA in

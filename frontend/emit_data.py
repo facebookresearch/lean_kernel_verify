@@ -394,6 +394,7 @@ def kernel_data(k) -> str:
     d.seq(k.get("cluster", [1, 1, 1]), d.nat)
     d.opt(k["cta_threads"] if "cta_threads" in k else None, d.nat)
     d.put(_b(k.get("nbar", {}).get("witness") is True))  # change 23
+    d.put(_b("tmem" in k or "p1" in k))  # a P1 KIR (change 33's `p1`)
     d.put(_b(bool(k.get("spins"))))  # change 29
     return d.text("K")
 

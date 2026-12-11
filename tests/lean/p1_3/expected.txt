@@ -53,3 +53,7 @@ named_release   one_tile                   PASS
 named_release   exact_3                    PASS
 named_release   no_barrier_3               FAIL
 named_release   inexact_3                  UNDECIDED
+# a slot whose mbarrier each tile initializes again after its inval (kir.md change 33): each
+# landing completes on its own lifetime PASS; a read before the last tile's wait UNDECIDED (U3).
+reinit_slot     lifetimes_3                PASS
+reinit_slot     read_before_wait_3         UNDECIDED

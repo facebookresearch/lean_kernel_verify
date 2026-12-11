@@ -519,6 +519,21 @@ class UnboundedSource(unittest.TestCase):
         self.assertEqual(events(f, "smem_write"), [])
         self.assertEqual(kir_errors(f), [])
 
+    def test_inval_object(self) -> None:
+        # an mbarrier.inval, which a P1 pass keeps (KIR change 33), writes its object's 8
+        # bytes outside the events: in the store's misses beside the object its init names
+        body = """
+    setp.eq.s32 %p12, %r1, 0;
+    @%p12 mbarrier.init.shared::cta.b64 [%r10+64], 1;
+    @%p12 mbarrier.inval.shared::cta.b64 [%r10+64];
+"""
+        f = p12(body + self.STORE + self.WAIT)
+        self.assertEqual(f.refusals, [])
+        (s,) = events(f, "bulk_store")
+        what = "an mbarrier object, an mbarrier object (mbarrier.inval)"
+        self.assertEqual(s["misses"], [{"lo": 64, "hi": 72, "what": what}])
+        self.assertEqual(kir_errors(f), [])
+
     def test_negative_offset(self) -> None:
         # the source 8 bytes lower and the predicated write at smem [0, 4): on n = 0 the
         # store reads [-8, 2040), its source read signed as Lean reads offsets, which meets
