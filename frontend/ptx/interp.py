@@ -5153,9 +5153,9 @@ def write_bytes(opcode: str) -> int:
 
 
 def _transformed(e) -> bool:
-    """e computes with an address beyond adds, subtracts, truncations, zero extensions and
-    selects (which mem.peel follows, or refuses where it is used): bit operations or a
-    comparison."""
+    """e computes with an address beyond adds, subtracts, truncations, zero extensions,
+    selects and per-thread tables (which mem.peel follows, or refuses where it is used):
+    bit operations or a comparison."""
     r = _TRANSFORMED.get(e)
     if r is None:
         if e[0] == "var" or not E.reserved(e):
@@ -5169,6 +5169,8 @@ def _transformed(e) -> bool:
             )
         ):
             r = any(map(_transformed, E.children(e)))
+        elif e[0] == "table":  # one address per thread (mem.peel takes it apart)
+            r = E.reserved(e[2]) or any(map(_transformed, e[3]))
         else:
             r = True
         _TRANSFORMED[e] = r

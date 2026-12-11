@@ -1556,6 +1556,38 @@ SKIP:
         self.assertEqual(self.store_offset(f, 0, metadata={"meta": []}), [0])
         self.assertEqual(self.store_offset(f, 2, metadata={"meta": [9, 8]}), [9])
 
+    def test_address_from_a_scanned_offset(self):
+        # x + 4 * (meta[lane] + meta[lane - 1]) - 4 (a tl.cumsum step through shfl.up):
+        # the address is lane-varying through a shuffled load, so it is a table of one
+        # address per lane, which mem.peel takes apart (was refused as a transformed
+        # address).
+        body = """
+    ld.param.u64 %rd1, [k_param_0];
+    ld.param.u64 %rd2, [k_param_1];
+    mov.u32 %r1, %tid.x;
+    and.b32 %r2, %r1, 31;
+    mul.wide.u32 %rd3, %r2, 4;
+    add.s64 %rd4, %rd2, %rd3;
+    ld.global.b32 %r3, [%rd4];
+    shfl.sync.up.b32 %r4, %r3, 1, 0, -1;
+    setp.eq.b32 %p1, %r2, 0;
+    selp.b32 %r5, 0, %r4, %p1;
+    add.s32 %r6, %r5, %r3;
+    mad.wide.s32 %rd5, %r6, 4, %rd1;
+    add.s64 %rd6, %rd5, -4;
+    st.global.b32 [%rd6], %r2;
+    ret;
+"""
+        meta = [1, 0, 2, 5] + [0] * 28
+        want = [meta[n] + (meta[n - 1] if n else 0) - 1 for n in range(32)]
+        for fam in ("ttgir", "cute"):
+            f = run(body, family=fam, ptrs=("x", "meta"), threads=32)
+            self.assertEqual(f.refusals, [])
+            self.assertEqual(kir_errors(f), [])
+            got = [t[2] for t in evaluate(f, {"n": 0}, metadata={"meta": meta})
+                   if t[0] == "gstore"]  # fmt: skip
+            self.assertEqual(got, [[o] for o in want])
+
     def test_select_arm_side_conditions_are_dead(self):
         # R1: a predicated (or branch-local) value is a select arm; its address wrap and
         # its metadata load or division happen only where the arm is chosen.

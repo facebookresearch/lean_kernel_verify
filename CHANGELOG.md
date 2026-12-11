@@ -988,3 +988,8 @@ First public release.
   from the warp-specialize captures made every argument of every later launch stale, and
   a later kernel's metadata was refused ("metadata tensor ... may hold data that launch
   ... writes") (`tests/rawptx/test_writes.py`).
+- PTX translation: a lane-varying address held in a per-thread table (one tensor base plus
+  an offset per thread, e.g. `x + 4 * prefix - 4` with `prefix` from a `shfl.sync.up` scan)
+  is an address `mem.peel` takes apart, not a transformed one. Before, it was data and the
+  access refused ("data value from an address transformed by ...")
+  (`tests/ptx/test_interp.py` `test_address_from_a_scanned_offset`).
