@@ -391,7 +391,10 @@ loop counter modulo its length): a `st.shared.{b,u,s}32` by the putter rule at a
 same in every thread but no constant, whose offsets have static bounds [lo, hi - 4] with
 every offset lo + 4k (exact), is a candidate of the bytes [lo, hi) (`Kernel.handoff_rings`);
 its bounds may use the basic induction variables (below, `Translator.iv_bounds`: a loop
-counter i >= 0 makes LLVM's i srem n an element index in [0, n)). Its loads are the
+counter i >= 0 makes LLVM's i srem n an element index in [0, n)), and where those give
+none, the loop variables and remainders by any constant (below, `affine_bounds`); bounds
+that rest on a signed remainder's dividend being >= 0 make every put and read of the ring
+assume that it lies in the ring (a KIR `assume`: an input where it does not is undecided). Its loads are the
 `ld.shared.{b,u,s}32` by the load rule at an offset the same in every thread but no
 constant, by the constant of the offset's top-level sum (with a strength-reduced pointer's
 constant part, which a loop slot keeps outside: the element it starts at) when a ring's
@@ -435,6 +438,24 @@ pointer stepped beside the counter i), and a x - (a 2^j) (x / 2^j) (the quotient
 truncated, LLVM's signed division) of an x >= 0 lies in [0, a (2^j - 1)]. These bounds
 serve only the rings above and P1-2's objects written outside the events (`P1-2 pass`);
 other footprints keep `bounds`.
+
+Where they give a ring none, `affine_bounds` (`Translator._ring_bounds`) takes every
+uniform loop-carried slot whose back edges add a constant (`Translator.iv_affine`: one
+`add r, r, c` writes it in the loop, or a `mov r, t` of one `add t, r, c`, LLVM's counter
+whose next value the loop also tests; every back edge must show the step, as above),
+whatever its entry. Two of one loop with steps a and b, a dividing b, keep
+v = ev + (b / a)(u - eu), whose entries cancel when v's entry is b / a times u's plus a
+constant (LLVM's pointer `base + 16 i` stepped beside the counter i from a value the
+loop does not know); u is tried as each variable of the loop. In the linear form of the
+result a term a x beside a term -a d q, q the quotient of x by a constant d (LLVM's
+`mul.hi` division: unsigned, `(x M) >> (32 + s)`, d = ceil(2^(32+s) / M) when
+M d - 2^(32+s) times 2^32 - 1 stays below 2^(32+s), so that q is x / d for every x
+(Granlund and Montgomery); signed by 2^j, `(x + bias) >>s j`, the quotient truncated;
+signed by another d, `mul.hi.s32` plus its sign bit, whose remainder x - d q `_rem_magic`
+bounds for x's bounds), is a times the remainder: [0, d - 1] for the unsigned division,
+and for the signed ones, x >= 0 taken when x's bounds do not show it (the bounds are then
+not exact: the accesses assume the ring). A constant entry gives a
+variable entry + step x t over the trips.
 
 A variant the second translation refuses too keeps the first refusal, with the second's
 reason. Whether the value was handed off is decided per input in Lean (kir.md change 17):

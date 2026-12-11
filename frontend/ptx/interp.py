@@ -373,6 +373,7 @@ class _Loop:
     ivs: list | None = None
     steps: list | None = None
     budget: int = 0
+    loose: list | None = None
 
 
 class Translator:
@@ -417,8 +418,14 @@ class Translator:
         # basic induction variable (iv_bounds); after its loop, with loop ("exit", name)
         # and one trip more (its exit value)
         self.iv_steps: dict = {}
-        # the induction variables a bound rested on (iv_bounds): a back edge that refutes
-        # one of them retranslates its loop, any other only drops it (end_iteration)
+        # slot name -> (entry, step, width, loop, budget) for every uniform slot whose
+        # loop's back edges add the step (one `add r, r, step`, or `mov r, t` of one
+        # `add t, r, step`, writes it in the loop), whatever its entry, during its loop
+        # (a ring's bounds where iv_bounds finds none: _ring_bounds, affine_bounds)
+        self.iv_affine: dict = {}
+        # the induction variables a bound rested on (iv_bounds, _ring_bounds): a back edge
+        # that refutes one of them retranslates its loop, any other only drops it
+        # (end_iteration)
         self.iv_used: set = set()
         self.cur = None  # the instruction being translated
         self._inst: dict = {}
@@ -874,7 +881,7 @@ class Translator:
                 dict(self.slot_facts), self.work_events,
                 len(self.work_scopes), len(self.regions),
                 (self.nfresh, len(self.origin), dict(self.slot_iv), self.cur,
-                 dict(self.iv_steps)),
+                 dict(self.iv_steps), dict(self.iv_affine)),
                 self.gs_bar, len(self.accessed))  # fmt: skip
 
     def restore(self, snap, forget: bool = True) -> None:
@@ -911,10 +918,11 @@ class Translator:
         address): a later translation may reuse those names (`dead`: those names, default
         the ones made since). Its other binding origins stay, as they did when names were
         not reused."""
-        nfresh, norigin, ivs, cur, steps = more
+        nfresh, norigin, ivs, cur, steps, affine = more
         dead = frozenset(self.created[nc:] if dead is None else dead)
         self.nfresh, self.cur = nfresh, cur
         self.slot_iv, self.iv_steps = dict(ivs), dict(steps)  # (copies: restore)
+        self.iv_affine = dict(affine)
         if not dead:
             return
         for x in list(itertools.islice(self.origin, norigin, None)):
@@ -1448,6 +1456,7 @@ class Translator:
         seeds = [None] * len(carried)  # entry values of registers read after it only
         ivs = [True] * len(carried)  # induction variable candidates (slot_iv)
         steps = [self._syntactic_step(node, r) for r in carried]  # (iv_steps)
+        loose = [self._loose_step(node, r) for r in carried]  # (iv_affine)
         budget = (
             self.k.max_iters
             if counted is None
@@ -1457,8 +1466,9 @@ class Translator:
             snap, cands = self.snapshot(), self._handoff_candidates()
             try:
                 body, slots, go, exits = self._loop_once(
-                    node, carried, kinds, caps, seeds, counted, (ivs, steps, budget)
-                )
+                    node, carried, kinds, caps, seeds, counted,
+                    (ivs, steps, budget, loose),
+                )  # fmt: skip
                 break
             except _Widen:
                 self.restore(snap)
@@ -1469,6 +1479,7 @@ class Translator:
             n: (v[0], v[1], v[2], ("exit", n), v[4] + 1) if v[3] == id(node) else v
             for n, v in self.iv_steps.items()
         }
+        self.iv_affine = {n: v for n, v in self.iv_affine.items() if v[3] != id(node)}
         inside = set(self.created[snap[5] :])  # the names the loop made, its `for` var
         inside |= {counted[5]} if counted is not None else set()
         if counted is None:
@@ -1549,7 +1560,7 @@ class Translator:
         return iv, lb, ub, step, latch, self.fresh("i")
 
     def _loop_once(self, node, carried, kinds, caps, seeds, counted, steps):
-        ivs, iv_steps, budget = steps
+        ivs, iv_steps, budget, loose = steps
         slots, env = [], dict(self.env)
         before = set(self.created)  # the names the loop cannot change (_let)
         if counted is not None:
@@ -1608,6 +1619,8 @@ class Translator:
                     id(node),
                     budget,
                 )
+            if loose[k] is not None and s[0] == "u" and s[4] is None:
+                self.iv_affine[s[1]] = (off, loose[k], E.width(off), id(node), budget)
             slots.append(s)
             env[r] = self.read(s)
         go = None
@@ -1622,7 +1635,7 @@ class Translator:
         mark = self.push_scope()
         self.loops.append(_Loop(carried, slots, kinds, caps, seeds, live, go,
                                 counted[4] if counted else None, exits, ivs, iv_steps,
-                                budget))  # fmt: skip
+                                budget, loose))  # fmt: skip
         try:
             self.run(node.body, inherit=False, fields=self._loop_work(node))
         finally:
@@ -1715,6 +1728,11 @@ class Translator:
                 widened |= (
                     s[1] in self.iv_used
                 )  # a bound rested on it: translated again
+            step = self.iv_affine.get(s[1], (0, None))[1] if s[0] == "u" else None
+            if not brk and step is not None and self.k.mem.step(off, s[1]) != step:
+                lp.loose[k] = None  # (iv_affine)
+                self.iv_affine.pop(s[1], None)
+                widened |= s[1] in self.iv_used
         if widened:
             raise _Widen()
         self.stmts += self._parallel_assign(lp.slots, values)
@@ -1760,6 +1778,67 @@ class Translator:
         if ops_[2] == ("reg", reg) and ops_[1][0] == "imm":
             return ops_[1][1]
         return None
+
+    def _loose_step(self, node, reg: str) -> int | None:
+        """c if the only instruction of the loop that writes `reg` is an unguarded `add r,
+        r, c` (_syntactic_step) or a `mov r, t` whose t only an unguarded `add t, r, c` of
+        the loop writes (LLVM's counter whose next value the loop also uses, e.g. in its
+        exit test); else None. A candidate only: every back edge must show the step
+        (end_iteration), else the slot leaves iv_affine."""
+        got = self._syntactic_step(node, reg)
+        if got is not None:
+            return got
+        defs = self.k.loop_defs.get(id(node), {})
+        mine = defs.get(reg, [])
+        if len(mine) != 1 or mine[0].guard is not None:
+            return None
+        i = mine[0]
+        if not re.fullmatch(r"mov\.[bsu](32|64)", i.opcode) or len(i.operands) != 2:
+            return None
+        src = i.operands[1]
+        if src[0] != "reg":
+            return None
+        tdefs = defs.get(src[1], [])
+        if len(tdefs) != 1 or tdefs[0].guard is not None:
+            return None
+        j = tdefs[0]
+        ops_ = j.operands
+        if not re.fullmatch(r"add\.[bsu](32|64)", j.opcode) or len(ops_) != 3:
+            return None
+        if ops_[1] == ("reg", reg) and ops_[2][0] == "imm":
+            return ops_[2][1]
+        if ops_[2] == ("reg", reg) and ops_[1][0] == "imm":
+            return ops_[1][1]
+        return None
+
+    def _ring_bounds(self, off, nbytes: int):
+        """(lo, hi, exact): the bytes [lo, hi) of a ring an access of nbytes at offset off
+        (the same in every thread, no constant) may touch, every offset lo + nbytes k
+        (exact), or None: from iv_bounds, else from affine_bounds (a remainder by any
+        constant, loop variables whatever their entries), which is not `exact` where it
+        took a signed remainder's dividend >= 0: an access there assumes it lies in the
+        ring (a KIR assume per access: _ring_assume)."""
+        b, exact = self.iv_bounds(off), True
+        if b is None:
+            self.iv_used.update(self.iv_affine)
+            got = affine_bounds(self.iv_affine, off)
+            if got is None:
+                return None
+            b, exact = got[:2], got[2]
+        if (b[1] - b[0]) % nbytes:
+            return None
+        rel = E.bin("sub", off, E.const(b[0], 32))
+        if E.div_exact(rel, nbytes, self.slot_facts) is None:
+            return None
+        return b[0], b[1] + nbytes, exact
+
+    def _ring_assume(self, off, lo: int, hi: int, nbytes: int, what: str) -> None:
+        """A KIR assume (change 16) that an access of nbytes at offset off lies in the
+        ring [lo, hi) (`what`: the message's subject)."""
+        o = E.ext(off, 64, True)
+        inside = E.bin("and", E.cmp("sge", o, E.const(lo, 64)),
+                       E.cmp("sle", o, E.const(hi - nbytes, 64)))  # fmt: skip
+        self.assume(inside, what)
 
     def iv_bounds(self, e):
         """Signed bounds of e from the basic induction variables (iv_steps), or None (a
@@ -3068,6 +3147,15 @@ class Translator:
                 stmt = {"op": "event", "ev": "handoff_put", "chan": name,
                         "value": self.json(val)}  # fmt: skip
                 if n:
+                    ro = self._ring_offset(i, r"st\.shared\.[bsu]32")
+                    rb = None if ro is None else self._ring_bounds(ro[1], 4)
+                    if ro is None or rb is None:  # (_ring_rows found both)
+                        self.fail(
+                            i, f"a put of the handoff ring {name} without its bounds"
+                        )
+                    if not rb[2]:
+                        self._ring_assume(ro[1], lo, hi, 4,
+                                          f"a put of the handoff ring {name} is one of its {n} elements")  # fmt: skip
                     stmt["index"] = self.json(self._ring_index(i, lo))
                 self.emit(stmt)
                 return
@@ -3164,19 +3252,15 @@ class Translator:
         )
 
     def _record_rows(self, region: str, off, nbytes: int):
-        """The bytes (region, lo, hi) of the records an access of nbytes at offset `off`
-        may touch: [off, off + nbytes) for a constant offset; for one with static bounds
-        (iv_bounds) [lo, hi - nbytes], each offset lo + nbytes x k (exact), a ring of
-        records [lo, hi). Else None."""
+        """((region, lo, hi), exact): the bytes of the records an access of nbytes at
+        offset `off` may touch: [off, off + nbytes) for a constant offset; for one with
+        bounds [lo, hi - nbytes] (_ring_bounds), each offset lo + nbytes x k (exact), a
+        ring of records [lo, hi), not `exact` where those bounds hold only for a
+        non-negative dividend. Else None."""
         if E.is_const(off):
-            return region, off[2], off[2] + nbytes
-        b = self.iv_bounds(off)
-        if b is None or (b[1] - b[0]) % nbytes:
-            return None
-        rel = E.bin("sub", off, E.const(b[0], 32))
-        if E.div_exact(rel, nbytes, self.slot_facts) is None:
-            return None
-        return region, b[0], b[1] + nbytes
+            return (region, off[2], off[2] + nbytes), True
+        b = self._ring_bounds(off, nbytes)
+        return None if b is None else ((region, b[0], b[1]), b[2])
 
     def _word_values(self, i, form: str, words: int):
         """The value of each 32-bit word a record put writes (_record_access), one value
@@ -3218,8 +3302,8 @@ class Translator:
     def _record_put(self, i, maybe: bool):
         """A record put (frontend_ptx.md, "Handoffs"): a record access (_record_access) of
         every thread of the role, under no mask (`maybe`: under a data predicate), whose
-        words each hold one value (_word_values), at a constant offset or one with static
-        bounds (_record_rows): ((region, lo, hi), offset, [value per word]). Every
+        words each hold one value (_word_values), at a constant offset or one with bounds
+        (_record_rows): ((region, lo, hi), offset, [value per word], exact). Every
         translation records its bytes as a ring candidate (Kernel.handoff_rings): a ring of
         (hi - lo) / 4 elements, word w of the record at offset o being element
         (o - lo) / 4 + w. Else None."""
@@ -3231,14 +3315,15 @@ class Translator:
         region, off, words, form = got
         vals = self._word_values(i, form, words)
         rows = self._record_rows(region, off, 4 * words) if vals is not None else None
-        return None if rows is None else (rows, off, vals)
+        return None if rows is None else (rows[0], off, vals, rows[1])
 
     def _record_put_event(self, rec) -> bool:
         """In the translation with channels: a record put of exactly a ring channel's bytes
         by its putter is one `handoff_put` per word, word w with `index` (offset - lo) / 4
-        + w (exact: _record_rows); False for any other record put (a write that may touch
-        a channel: the caller's _handoff_clobber)."""
-        (region, lo, hi), off, vals = rec
+        + w (exact: _record_rows), after a KIR assume that it lies in the ring where its
+        bounds hold only for a non-negative dividend (not `exact`); False for any other
+        record put (a write that may touch a channel: the caller's _handoff_clobber)."""
+        (region, lo, hi), off, vals, exact = rec
         for name, (cregion, clo, chi, putter, n) in (self.k.handoffs or {}).items():
             if (cregion, clo, chi) != (region, lo, hi) or putter != self.name or not n:
                 continue
@@ -3246,6 +3331,9 @@ class Translator:
             if base is None:
                 return False
             base = E.resize(base, 32)
+            if not exact:
+                self._ring_assume(off, lo, hi, 4 * len(vals),
+                                  f"a put of the handoff ring {name} is {len(vals)} of its {n} elements")  # fmt: skip
             for w, v in enumerate(vals):
                 idx = E.bin("add", base, E.const(w, 32)) if w else base
                 self.emit({"op": "event", "ev": "handoff_put", "chan": name,
@@ -3255,26 +3343,29 @@ class Translator:
 
     def _record_get(self, i, rec) -> bool:
         """A record read (_record_access) under no mask after an mbarrier wait of the
-        role (the caller's checks): the first translation records the bytes it reads from
-        the constant c of its offset's top-level sum, [c, c + 4 words) (as _ring_load_rows:
-        the offset itself if constant, else the element a strength-reduced pointer starts
-        at), among the ring loads; in the translation with channels, a read of a ring channel
-        holding those bytes is one `handoff_get` per word, word w of element
-        (offset - lo) / 4 + w (exact, else no get), after a KIR assume that the words lie in
-        the ring unless the offset's static bounds (_record_rows) show it: "vec"
-        destination w holds word w, the "mat" destination of lane t holds word t % 4
-        (ldmatrix .x1 of one row). False otherwise (the destinations stay Data)."""
+        role (the caller's checks): the first translation records the bytes it reads, by
+        its offset's bounds (_record_rows) and by the constant c of its offset's top-level
+        sum, [c, c + 4 words) (as _ring_load_rows: the offset itself if constant, else the
+        element a strength-reduced pointer starts at), among the ring loads; in the
+        translation with channels, a read of a ring channel holding those bytes is one
+        `handoff_get` per word, word w of element (offset - lo) / 4 + w (exact, else no
+        get), after a KIR assume that the words lie in the ring unless the offset's exact
+        bounds show it: "vec" destination w holds word w, the "mat" destination of lane t
+        holds word t % 4 (ldmatrix .x1 of one row). False otherwise (the destinations stay
+        Data)."""
         from .sync import top_const
 
         region, off, words, form = rec
         nbytes = 4 * words
         c = top_const(off)
-        rows = (region, c, c + nbytes)
+        got = self._record_rows(region, off, nbytes)
         handoffs = self.k.handoffs
         if handoffs is None:
-            self.k.handoff_ring_loads.setdefault(rows, set()).add(self.name)
+            for rows in {(region, c, c + nbytes), *([got[0]] if got else [])}:
+                self.k.handoff_ring_loads.setdefault(rows, set()).add(self.name)
             return False
-        b = self._record_rows(region, off, nbytes)
+        b = got[0] if got is not None and got[1] else None
+        cands = [(region, c, c + nbytes), *([got[0]] if got else [])]
         dst = i.operands[0]
         regs = dst[1] if dst[0] == "vec" else [dst]
         if len(regs) != (1 if form == "mat" else words) or any(
@@ -3282,7 +3373,11 @@ class Translator:
         ):
             return False
         for name, (cregion, lo, hi, _putter, n) in handoffs.items():
-            if not n or cregion != region or not (lo <= rows[1] and rows[2] <= hi):
+            if (
+                not n
+                or cregion != region
+                or not any(lo <= r[1] and r[2] <= hi for r in cands)
+            ):
                 continue
             base = E.div_exact(E.bin("sub", off, E.const(lo, 32)), 4, self.slot_facts)
             if base is None:
@@ -3350,23 +3445,16 @@ class Translator:
 
     def _ring_rows(self, i):
         """The bytes (region, lo, hi) of a handoff ring a 32-bit st.shared may write: its
-        offset the same in every thread of the role but no constant, with static bounds
-        (iv_bounds: the induction variables' lower bounds, LLVM's x srem 2^j of an x >= 0)
+        offset the same in every thread of the role but no constant, with bounds
+        (_ring_bounds: iv_bounds, the induction variables' lower bounds, LLVM's x srem 2^j
+        of an x >= 0; else affine_bounds, a put outside them stopping the role)
         [lo, hi - 4], each offset lo + 4 k (exact); else None. Its bytes are a ring's
         elements, one written at a time (Kernel.handoff_rings)."""
         got = self._ring_offset(i, r"st\.shared\.[bsu]32")
         if got is None:
             return None
-        region, off = got
-        b = self.iv_bounds(off)
-        if b is None or (b[1] - b[0]) % 4:
-            return None
-        if (
-            E.div_exact(E.bin("sub", off, E.const(b[0], 32)), 4, self.slot_facts)
-            is None
-        ):
-            return None
-        return region, b[0], b[1] + 4
+        b = self._ring_bounds(got[1], 4)
+        return None if b is None else (got[0], b[0], b[1])
 
     def _ring_load_rows(self, i):
         """(region, c, c + 4) of a 32-bit ld.shared whose offset is the same in every
@@ -4101,6 +4189,178 @@ def induction_bounds(iv_steps: dict, e):
                 rel = E.bin("mul", rel, E.const(sv // su, w))
                 mapping[v] = E.bin("add", E.const(ev, w), rel)
     return bounds_with(E.subst(e, mapping) if mapping else e, known)
+
+
+def _merge(c: int, terms: list) -> tuple:
+    """(c, terms) with the terms of one atom added and zero coefficients dropped."""
+    acc: dict = {}
+    for k, t in terms:
+        acc[t] = acc.get(t, 0) + k
+    return c, [(k, t) for t, k in acc.items() if k]
+
+
+def _udiv_magic(q):
+    """(x, d) if q is x udiv d for every 32-bit x: LLVM's unsigned division by a constant,
+    trunc(zext(x) M >> 32) >> s (mul.hi.u32, then shr.u32; s may be 0), where for K = 32 + s
+    and d = ceil(2^K / M), e = M d - 2^K has (2^32 - 1) e < 2^K: then x M / 2^K = x / d +
+    x e / (d 2^K), the second term below 1/d, so the floors agree (Granlund and Montgomery,
+    as expr._magic_div). Else None."""
+    s = 0
+    if q[0] == "bin" and q[2] == "lshr" and E.width(q) == 32 and E.is_const(q[4]):
+        q, s = q[3], E._unsigned(q[4][2], 32)
+    if not (q[0] == "trunc" and E.width(q) == 32 and q[2][0] == "bin" and q[2][2] == "lshr"
+            and E.is_const(q[2][4], 32)):  # fmt: skip
+        return None
+    p = q[2][3]
+    if p[0] != "bin" or p[2] != "mul" or not s < 32:
+        return None
+    xe, m = (p[3], p[4]) if E.is_const(p[4]) else (p[4], p[3])
+    if not E.is_const(m) or xe[0] != "ext" or xe[2] or E.width(xe[3]) != 32:
+        return None
+    mu, big = E._unsigned(m[2], 64), 1 << (32 + s)
+    if not 0 < mu < 1 << 32:
+        return None
+    d = -(-big // mu)
+    if (mu * d - big) * ((1 << 32) - 1) >= big or d >= 1 << 31:
+        return None
+    return xe[3], d
+
+
+def affine_bounds(affine: dict, e, nonneg: bool = True):
+    """(lo, hi, exact): signed bounds of e from the loop-carried variables `affine` (name ->
+    (entry, step, width, loop, budget): Translator.iv_affine, every slot a loop steps by a
+    constant at each back edge, whatever its entry) and LLVM's remainders by a constant, or
+    None (a ring's bytes where iv_bounds finds none: Translator._ring_bounds). Two of one
+    loop with steps a and b, a dividing b, keep v = ev + (b / a)(u - eu), whose entries
+    cancel where v's entry is (b / a) times u's plus a constant (LLVM's strength-reduced
+    `base + b * i` beside the counter i); u is tried as each variable of the loop in turn
+    (a remainder's dividend must stay a variable). One with a constant entry lies in
+    entry + step x t for the trips t < budget. Then _rem_bounds. Else None."""
+    known, loops = {}, {}
+    for n, (entry, step, w, loop, budget) in affine.items():
+        loops.setdefault(loop, []).append(n)
+        if E.is_const(entry):
+            ends = (entry[2], entry[2] + step * max(budget - 1, 0))
+            if -(1 << (w - 1)) <= min(ends) and max(ends) < 1 << (w - 1):
+                known[n] = (min(ends), max(ends))
+    used = E.free_vars(e)
+    involved = [ns for ns in loops.values() if any(n in used for n in ns)]
+    order = [sorted(ns, key=lambda n: (abs(affine[n][1]), n)) for ns in involved]
+    for us in itertools.islice(itertools.product(*order), 64):
+        mapping = {}
+        for ns, u in zip(involved, us):
+            mapping.update(_relations(affine, ns, u))
+        got = _rem_bounds(E.subst(e, mapping) if mapping else e, known, nonneg)
+        if got is not None:
+            return got
+    return None
+
+
+def _relations(affine: dict, names: list, u: str) -> dict:
+    """v -> ev + (sv / su)(u - eu) for the variables v of one loop (`names`) whose step sv
+    is a multiple of u's step su (equal widths), in the linear form with like terms of the
+    entries added (affine_bounds)."""
+    from .mem import _linear, _sum  # (it imports this module)
+
+    eu, su, w = affine[u][:3]
+    out = {}
+    for v in names:
+        ev, sv, wv = affine[v][:3]
+        if v == u or not su or sv % su or wv != w:
+            continue
+        k = sv // su
+        cv, tv = _linear(ev)
+        cu, tu = _linear(eu)
+        c, terms = _merge(
+            cv - k * cu, tv + [(-k * f, t) for f, t in tu] + [(k, E.var(u, w))]
+        )
+        out[v] = _sum(c, terms, w)
+    return out
+
+
+def _sign_terms(c: int, terms: list) -> tuple:
+    """(c, terms) with a k t and a k (y >>u 31), y t or a term of t (the linear form splits
+    LLVM's signed quotient h + (h >>u 31) or h + (x >>u 31)), one term k (t + (y >>u 31)):
+    a regrouping, exact."""
+    out, gone = [], set()
+    for i, (k, t) in enumerate(terms):
+        if i in gone:
+            continue
+        for j, (k2, s) in enumerate(terms):
+            if j == i or j in gone or k2 != k or s[0] != "bin" or s[2] != "lshr":
+                continue
+            if not E.is_const(s[4], 31) or E.width(s) != 32 or not _has_term(t, s[3]):
+                continue
+            t, gone = E.bin("add", t, s), gone | {j}
+            break
+        out.append((k, t))
+    return c, out
+
+
+def _has_term(e, y) -> bool:
+    """y is e or a subexpression of e."""
+    return e == y or any(_has_term(x, y) for x in E.children(e))
+
+
+def _rem_bounds(e, known: dict, nonneg: bool):
+    """(lo, hi, exact) of e from its linear form: a term a x with a term -a d q, q the
+    quotient of x by d (d >= 2), is a times the remainder x - d q: in [0, d - 1] for LLVM's
+    unsigned division (_udiv_magic, any x); for its signed one by 2^j (_trunc_div: the
+    quotient truncated) [0, d - 1] for an x >= 0, [-(d - 1), d - 1] for any x; for its signed
+    one by another constant (mul.hi.s32, the form _rem_magic reads) _rem_magic's bounds for
+    x's bounds. Where x's bounds do not show x >= 0, `nonneg` takes it, and the result is
+    then not `exact` (it holds where x >= 0). The other terms take their bounds
+    (bounds_with, `known`); some remainder must be paired. Else None."""
+    from . import bulk
+    from .mem import _linear  # (they import this module)
+
+    w = E.width(e)
+    c, terms = _sign_terms(*_merge(*_linear(e)))
+    rec = lambda x: bounds_with(x, known)  # noqa: E731
+    lo = hi = c
+    exact, paired = True, set()
+    for j, (a, q) in enumerate(terms):
+        for i, (b, x) in enumerate(terms):
+            if {i, j} & paired or i == j or not b or a % b or -a // b < 2:
+                continue
+            d = -a // b
+            if _udiv_magic(q) == (x, d):
+                r = (0, d - 1)
+            elif (sh := _trunc_div(q, x, w, bulk)) is not None and 1 << sh == d:
+                # LLVM's signed division by 2^j, truncated: x - d q in [0, d - 1] for x >= 0
+                rx = rec(x)
+                if rx is not None and rx[0] >= 0:
+                    r = (0, d - 1)
+                elif nonneg:
+                    r, exact = (0, d - 1), False
+                else:
+                    r = (-(d - 1), d - 1)
+            else:
+                rx = rec(x)
+                take = rx
+                if nonneg and (rx is None or rx[0] < 0):
+                    take = (0, (1 << 31) - 1 if rx is None or rx[1] < 0 else rx[1])
+                r = _rem_magic(x, E.bin("mul", q, E.const(d, w)), False,
+                               lambda y, t=take, x=x: t if y == x else rec(y))  # fmt: skip
+                if r is not None and take != rx:
+                    exact = False
+            if r is None:
+                continue
+            paired.update((i, j))
+            lo, hi = lo + min(b * r[0], b * r[1]), hi + max(b * r[0], b * r[1])
+            break
+    if not paired:
+        return None
+    for i, (k, t) in enumerate(terms):
+        if i in paired:
+            continue
+        r = rec(t)
+        if r is None:
+            return None
+        lo, hi = lo + min(k * r[0], k * r[1]), hi + max(k * r[0], k * r[1])
+    if not -(1 << (w - 1)) <= lo <= hi < 1 << (w - 1):
+        return None
+    return lo, hi, exact
 
 
 def bounds_with(e, known: dict):

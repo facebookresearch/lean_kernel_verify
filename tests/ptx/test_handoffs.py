@@ -32,7 +32,15 @@ the record, a 32-bit read of one word) or an ldmatrix .x1, are one element each 
 channel; rows that differ,
 a word that differs between threads or a read at a varying address are no record; another
 role's write into a record refuses; a ring of records, read with static bounds (no assume)
-or without (an assume that the read's words are elements of the ring).
+or without (an assume that the read's words are elements of the ring). Ring bounds from
+remainders by 3 (affine_bounds): a ring of 3 records (words) put at a pointer stepped
+beside a counter of unknown entry through LLVM's signed division (each put assumes its
+record lies in the ring) and read through its unsigned division by a counter that a mov
+of its increment writes (exact: no assume); a wrong magic number leaves the read's bounds
+unshown (an assume), a pointer stepped out of proportion gives no ring, a ring of 4
+records put through LLVM's truncated signed division by 4 (an assume); the unsigned
+magic numbers that are a division by d for every 32-bit value, and the bounds and their
+exactness on expressions.
 """
 
 import json
@@ -51,7 +59,7 @@ if __package__ in (None, ""):
     __package__ = "lkv_root.tests.ptx"  # noqa: A001
 
 from ...frontend import kir  # noqa: E402
-from ...frontend.ptx import interp, translate as T  # noqa: E402
+from ...frontend.ptx import expr as E, interp, translate as T  # noqa: E402
 
 SRC = "/src"
 BODY = """
@@ -191,25 +199,35 @@ def run(
     wrap: bool = True,
     skip: bool = False,
     read_step: str = "1",
+    putter: str = "",
+    reader: tuple[str, str] | None = None,
     **hooks: str,
 ) -> "T.Facts":
     """translate() of BODY; `ring`: partition1's loop is RING_PUTTER with that step (`wrap`
     false: its element i, not i % 4; `skip`: the counter's add skipped when n == 0);
-    `read_step`: the step of partition0's counter."""
-    putter = RING_PUTTER.replace("{step}", ring)
+    `read_step`: the step of partition0's counter; `putter`: partition1's loop instead of
+    PUTTER; `reader`: what partition0 runs before its loop and at its counter's step."""
+    loop = RING_PUTTER.replace("{step}", ring)
     if not wrap:
-        putter = putter.replace(SREM, "    shl.b32 %r58, %r50, 2;\n")
+        loop = loop.replace(SREM, "    shl.b32 %r58, %r50, 2;\n")
     if skip:
         add = f"    add.s32 %r50, %r50, {ring};\n"
         skipped = "    setp.eq.s32 %p29, %r20, 0;\n    @%p29 bra $SKIPINC;\n" + add
-        putter = putter.replace(add, skipped + "$SKIPINC:\n")
-    tmpl = BODY.replace(PUTTER, putter) if ring else BODY
+        loop = loop.replace(add, skipped + "$SKIPINC:\n")
+    tmpl = BODY.replace(PUTTER, loop) if ring else BODY
+    if putter:
+        tmpl = BODY.replace(PUTTER, putter.replace("{", "{{").replace("}", "}}"))
     if ring:
         hooks.setdefault("get", RING_GET)
     body = tmpl.format(default=default, **{**WORD, **hooks})
     body = body.replace(
         "    add.s32 %r60, %r60, 1;\n", f"    add.s32 %r60, %r60, {read_step};\n"
     )
+    if reader is not None:
+        body = body.replace(
+            "    mov.u32 %r60, 0;\n$RL:", f"    mov.u32 %r60, 0;\n{reader[0]}$RL:"
+        )
+        body = body.replace(f"    add.s32 %r60, %r60, {read_step};\n", reader[1])
     text = f"""
 .version 9.3
 .target sm_100a
@@ -590,6 +608,208 @@ class Records(unittest.TestCase):
         (role,) = [r for r in f.roles if r["name"] == "partition0"]
         self.assertIn("a read of the handoff ring %extern+128 is 4 of its 16 elements",
                       [s.get("msg") for s in _exprs(role["body"]) if s.get("op") == "assume"])  # fmt: skip
+
+
+# A ring of 3 records at 128 (frontend_ptx.md "Basic induction variables", affine_bounds):
+# partition1's counter c starts at n (no constant entry) beside a pointer p = 16 c stepped
+# by 16, and puts n + t (then -1) at p - 48 (c / 3) (LLVM's signed division by 3:
+# mul.hi.s32 by 0x55555556 plus the sign bit), the record of c mod 3 where c >= 0;
+# partition0's counter j (written by a mov of j + 1) beside a pointer stepped by 16 reads
+# the record of j mod 3 through LLVM's unsigned division (mul.hi.u32 by 0xAAAAAAAB, >> 1).
+MOD3_PUTTER = """    mov.u32 %r50, %r20;
+    mov.u32 %r82, 0;
+    shl.b32 %r80, %r20, 4;
+    add.s32 %r81, %r80, %r30;
+$PL:
+    setp.lt.u32 %p21, %r82, 2;
+    add.s32 %r51, %r20, %r82;
+    selp.b32 %r51, %r51, -1, %p21;
+    mul.hi.s32 %r53, %r50, 1431655766;
+    shr.u32 %r54, %r53, 31;
+    add.s32 %r55, %r53, %r54;
+    mul.lo.s32 %r56, %r55, -48;
+    add.s32 %r57, %r81, %r56;
+    st.shared.v4.b32 [%r57+128], {%r51, %r51, %r51, %r51};
+    mbarrier.arrive.shared::cta.b64 %rd30, [global_smem+72];
+    @!%p21 bra $RET;
+    and.b32 %r52, %r82, 1;
+$PW:
+    mbarrier.try_wait.parity.shared::cta.b64 %p20, [global_smem+80], %r52;
+    @!%p20 bra $PW;
+    add.s32 %r50, %r50, 1;
+    add.s32 %r81, %r81, 16;
+    add.s32 %r82, %r82, 1;
+    bra.uni $PL;
+"""
+MOD3_GET = """    mul.hi.u32 %r63, %r60, -1431655765;
+    shr.u32 %r64, %r63, 1;
+    mul.lo.s32 %r65, %r64, -48;
+    add.s32 %r66, %r86, %r65;
+    ld.shared.v4.b32 {%r62, %r67, %r68, %r69}, [%r66+128];
+"""
+MOD3_READER = ("    mov.u32 %r86, %r30;\n",
+               "    add.s32 %r85, %r60, 1;\n    add.s32 %r86, %r86, 16;\n    mov.u32 %r60, %r85;\n")  # fmt: skip
+
+
+def assumes(f: "T.Facts", role: str) -> list:
+    """The messages of the KIR assumes of a role's body."""
+    (r,) = [r for r in f.roles if r["name"] == role]
+    return [s.get("msg") for s in _exprs(r["body"]) if s.get("op") == "assume"]
+
+
+class RingBounds(unittest.TestCase):
+    def test_records_mod3(self) -> None:
+        f = run(putter=MOD3_PUTTER, get=MOD3_GET, reader=MOD3_READER)
+        self.assertEqual(f.refusals, [])
+        puts, gets = (
+            events(f, "handoff_put")["partition1"],
+            events(f, "handoff_get")["partition0"],
+        )
+        # one put of 4 words in partition1's loop, one read of 4 words in partition0's
+        self.assertEqual((len(puts), len(gets)), (4, 4))
+        self.assertEqual({e["chan"] for e in puts + gets}, {"%extern+128"})
+        self.assertEqual([e for e in kir.validate(kir_of(f)) if "handoff" in e], [])
+        # c may be negative: the put assumes its record lies in the ring of 12 words
+        self.assertEqual(assumes(f, "partition1"),
+                         ["a put of the handoff ring %extern+128 is 4 of its 12 elements"])  # fmt: skip
+        # j mod 3 through the unsigned division lies in [0, 2] for any j: no assume
+        self.assertEqual(assumes(f, "partition0"), [])
+
+    def test_wrong_unsigned_magic_assumes(self) -> None:
+        # 0xAAAAAAAA is no division by 3 for every j: the read's bounds are not shown,
+        # it assumes its words lie in the ring
+        get = MOD3_GET.replace("-1431655765", "-1431655766")
+        f = run(putter=MOD3_PUTTER, get=get, reader=MOD3_READER)
+        self.assertEqual(f.refusals, [])
+        self.assertIn("a read of the handoff ring %extern+128 is 4 of its 12 elements",
+                      assumes(f, "partition0"))  # fmt: skip
+
+    def test_pointer_out_of_step_no_ring(self) -> None:
+        # a pointer stepped by 32 beside c: p - 48 (c / 3) is no remainder, no ring
+        putter = MOD3_PUTTER.replace(
+            "add.s32 %r81, %r81, 16;", "add.s32 %r81, %r81, 32;"
+        )
+        putter = putter.replace("shl.b32 %r80, %r20, 4;", "shl.b32 %r80, %r20, 5;")
+        f = run(putter=putter, get=MOD3_GET, reader=MOD3_READER)
+        self.assertIn("reaches", refusal(f))
+        self.assertNotIn("handoff", refusal(f))
+
+    def test_records_mod4_truncated_division(self) -> None:
+        # a ring of 4 records put at p - 64 trunc(c / 4) (LLVM's signed division by 4: the
+        # bias, then >>s 2), c of unknown entry: each put assumes its record lies in the ring
+        putter = MOD3_PUTTER.replace(
+            """    mul.hi.s32 %r53, %r50, 1431655766;
+    shr.u32 %r54, %r53, 31;
+    add.s32 %r55, %r53, %r54;
+    mul.lo.s32 %r56, %r55, -48;
+    add.s32 %r57, %r81, %r56;
+""",
+            """    shr.s32 %r53, %r50, 31;
+    shr.u32 %r54, %r53, 30;
+    add.s32 %r55, %r50, %r54;
+    shr.s32 %r56, %r55, 2;
+    shl.b32 %r58, %r56, 6;
+    sub.s32 %r57, %r81, %r58;
+""")  # fmt: skip
+        f = run(putter=putter, get=REC_RING_GET)
+        self.assertEqual(f.refusals, [])
+        self.assertEqual({e["chan"] for e in events(f, "handoff_put")["partition1"]},
+                         {"%extern+128"})  # fmt: skip
+        self.assertEqual(assumes(f, "partition1"),
+                         ["a put of the handoff ring %extern+128 is 4 of its 16 elements"])  # fmt: skip
+        self.assertEqual(assumes(f, "partition0"), [])
+
+    def test_words_mod3(self) -> None:
+        # one word per element: p = 4 c, the word of c mod 3
+        putter = (MOD3_PUTTER.replace("shl.b32 %r80, %r20, 4;", "shl.b32 %r80, %r20, 2;")
+                  .replace("mul.lo.s32 %r56, %r55, -48;", "mul.lo.s32 %r56, %r55, -12;")
+                  .replace("st.shared.v4.b32 [%r57+128], {%r51, %r51, %r51, %r51};",
+                           "st.shared.b32 [%r57+128], %r51;")
+                  .replace("add.s32 %r81, %r81, 16;", "add.s32 %r81, %r81, 4;"))  # fmt: skip
+        get = (MOD3_GET.replace("mul.lo.s32 %r65, %r64, -48;", "mul.lo.s32 %r65, %r64, -12;")
+               .replace("ld.shared.v4.b32 {%r62, %r67, %r68, %r69}, [%r66+128];",
+                        "ld.shared.b32 %r62, [%r66+128];"))  # fmt: skip
+        reader = (MOD3_READER[0], MOD3_READER[1].replace("%r86, 16;", "%r86, 4;"))
+        f = run(putter=putter, get=get, reader=reader)
+        self.assertEqual(f.refusals, [])
+        puts = events(f, "handoff_put")["partition1"]
+        self.assertEqual({e["chan"] for e in puts}, {"%extern+128"})
+        self.assertEqual(assumes(f, "partition1"),
+                         ["a put of the handoff ring %extern+128 is one of its 3 elements"])  # fmt: skip
+
+
+class Remainders(unittest.TestCase):
+    """interp._udiv_magic and interp.affine_bounds on expressions."""
+
+    X = E.var("x", 32)
+
+    def udiv(self, m: int, s: int):
+        p = E.bin("mul", E.ext(self.X, 64, False), E.const(m, 64))
+        q = E.trunc(E.bin("lshr", p, E.const(32, 64)), 32)
+        return E.bin("lshr", q, E.const(s, 32)) if s else q
+
+    def test_udiv_magic(self) -> None:
+        self.assertEqual(interp._udiv_magic(self.udiv(0xAAAAAAAB, 1)), (self.X, 3))
+        self.assertEqual(interp._udiv_magic(self.udiv(0xCCCCCCCD, 2)), (self.X, 5))
+        self.assertIsNone(interp._udiv_magic(self.udiv(0xAAAAAAAA, 1)))
+        self.assertIsNone(
+            interp._udiv_magic(self.udiv(0x55555556, 0))
+        )  # x / 3 fails at 2^32 - 1
+
+    def test_udiv_magic_divides(self) -> None:
+        # the claim: a recognized form is x udiv d for every 32-bit x
+        for m, s in (
+            (0xAAAAAAAB, 1),
+            (0xCCCCCCCD, 2),
+            (0x24924925, 0),
+            (0xAAAAAAAB, 3),
+        ):
+            got = interp._udiv_magic(self.udiv(m, s))
+            if got is None:
+                continue
+            d = got[1]
+            for x in (0, 1, d - 1, d, 2**31 - 1, 2**31, 2**32 - 2, 2**32 - 1, 12345678):
+                self.assertEqual((x * m) >> (32 + s), x // d, (m, s, x))
+
+    def test_affine_bounds(self) -> None:
+        c, p = E.var("c", 32), E.var("p", 32)
+        q = self.udiv(0xAAAAAAAB, 1)
+        q = E.subst(q, {"x": c})
+        e = E.bin(
+            "add", E.bin("sub", p, E.bin("mul", q, E.const(48, 32))), E.const(128, 32)
+        )
+        n = E.var("n", 32)
+        affine = {
+            "c": (n, 1, 32, 7, 100),
+            "p": (E.bin("shl", n, E.const(4, 32)), 16, 32, 7, 100),
+        }
+        self.assertEqual(interp.affine_bounds(affine, e), (128, 160, True))
+        # the signed division needs c >= 0: not exact
+        h = E.trunc(E.bin("lshr", E.bin("mul", E.ext(c, 64, True), E.const(0x55555556, 64)),
+                          E.const(32, 64)), 32)  # fmt: skip
+        sq = E.bin("add", h, E.bin("lshr", h, E.const(31, 32)))
+        e2 = E.bin(
+            "add", E.bin("add", p, E.bin("mul", sq, E.const(-48, 32))), E.const(128, 32)
+        )
+        self.assertEqual(interp.affine_bounds(affine, e2), (128, 160, False))
+        self.assertIsNone(interp.affine_bounds(affine, e2, nonneg=False) and None)
+        # with c's entry constant (c >= 0 over the budget) it is exact
+        affine0 = {
+            "c": (E.const(0, 32), 1, 32, 7, 100),
+            "p": (E.const(0, 32), 16, 32, 7, 100),
+        }
+        self.assertEqual(interp.affine_bounds(affine0, e2), (128, 160, True))
+        # LLVM's signed division by 4, truncated: (c + bias) >>s 2, the bias c's sign bits
+        bias = E.bin("lshr", E.bin("ashr", c, E.const(31, 32)), E.const(30, 32))
+        tq = E.bin("ashr", E.bin("add", c, bias), E.const(2, 32))
+        e3 = E.bin(
+            "add", E.bin("sub", p, E.bin("shl", tq, E.const(6, 32))), E.const(128, 32)
+        )
+        self.assertEqual(interp.affine_bounds(affine, e3), (128, 176, False))
+        self.assertEqual(interp.affine_bounds(affine0, e3), (128, 176, True))
+        # entries that do not cancel (p's is not 16 times c's): no bounds
+        bad = {**affine, "p": (E.bin("shl", n, E.const(3, 32)), 16, 32, 7, 100)}
+        self.assertIsNone(interp.affine_bounds(bad, e))
 
 
 if __name__ == "__main__":

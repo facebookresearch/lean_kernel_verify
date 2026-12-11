@@ -682,3 +682,11 @@ First public release.
   one word) are ring loads. In the translation with channels it is one `handoff_put` and
   `handoff_get` per word with the element's `index` (KIR changes 17, 22 unchanged). Before,
   such values stayed Data to the reader (`tests/ptx/test_handoffs.py` `Records`).
+- PTX translation: handoff ring bounds from remainders by any constant. Where the induction
+  variables give a ring store no bounds, `affine_bounds` relates loop slots whatever their
+  entries (strength-reduced pointers stepped beside a counter, a counter written by a `mov` of
+  its increment) and pairs a x with -a d q, q LLVM's quotient of x by d: unsigned magic
+  division (exact for every x, Granlund and Montgomery), signed division by 2^j or by another
+  constant (taking x >= 0 where x's bounds do not show it: then each put and read of the
+  ring assumes it lies in the ring). A ring of 3 records indexed modulo 3 was refused
+  (`tests/ptx/test_handoffs.py` `RingBounds`, `Remainders`).
