@@ -224,7 +224,7 @@ EVENT_FIELDS = {
     "proxy_fence": (set(), {"warp", "lane", "cluster"}),
     "tmap_write": ({"base", "addr", "warp"}, set()),
     "warp_sync": (set(), set()),
-    "handoff_put": ({"chan", "value"}, {"index"}),
+    "handoff_put": ({"chan", "value"}, {"index", "cta", "bar", "idx"}),
     "handoff_get": ({"chan", "var"}, {"index"}),
     "gsig": ({"tensor", "index", "value"}, {"data_lo"}),
     "gwait": ({"tensor", "index", "target"}, {"timeout", "var", "w"}),
@@ -832,8 +832,12 @@ class _Checker:
             self.expr_w(f"{path}.index", s["index"], scope)
         if ev == "handoff_get":
             self.bind(f"{path}.var", s["var"], 32, scope)
-        else:
-            self.expr_w(f"{path}.value", s["value"], scope)
+            return
+        self.expr_w(f"{path}.value", s["value"], scope)
+        # an asynchronous put (change 36): all three or none (`cta`, `bar` and `idx` are
+        # checked as every event's)
+        if len([k for k in ("cta", "bar", "idx") if k in s]) not in (0, 3):
+            self.err(path, "an asynchronous handoff_put needs `cta`, `bar` and `idx`")
 
     def check_handoffs(self, roles):
         """The putters of a channel: one role or parts of one (a role "group"); a putter

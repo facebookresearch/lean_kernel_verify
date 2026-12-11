@@ -514,8 +514,9 @@ inductive Ev where
   /-- A full-warp `.sync` instruction of every warp of the role (P1-2, KIR `warp_sync`). -/
   | warpSync
   /-- The role's value of element `idx` of handoff channel `chan` changed (KIR changes 17
-  and 23, `handoff_put`). -/
-  | handoffPut (chan : String) (idx : Int)
+  and 23, `handoff_put`); with `dst`, an asynchronous put into that element of the CTA of
+  `dst`, landing on slot `dst` (KIR change 36). -/
+  | handoffPut (chan : String) (idx : Int) (dst : Option Slot)
   /-- A `handoff_get` of element `idx` of channel `chan`: the value the putter recorded at its
   `k`-th arrive on slot `s`, the getter's last wait being its `k`-th on `s` (counting from
   0). -/
@@ -719,6 +720,9 @@ structure St where
   /-- KIR change 32: the slots the role waited on, the most recently waited first. -/
   waitOrder : List Slot := []
   records : Handoffs := {}
+  /-- KIR change 36: the role's asynchronous puts so far per channel element and destination
+  slot. -/
+  asyncPuts : Std.HashMap ((String × Int) × (Nat × Nat × Nat)) Nat := {}
   /-- KIR change 18: claims made so far per word (the role instance's claim number), the
   role's claims, tagged stores and claimed words (`RoleTrace`), and the CTA's relay slots
   (carried from role to role, `evalCta`). -/
@@ -1232,6 +1236,14 @@ def txBytes (loc : Loc) (what : String) (e : Expr) : M Int := do
   if n < 0 then throwAt loc s!"{what}: negative byte count {n} (transaction counts are unsigned)"
   return n
 
+/-- KIR change 36: the handoff channels the statements put asynchronously (into a CTA's slot). -/
+partial def stmtsAsyncChans (ss : List Stmt) : List String := ss.foldl (fun acc s => acc ++ match s with
+  | .event (.handoff_put c _ _ (some _) _) => [c]
+  | .«for» _ _ _ _ b _ => stmtsAsyncChans b
+  | .«while» _ b _ _ => stmtsAsyncChans b
+  | .«if» _ t e _ => stmtsAsyncChans t ++ stmtsAsyncChans e
+  | _ => []) []
+
 def execEvent : Event → M Unit
   | .bar_init bar idx count loc => do
     let s ← slotAt loc bar idx (← read).rank
@@ -1340,11 +1352,24 @@ def execEvent : Event → M Unit
   | .tmap_write base addr warp loc => do
     emit loc (.tmapWrite (← evalInt loc warp) base (← evalInt loc addr))
   | .warp_sync loc => emit loc .warpSync
-  | .handoff_put chan value index loc => do
+  | .handoff_put chan value index async loc => do
     let v ← evalInt loc value
-    let i ← (index.mapM (evalInt loc) : M (Option Int))
-    modify fun st => { st with chans := st.chans.insert (chan, i.getD 0) v }
-    emit loc (.handoffPut chan (i.getD 0))
+    let i := (← (index.mapM (evalInt loc) : M (Option Int))).getD 0
+    match async with
+    | none =>
+      modify fun st => { st with chans := st.chans.insert (chan, i) v }
+      emit loc (.handoffPut chan i none)
+    | some (cta, bar, idx) =>
+      -- KIR change 36: recorded where it lands, for its number among this role's async puts
+      -- of the element on that slot (the reader's wait of that number on the slot reads it)
+      let s ← slotOf loc bar idx (← ctaOf loc "handoff_put" (some cta))
+      let st ← get
+      let k := st.asyncPuts.getD ((chan, i), s.key) 0
+      if st.records[((chan, i), s.key, k)]?.any (· != v) then
+        throwK loc .limit s!"handoff {elemName (chan, i)}: its putter roles put different values with their async put {k + 1} into {bar}[{s.idx}] of CTA rank {s.cta} (KIR change 36)"
+      set { st with asyncPuts := st.asyncPuts.insert ((chan, i), s.key) (k + 1),
+                    records := st.records.insert ((chan, i), s.key, k) v }
+      emit loc (.handoffPut chan i (some s))
   | .handoff_get chan var index loc => do
     let i := (← (index.mapM (evalInt loc) : M (Option Int))).getD 0
     let st ← get
@@ -1360,7 +1385,10 @@ def execEvent : Event → M Unit
       set { st with env := st.env.insert var ⟨32, BitVec.ofInt 32 v⟩ }
       emit loc (.handoff chan i s' k')
     | none =>
-      let bar := (((← read).host.barriers[s.bar]?).map (·.decl.name)).getD "?"
+      let h := (← read).host
+      let bar := ((h.barriers[s.bar]?).map (·.decl.name)).getD "?"
+      if h.kernel.roles.any fun r => (stmtsAsyncChans r.body).contains chan then
+        throwK loc .limit s!"handoff {elemName (chan, i)}: no asynchronous put into {bar}[{s.idx}] of this CTA is recorded for this role's wait {k + 1} on that slot (KIR change 36)"
       throwK loc .limit s!"handoff {elemName (chan, i)}: its putter role recorded no value at its arrive {k + 1} on {bar}[{s.idx}], which this role's wait {k + 1} on that slot pairs with (KIR change 17)"
   | .gsig tensor idx v data loc => do
     let w ← wordOf loc tensor (← evalInt loc idx)
@@ -1511,7 +1539,7 @@ def Event.locOf : Event → Loc
   | .bulk_store _ _ _ _ _ _ _ _ l | .bulk_commit l | .bulk_wait _ l
   | .smem_write _ _ _ _ _ _ _ _ _ _ _ l | .smem_read _ _ _ _ _ _ _ l | .proxy_fence _ _ _ l
   | .tmap_write _ _ _ l | .warp_sync l
-  | .handoff_put _ _ _ l | .handoff_get _ _ _ l | .gsig _ _ _ _ l | .gwait _ _ _ _ l
+  | .handoff_put _ _ _ _ l | .handoff_get _ _ _ l | .gsig _ _ _ _ l | .gwait _ _ _ _ l
   | .gclaim _ _ _ _ _ l | .rput _ _ _ _ l | .rget _ _ _ _ _ l | .gtake _ _ _ _ _ l | .gdirty _ _ l
   | .unknown _ _ _ l => l
 
@@ -1709,7 +1737,7 @@ def Host.clusterOf (h : Host) (pid : Nat × Nat × Nat) : Nat × Nat × Nat :=
 mutual
 /-- The handoff channels a statement puts (`true`) and gets (`false`). -/
 def Stmt.handoffs : Stmt → List (Bool × String)
-  | .event (.handoff_put c _ _ _) => [(true, c)]
+  | .event (.handoff_put c _ _ _ _) => [(true, c)]
   | .event (.handoff_get c _ _ _) => [(false, c)]
   | .«for» _ _ _ _ b _ => stmtsHandoffs b
   | .«while» _ b _ _ => stmtsHandoffs b
@@ -1841,7 +1869,7 @@ def checkHandoffs (k : Kernel) (r : Run) (putters : Std.HashMap String (List Nat
     let mut puts : Std.HashMap (Nat × String × Int) (Array Nat) := {}
     for t in c.roles do
       for (e, i) in t.events.zipIdx do
-        if let .handoffPut ch j := e.ev then
+        if let .handoffPut ch j none := e.ev then
           puts := puts.insert (t.role, ch, j) ((puts.getD (t.role, ch, j) #[]).push i)
     let mut memo : Std.HashMap (Nat × (Nat × Nat × Nat)) (Option (String × Array (Nat × Array (Nat × Nat)))) := {}
     for (t, p, ch, s, j) in reads do
@@ -1970,9 +1998,67 @@ def evalCta (h : Host) (order : List Nat) (ci : Nat) : Except EvalError CtaTrace
   Id.run (evalCtaWith h order ci fun ri r records relay =>
     pure (runRoleRun h pid ri r rank records ci relay)).run
 
+/-- KIR change 36: the putter roles of a kernel with asynchronous handoff puts (`handoffPlan`),
+none for any other kernel. -/
+def asyncPutters (k : Kernel) : Option (Nat → Bool) :=
+  if k.roles.any (fun r => !(stmtsAsyncChans r.body).isEmpty) then
+    match handoffPlan k with
+    | .ok (putters, _) => some fun ri => putters.toList.any (·.2.contains ri)
+    | .error _ => none
+  else none
+
+/-- `evalAll` for a kernel with asynchronous handoff puts (KIR change 36): per cluster, the
+putter roles (`isPutter`) of every CTA of the cluster run before any other role of it, so that
+an asynchronous put's record exists in the CTA it lands in when that CTA's readers run; the
+handoff records are carried across the cluster's CTAs (slot keys hold their CTA's rank, so the
+records of different CTAs do not mix) and each CTA's relay slots from role to role, as
+`evalCtaWith`; the clusters in parallel tasks; the first error in cluster order (by first CTA),
+then in run order, stands. -/
+def evalAllAsync (h : Host) (order : List Nat) (isPutter : Nat → Bool) (ref : Bool := false) :
+    Except EvalError (Array CtaTrace) := do
+  let (gx, gy, gz) := h.grid
+  let n := gx * gy * gz
+  let roles := h.kernel.roles.toArray
+  let mut byCluster : Std.HashMap (Nat × Nat × Nat) (Array Nat) := {}
+  let mut keys : Array (Nat × Nat × Nat) := #[]
+  for ci in [0:n] do
+    let cid := h.clusterOf (h.pidAt ci)
+    unless byCluster.contains cid do keys := keys.push cid
+    byCluster := byCluster.insert cid ((byCluster.getD cid #[]).push ci)
+  let empty : RoleTrace := { role := 0, events := #[], stopped := false }
+  let runCluster (cs : Array Nat) : Except EvalError (Array (Nat × CtaTrace)) := do
+    let mut traces : Array (Array RoleTrace) := cs.map fun _ => Array.replicate roles.size empty
+    let mut relays : Array Relay := cs.map fun _ => {}
+    let mut records : Handoffs := {}
+    for pass in [true, false] do
+      for (ci, j) in cs.zipIdx do
+        let pid := h.pidAt ci
+        for ri in order do
+          if isPutter ri != pass then continue
+          if let some role := roles[ri]? then
+            let rr := runRoleRun h pid ri role (h.rankOf pid) records ci relays[j]! (ref := ref)
+            match rr.trace with
+            | .error e => throw e
+            | .ok t =>
+              traces := traces.modify j (·.set! ri t)
+              records := rr.records
+              -- a putter blocked at a take never writes its later slots
+              relays := relays.set! j (if t.blocked then
+                (relayChans false role.body).foldl (fun m c => m.insert (blockedKey c) 1) rr.relay
+                else rr.relay)
+    return cs.zipIdx.map fun (ci, j) => (ci, { pid := h.pidAt ci, roles := traces[j]!, rank := h.rankOf (h.pidAt ci) })
+  let xs := parMap (fun cid => runCluster (byCluster.getD cid #[])) keys
+  let mut out : Array (Option CtaTrace) := Array.replicate n none
+  for x in xs do
+    for (ci, t) in ← x do
+      out := out.set! ci (some t)
+  return out.filterMap id
+
 /-- Every CTA of the grid (x-fastest order), each CTA's roles in `order`, the CTAs in parallel
-tasks (`parMap`); the first error in CTA order stands, as in a loop that stops there. -/
+tasks (`parMap`); the first error in CTA order stands, as in a loop that stops there. A kernel
+with asynchronous handoff puts goes a cluster at a time (`evalAllAsync`, KIR change 36). -/
 def evalAll (h : Host) (order : List Nat) : Except EvalError (Array CtaTrace) := do
+  if let some isPutter := asyncPutters h.kernel then return ← evalAllAsync h order isPutter
   let (gx, gy, gz) := h.grid
   let n := gx * gy * gz
   let xs := parMap (evalCta h order) (Array.range n)

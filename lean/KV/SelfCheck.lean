@@ -65,6 +65,8 @@ namespace KV.SelfCheck
 `order` with its handoff records and relay slots carried from role to role, each role run with
 the reference lane loops (`Ctx.ref`); the first error stops the loop. -/
 def evalAllRef (h : Host) (order : List Nat) : Except EvalError (Array CtaTrace) := do
+  -- KIR change 36: asynchronous puts land in other CTAs, so a cluster at a time
+  if let some isPutter := asyncPutters h.kernel then return ← evalAllAsync h order isPutter (ref := true)
   let roles := h.kernel.roles.toArray
   let (gx, gy, gz) := h.grid
   let mut ctas := Array.emptyWithCapacity (gx * gy * gz)

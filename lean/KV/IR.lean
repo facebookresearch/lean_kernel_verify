@@ -222,8 +222,13 @@ inductive Event where
   /-- The role's value of element `index` (absent: 0) of handoff channel `chan` (a
   shared-memory word another role reads; a ring's elements are its words, KIR change 22) is
   now `value` (w=32); each later `arrive` of the role records it for that arrive (KIR change
-  17). -/
-  | handoff_put (chan : String) (value : Expr) (index : Option Expr) (loc : Loc)
+  17). With `async` = (`cta`, `bar`, `idx`) (KIR change 36) it is an asynchronous put
+  (`st.async`) instead: `value` lands in element `index` of the channel in the CTA of rank
+  `cta` of the cluster, completing its bytes on slot (`bar`, `idx`) there; it is recorded
+  for the put's number on that slot (this role's async puts on it so far, from 0), and the
+  role's own value of the element does not change. -/
+  | handoff_put (chan : String) (value : Expr) (index : Option Expr)
+      (async : Option (Expr × String × Expr)) (loc : Loc)
   /-- `var` (w=32) := the value of element `index` (absent: 0) of handoff channel `chan` at
   the putter role's k-th `arrive` on slot s, where s is the slot of this role's last `wait`
   and that wait its k-th on s (KIR changes 17, 22). -/

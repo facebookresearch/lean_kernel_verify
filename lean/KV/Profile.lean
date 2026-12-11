@@ -15,7 +15,9 @@ under lean/). `frontend/emit_lean.py --profile LOG[:N]` writes, instead of `#lkv
 (KIND: 0 a P0 KIR, 1 a P1 KIR, 2 a P0-6 KIR, as `checkAll`; SPECS: the KIR's specs, as
 `#lkv_check`), which evaluates `kernel` on
 `input` as `KV.eval` does, but one CTA after another (`evalCtaWith`, each role run timed; a run
-with sync tensors: its first pass), and appends to LOG, as it goes:
+with sync tensors: its first pass; a kernel with asynchronous handoff puts, KIR change 36,
+without the other CTAs' puts, so its readers of them stop there), and appends to LOG, as it
+goes:
 
   RUN cta=<ci> role=<name> ms=<t> nodes=<n> ...           every role run of the first 2 CTAs
   CTA <ci> <ms> roles=<n>                                 per CTA

@@ -39,7 +39,7 @@
 #    written by gsync/make_fixtures.py into $LKV_TEST_OUT/gen/gsync) against gsync/expected.txt
 #    (P0-1..P0-5 and P0-7) and gsync/expected_messages.txt.
 # 6. The same for every tests/lean/handoff fixture (handoffs through shared memory, kir.md
-#    changes 17, 22, 28, 32; written by handoff/make_fixtures.py into $LKV_TEST_OUT/gen/handoff)
+#    changes 17, 22, 28, 32, 36; written by handoff/make_fixtures.py into $LKV_TEST_OUT/gen/handoff)
 #    against handoff/expected.txt (P0-1..P0-5) and handoff/expected_messages.txt.
 # 7. fast_paths.lean: the evaluator's lane loops give what the zips and lane-state loops they
 #    replace give, on synthetic operands. Self-checks (lean/KV/SelfCheck.lean, written after the
@@ -226,7 +226,7 @@ check_fixtures nb "$OUT/gen/nb" P0-6
 # P0 verdicts, then P0-7, per input against gsync/expected.txt.
 check_fixtures gsync "$OUT/gen/gsync" P0-1 P0-2 P0-3 P0-4 P0-5 P0-7
 
-# Handoff fixtures (kir.md changes 17, 22, 28, 32; written by handoff/make_fixtures.py): the five P0
+# Handoff fixtures (kir.md changes 17, 22, 28, 32, 36; written by handoff/make_fixtures.py): the five P0
 # verdicts per input against handoff/expected.txt.
 check_fixtures handoff "$OUT/gen/handoff" P0-1 P0-2 P0-3 P0-4 P0-5
 

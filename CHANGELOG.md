@@ -759,3 +759,10 @@ First public release.
   staged by the threads `t < 28` with `8 t < n - 224 tile`) is checked as a write under a
   data predicate over the bytes of every thread its mask's static conjuncts allow (through
   LLVM's `not (a or b)`); it was refused (`tests/ptx/test_bulk.py` `RuntimeLanes`).
+- KIR change 36: asynchronous handoff puts. A `handoff_put` with `cta`, `bar` and `idx` is an
+  `st.async` relay of a value into a channel element of another CTA of the cluster, landing on
+  that CTA's slot. Lean records it in the destination CTA, evaluates a KIR with such puts a
+  cluster at a time (its putters first), and shows each read from the cluster's barrier ledger:
+  the put landed before the read (the slot's phases are the putter's rounds), and the putter's
+  next round and next put follow the read (`KV/Spec/Handoff.lean` `asyncUnshown`;
+  `tests/lean/handoff` `async_relay`, `async_relay_own`).

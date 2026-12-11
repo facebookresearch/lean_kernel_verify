@@ -35,6 +35,69 @@ cluster has a role trace that stopped (no ledger) or whose ledger did not conver
 namespace KV
 namespace Handoff
 
+/-- KIR change 36: why the ledger `L` does not show the open read `o` (its wait `w` on slot
+ledger `sw`, of cluster role `g`) of the `o.k`-th asynchronous put into its slot, made at trace
+position `a` of cluster role `gp` (a putter role of any CTA of the cluster), or none:
+
+1. the put landed before the read: the wait's phase lower bound L is at least `o.k + 1`, and
+   the slot's phases are the putter's alone, one round each: no other role arrives or moves
+   bytes on the slot; each of the putter's arrives brings the slot's count; its transaction
+   events alternate an expect_tx and a landing of the same bytes, the j-th expect_tx before
+   its j-th arrive and the j-th landing before its (j+1)-th; and its landing of round
+   `o.k + 1` is the put's (in its trace, only puts of the instruction's other words lie
+   between them). Then phase j needs exactly the bytes of the j-th landing, so phase
+   L ≥ o.k + 1 completed only after the put landed;
+2. nothing overwrites it before the read: the putter's next event on the slot after the put
+   (the next round's) and its next put of the element into that CTA each follow a wait of the
+   putter whose phase cannot complete from the arrivals that may precede the read
+   (`arrivalsMayPrecede`), or the read itself in the putter's program order where the
+   putter reads its own put, so no later round lands or expects bytes on the slot, and the
+   element keeps the put's value, until the read happened. -/
+def asyncUnshown (L : Array SlotLedger) (bounds : Array (Array WaitPos)) (sizes : Array Nat)
+    (roles : Array RoleTrace) (g sw : Nat) (w : WaitRec) (o : OpenRead) (gp a : Nat) : Option String := Id.run do
+  let R := L[sw]!
+  if w.minPhase < o.k + 1 then
+    return some s!"its wait's phase lower bound {w.minPhase} does not reach the round of the async put ({o.k + 1})"
+  if R.roles.any (fun rs => rs.role != gp && (!rs.arrivals.isEmpty || !rs.tx.isEmpty)) then
+    return some "another role arrives or moves bytes on its slot than the async putter"
+  let some P := R.roles.find? (·.role == gp)
+    | return some "the async putter has no events on its slot"
+  let steps := P.arrivals.zipIdx.map fun ((_, tot), j) => tot - (if j == 0 then 0 else P.arrivals[j - 1]!.2)
+  unless steps.all (· == R.count) do
+    return some "an arrive of the async putter does not bring the slot's count"
+  let n := P.tx.size / 2
+  let paired := P.tx.size % 2 == 0 && (List.range n).all fun j =>
+    let e := P.tx[2 * j]!
+    let l := P.tx[2 * j + 1]!
+    !e.load && l.load && e.bytes == l.bytes && e.arrivedBefore == j * R.count && l.arrivedBefore ≤ (j + 1) * R.count
+  unless paired do
+    return some "the async putter's transaction events on its slot are not one expect_tx and one landing of the same bytes per round"
+  let some land := P.tx[2 * o.k + 1]?
+    | return some "the async putter has no landing on its slot for the round of its put"
+  let some Pt := roles[gp]? | return some "no trace of the async putter"
+  -- the landing and the put are one instruction's: only its other words' puts between them
+  let (lo, hi) := if land.pos < a then (land.pos, a) else (a, land.pos)
+  let apart := lo == hi || (List.range (hi - lo - 1)).any fun j =>
+    match (Pt.events[lo + 1 + j]?.map (·.ev) : Option Ev) with
+    | some (.handoffPut _ _ (some _)) => false
+    | _ => true
+  if apart then
+    return some "the async putter's landing of the put's round is not the put's"
+  -- 2: the next round on the slot and the next put of the element into the CTA follow the read
+  let nextSlot := (P.tx.map (·.pos) ++ P.arrivals.map (·.1)).foldl (fun m q => if a < q && q < m then q else m) sizes[gp]!
+  let nextPut := ((Pt.events.zipIdx.find? fun (e, q) => a < q && match e.ev with
+    | .handoffPut ch j (some d) => ch == o.chan.1 && j == o.chan.2 && d.cta == o.slot.cta
+    | _ => false).map (·.2)).getD sizes[gp]!
+  for nx in [nextSlot, nextPut] do
+    if nx < sizes[gp]! then
+      -- the putter reading its own put: its program order, else a wait of it after the put
+      let ordered := if gp == g then o.pos < nx else (bounds[gp]?.getD #[]).any fun (q, s', k) =>
+        a < q && q < nx && 0 < k &&
+          arrivalsMayPrecede L bounds sizes g o.pos s' (k * L[s']!.count) < k * L[s']!.count
+      unless ordered do
+        return some s!"the async putter's next {if nx == nextSlot then "round on its slot" else "put of the channel into its CTA"} ({(Pt.events[nx]?.map (·.loc)).getD ""}) follows no wait whose phase cannot complete before the read"
+  return none
+
 /-- Why the ledger `L` of the cluster `cl` does not show the open read `o` of CTA `c`, or
 none (module doc). `bounds`: the cluster roles' waits with their phase lower bounds
 (`waitBounds` with `minPhase`); `sizes`: their trace lengths; `n`: the kernel's roles. -/
@@ -49,6 +112,19 @@ def unshown (L : Array SlotLedger) (bounds : Array (Array WaitPos)) (sizes : Arr
   if w.minPhase ≤ 0 then
     return some "the phase its wait synchronizes with may complete with no arrival"
   for q in o.putters do
+    -- KIR change 36: the o.k-th asynchronous put into the read's slot, by putter role q of
+    -- any CTA of the cluster (also the reading role itself: it lands through the slot)
+    let async := Id.run do
+      for (P, gp) in roles.zipIdx do
+        if gp % n != q then continue
+        let ps := P.events.zipIdx.filterMap fun (e, p) => match e.ev with
+          | .handoffPut ch j (some d) => if ch == o.chan.1 && j == o.chan.2 && d.key == o.slot.key then some p else none
+          | _ => none
+        if let some a := ps[o.k]? then return some (gp, a)
+      return none
+    if let some (gp, a) := async then
+      if let some why := asyncUnshown L bounds sizes roles g sw w o gp a then return some why
+      continue
     if q == o.role then return some "it reads its own value"
     let gp := c.rank * n + q
     let some P := roles[gp]? | return some "no trace of a putter role"
@@ -62,7 +138,7 @@ def unshown (L : Array SlotLedger) (bounds : Array (Array WaitPos)) (sizes : Arr
       return some s!"the phase its wait synchronizes with may complete before the putter's arrive ({(P.events[a]?.map (·.loc)).getD ""})"
     -- N: the putter's next put of the element after A
     let next := (P.events.zipIdx.find? fun (e, p) => a < p && match e.ev with
-      | .handoffPut ch j => ch == o.chan.1 && j == o.chan.2
+      | .handoffPut ch j none => ch == o.chan.1 && j == o.chan.2
       | _ => false).map (·.2)
     let some nx := next | continue
     let ordered := (bounds[gp]?.getD #[]).any fun (p, s', k) =>

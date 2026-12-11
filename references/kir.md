@@ -370,6 +370,32 @@ follow items 1 to 3, 6 and 8.
     `Check.lean`), as is one whose cluster has a stopped role trace or whose ledger did not
     converge; a read of the getter's own value (change 28) is ordered in its trace only.
     No KIR field changes.
+36. **Asynchronous handoff puts.** A `handoff_put` may carry `cta` (w=32 Expr), `bar` and
+    `idx` (all three or none): an asynchronous put (`st.async` with
+    `mbarrier::complete_tx`) of `value` into element `index` of channel `chan` in the CTA
+    of rank `cta` of the cluster, whose bytes complete on slot (`bar`, `idx`) of that CTA
+    (the KIR has that landing as a `complete_tx` of the putter role next to the put, or
+    next to the puts of the instruction's words). Lean records the value for the put's
+    number on that slot (the putter role's asynchronous puts of the element on it so far,
+    from 0), in the destination CTA; a `handoff_get` whose most recent recorded wait (change
+    32) is the reader's k-th on that slot reads the k-th put. The
+    putter role's own value of the element does not change. A kernel with asynchronous
+    puts is evaluated a cluster at a time, the putter roles of every CTA of the cluster
+    before its other roles. The read is shown from the cluster's barrier ledger
+    (`KV/Spec/Handoff.lean`, `asyncUnshown`) when (1) the put landed before the read: the
+    reader's wait synchronizes with phase k + 1 or later (`minPhase`), and the slot's phases
+    are the putter's rounds alone (no other role arrives or moves bytes on the slot; each of
+    the putter's arrives brings the slot's count; its transaction events alternate an
+    `expect_tx` and a landing of the same bytes, the j-th `expect_tx` before its j-th arrive
+    and the j-th landing before its (j+1)-th; the landing of round k + 1 is the put's: only
+    puts of the instruction's other words lie between them in the putter's trace), so
+    phase k + 1 needs the put's bytes; and (2) nothing overwrites it before the read: the
+    putter's next event on the slot and its next put of the element into that CTA each
+    follow a wait of the putter whose phase cannot complete from the arrivals that may
+    precede the read. A read not shown, or one whose slot no put reaches, is a limit of the
+    model (no spec holds); so is a putter that reads what another CTA's putter puts
+    asynchronously (the putters run before any record of the other's exists). IR.lean's
+    `handoff_put` gained the field `async`.
 ## Top level
 
 ```json
@@ -590,7 +616,7 @@ Tagged by `"ev"`; all carry `loc`.
 | `warp_sync` (P1-2)             | (no field) a full-warp `.sync` instruction of every lane of every warp of the role: `bar.warp.sync` or `elect.sync` with the full member mask, which no lane of a warp leaves before every lane of that warp executed it (change 20)                                                                                                                                                                                                                                             |
 | `smem_read` (P1-3)             | `sym`, `offsets` TExpr (byte offsets), `bytes` (positive int: bytes at each offset), optional `mask` (null or a w=1 TExpr of the offsets' shape), optional `warp` and `lane` (as `smem_write`'s; `warp` absent: the reads of some threads of the role), optional `cta`: a generic-proxy read of shared memory (change 24) |
 | `proxy_fence` (P1-3)           | optional `warp` and `lane` (absent: every thread of the role), optional `cluster` bool: a bi-directional `fence.proxy.async`, with no state space or `.shared::cluster` (`cluster`: orders the shared memory of every CTA of the cluster) or `.shared::cta` (its own CTA's) (change 24) |
-| `handoff_put`                  | `chan` (string), `value` (w=32 Expr), optional `index` (w=32 Expr, default 0): the role's new value of element `index` of handoff channel `chan` (changes 17, 22) |
+| `handoff_put`                  | `chan` (string), `value` (w=32 Expr), optional `index` (w=32 Expr, default 0): the role's new value of element `index` of handoff channel `chan` (changes 17, 22); optional `cta` (w=32 Expr), `bar`, `idx` (all three or none): an asynchronous put into that element of the CTA of rank `cta`, landing on slot (`bar`, `idx`) there (change 36) |
 | `handoff_get`                  | `chan` (string), `var` (string, bound at w=32), optional `index` (w=32 Expr, default 0): the value of element `index` of `chan` at the putter's arrive that this role's last wait pairs with (changes 17, 22) |
 | `gsig`                         | `tensor` (a sync tensor), `index` (w=32/64 Expr: element offset), `value` (the word's width), `data_lo` (optional bool, 64-bit words): a store of `value` to the word (change 18) |
 | `gwait`                        | `tensor` (a 64-bit sync tensor), `index`, `target` (w=32), optional `var` and `w` (32) together, optional `timeout` bool (the spin has a trap-on-timeout exit, taken to be never taken; for audit, IR.lean omits it): a take, which returns once the word's tag is `target` and binds `var` to the value half of that tag's store (change 18) |

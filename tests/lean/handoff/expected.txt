@@ -1,4 +1,4 @@
-# Handoff fixtures (kir.md changes 17, 22, 28, 32; written by make_fixtures.py): fixture, input,
+# Handoff fixtures (kir.md changes 17, 22, 28, 32, 36; written by make_fixtures.py): fixture, input,
 # then the verdicts of P0-1 P0-2 P0-3 P0-4 P0-5 (run_all.sh, section 6). UNDECIDED: a refuted
 # theorem without a certain counterexample (Lean prints `UNDECIDED <input> <spec>` besides the
 # spec's VERDICT line).
@@ -26,3 +26,25 @@ multi                     early            UNDECIDED UNDECIDED UNDECIDED UNDECID
 # (unordered).
 later                     later            PASS PASS PASS PASS PASS
 later                     unordered        UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED
+# async_relay (change 36): rank 0 st.async's each round's tile into both CTAs of the pair, each
+# landing ordered before its reader's wait (expect_tx of the same bytes, the slot's phases the
+# putter's rounds) and each next round after the readers' acks (t3); every other input breaks
+# one condition, a limit: no ack wait (the next round may land first), no put into CTA 1, no
+# expect_tx, a stale repeated parity, another role's landing, two arrives per round, the put
+# apart from its landing, an expect_tx of other bytes than the landing's; two_words: a
+# two-word record per round (one landing, the elements' puts next to it) reads both words.
+async_relay               t3               PASS PASS PASS PASS PASS
+async_relay               no_ack_wait      UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED
+async_relay               no_put_to_cta1   UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED
+async_relay               no_expect        UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED
+async_relay               stale_parity     UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED
+async_relay               other_landing    UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED
+async_relay               two_arrives      UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED
+async_relay               put_apart        UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED
+async_relay               bytes_differ     UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED
+async_relay               two_words        PASS PASS PASS PASS PASS
+# async_relay_own (change 36): every CTA's scheduler role also reads the tile after its own
+# `full` (and acks): rank 0's reads its own put, ordered by its program order (own); reading
+# round r - 1's tile only after round r's puts is a limit (own_late).
+async_relay_own           own              PASS PASS PASS PASS PASS
+async_relay_own           own_late         UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED

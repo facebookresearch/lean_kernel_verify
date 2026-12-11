@@ -537,6 +537,18 @@ MUTATIONS = [
         "expected a string",
     ),
     (
+        "handoff",
+        "an asynchronous handoff_put without its slot (KIR change 36)",
+        lambda k: put_ev(k).update(cta=c(0)),
+        "an asynchronous handoff_put needs `cta`, `bar` and `idx`",
+    ),
+    (
+        "handoff",
+        "an asynchronous handoff_put landing on an unknown barrier",
+        lambda k: put_ev(k).update(cta=c(0), bar="nope", idx=c(0)),
+        "unknown barrier 'nope'",
+    ),
+    (
         "assume",
         "an assume with an i32 condition (KIR change 16)",
         lambda k: assume_stmt(k).update(cond=c(1)),

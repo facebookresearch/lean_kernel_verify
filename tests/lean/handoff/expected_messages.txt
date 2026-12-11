@@ -3,3 +3,11 @@ own handoff C: a role reads its own value after its next put of the channel (ow.
 cycle roles [1, 2] read handoff channels each other puts (a cycle: no role runs first; KIR change 28)
 multi handoff C: a putter's next put of the channel (mu.py:11) follows no wait that pairs with an arrive of the reading role after this read, nor do the barrier ledgers show it: the putter's next put of the channel (mu.py:11) follows no wait whose phase cannot complete before the read (KIR changes 17, 32)
 later handoff A: a putter's next put of the channel (la.py:11) follows no wait that pairs with an arrive of the reading role after this read, nor do the barrier ledgers show it: the putter's next put of the channel (la.py:11) follows no wait whose phase cannot complete before the read (KIR changes 17, 32)
+async_relay handoff tile: the waits of the reading role on the slot of its wait do not pair with the arrives on it (another arrival, transaction bytes, counts that do not sum to the slot's, or waits out of parity order), nor do the barrier ledgers show it: the async putter's next round on its slot (ar.py:6) follows no wait whose phase cannot complete before the read
+async_relay cta (1,0,0) role cons: handoff tile: no asynchronous put into full[0] of this CTA is recorded for this role's wait 1 on that slot (KIR change 36)
+async_relay nor do the barrier ledgers show it: the async putter's transaction events on its slot are not one expect_tx and one landing of the same bytes per round
+async_relay nor do the barrier ledgers show it: its wait's phase lower bound 2 does not reach the round of the async put (3)
+async_relay nor do the barrier ledgers show it: another role arrives or moves bytes on its slot than the async putter
+async_relay nor do the barrier ledgers show it: an arrive of the async putter does not bring the slot's count
+async_relay nor do the barrier ledgers show it: the async putter's landing of the put's round is not the put's
+async_relay_own nor do the barrier ledgers show it: the async putter's next round on its slot (ao.py:6) follows no wait whose phase cannot complete before the read

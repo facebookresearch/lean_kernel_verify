@@ -371,9 +371,11 @@ def event(s):
         return smem_event(ev, s, loc)
     if ev == "tmap_write":
         return ctor(ev, lstr(s["base"]), expr(s["addr"]), expr(s["warp"]), loc)
-    if ev == "handoff_put":
+    if ev == "handoff_put":  # `cta`/`bar`/`idx`: an asynchronous put (KIR change 36)
+        put = (f"(some ({expr(s['cta'])}, {lstr(s['bar'])}, {expr(s['idx'])}))"
+               if "cta" in s else "none")  # fmt: skip
         return ctor(
-            ev, lstr(s["chan"]), expr(s["value"]), opt_expr(s.get("index")), loc
+            ev, lstr(s["chan"]), expr(s["value"]), opt_expr(s.get("index")), put, loc
         )
     if ev == "handoff_get":
         return ctor(ev, lstr(s["chan"]), lstr(s["var"]), opt_expr(s.get("index")), loc)

@@ -3,12 +3,13 @@
 # This source code is licensed under the MIT license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Writes the handoff fixtures of tests/lean/handoff (kir.md changes 17, 22, 28, 32): chained
+"""Writes the handoff fixtures of tests/lean/handoff (kir.md changes 17, 22, 28, 32, 36): chained
 handoffs (a role reads a channel and puts another; its putters run first whatever the role
 order), a role that reads its own channel (after its arrive, before its next put), roles
 that read each other's channels (a cycle: a limit), reads the barrier ledgers show where
-the pairing does not (a barrier several role groups arrive on), and a read after a later wait
-on another barrier (the record of the most recent wait that has one).
+the pairing does not (a barrier several role groups arrive on), a read after a later wait
+on another barrier (the record of the most recent wait that has one), and asynchronous puts
+into the CTAs of a cluster (st.async).
 
     python3 -I tests/lean/handoff/make_fixtures.py OUT_DIR    (writes OUT_DIR/<fixture>.kir.json)
 
@@ -186,6 +187,149 @@ FIX["cycle"] = kernel(
                     gstore("x", var("w"), "cy.py:24")])],
     [inp("cycle")],
 )  # fmt: skip
+
+
+# KIR change 36: rank 0's scheduler st.async's each round's tile r*2+d into channel `tile` of
+# CTA d of the pair (expect_tx of 4 bytes and an arrive on d's `full`, then the landing),
+# after the readers' acks of the round before on its `ack`; each CTA's reader waits on its
+# `full`, reads the tile, stores x[tile] (each tile once, so P0-3 sees a wrong value) and acks
+# to rank 0 (but after the last round). MODE 1: no ack wait (the next round may overwrite the
+# tile before the read); 2: no put into CTA 1; 3: no expect_tx (a phase completes on the
+# arrive, before the bytes land); 4: the reader's last wait repeats the parity before it; 5:
+# another role of CTA 1 lands 4 bytes on its `full`; 6: two arrives of one each per round on a
+# `full` of count 2; 7: the put's event before the round's expect_tx, apart from its landing;
+# 8: the expect_tx asks for 8 bytes (the phase does not complete with the put's 4); 9: each
+# round's record is two words (elements 0 and 1 of `tile`, one landing of 8 bytes), the reader
+# storing x[tile[0]] and x[tile[1] - 94].
+def async_relay():
+    rank = b("urem", {"e": "pid", "axis": 0, "w": 32}, c(2))
+    r = var("r")
+
+    def when(cond, body, loc):
+        return if_(cond, body, [], loc)
+
+    def not_mode(*ks):
+        out = cmp("ne", var("MODE"), c(ks[0]))
+        for k in ks[1:]:
+            out = b("and", out, cmp("ne", var("MODE"), c(k)), 1)
+        return out
+
+    def remote(e, d):
+        return {**e, "cta": c(d)}
+
+    sched = [
+        when(not_mode(1), [wait("ack", b("xor", odd("r"), c(1)), "ar.py:4")], "ar.py:4")
+    ]
+    for d in (0, 1):
+        two = b("or", mode(8), mode(9), 1)
+        nbytes = {"e": "select", "c": two, "a": c(8), "b": c(4), "w": 32}
+        e = ev("expect_tx", "ar.py:6", bar="full", idx=c(0), bytes=nbytes, cta=c(d))
+        lbytes = {"e": "select", "c": mode(9), "a": c(8), "b": c(4), "w": 32}
+        land = ev(
+            "complete_tx", "ar.py:7", bar="full", idx=c(0), bytes=lbytes, cta=c(d)
+        )
+        tile = b("add", b("mul", r, c(2)), c(d))
+        p = ev(
+            "handoff_put",
+            "ar.py:7",
+            chan="tile",
+            value=tile,
+            cta=c(d),
+            bar="full",
+            idx=c(0),
+        )
+        p2 = ev("handoff_put", "ar.py:7", chan="tile", value=b("add", tile, c(100)), index=c(1),
+                cta=c(d), bar="full", idx=c(0))  # fmt: skip
+        sched += [when(mode(7), [p], "ar.py:5"), when(not_mode(3), [e], "ar.py:6"),
+                  remote(arrive("full", "ar.py:6"), d),
+                  when(mode(6), [remote(arrive("full", "ar.py:8"), d)], "ar.py:8"), land,
+                  when(not_mode(2, 7) if d == 1 else not_mode(7), [p], "ar.py:7"),
+                  when(mode(9), [p2], "ar.py:7")]  # fmt: skip
+    last = b("and", mode(4), cmp("eq", r, b("sub", var("T"), c(1))), 1)
+    par = {
+        "e": "select",
+        "c": last,
+        "a": b("and", b("sub", r, c(1)), c(1)),
+        "b": odd("r"),
+        "w": 32,
+    }
+    get2 = ev("handoff_get", "ar.py:16", chan="tile", var="t2", index=c(1))
+    cons = [wait("full", par, "ar.py:12"), get("tile", "t", "ar.py:13"),
+            gstore("x", var("t"), "ar.py:14"),
+            when(mode(9), [get2, gstore("x", b("sub", var("t2"), c(94)), "ar.py:17")], "ar.py:16"),
+            when(cmp("slt", b("add", r, c(1)), var("T")), [remote(arrive("ack", "ar.py:15"), 0)],
+                 "ar.py:15")]  # fmt: skip
+    noise = ev("complete_tx", "ar.py:20", bar="full", idx=c(0), bytes=c(4), cta=c(1))
+    roles = [
+        role("sched", 1, [when(cmp("eq", rank, c(0)),
+                               [for_("r", c(0), var("T"), sched, "ar.py:3")], "ar.py:2")]),
+        role("cons", 1, [for_("r", c(0), var("T"), cons, "ar.py:11")]),
+        role("noise", 1, [when(b("and", mode(5), cmp("eq", rank, c(1)), 1), [noise], "ar.py:19")]),
+    ]  # fmt: skip
+    names = ["t3", "no_ack_wait", "no_put_to_cta1", "no_expect", "stale_parity",
+             "other_landing", "two_arrives", "put_apart", "bytes_differ", "two_words"]  # fmt: skip
+    k = kernel("async_relay", ["MODE", "T"], [("ack", 2)], roles,
+               [{**inp(n, MODE=m, T=3), "grid": [2, 1, 1], "intended_writes": {"x": "all"}}
+                for m, n in enumerate(names)])  # fmt: skip
+    k["grid"], k["cluster"] = [c(2), c(1), c(1)], [2, 1, 1]
+    k["tensors"][0].update(shape=[{"e": "select", "c": mode(9), "a": c(12), "b": c(6), "w": 32}],
+                           role="output")  # fmt: skip
+    k["barriers"].insert(0, {"name": "full", "num": c(1), "count": {
+        "e": "select", "c": mode(6), "a": c(2), "b": c(1), "w": 32}})  # fmt: skip
+    return k
+
+
+FIX["async_relay"] = async_relay()
+
+
+# KIR change 36, the putter reading its own put: as async_relay's t3 (the scheduler of rank 0
+# st.async's tile r*2+d into CTA d), but the scheduler role of every CTA also waits on its
+# own `full` each round, reads the tile, stores x[tile + 6] and acks too (`ack` counts 4):
+# rank 0's reads its own put, ordered by its program order (own). MODE 1: it reads round
+# r - 1's tile only after round r's puts, when its own next put may have overwritten it (a
+# limit).
+def async_relay_own():
+    rank = b("urem", {"e": "pid", "axis": 0, "w": 32}, c(2))
+    r = var("r")
+
+    def when(cond, body, loc):
+        return if_(cond, body, [], loc)
+
+    def remote(e, d):
+        return {**e, "cta": c(d)}
+
+    puts = [wait("ack", b("xor", odd("r"), c(1)), "ao.py:4")]
+    for d in (0, 1):
+        puts += [ev("expect_tx", "ao.py:6", bar="full", idx=c(0), bytes=c(4), cta=c(d)),
+                 remote(arrive("full", "ao.py:6"), d),
+                 ev("complete_tx", "ao.py:7", bar="full", idx=c(0), bytes=c(4), cta=c(d)),
+                 ev("handoff_put", "ao.py:7", chan="tile", value=b("add", b("mul", r, c(2)), c(d)),
+                    cta=c(d), bar="full", idx=c(0))]  # fmt: skip
+    k = b("sub", r, c(1))
+    ack = when(cmp("slt", b("add", r, c(1)), var("T")), [remote(arrive("ack", "ao.py:10"), 0)],
+               "ao.py:10")  # fmt: skip
+    read = [wait("full", odd("r"), "ao.py:9"), get("tile", "s", "ao.py:9"),
+            gstore("x", b("add", var("s"), c(6)), "ao.py:9"), ack]  # fmt: skip
+    late = [wait("full", b("and", k, c(1)), "ao.py:9"), get("tile", "s", "ao.py:9"),
+            gstore("x", b("add", var("s"), c(6)), "ao.py:9"), ack]  # fmt: skip
+    body = [when(cmp("eq", rank, c(0)), puts, "ao.py:3"),
+            when(mode(0), read, "ao.py:8"),
+            when(b("and", mode(1), cmp("sge", r, c(1)), 1), late, "ao.py:8")]  # fmt: skip
+    cons = [wait("full", odd("r"), "ao.py:12"), get("tile", "t", "ao.py:13"),
+            gstore("x", var("t"), "ao.py:14"),
+            when(cmp("slt", b("add", r, c(1)), var("T")), [remote(arrive("ack", "ao.py:15"), 0)],
+                 "ao.py:15")]  # fmt: skip
+    roles = [role("sched", 1, [for_("r", c(0), var("T"), body, "ao.py:2")]),
+             role("cons", 1, [for_("r", c(0), var("T"), cons, "ao.py:11")])]  # fmt: skip
+    k = kernel("async_relay_own", ["MODE", "T"], [("full", 1), ("ack", 4)], roles,
+               [{**inp(n, MODE=m, T=3), "grid": [2, 1, 1], "intended_writes": {"x": "all"}}
+                for m, n in enumerate(["own", "own_late"])])  # fmt: skip
+    k["grid"], k["cluster"] = [c(2), c(1), c(1)], [2, 1, 1]
+    k["tensors"][0].update(shape=[c(12)], role="output")
+    return k
+
+
+FIX["async_relay_own"] = async_relay_own()
 
 
 def fixtures():
