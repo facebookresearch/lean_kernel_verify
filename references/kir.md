@@ -413,7 +413,8 @@ follow items 1 to 3, 6 and 8.
     sizes or a view of an input tensor). The PTX translation's TTGIR assembly (also the
     raw-PTX frontend's) emits them from the launch's addresses (`frontend_ttgir.md`;
     `launch.views`: overlapping written tensors are a group, the others views of the one
-    the input's intended_writes names, else of the first).
+    the input's intended_writes names, else of the first), and so does the CuTe PTX
+    translation for its jit tensors (`frontend_cute.md`).
 
 32. **Handoff reads at the most recent recorded wait, shown by the barrier ledgers.** A
     `handoff_get` (change 17) reads the value recorded at the putters' k-th `arrive` on s for

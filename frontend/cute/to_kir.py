@@ -656,6 +656,16 @@ class PtxVariant(Variant):
         self.mark_segment_offsets()
         self.check_metadata_writes(launches)
         inputs = self.inputs(launches)
+        written = {
+            n for n, t in self.k.tensors.items() if t["uses"] & {"gstore", "gatomic"}
+        }
+        order = {n: k for k, (n, _kind, _i) in enumerate(self.host_args)}
+        for inp, (in_name, args) in zip(inputs, launches):
+            named = _named_args(self.launched, args)
+            intended = set(inp.get("intended_writes") or {})
+            views = _views(self.cls, in_name, named, written, order, intended)
+            if views:
+                inp["views"] = views
         values = facts.values or [{}] * len(records)
         for inp, record, vals in zip(inputs, records, values):
             inp["params"].update(_record_values(table, record, facts.params))
@@ -1319,6 +1329,28 @@ def _ptx_variant(case: dict, dump: dict, recs: list, launches: list, las: list):
     leaves = [x for p in rec["params"] if not p["constexpr"] for x in p["leaves"]]
     table = _jit_named(T.param_table(records, "cute", fn, leaves), records, v.k.tensors)
     return v, text, fn, records, table, module
+
+
+def _views(cls: str, in_name: str, named: list, written: set, order: dict,
+           intended: set) -> dict:  # fmt: skip
+    """An input's `views` (kir.md change 31, launch.views): the written jit tensors of its
+    launch (`named`, _named_args) whose bytes overlap in one storage (one host tensor under
+    several jit names, or views of one buffer), each group a view of the one the case's
+    intended_writes names, else of the first by address, then jit order (`order`). A TMA
+    store is a footprint on its base tensor (the PTX translation's "footprint" mode), so a
+    descriptor needs none. Refused as launch.views refuses."""
+    launch = _ptx("launch")
+    spans = []
+    for name, a in named:
+        sp = _byte_span(a) if a["kind"] == "tensor" and name in written else None
+        if sp is not None:
+            spans.append((name, sp[0], sp[1], sp[2], a["byte_offset"], TORCH_BITS[a["dtype"]] // 8,
+                          (a["byte_offset"], order.get(name, 0))))  # fmt: skip
+    try:
+        return launch.views(spans, intended)
+    except launch.ViewError as e:
+        raise Unsupported("case", "kernels", f"{cls}, input {in_name}: {e} (kir.md change 31)",
+                          kind=e.kind) from e  # fmt: skip
 
 
 def _byte_span(a: dict):

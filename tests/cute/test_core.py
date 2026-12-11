@@ -1196,6 +1196,42 @@ class ToKirRulesTest(unittest.TestCase):
         self.assertIn(want, self.provenance([], [read], {"x"}, case={"inputs": [{"name": "i"}],
                                                                      "metadata_contents": {"cu": [5]}})["error"])  # fmt: skip
 
+    def test_views_of_written_tensors_over_one_storage(self):
+        # kir.md change 31: written jit tensors whose bytes overlap in one storage (an
+        # accumulator passed as `acc` and as `acc_tma`, a slice of it) are views of the one
+        # the case names, else of the first by address, then jit order
+        def arg(block, off, shape=(8, 16), stride=(16, 1), dtype="bfloat16"):
+            return {"kind": "tensor", "dtype": dtype, "shape": list(shape), "stride": list(stride),
+                    "storage": [block, 4096], "byte_offset": off}  # fmt: skip
+
+        order = {"acc": 0, "acc_tma": 1, "half": 2, "other": 3, "x": 4}
+        named = [("acc", arg(1, 0)), ("acc_tma", arg(1, 0, (128,), (1,))),
+                 ("half", arg(1, 64 * 2, (4, 16))), ("other", arg(2, 0)), ("x", arg(1, 0))]  # fmt: skip
+        written = {"acc", "acc_tma", "half", "other"}
+        got = to_kir._views("K", "i", named, written, order, set())
+        self.assertEqual(got, {"acc_tma": {"of": "acc", "offset": 0},
+                               "half": {"of": "acc", "offset": 64}})  # fmt: skip
+        got = to_kir._views(
+            "K", "i", named, written, order, {"acc_tma"}
+        )  # the named root
+        self.assertEqual(got, {"acc": {"of": "acc_tma", "offset": 0},
+                               "half": {"of": "acc_tma", "offset": 64}})  # fmt: skip
+        self.assertEqual(
+            to_kir._views("K", "i", named, {"acc", "other"}, order, set()), {}
+        )
+        for written_, intended, want, kind in (
+            (written, {"acc", "half"}, "intended_writes names acc, half, whose memory overlaps", "error"),
+            ({"acc", "x8"}, set(), "the written tensors x8 and acc overlap in memory with "
+                                   "different element sizes", "gap"),
+        ):  # fmt: skip
+            named_ = named + [("x8", arg(1, 0, dtype="float8_e4m3fn"))]
+            with (
+                self.subTest(want=want),
+                self.assertRaisesRegex(Unsupported, f"K, input i: {want}") as e,
+            ):
+                to_kir._views("K", "i", named_, written_, {**order, "x8": 5}, intended)
+            self.assertEqual(e.exception.kind, kind)
+
     def test_kir_is_written_only_when_valid(self):
         k, roles = translate(_kernel_stage(_TID + _STORE.replace("COND", _INT_COND)))
         good, bad = as_kir(k, roles), as_kir(k, roles)
