@@ -134,6 +134,13 @@ class Expansions(unittest.TestCase):
                     byte = 0xFF if byte & 0x80 else 0
                 want |= byte << 8 * i
             self.assertEqual(u32(E.prmt(c32(a), c32(b), sel)), want)
+            # a runtime selector: the same bytes; bits 16-31 of c are ignored
+            c_sel = sel | self.rng.getrandbits(16) << 16
+            self.assertEqual(u32(E.prmt_var(c32(a), c32(b), c32(c_sel))), want)
+            sym = E.prmt_var(c32(a), c32(b), E.var("c", 32))
+            self.assertEqual(
+                _wraps(sym, {"c": E._wrap(c_sel, 32)})[1] & 0xFFFFFFFF, want
+            )
             lut = self.rng.getrandbits(8)
             want = sum(
                 ((lut >> ((a >> i & 1) * 4 + (b >> i & 1) * 2 + (c >> i & 1))) & 1) << i
@@ -2206,14 +2213,28 @@ B:
                         + (t & 3) + 1 + 6)  # fmt: skip
         for fam in ("cute", "ttgir"):
             self.assertEqual(self.offsets(body, 9, family=fam), want)
-        f = run(PRE + """
+        # a runtime selector (each thread's own: tid), exact: byte i of the offset is
+        # byte (t >> 4i) & 7 of {n, t}, sign-replicated when (t >> 4i) & 8
+        rt = """
     prmt.b32 %r3, %r1, %r2, %r1;
+    and.b32 %r3, %r3, 65535;
     mul.wide.s32 %rd2, %r3, 4;
     add.s64 %rd3, %rd1, %rd2;
     st.global.b32 [%rd3], %r2;
-    ret;
-""")  # fmt: skip
-        self.assertIn("prmt with a runtime selector", f.refusals[0]["msg"])
+"""
+
+        def prmt(a, b, c):
+            src, out = (a | b << 32).to_bytes(8, "little"), 0
+            for i in range(4):
+                k = (c >> 4 * i) & 15
+                out |= (
+                    (0xFF if src[k & 7] & 0x80 else 0) if k & 8 else src[k & 7] << 8 * i
+                )
+            return out
+
+        n = 0x8C80F3A1
+        got = self.offsets(rt, E._wrap(n, 32))
+        self.assertEqual(got, [prmt(t, n, t) & 0xFFFF for t in range(128)])
 
     def test_mma_sync_is_register_data(self):
         body = """

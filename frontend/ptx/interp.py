@@ -4190,7 +4190,7 @@ class Translator:
             if mn != "prmt":
                 return E.prmt_mode(a, b, args[2], mn.split(".")[1])
             if consts[2] is None:
-                self.fail(i, "prmt with a runtime selector")
+                return E.prmt_var(a, b, args[2])
             return E.prmt(a, b, consts[2])
         if base == "lop3":
             if len(args) != 4 or consts[3] is None:

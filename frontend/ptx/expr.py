@@ -7,8 +7,8 @@
 
 A copy of frontend/cute/expr.py (kept unchanged for the legacy CuTe translation)
 plus the exact expansions of PTX integer instructions into KIR nodes (the end of this
-file: mul.hi/mul.wide, bfe, bfi, prmt and its modes, lop3, popc, clz, brev, shf, cvt
-widths and saturation, add/sub.sat, mul24, sad), known
+file: mul.hi/mul.wide, bfe, bfi, prmt (any selector) and its modes, lop3, popc, clz,
+brev, shf, cvt widths and saturation, add/sub.sat, mul24, sad), known
 trailing zeros (tz), exact division by a constant (div_exact), the nodes a `let` must
 not hoist out of a `select` arm (unsafe), and a few folds that keep thread offsets
 affine (`(t/32)*32 + t%32 = t`, masks and ors that cannot change a value) and predicates
@@ -1121,6 +1121,22 @@ def prmt(a, b, sel: int):
         if s & 8:  # the byte's top bit, copied into all 8 bits
             byte = bin("mul", bin("lshr", byte, const(7, 32)), const(255, 32))
         out = bin("or", out, shl_bits(byte, 8 * i))
+    return out
+
+
+def prmt_var(a, b, c):
+    """prmt.b32 default mode with a runtime selector c (its bits 16-31 are ignored): result
+    byte i is byte n & 7 of {b, a} (a is bytes 0-3), n = (c >> 4i) & 15, replicated from
+    its sign bit when n & 8; `prmt` with each nibble n a runtime value."""
+    out = const(0, 32)
+    for i in range(4):
+        n = bin("and", bin("lshr", c, const(4 * i, 32)), const(15, 32))
+        src = select(cmp("ult", bin("and", n, const(7, 32)), const(4, 32)), a, b)
+        amt = bin("mul", bin("and", n, const(3, 32)), const(8, 32))
+        byte = bin("and", bin("lshr", src, amt), const(255, 32))
+        sign = cmp("ne", bin("and", n, const(8, 32)), const(0, 32))
+        rep = bin("mul", bin("lshr", byte, const(7, 32)), const(255, 32))
+        out = bin("or", out, shl_bits(select(sign, rep, byte), 8 * i))
     return out
 
 
