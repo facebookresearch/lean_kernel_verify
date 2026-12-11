@@ -139,6 +139,10 @@ Lean: `python3 -I frontend/emit_lean.py KIR.json -o K.lean && scripts/run_lean_c
   integer tensor only, at most the elements it spans, and of an input that launches the
   variant once (else an error); a host read of the stale data is refused whatever the
   case gives.
+* `clc_schedules` (optional, the PTX translation of a kernel that uses Cluster Launch
+  Control, e.g. by inline asm): the schedules each input is checked under, default all
+  three (`frontend_ttgir.md`, "Cluster Launch Control"; resident CTAs from `num_sms` and
+  the launch's dynamic shared memory).
 * `num_sms` is the device the host sees (P1, P2); grids and persistent tile tables
   derive from it. `max_iters` bounds every KIR `while` (exceeding it is a verdict error,
   never a pass).

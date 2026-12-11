@@ -160,6 +160,25 @@ class AddrBits(Data):
     expr: tuple = ()
 
 
+@dataclass(frozen=True)
+class Conditional(Data):
+    """A value defined only where the 1-bit `cond` holds, an ISA-undefined result elsewhere
+    (an unpredicated clusterlaunchcontrol.query_cancel.get_first_ctaid of a response that
+    may not be canceled, sync.py): Data, except where its use runs only under `cond`, which
+    reads `value` (Translator.operand_value: an open uniform condition or the instruction's
+    own uniform guard implies it; a selp that picks it only under `cond`)."""
+
+    value: object = ()
+    cond: object = ()
+
+
+def implies(c, p) -> bool:
+    """The 1-bit c implies p: c with each occurrence of the expression p replaced by false
+    folds to false (where p does not hold, c does not either). Sound, not complete: a
+    condition equivalent to p in another form does not imply it here."""
+    return E.is_const(E.subst_node(c, p, E.FALSE), 0)
+
+
 @dataclass
 class Kernel:
     """State shared by the roles of one kernel (mem.Memory holds the memory model)."""
@@ -204,6 +223,9 @@ class Kernel:
     # (shared symbol, byte) of the captures a worker read as known (check_capture_barriers;
     # not empty: some worker read a capture, _capture_clobber)
     capture_forwarded: set = field(default_factory=set)
+    # (shared symbol, offset) of the response of every try_cancel translated so far
+    # (sync.py): an ld.shared.v2.b64 there reads a CLC response's halves
+    clc_responses: list = field(default_factory=list)
     # A dispatch that may run no round (cfg.py, item rounds): (G, F) of cfg.Dispatch.gate,
     # and the condition under which the default takes F, a value of the launch the default
     # records at G (Translator.record_gate) and each worker's region runs under (run_gated)
@@ -2431,7 +2453,9 @@ class Translator:
             if gsev.hook(self, i, mn, cls):
                 return
         if cls == "drop":
-            if mn == "ld.shared" and i.opcode.endswith(".b128"):  # a CLC response
+            if mn == "ld.shared" and (
+                i.opcode.endswith(".b128") or self._response_halves(i)
+            ):  # a CLC response
                 self.k.mem.execute(self, i, mn)  # (sync.py)
                 return
             self._shared_drop(i, mn)
@@ -3247,6 +3271,8 @@ class Translator:
         kind = op[0]
         if kind == "reg":
             v = self.env.get(op[1])
+            if isinstance(v, Conditional) and self._defined(v):
+                return v.value
             return Data(f"undefined register {op[1]}") if v is None else v
         if kind == "imm":
             return E.const(op[1], w or 32)
@@ -3258,6 +3284,21 @@ class Translator:
             v = self.operand_value(op[1])
             return v if isinstance(v, Data) else E.not1(v)
         return Data(f"operand {op[0]} in {self.cur.opcode if self.cur else '?'}")
+
+    def _response_halves(self, i) -> bool:
+        """An ld.shared of 64-bit halves of the response of a try_cancel translated so far
+        (Kernel.clc_responses; sync.response_half)."""
+        if not self.k.clc_responses:
+            return False
+        from . import sync  # (it imports this module)
+
+        return sync.response_half(self, i) is not None
+
+    def _defined(self, v: Conditional) -> bool:
+        """The use of v here runs only where its condition holds: an open uniform If
+        arm's condition, or the uniform part of the instruction's mask, implies it."""
+        uni, _var = self.split_mask()
+        return any(implies(c, v.cond) for c in (*self.uconds, uni))
 
     def sreg(self, name: str):  # noqa: C901 (one case per special register)
         """Special registers: folded from the block and cluster dims."""
@@ -3340,6 +3381,19 @@ class Translator:
         if base == "selp":
             c = self.operand(i, 3, 1)
             a, b = self.operand(i, 1, w), self.operand(i, 2, w)
+            if not isinstance(c, Data):  # an arm picked only where it is defined
+                if isinstance(a, Conditional) and implies(c, a.cond):
+                    a = (
+                        E.resize(a.value, w, False)
+                        if E.width(a.value) != w
+                        else a.value
+                    )
+                if isinstance(b, Conditional) and implies(E.not1(c), b.cond):
+                    b = (
+                        E.resize(b.value, w, False)
+                        if E.width(b.value) != w
+                        else b.value
+                    )
             if any(isinstance(x, Data) for x in (a, b, c)):
                 return [self._data(f"selp of data at {self.loc(i)}", (a, b, c))]
             return [E.select(c, a, b)]
@@ -3538,7 +3592,16 @@ class Translator:
         if src[0] == "vec":  # pack: mov.b64 x, {lo, hi}
             vals = [self.operand_value(op) for op in src[1]]
             if any(isinstance(v, Data) for v in vals):
-                return [Data(f"{i.opcode} of data at {self.loc(i)}")]
+                from . import sync  # (it imports this module)
+
+                # the halves of one CLC response read, packed back (mov.b128 r, {lo, hi})
+                regs = tuple(op[1] if op[0] == "reg" else None for op in src[1])
+                resp = sync.pack_response(vals, regs)
+                return [
+                    resp
+                    if resp is not None
+                    else Data(f"{i.opcode} of data at {self.loc(i)}")
+                ]
             w = sum(E.width(v) for v in vals)
             out, pos = E.const(0, w), 0
             for v in vals:

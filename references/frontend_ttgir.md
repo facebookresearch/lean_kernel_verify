@@ -592,15 +592,18 @@ k-th CLC query of a role (`ttng.clc_query_cancel`, PTX
 reads the same response at its k-th query relies on the response barrier protocol, which
 P0-4 checks on the same trace.
 
-With clusters of c CTAs (the PTX translation, `frontend_ptx.md`; 1-D grids, cluster
-`(c, 1, 1)`) the unit is the cluster: `max(1, resident // c)` clusters start, a
+With clusters of c CTAs along x that span the grid's y and z extents (the PTX
+translation, `frontend_ptx.md`; a 1-D grid's cluster `(c, 1, 1)`, or a `(c, gy, gz)`
+cluster of a `(gx, gy, gz)` grid, e.g. a CuTe kernel's `(1, 3, 1)` column of CTAs) the
+unit is the cluster: `max(1, resident // (c gy gz))` clusters start, a
 try_cancel (`.multicast::cluster::all`) cancels a whole pending cluster, and every CTA of
 the asking cluster receives the response, whose first CTA id is the cancelled cluster's
-first CTA (TLX's `multi_ctas` adds the CTA's own rank). The schedules steal whole
-clusters (round_robin cycles over the resident clusters, greedy gives every pending
-cluster to cluster 0), and both tables stay per CTA, equal within a cluster: a CTA
-launches iff its cluster does, and its k-th entry is the first CTA of the k-th cluster
-its cluster steals (`to_kir._with_clc`).
+first CTA, `(x, 0, 0)` (TLX's `multi_ctas` adds the CTA's own rank). The schedules steal
+whole clusters (round_robin cycles over the resident clusters, greedy gives every pending
+cluster to cluster 0), and both tables stay per CTA x index, equal within a cluster: a
+CTA launches iff its cluster does, and its k-th entry is the first x of the k-th cluster
+its cluster steals (`ptx/sync.py` `with_clc`, shared by both families). Other cluster
+shapes of a multi-dimensional grid are refused (gap).
 
 ### Encodings (the TTGIR translation; the PTX one's: `frontend_ptx.md`, "TMA descriptors")
 

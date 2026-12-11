@@ -41,7 +41,7 @@ embeds PTX `frontend_rawptx.md`, "Writing a case" (a TLX/Triton case with `"fron
    (TLX/Triton: top level; CuTe: per jit class) names the flags that select a mask-elided
    fast path; they must be flags of the variant (checked), and P0-5 judges the inputs
    that set them.
-   Optional: `clc_schedules` (TLX/Triton, default all three); for P0-7 (TLX/Triton
+   Optional: `clc_schedules` (default all three); for P0-7 (TLX/Triton
    kernels whose CTAs synchronize through global memory) `gsync` with `sync_tensors`,
    `claims`, `relay_channels` and `protocols` (`frontend_ttgir.md`, "Global
    synchronization").

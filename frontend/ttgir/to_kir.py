@@ -80,7 +80,7 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 from .. import kir as kir_contract
-from ..ptx import launch as ptx_launch, p1specs
+from ..ptx import launch as ptx_launch, p1specs, sync as ptx_sync
 from . import kir_build as K, op_table, var_names
 from .mlir_text import (
     Block,
@@ -99,7 +99,7 @@ from .slicing import SliceError, Slicer, terminator
 # Fuel for `while` loops: the frontend does not prove loop bounds, so `max_iters` is a
 # budget; reaching it is a verdict error in Layer 2, never a silent pass.
 WHILE_FUEL = 1 << 16
-CLC_SCHEDULES = ("none", "round_robin", "greedy")
+CLC_SCHEDULES = ptx_sync.CLC_SCHEDULES
 MAX_PROTOCOL_INPUTS = (
     4096  # KIR inputs one launch input may expand to (_with_protocols)
 )
@@ -1573,39 +1573,11 @@ def build(ttgir: str, dump: dict, key: str, case: dict) -> dict:
 
 
 def _add_clc(tensors: list, params: list) -> None:
-    """The tensors of a kernel that uses CLC and their shape/stride params: the 16-byte
-    response every try_cancel loads, and the schedule tables _with_clc fills per input."""
-    tensors.append(
-        {
-            "name": "__clc_response",
-            "kind": "desc",
-            "elem_bytes": 1,
-            "shape": [K.const(16, 32)],
-            "strides": [K.const(1, 64)],
-            "box": [16],
-            "segments": None,
-            "role": "input",
-            "metadata": False,
-        }
-    )
-    for name, rank in (("__clc_schedule", 2), ("__clc_launched", 1)):
-        tensors.append(
-            {
-                "name": name,
-                "kind": "global",
-                "elem_bytes": 4,
-                "shape": [K.var(f"{name}.shape.{i}", 64) for i in range(rank)],
-                "strides": [K.var(f"{name}.stride.{i}", 64) for i in range(rank)],
-                "segments": None,
-                "role": "input",
-                "metadata": True,
-            }
-        )
-        params += [
-            {"name": f"{name}.{f}.{i}", "type": "i64"}
-            for i in range(rank)
-            for f in ("shape", "stride")
-        ]
+    """The tensors of a kernel that uses CLC and their shape/stride params
+    (ptx/sync.py clc_tensors)."""
+    t, p = ptx_sync.clc_tensors()
+    tensors += t
+    params += p
 
 
 def build_ptx(
@@ -3004,66 +2976,11 @@ def _outside(shape: list, strides: list, bshape: list, bstrides: list) -> int | 
 def _with_clc(
     inp: dict, schedule: str, resident: int, cluster: tuple = (1, 1, 1)
 ) -> dict:
-    """Attach a Cluster Launch Control schedule (which CTAs launch, what each query returns).
-
-    Up to `resident` CTAs start at once (SMs x CTAs per SM by shared memory); the others
-    are pending and may be cancelled by a running CTA's try_cancel and processed by it:
-      none        every try_cancel fails; every CTA launches and runs its own tile
-      round_robin pending CTAs are stolen in order, cycling over the resident CTAs
-      greedy      CTA 0 steals every pending CTA
-    With clusters of c = cluster[0] CTAs (1-D grids: the cluster is (c, 1, 1)) the unit is
-    the cluster: resident // c clusters (at least one) start, a try_cancel cancels a whole
-    pending cluster, and every CTA of the asking cluster receives the response, whose
-    first CTA id is the cancelled cluster's first CTA (each CTA adds its own rank: TLX
-    multi_ctas). So both tables are per CTA, equal within a cluster: a CTA launches iff its
-    cluster does, and its k-th entry is the first CTA of the k-th cluster its cluster
-    steals. A grid that c does not divide does not launch (KIR: a kernel error).
-    """
-    if inp["grid"][1] * inp["grid"][2] != 1:
-        raise KirError(
-            f"input {inp['name']}: CLC with a multi-dimensional grid {inp['grid']}"
-        )
-    if resident < 1:
-        raise KirError(
-            f"input {inp['name']}: CLC needs at least one resident CTA, got {resident}"
-            " (check the case's num_sms)",
-            kind="error",
-        )
-    if tuple(cluster[1:]) != (1, 1):
-        raise KirError(f"input {inp['name']}: CLC with cluster dims {cluster}")
-    g, c = inp["grid"][0], cluster[0]
-    n = g // c  # clusters
-    rc = max(1, min(g, resident) // c)  # resident clusters
-    steals = [[] for _ in range(n)]
-    up = [1] * n
-    if schedule != "none":
-        for t in range(rc, n):
-            thief = 0 if schedule == "greedy" else (t - rc) % rc
-            steals[thief].append(t * c)
-            up[t] = 0
-    k = 1 + max((len(s) for s in steals), default=0)
-    rows = [s + [-1] * (k - len(s)) for s in steals]
-    table = [rows[x // c] if x // c < n else [-1] * k for x in range(g)]
-    launched = [up[x // c] if x // c < n else 1 for x in range(g)]
-    out: dict[str, Any] = {**inp, "name": f"{inp['name']}@clc:{schedule}"}
-    out["metadata"] = dict(
-        inp["metadata"],
-        __clc_schedule=[x for row in table for x in row],
-        __clc_launched=launched,
-    )
-    out["params"] = dict(
-        inp["params"],
-        **{
-            "__clc_schedule.shape.0": g,
-            "__clc_schedule.shape.1": k,
-            "__clc_schedule.stride.0": k,
-            "__clc_schedule.stride.1": 1,
-            "__clc_launched.shape.0": g,
-            "__clc_launched.stride.0": 1,
-        },
-    )
-    out["shapes"] = dict(inp["shapes"], __clc_schedule=[g, k], __clc_launched=[g])
-    return out
+    """The input with a Cluster Launch Control schedule (ptx/sync.py with_clc)."""
+    try:
+        return ptx_sync.with_clc(inp, schedule, resident, cluster)
+    except ptx_sync.ClcScheduleError as e:
+        raise KirError(str(e), kind=e.kind) from e
 
 
 def _capacity(dump: dict, spec: dict) -> dict:

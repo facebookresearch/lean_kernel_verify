@@ -32,8 +32,7 @@ thread issues it). The P1 pass adds its tmem events before these rules run (tmem
 from interp.Translator.execute); nothing here hides what it needs. cta_group::2 needs a
 cluster of CTA pairs, a multicast commit has the commit_arrive's cta_mask (cluster.py).
 
-CLC (the TTGIR frontend's model, frontend/ttgir/to_kir.py `_clc_query`/`_with_clc`;
-the Triton family only, CuTe CLC is a gap):
+CLC (both families; the schedules with_clc, the tables clc_tensors):
   * try_cancel [resp], [mbar] -> `tma_load(__clc_response, [0], mbar)` per issuing
     thread: the 16-byte response lands through the async proxy and completes its
     transaction bytes on the barrier. .multicast::cluster::all is the same with a cluster
@@ -44,7 +43,9 @@ the Triton family only, CuTe CLC is a gap):
     a cluster is refused: only the asking CTA learns the response, while the schedule
     model hands it to every CTA of the cluster.
   * ld.shared.b128 r, [a] -> r holds a CLC response token (ClcResponse, a Data: any use
-    but the queries below is refused as data). A queried token must have been read from
+    but the queries below is refused as data); so does mov.b128 r, {lo, hi} of the two
+    halves of one ld.shared.v2.b64 {lo, hi}, [a] of a try_cancel's response address
+    translated before it (the CuTe DSL kernels' inline asm). A queried token must have been read from
     the response address of a try_cancel of the kernel (any role), after a wait of the
     reading role on that try_cancel's mbarrier (earlier in its code: flow-insensitive);
     finish() refuses any other (the model hands out the schedule entry whatever the
@@ -56,6 +57,9 @@ the Triton family only, CuTe CLC is a gap):
     its p (ISA: undefined on a response that is not canceled): x = clc<k>, y, z =
     (clc<k> == -1 ? -1 : 0) (the mov defaults before it stay where p is false); the
     per-axis forms get_first_ctaid::x/::y/::z d, r (CuTe DSL 4.6.1) give that one.
+    Unpredicated, each destination is defined only where p holds (interp.Conditional:
+    Data, but read as its value in a uniform If arm or under a guard that implies p, or
+    in a selp that picks it only under p; the CuTe DSL kernels' `if cancelled != 0`).
   Any other use of a response is refused. finish() gives every role the prologue
   `let __clc_k = 0; if __clc_launched[pid.x] != 0 { body }` (a CTA the schedule never
   launches runs nothing) when some role uses CLC. The family assembly declares
@@ -104,10 +108,11 @@ arrive) and mbarrier.complete_tx go to cluster.py.
 
 import collections
 import json
+import re
 from dataclasses import dataclass, field
 
 from . import bulk, cluster, expr as E, regions as R
-from .interp import Data, Translator, Unsupported
+from .interp import Conditional, Data, Translator, Unsupported
 
 PREFIXES = (
     "tcgen05.", "clusterlaunchcontrol.", "ld.shared", "barrier.cluster",
@@ -116,6 +121,106 @@ PREFIXES = (
 )  # fmt: skip
 
 CLC_K = "__clc_k"  # the role's query counter (frontend/ttgir/to_kir.py)
+CLC_SCHEDULES = ("none", "round_robin", "greedy")  # with_clc's, the default
+MAX_SHARED_MEM = 232448  # bytes of shared memory a CTA may have (sm_100), for with_clc
+
+
+class ClcScheduleError(ValueError):
+    """with_clc cannot make an input's CLC schedule (`kind`: "gap" or "error")."""
+
+    def __init__(self, msg: str, kind: str = "gap") -> None:
+        super().__init__(msg)
+        self.kind = kind
+
+
+def clc_tensors() -> tuple:
+    """(KIR tensors, params) of a kernel that uses CLC (Facts.clc): the 16-byte response
+    every try_cancel loads, and the schedule tables with_clc fills per input."""
+    tensors = [{"name": "__clc_response", "kind": "desc", "elem_bytes": 1,
+                "shape": [{"e": "const", "v": 16, "w": 32}],
+                "strides": [{"e": "const", "v": 1, "w": 64}], "box": [16],
+                "segments": None, "role": "input", "metadata": False}]  # fmt: skip
+    params = []
+    for name, rank in (("__clc_schedule", 2), ("__clc_launched", 1)):
+        tensors.append({"name": name, "kind": "global", "elem_bytes": 4,
+                        "shape": [{"e": "var", "name": f"{name}.shape.{i}", "w": 64} for i in range(rank)],
+                        "strides": [{"e": "var", "name": f"{name}.stride.{i}", "w": 64} for i in range(rank)],
+                        "segments": None, "role": "input", "metadata": True})  # fmt: skip
+        params += [
+            {"name": f"{name}.{f}.{i}", "type": "i64"}
+            for i in range(rank)
+            for f in ("shape", "stride")
+        ]
+    return tensors, params
+
+
+def with_clc(
+    inp: dict, schedule: str, resident: int, cluster: tuple = (1, 1, 1)
+) -> dict:
+    """KIR input `inp` with a Cluster Launch Control schedule (which CTAs launch, what each
+    query returns), named `<input>@clc:<schedule>`.
+
+    Up to `resident` CTAs start at once (SMs x CTAs per SM by shared memory); the others
+    are pending and may be cancelled by a running CTA's try_cancel and processed by it:
+      none        every try_cancel fails; every CTA launches and runs its own tile
+      round_robin pending CTAs are stolen in order, cycling over the resident CTAs
+      greedy      CTA 0 steals every pending CTA
+    With clusters of c = cluster[0] CTAs along x that span the grid's y and z extents
+    (1-D grids: the cluster is (c, 1, 1); a (1, gy, gz) cluster of a (gx, gy, gz) grid is
+    one column per x) the unit is the cluster: resident CTAs make resident // (c gy gz)
+    clusters (at least one), a try_cancel cancels a whole pending cluster, and every CTA
+    of the asking cluster receives the response, whose first CTA id is the cancelled
+    cluster's first CTA (x, 0, 0) (each CTA adds its own rank: TLX multi_ctas). So both
+    tables are per CTA x index (sync.py's query reads `[pid.x, k]`), equal within a
+    cluster: a CTA launches iff its cluster does, and its k-th entry is the first x of the
+    k-th cluster its cluster steals. A grid that c does not divide does not launch (KIR:
+    a kernel error). ClcScheduleError for other cluster shapes and no resident CTA.
+    """
+    grid = list(inp["grid"]) + [1] * (3 - len(inp["grid"]))
+    span = grid[1] * grid[2]  # CTAs per x index
+    if tuple(cluster[1:]) != tuple(grid[1:3]):
+        if span != 1:
+            raise ClcScheduleError(f"input {inp['name']}: CLC with a multi-dimensional grid "
+                                   f"{inp['grid']} whose clusters {list(cluster)} do not span "
+                                   "its y and z extents")  # fmt: skip
+        raise ClcScheduleError(f"input {inp['name']}: CLC with cluster dims {cluster}")
+    if resident < 1:
+        raise ClcScheduleError(f"input {inp['name']}: CLC needs at least one resident CTA, "
+                               f"got {resident} (check the case's num_sms)", kind="error")  # fmt: skip
+    g, c = grid[0], cluster[0]
+    n = g // c  # clusters
+    rc = max(1, min(g * span, resident) // (c * span))  # resident clusters
+    steals = [[] for _ in range(n)]
+    up = [1] * n
+    if schedule != "none":
+        for t in range(rc, n):
+            thief = 0 if schedule == "greedy" else (t - rc) % rc
+            steals[thief].append(t * c)
+            up[t] = 0
+    k = 1 + max((len(s) for s in steals), default=0)
+    rows = [s + [-1] * (k - len(s)) for s in steals]
+    table = [rows[x // c] if x // c < n else [-1] * k for x in range(g)]
+    launched = [up[x // c] if x // c < n else 1 for x in range(g)]
+    out = {**inp, "name": f"{inp['name']}@clc:{schedule}"}
+    out["metadata"] = dict(
+        inp["metadata"],
+        __clc_schedule=[x for row in table for x in row],
+        __clc_launched=launched,
+    )
+    out["params"] = dict(
+        inp["params"],
+        **{
+            "__clc_schedule.shape.0": g,
+            "__clc_schedule.shape.1": k,
+            "__clc_schedule.stride.0": k,
+            "__clc_schedule.stride.1": 1,
+            "__clc_launched.shape.0": g,
+            "__clc_launched.stride.0": 1,
+        },
+    )
+    if "shapes" in inp:  # (the TTGIR family's inputs)
+        out["shapes"] = dict(inp["shapes"], __clc_schedule=[g, k], __clc_launched=[g])
+    return out
 
 
 @dataclass(frozen=True)
@@ -128,6 +233,39 @@ class ClcResponse(Data):
     query: object = None
     pred: object = None
     read: tuple = ()
+    halves: tuple = ()  # the registers a mov.b128 packed it from (pack_response)
+
+
+@dataclass(frozen=True)
+class ClcResponseHalf(Data):
+    """Bytes [8 part, 8 part + 8) of a CLC response read as 64-bit halves (the CuTe DSL
+    kernels: `ld.shared.v2.b64 {lo, hi}, [a]`, or two `ld.shared.u64` at a and a + 8, then
+    `mov.b128 r, {lo, hi}` before each query): Data, but the two halves of one response
+    packed back in order are its response (pack_response). `read` as ClcResponse's, of
+    the response address; `query` and `pred` the is_canceled result of a response packed
+    from them (_query), so that a query of another packing sees it."""
+
+    part: int = 0
+    read: tuple = ()
+    query: object = None
+    pred: object = None
+
+
+def pack_response(vals: list, regs: tuple):
+    """The ClcResponse a mov.b128 r, {lo, hi} packs from the halves (part 0, part 1) of one
+    response (the same address; the waits before both), in registers `regs`, else None."""
+    if (
+        len(vals) == 2
+        and all(isinstance(v, ClcResponseHalf) for v in vals)
+        and [v.part for v in vals] == [0, 1]
+        and vals[0].read[0] == vals[1].read[0]
+        and vals[0].read[0] is not None
+        and (vals[0].query, vals[0].pred) == (vals[1].query, vals[1].pred)
+    ):
+        lo, hi = vals
+        read = (lo.read[0], lo.read[1] & hi.read[1], lo.read[2])
+        return ClcResponse(lo.origin, lo.query, lo.pred, read, regs)
+    return None
 
 
 def execute(tr: Translator, i, mn: str) -> None:
@@ -174,8 +312,6 @@ def _tcgen05(tr: Translator, i, mn: str) -> None:
 
 
 def _clc(tr: Translator, i, mn: str) -> None:
-    if tr.k.mem.policy.get("family") != "ttgir":
-        tr.fail(i, f"{mn} (gap: CLC is supported in Triton kernels only)")
     if mn.startswith("clusterlaunchcontrol.try_cancel"):
         sym, off = tr.k.mem._smem(tr, i, i.operands[1])
         resp = _address(tr, i)
@@ -197,6 +333,8 @@ def _clc(tr: Translator, i, mn: str) -> None:
         )
         if len(tr.barriers) > issued:  # some thread issues it: it writes `resp`
             tr.clc_cancels.append((resp, (sym, tr.uniform(off))))
+            if resp is not None and resp not in tr.k.clc_responses:
+                tr.k.clc_responses.append(resp)
             _ring_site(tr, i, "try_cancel", resp, (sym, tr.uniform(off)))
         bulk.clc_landed(tr, i, issued)  # P1-3: the response's mbarrier slot
         tr.uses_clc = True
@@ -211,7 +349,11 @@ def _clc(tr: Translator, i, mn: str) -> None:
     if tok.query is None:
         tr.fail(i, f"{mn} of a CLC response no is_canceled queried")
     g = i.guard
-    if g is None or g[1] or tok.pred is None or tr.env.get(g[0]) is not tok.pred:
+    # Unpredicated (the CuTe DSL kernels' query): ISA-undefined for a response that is not
+    # canceled, so each destination is defined only where is_canceled holds (Conditional:
+    # Data, but read as the value where its use runs only under that predicate).
+    bare = g is None
+    if not bare and (g[1] or tok.pred is None or tr.env.get(g[0]) is not tok.pred):
         tr.fail(i, f"{mn} not predicated by the is_canceled result of its response (ISA: "
                    "undefined for a response that is not canceled)")  # fmt: skip
     x = tok.query
@@ -222,14 +364,24 @@ def _clc(tr: Translator, i, mn: str) -> None:
     for k, r in enumerate(regs, axis):
         if r[0] == "reg":
             w = Data(f"the 4th component of {i.opcode} at {tr.loc(i)}")
-            tr.write(r[1], x if k == 0 else y if k < 3 else w)
+            v = x if k == 0 else y if k < 3 else w
+            if bare and not isinstance(v, Data):
+                v = Conditional(f"{i.opcode} at {tr.loc(i)}, undefined unless its response "
+                                "is canceled", value=v, cond=tok.pred)  # fmt: skip
+            tr.write(r[1], v)
 
 
 def _query(tr: Translator, i, reg: str, tok: ClcResponse) -> None:
     """is_canceled: the role's next entry of its CTA's schedule, read into a variable of
-    its own before the counter advances (a later use must not see the new count)."""
+    its own before the counter advances (a later use must not see the new count). A
+    response already queried (packed again from its halves) gives the same entry."""
     if not E.is_const(tr.mask, 1):
         tr.fail(i, "a CLC query under a condition (the role queries as a whole)")
+    dst = i.operands[0]
+    if tok.query is not None:
+        if dst[0] == "reg":
+            tr.write(dst[1], tok.pred)
+        return
     _ring_site(tr, tok.read[2], "read", tok.read[0])
     name = tr.fresh("clc")
     k = _j("var", name=CLC_K)
@@ -238,12 +390,15 @@ def _query(tr: Translator, i, reg: str, tok: ClcResponse) -> None:
     step = _j("bin", o="add", a=k, b=_j("const", v=1))
     tr.emit({"op": "let", "var": CLC_K, "expr": step})
     x = E.var(name, 32)
-    dst = i.operands[0]
-    pred = None
+    pred = E.cmp("ne", x, E.const(-1, 32))
     if dst[0] == "reg":
-        tr.write(dst[1], E.cmp("ne", x, E.const(-1, 32)))
+        tr.write(dst[1], pred)
         pred = tr.env[dst[1]]
-    tr.env[reg] = ClcResponse(tok.origin, x, pred, tok.read)
+    tr.env[reg] = ClcResponse(tok.origin, x, pred, tok.read, tok.halves)
+    for part, r in enumerate(tok.halves):  # a later packing of them is this response
+        h = tr.env.get(r)
+        if isinstance(h, ClcResponseHalf):
+            tr.env[r] = ClcResponseHalf(h.origin, part, h.read, x, pred)
     tr.clc_reads.append(tok.read)
     tr.uses_clc = True
 
@@ -387,14 +542,45 @@ def json_dumps(x) -> str:
 
 def _response(tr: Translator, i) -> None:
     """ld.shared: a b128 load is a CLC response token (where it was read from, after which
-    waits: finish checks it if queried), any other is data."""
+    waits: finish checks it if queried); a v2.b64 load gives its two halves, which a
+    mov.b128 packs back into one (pack_response); any other is data."""
     dst = i.operands[0]
+    origin = f"CLC response {i.opcode} at {tr.loc(i)}"
+    if i.opcode.endswith(".v2.b64") and dst[0] == "vec" and len(dst[1]) == 2:
+        read = (_address(tr, i), frozenset(tr.waited), i)
+        for part, r in enumerate(dst[1]):
+            if r[0] == "reg":
+                tr.env[r[1]] = ClcResponseHalf(origin, part=part, read=read)
+        return
+    half = response_half(tr, i)
+    if half is not None and dst[0] == "reg":
+        read = (half[0], frozenset(tr.waited), i)
+        tr.env[dst[1]] = ClcResponseHalf(origin, part=half[1], read=read)
+        return
     if not i.opcode.endswith(".b128") or dst[0] != "reg":
         for r in R.dests(i):
             tr.env[r] = Data(f"{i.opcode} at {tr.loc(i)}")
         return
     read = (_address(tr, i), frozenset(tr.waited), i)
-    tr.env[dst[1]] = ClcResponse(f"CLC response {i.opcode} at {tr.loc(i)}", read=read)
+    tr.env[dst[1]] = ClcResponse(origin, read=read)
+
+
+def response_half(tr: Translator, i):
+    """(response address, half) of an ld.shared.v2.b64 (half 0) or a 64-bit
+    ld.shared.{b,u,s}64 at the response address (half 0) or 8 bytes past it (half 1) of a
+    try_cancel translated so far (Kernel.clc_responses), else None."""
+    if not tr.k.clc_responses or not re.search(r"\.(v2\.b64|[bus]64)$", i.opcode):
+        return None
+    a = _address(tr, i)
+    if a is None:
+        return None
+    for r in tr.k.clc_responses:
+        if a == r:
+            return r, 0
+        if (".v2." not in i.opcode and r[0] == a[0]
+                and E.bin("add", r[1], E.const(8, E.width(r[1]))) == a[1]):  # fmt: skip
+            return r, 1
+    return None
 
 
 def _address(tr: Translator, i):

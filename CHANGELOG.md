@@ -657,3 +657,8 @@ First public release.
 - PTX P1-1: every `tcgen05.ld`/`tcgen05.st` shape (16x64b, 16x128b, 16x256b, 32x32b,
   16x32bx2, with `.pack::16b`/`.unpack::16b`), and TMEM addresses through 64-bit arithmetic
   (`tests/ptx/test_tmem.py`).
+- PTX translation: Cluster Launch Control in CuTe DSL kernels (the DSL's own query and
+  inline-asm try_cancel/query; a response read as two 64-bit halves and packed by `mov.b128`;
+  an unpredicated `get_first_ctaid` used only where is_canceled holds), and CLC schedules for
+  clusters spanning the grid's y and z extents (`tests/ptx/test_sync.py` `Clc`,
+  `tests/ptx/test_integration.py` `CuteProbe.test_clc`).

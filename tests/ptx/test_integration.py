@@ -39,6 +39,7 @@ import os
 import shutil
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -1042,6 +1043,83 @@ class CuteProbe(unittest.TestCase):
         self.assertEqual(len(texts), 2)
         self.assertEqual(len(modules), 1)
         self.assertIsNotNone(modules[0])
+
+    def test_clc(self):
+        # a CLC query as the CuTe DSL kernels write it (inline asm: the response read as two
+        # b64 halves, get_first_ctaid unpredicated and used where it was canceled): the KIR
+        # declares the CLC tables and has one input per schedule; n128 runs 4 CTAs, of
+        # which 2 SMs hold 2 at once (200000 bytes of shared memory each)
+        ptx = self.tmp / "probe_cute.ptx"
+        text = ptx.read_text()
+        clc = """\t.reg .pred \t%p<4>;
+\t.reg .b32 \t%q<8>;
+\tmov.u32 \t%q1, clc_buf;
+\tmov.u32 \t%q5, %tid.x;
+\tsetp.eq.s32 \t%p1, %q5, 0;
+\t@%p1 mbarrier.init.shared::cta.b64 [%q1], 1;
+\tbar.sync \t0;
+\t@%p1 mbarrier.arrive.expect_tx.shared::cta.b64 _, [%q1], 16;
+\t@%p1 clusterlaunchcontrol.try_cancel.async.shared::cta.mbarrier::complete_tx::bytes.multicast::cluster::all.b128 [%q1+16], [%q1];
+$L_WAIT:
+\tmbarrier.try_wait.parity.shared::cta.b64 %p2, [%q1], 0;
+\t@!%p2 bra.uni \t$L_WAIT;
+\t{
+\t.reg .b64 lo, hi;
+\t.reg .b128 r;
+\t.reg .pred p;
+\tld.shared.v2.b64 {lo, hi}, [%q1+16];
+\tmov.b128 r, {lo, hi};
+\tclusterlaunchcontrol.query_cancel.is_canceled.pred.b128 p, r;
+\tselp.u32 %q3, 1, 0, p;
+\tclusterlaunchcontrol.query_cancel.get_first_ctaid::x.b32.b128 %q4, r;
+\t}
+\tsetp.eq.s32 \t%p3, %q3, 0;
+\tselp.b32 \t%q6, 0, %q4, %p3;
+"""
+        anchor = "\tld.param.u64 \t%rd1"
+        self.assertIn(anchor, text)
+        text = text.replace(anchor, clc + anchor, 1)
+        text = text.replace(
+            ".visible .entry",
+            ".shared .align 16 .b8 clc_buf[32];\n\n.visible .entry",
+            1,
+        )
+        ptx.write_text(text)
+        dump = json.loads((self.tmp / "dump.json").read_text())
+        rec = dump["inputs"][0]["launches"][0]["launch_records"][0]
+        rec["grid"], rec["smem_dynamic"] = [4, 1, 1], 200000
+        (self.tmp / "dump.json").write_text(json.dumps(dump))
+        variant, _host = self.run_kir()
+        self.assertIn("kir", variant, variant.get("error"))
+        k = json.loads(Path(variant["kir"]).read_text())
+        self.assertEqual(kir.validate(k), [])
+        self.assertEqual([t["name"] for t in k["tensors"]],
+                         ["m", "__clc_response", "__clc_schedule", "__clc_launched"])  # fmt: skip
+        self.assertTrue({"__clc_schedule.shape.1", "__clc_launched.stride.0"}
+                        <= {p["name"] for p in k["params"]})  # fmt: skip
+        inputs = {i["name"]: i for i in k["case"]["inputs"]}
+        self.assertEqual(list(inputs), [f"{n}@clc:{s}" for n in ("n128", "n100", "n0")
+                                        for s in ("none", "round_robin", "greedy")])  # fmt: skip
+        rr = inputs["n128@clc:round_robin"]
+        self.assertEqual((rr["metadata"]["__clc_launched"], rr["metadata"]["__clc_schedule"]),
+                         ([1, 1, 0, 0], [2, -1, 3, -1, -1, -1, -1, -1]))  # fmt: skip
+        self.assertEqual(inputs["n100@clc:greedy"]["metadata"]["__clc_schedule"], [-1])
+        # the case's clc_schedules; a 2-D grid whose clusters span its y extent: one column
+        # of 3 CTAs per x, 6 resident CTAs (2 SMs, 3 CTAs each by shared memory) make 2
+        stub = types.SimpleNamespace(
+            case={"clc_schedules": ["greedy"]}, dump_sms=2, params={}
+        )
+        base = {"name": "a", "grid": [4, 3, 1], "params": {}, "metadata": {}}
+        (out,) = cute_to_kir.PtxVariant._clc_inputs(
+            stub, [base], [{"smem_dynamic": 70000}], (1, 3, 1)
+        )
+        self.assertEqual((out["name"], out["metadata"]["__clc_launched"], out["metadata"]["__clc_schedule"]),
+                         ("a@clc:greedy", [1, 1, 0, 0], [2, 3, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1]))  # fmt: skip
+        self.assertEqual(stub.params["__clc_schedule.shape.0"], 64)
+        with self.assertRaisesRegex(
+            cute_to_kir.Unsupported, "do not span its y and z extents"
+        ):
+            cute_to_kir.PtxVariant._clc_inputs(stub, [base], [{}], (1, 1, 1))
 
     def test_write_set(self):
         dump = json.loads((self.tmp / "dump.json").read_text())

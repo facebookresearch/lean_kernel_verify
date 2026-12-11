@@ -512,7 +512,8 @@ that no other role rewrites the descriptor's slot and that its role does not whi
 load is in flight (trust item 2). The PTX translation refuses some kernels and
 constructs the legacy translations handle (`frontend_ptx.md`, "Refusals", "Limitations");
 `--frontend legacy` runs the TTGIR or CuTe DSL MLIR translation instead.
-Refused in every translation: im2col TMA, CuTe CLC and CLC with a multi-dimensional grid;
+Refused in every translation: im2col TMA and CLC with a multi-dimensional grid whose
+clusters do not span its y and z extents; CLC in the legacy CuTe translation;
 in the legacy TTGIR translation: 2-CTA kernels (remote barriers, DSMEM, multi-CTA
 layouts), launches with a preferred cluster, loop-carried pointers, side-effecting
 inline asm and a per-CTA tile count the partitions capture from an `scf.if`; in the

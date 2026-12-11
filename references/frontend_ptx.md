@@ -653,12 +653,21 @@ Coordinates, footprints, transaction bytes, issuing threads, sub-byte formats:
   the CuTe frontend checks one geometry; `cute/to_kir.preferred_cluster_gap`).
 * **tcgen05 in P0.** No event except `tcgen05.commit`, an asynchronous `commit_arrive` on
   its mbarrier; the P0 specs do not see tensor memory.
-* **CLC (TLX).** `try_cancel` and its queries follow the schedule model of
+* **CLC (both families).** `try_cancel` and its queries follow the schedule model of
   `frontend_ttgir.md`, "Cluster Launch Control": every role becomes
   `let __clc_k = 0; if __clc_launched[pid.x] != 0 { ... }` and its k-th query reads
-  `__clc_schedule[pid.x, k]`. With clusters a try_cancel must multicast its response
-  (`.multicast::cluster::all`: a `tma_load` with `cta_mask` over the cluster) and the
-  schedule steals whole clusters. CLC in a CuTe kernel is refused.
+  `__clc_schedule[pid.x, k]`; each family's assembly declares the tables and makes one
+  input per schedule (the case's `clc_schedules`). With clusters a try_cancel must
+  multicast its response (`.multicast::cluster::all`: a `tma_load` with `cta_mask` over
+  the cluster) and the schedule steals whole clusters. The response may be read as one
+  `ld.shared.b128` (TLX) or as two 64-bit halves packed by `mov.b128` before a query
+  (`ld.shared.v2.b64`, or two `ld.shared.u64` at the response and 8 bytes past it: the
+  CuTe DSL kernels and their inline asm; a response packed again from queried halves is
+  the same response, its is_canceled the same entry). An unpredicated `get_first_ctaid`,
+  ISA-undefined for a response that is not canceled, is defined only where is_canceled
+  holds: its value is read where the use runs only under that predicate (a uniform If
+  arm or guard that implies it, a `selp` that picks it only then), and is data elsewhere
+  (`interp.Conditional`).
 
 ## Work anchors
 
@@ -893,7 +902,7 @@ cycle orders the tcgen05 ops P1-1 checks).
 Events (`kir.md` change 24; `proxy.py`, and `bulk.py` for what P1-2 reads too). The
 async-proxy accesses are bulk.py's: a TMA or bulk g2s load's landing, a shared::cluster
 bulk copy's landing in another CTA, and a CLC response (`clusterlaunchcontrol.try_cancel`,
-16 bytes, TLX/Triton only: an `smem_write` naming the mbarrier of the CLC `tma_load`; with
+16 bytes: an `smem_write` naming the mbarrier of the CLC `tma_load`; with
 `.multicast::cluster::all` one per CTA of the cluster) are `smem_write`s with `async` and
 `proxy` `"async"`; a bulk store's source is its `bulk_store`. A multicast TMA load's landing
 names its destination CTA's slot (`bar`/`idx` with `cta`), the slot each destination's
@@ -1308,7 +1317,7 @@ the all-preferred geometry.
   CUDA states for the preferred dims (no regular cluster, a preferred x or y that is no
   multiple of the regular one or another z, dims that do not divide the grid) are
   refused (gap): what the device runs then is not modeled.
-* Refused by design: CuTe CLC, TMEM addresses relative to the allocation other than its
+* Refused by design: TMEM addresses relative to the allocation other than its
   address read from `tcgen05.alloc`'s slot in the alloc's basic block after a role-wide
   barrier (P1-1, "P1-1 pass"), multicast bulk copies, multicast or cta_group::2 TMA loads
   and shared::cluster bulk copies and reduces that several lanes of a warp may execute

@@ -606,6 +606,8 @@ class PtxVariant(Variant):
         self, case: dict, dump: dict, rec: dict, launched: list, first_args: list
     ):
         self.case, self.rec, self.launched = case, rec, launched
+        self.dump_sms = dump.get("num_sms")  # (CLC: _clc_inputs)
+        self.clc_tensors: list = []  # Facts.clc: sync.clc_tensors (_clc_inputs)
         self.dsl_version = dump["dsl"]["version"]
         self.cls = rec["callable"].rsplit(".", 1)[-1]
         self.notes = case.get("kernels", {}).get(self.cls, {})
@@ -658,6 +660,8 @@ class PtxVariant(Variant):
             inp["params"].update(_record_values(table, record, facts.params))
             inp["params"].update(vals)
             inp["grid"] = record["grid"]
+        if facts.clc:  # one input per CLC schedule (ptx/sync.py with_clc)
+            inputs = self._clc_inputs(inputs, records, facts.cluster)
         host = {n for n, d in self.descs.items() if d["kind"] != "bulk"}
         roles = [{**{k: r[k] for k in ("name", "warps", "threads_per_issue")},
                   "body": reroll(_innermost_first(r["body"], host))} for r in facts.roles]  # fmt: skip
@@ -666,7 +670,30 @@ class PtxVariant(Variant):
         return self.document("ptx", facts.target, grid, facts.barriers, roles, inputs)
 
     def tensors(self) -> list:
-        return super().tensors() + [self._desc(n, d) for n, d in self.descs.items()]
+        return (
+            super().tensors()
+            + [self._desc(n, d) for n, d in self.descs.items()]
+            + self.clc_tensors
+        )
+
+    def _clc_inputs(self, inputs: list, records: list, cluster: tuple) -> list:
+        """The inputs of a kernel that uses CLC (Facts.clc): its tables and their params
+        (sync.clc_tensors), and one input per schedule of the case's `clc_schedules`
+        (default sync.CLC_SCHEDULES; sync.with_clc), resident CTAs num_sms x the CTAs an
+        SM's shared memory holds (the launch's dynamic shared memory)."""
+        sync = _ptx("sync")
+        self.clc_tensors, params = sync.clc_tensors()
+        self.params.update({p["name"]: 64 for p in params})
+        out = []
+        for inp, record in zip(inputs, records):
+            smem = max(1, int(record.get("smem_dynamic") or 0))
+            resident = int(self.dump_sms or 0) * max(1, sync.MAX_SHARED_MEM // smem)
+            for schedule in self.case.get("clc_schedules", sync.CLC_SCHEDULES):
+                try:
+                    out.append(sync.with_clc(inp, schedule, resident, tuple(cluster)))
+                except sync.ClcScheduleError as e:
+                    raise Unsupported("CLC", "host", str(e), kind=e.kind) from e
+        return out
 
     def _desc(self, name: str, d: dict) -> dict:
         """The KIR desc of a Facts descriptor, as Variant.tensors makes the legacy ones: a

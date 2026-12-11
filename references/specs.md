@@ -1564,7 +1564,7 @@ with at least one note, whatever their outcome (a PASS can have notes).
   with one barrier ledger per cluster (kir.md change 11): remote mbarrier arrives,
   multicast commits, cta_group::2 and multicast TMA loads, shared::cluster bulk
   copies and reduces, st.async and red.async into another CTA, the cluster barrier
-  and, in TLX/Triton, CLC with clusters (each try_cancel response multicast to the
+  and CLC with clusters (each try_cancel response multicast to the
   cluster); P1-1 runs per cluster, a cta_group::2 MMA or copy accessing the TMEM
   of both CTAs of its pair (`Ev.tmem` CTA set), and so do P1-2 (a write into
   another CTA's shared memory is an `smem_write` with `cta`; a tensormap two
@@ -1585,9 +1585,10 @@ with at least one note, whatever their outcome (a PASS can have notes).
   Refused: in the legacy TTGIR translation, 2-CTA kernels (`ttng.two-ctas`, remote
   mbarriers, DSMEM), multi-CTA layouts (`ttg.num-ctas` > 1), CLC with clusters,
   launches with a preferred cluster, pointers carried by loops and side-effecting
-  inline asm; CLC in CuTe kernels, CLC with a multi-dimensional grid or clusters
-  other than `(c, 1, 1)`; im2col TMA; in the legacy CuTe translation a loop-carried
-  value that changes structure (e.g. a pointer into another tensor).
+  inline asm; CLC with a multi-dimensional grid whose clusters do not span its y and
+  z extents (clusters other than `(c, gy, gz)`); im2col TMA; in the legacy CuTe
+  translation CLC and a loop-carried value that changes structure (e.g. a pointer into
+  another tensor).
 - **Preferred cluster geometry (TLX/Triton).** A launch with a preferred cluster
   (`preferred_ctas_per_cga`) is checked in two geometries: all clusters regular (the
   variant's KIRs) and all preferred (`<spec>@cluster<x>x<y>x<z>` KIRs, every input;

@@ -345,9 +345,6 @@ class Clc(unittest.TestCase):
         )
 
     def test_refusals(self):
-        self.assertIn(
-            "CLC is supported in Triton kernels only", refusal(sync(CLC, family="cute"))
-        )
         bad = CLC.replace(
             "ld.shared.b128 clc_result", "mov.b64 %rd9, 0;\n    ld.shared.b64 %rd9"
         )
@@ -382,11 +379,93 @@ class Clc(unittest.TestCase):
         self.assertIn(
             "before a wait on its try_cancel's mbarrier", refusal(sync(moved))
         )
+        # unpredicated, its result is defined only where is_canceled holds: a use that
+        # runs whether or not (here the loop's exit test) is data
         bad = CLC.replace(
             "@p1 clusterlaunchcontrol.query_cancel.get_first_ctaid",
             "clusterlaunchcontrol.query_cancel.get_first_ctaid",
         )
+        self.assertIn("reaches", refusal(sync(bad)))
+        bad = CLC.replace(
+            "@p1 clusterlaunchcontrol.query_cancel.get_first_ctaid",
+            "@%p12 clusterlaunchcontrol.query_cancel.get_first_ctaid",
+        )
         self.assertIn("not predicated by the is_canceled result", refusal(sync(bad)))
+
+    def test_cute_query(self):
+        # the CuTe DSL kernels' inline-asm query: the response read as two b64 halves and
+        # packed into a b128, get_first_ctaid unpredicated (ISA-undefined unless canceled)
+        # and used only where `cancelled != 0`: by a selp on it and in a branch arm that
+        # skips when not canceled; CuTe policy too
+        start = CLC.index("{\n    .reg .b128 clc_result;")
+        query = """{
+    .reg .b64 lo, hi;
+    .reg .b128 r;
+    .reg .pred p;
+    ld.shared.v2.b64 {lo, hi}, [%r10+16];
+    mov.b128 r, {lo, hi};
+    clusterlaunchcontrol.query_cancel.is_canceled.pred.b128 p, r;
+    selp.u32 %r35, 1, 0, p;
+    clusterlaunchcontrol.query_cancel.get_first_ctaid::x.b32.b128 %r31, r;
+}
+    setp.eq.s32 %p19, %r35, 0;
+    selp.b32 %r32, 0, %r31, %p19;
+    setp.ne.s32 %p17, %r35, 0;
+    @%p19 bra SKIP;
+    add.s32 %r34, %r31, %r32;
+    mul.wide.s32 %rd2, %r34, 4;
+    add.s64 %rd3, %rd1, %rd2;
+    @%p12 st.global.b32 [%rd3], %r1;
+SKIP:
+    @%p17 bra LOOP;
+"""
+        cute = CLC[:start] + query
+        # the CuTe DSL's own query (quack's tile scheduler): two 64-bit loads, the response
+        # packed again before each query, one coordinate at a time
+        halves = """    ld.shared.u64 %rd25, [%r10+16];
+    ld.shared.u64 %rd24, [%r10+24];
+{
+    .reg .b128 h;
+    mov.b128 h, {%rd25, %rd24};
+    clusterlaunchcontrol.query_cancel.is_canceled.pred.b128 %p20, h;
+}
+    selp.u32 %r35, 1, 0, %p20;
+{
+    .reg .b128 h;
+    mov.b128 h, {%rd25, %rd24};
+    clusterlaunchcontrol.query_cancel.get_first_ctaid::x.b32.b128 %r31, h;
+}
+{
+    .reg .b128 h;
+    mov.b128 h, {%rd25, %rd24};
+    clusterlaunchcontrol.query_cancel.get_first_ctaid::y.b32.b128 %r33, h;
+}
+"""
+        quack = CLC[:start] + halves + query[query.index("    setp.eq.s32 %p19") :]
+        sched = {(0, 0): 5, (0, 1): 7, (0, 2): -1}
+        for family, text in (("ttgir", cute), ("cute", cute), ("cute", quack)):
+            f = sync(text, family=family)
+            self.assertEqual(f.refusals, [], family)
+            self.assertEqual(kir_errors(f), [], family)
+            trace = evaluate(
+                f, {"n": 1}, metadata={"__clc_launched": [1], "__clc_schedule": sched}
+            )
+            self.assertEqual([t for t in trace if t[0] == "gstore"],
+                             [("gstore", "x", [10]), ("gstore", "x", [14])], family)  # fmt: skip
+        # a use outside `cancelled != 0` (the selp on the other side, an address before the
+        # branch) is data; halves out of order, or not 8 bytes apart, are no response
+        for old, new in (("mov.b128 h, {%rd25, %rd24};", "mov.b128 h, {%rd24, %rd25};"),
+                         ("[%r10+24]", "[%r10+32]")):  # fmt: skip
+            bad = quack.replace(old, new)
+            self.assertNotEqual(bad, quack)
+            self.assertNotEqual(refusal(sync(bad, family="cute")), "", old)
+        for old, new in (("selp.b32 %r32, 0, %r31, %p19;", "selp.b32 %r32, %r31, 0, %p19;"),
+                         ("    @%p19 bra SKIP;\n", "    mul.wide.s32 %rd5, %r31, 4;\n    add.s64 %rd6, %rd1, %rd5;\n"
+                                               "    @%p12 st.global.b32 [%rd6], %r1;\n    @%p19 bra SKIP;\n"),
+                         ("mov.b128 r, {lo, hi};", "mov.b128 r, {hi, lo};")):  # fmt: skip
+            bad = cute.replace(old, new)
+            self.assertNotEqual(bad, cute)
+            self.assertNotEqual(refusal(sync(bad)), "", old)
 
     def test_per_axis_first_ctaid(self):
         # CuTe DSL 4.6.1 asks for one coordinate at a time: the same values as the .v4 form
