@@ -2294,6 +2294,12 @@ class Translator:
         and is not one value per warp (split_per_warp splits the role on that first), is
         each thread's own, in a thread loop (_issue); else it must be uniform."""
         a = self.uniform(addr)
+        if a is None and ev == "bar_init" and not lanes:
+            got = self._inits_per_thread(addr)
+            if got is not None:
+                for x in got:
+                    self.barrier_event(ev, sym, x, mode, **fields)
+                return
         if a is None:
             self.split_per_warp(addr)
             self.fail(
@@ -2350,6 +2356,27 @@ class Translator:
             self.k.mem.init_key(self) if init is not None else (),
             self._readings(c, rest, a)))  # fmt: skip
         self._emit_under(issued[0], issued[1])
+
+    def _inits_per_thread(self, addr):
+        """The addresses of an mbarrier.init whose address varies across the issuing
+        threads, each thread initializing its own slot (TLX initializes an array of
+        barriers with one thread per slot: `@(t < 4) mbarrier.init [base + 8 t], 65`): the
+        active threads are known from the thread index (no runtime value, no elect symbol)
+        and each one's address is the same in every other respect, so every distinct
+        address is one init of its slot, issued if the role reaches the instruction
+        (barrier_event, mode "once"). None otherwise (refused: an init per thread of a
+        runtime choice of slot, or two threads initializing one slot, is not modeled)."""
+        _uni, var = self.split_mask()
+        if _has_elect(addr) or _has_elect(var):
+            return None
+        act = self.active(var)
+        if not act:
+            return None
+        inst = self.instances(addr)
+        out = list({id(inst[t]): inst[t] for t in act}.values())
+        if len(out) != len(act) or any(E.thread_varying(x) for x in out):
+            return None  # (two threads initializing one slot: refused, not merged)
+        return out
 
     def arm_facts(self) -> dict:
         """slot_facts with the trailing zeros the open uniform If arms imply: an arm under

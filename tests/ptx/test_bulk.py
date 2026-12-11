@@ -309,19 +309,27 @@ class Swizzle(unittest.TestCase):
     def test_p1_2_passes_only(self) -> None:
         # the swizzled address (thread 0's, an mbarrier's) is exact in a P1-2 pass only: in
         # the P0 pass and a P1-1 pass alone it is data, as before (both have something to
-        # check: a TMEM allocation, a bulk store)
+        # check: a TMEM allocation, a bulk store); in a P1-2 pass the init, issued by thread
+        # 0 alone, is at thread 0's exact address (interp._inits_per_thread)
         body = self.BODY.replace(
             "    st.shared.v4.b32 [%r65], {%r1, %r1, %r1, %r1};\n",
             "    setp.eq.s32 %p12, %r1, 0;\n    @%p12 mbarrier.init.shared::cta.b64 [%r65], 1;\n",
         ).replace("[%r60], 2048", "[%r60+4096], 2048")
         alloc = "    @%p11 tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%r10+16], 512;\n"
         data = "data value from an address transformed by shr.u32"
-        for specs, want in (([], data), (["P1-1"], data), (["P1-2"], "varies across the threads"),
-                            (["P1-1", "P1-2"], "varies across the threads")):  # fmt: skip
+        for specs, want in (
+            ([], data),
+            (["P1-1"], data),
+            (["P1-2"], ""),
+            (["P1-1", "P1-2"], ""),
+        ):
             with self.subTest(specs=specs):
                 f = run(PRE + alloc + body + "\n    ret;\n", family="cute", threads=128,
                         extra=self.SBUF, p1=specs)  # fmt: skip
-                self.assertIn(want, refusal(f))
+                if want:
+                    self.assertIn(want, refusal(f))
+                else:
+                    self.assertEqual(f.refusals, [])
 
 
 class RingIndexBounds(unittest.TestCase):

@@ -164,9 +164,15 @@ value.
 
 `bar(a)`: `a` must peel to a shared symbol plus a byte offset that is the same for every
 thread of the role (CuTe: one uniform per warp splits the role); its array and index:
-`frontend_ptx.md`, "mbarriers". The wait pseudo-instruction is a loop that is exactly
+`frontend_ptx.md`, "mbarriers". An `mbarrier.init` whose address varies over its issuing
+threads, each initializing its own slot (TLX: `@(t < 4) mbarrier.init [base + 8 t], 65`),
+is one init per issuing thread's slot, when the issuing threads follow from the thread
+index alone and no two of them name one slot (`Translator._inits_per_thread`). The wait
+pseudo-instruction is a loop that is exactly
 `L: mbarrier.try_wait.parity p, [a], ph{, hint}; @!p bra L` or
-`L: ...; @p bra D; bra L; D:` (inline asm, also inside an MMA asm block), with p read
+`L: ...; @p bra D; bra L; D:` (inline asm, also inside an MMA asm block), or Triton's
+`L: try_wait p, ...; selp.u32 r, 1, 0, p; setp.eq.b32 q, r, 0; @q bra L` (the predicate
+through an integer, any polarity: `regions._wait_through_flags`), with p (and r, q) read
 nowhere else: try_wait may return false spuriously, so only the whole loop is a blocking
 wait (ISA mbarrier.test_wait / mbarrier.try_wait). Arrivals: TLX `threads_per_issue` is
 1 and an arrive's `n` is the issuing threads times the count; CuTe `threads_per_issue`

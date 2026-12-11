@@ -41,10 +41,12 @@ instruction says) becomes a tree of
                             the role before it (interp.py `_polled`)
     Wait(instr, header)     the blocking wait pseudo-instruction (_wait): a loop
                             that is exactly `L: try_wait.parity p, [a], ph(, hint); @!p bra
-                            L` or `L: try_wait...; @p bra D; bra L; D:`, its predicate p
-                            read nowhere else (frontend/cute/ops_mem.py _wait_loops, on the
-                            CFG: try_wait may return false spuriously, so only the whole
-                            loop is a blocking wait, ISA mbarrier.test_wait/try_wait). Any
+                            L` or `L: try_wait...; @p bra D; bra L; D:`, or Triton's `L:
+                            try_wait p...; selp.u32 r, 1, 0, p; setp.eq.b32 q, r, 0; @q
+                            bra L` (_wait_through_flags), its predicate p read nowhere
+                            else (frontend/cute/ops_mem.py _wait_loops, on the CFG:
+                            try_wait may return false spuriously, so only the whole loop
+                            is a blocking wait, ISA mbarrier.test_wait/try_wait). Any
                             other use of try_wait reaches the op table, which refuses it,
                             except a peek (_peeks, `Tree.peeks`)
 
@@ -58,6 +60,7 @@ definition does not kill); interp.py merges at a join and carries around a loop 
 those. `Tree.defs[header]`: the registers a loop's blocks may write.
 """
 
+import re
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 
@@ -287,13 +290,27 @@ def _flag_group(g, flags, pol, defs, tws, where, waits, live):
 
 
 def _flag_move(i):
-    """(destination, source, negates) of an unguarded `mov.pred d, s` or `not.pred d, s`
-    of a register s, else None (_peeks)."""
-    if i.guard is not None or i.opcode not in ("mov.pred", "not.pred"):
+    """(destination, source, negates) of an unguarded move of a flag (_peeks, the wait
+    loops of _wait_through_flags): `mov.pred d, s`, `not.pred d, s`, `selp.{b,u,s}32 d, 1,
+    0, s` (0, 1: negated) and `setp.{ne,eq}.{b,u,s}32 d, s, 0` (eq: negated), s a
+    register; else None."""
+    ops_ = i.operands
+    if i.guard is not None or not ops_ or ops_[0][0] != "reg":
         return None
-    if len(i.operands) != 2 or i.operands[0][0] != "reg" or i.operands[1][0] != "reg":
-        return None
-    return i.operands[0][1], i.operands[1][1], i.opcode == "not.pred"
+    if i.opcode in ("mov.pred", "not.pred") and len(ops_) == 2 and ops_[1][0] == "reg":
+        return ops_[0][1], ops_[1][1], i.opcode == "not.pred"
+    if (
+        re.fullmatch(r"selp\.[bsu]32", i.opcode)
+        and len(ops_) == 4
+        and ops_[3][0] == "reg"
+    ):
+        consts = (ops_[1], ops_[2])
+        if consts in ((("imm", 1), ("imm", 0)), (("imm", 0), ("imm", 1))):
+            return ops_[0][1], ops_[3][1], consts[0] == ("imm", 0)
+    m = re.fullmatch(r"setp\.(ne|eq)\.[bsu]32", i.opcode)
+    if m and len(ops_) == 3 and ops_[1][0] == "reg" and ops_[2] == ("imm", 0):
+        return ops_[0][1], ops_[1][1], m.group(1) == "eq"
+    return None
 
 
 def _const_mov(i) -> bool:
@@ -657,6 +674,8 @@ def _ends_by_time(g, h, blk, instrs, written) -> bool:
 def _wait(g, h):
     """Wait(instr) if the loop at h is a blocking wait loop, else None."""
     blk, instrs = g.loops[h], g.instrs(h)
+    if len(instrs) == 4 and blk == {h}:
+        return _wait_through_flags(g, h, instrs)
     if len(instrs) != 2 or ops.mnemonic(instrs[0].opcode) != WAIT:
         return None
     tw, br = instrs
@@ -689,6 +708,33 @@ def _wait(g, h):
             f"{g.fn.name}: the result of the try_wait at line {tw.line} is read at line "
             f"{reads[0].line} (only the blocking wait loop is supported)"
         )
+    return Wait(tw, h)
+
+
+def _wait_through_flags(g, h, instrs):
+    """Wait(instr) for the loop `L: try_wait.parity p, [a], ph; selp.u32 r, 1, 0, p;
+    setp.eq.b32 q, r, 0; @q bra L` (Triton's form: the predicate through an integer, any
+    polarity of the moves, _flag_move) whose branch is taken exactly when the try_wait
+    returned false, p, r and q read nowhere else; else None."""
+    tw, s, c, br = instrs
+    if (
+        ops.mnemonic(tw.opcode) != WAIT
+        or tw.guard is not None
+        or tw.operands[0][0] != "reg"
+    ):
+        return None
+    p = tw.operands[0][1]
+    m1, m2 = _flag_move(s), _flag_move(c)
+    if m1 is None or m2 is None or m1[1] != p or m2[1] != m1[0]:
+        return None
+    if br.base != "bra" or br.guard is None or br.guard[0] != m2[0]:
+        return None
+    # the branch reads q = p, negated by each negating move and by `@!q`
+    if br.operands[0][1] != h or not (m1[2] ^ m2[2] ^ br.guard[1]):
+        return None
+    for reg, user in ((p, s), (m1[0], c), (m2[0], br)):
+        if any(i is not user and not _killed(g, i, reg) for i in g.readers(reg)):
+            return None
     return Wait(tw, h)
 
 

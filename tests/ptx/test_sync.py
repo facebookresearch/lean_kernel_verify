@@ -317,6 +317,42 @@ SKIP:
                    if t[0] in ("wait", "assume")]  # fmt: skip
             self.assertEqual(got, want)
 
+    def test_triton_wait_loop_through_an_integer(self):
+        # Triton's wait: a first try_wait (a peek) skipping the loop, then `L: try_wait p;
+        # r = p ? 1 : 0; @(r == 0) bra L`, the predicate passed through an integer
+        body = """
+    @%p12 mbarrier.init.shared::cta.b64 [%r10], 1;
+    @%p12 mbarrier.arrive.shared::cta.b64 _, [%r10];
+    mov.u32 %r20, 0;
+{
+    .reg .pred p;
+    mbarrier.try_wait.parity.shared::cta.b64 p, [%r10], %r20;
+    selp.u32 %r21, 1, 0, p;
+}
+    setp.ne.b32 %p5, %r21, 0;
+    @%p5 bra DONE;
+LOOP:
+{
+    .reg .pred p;
+    mbarrier.try_wait.parity.shared::cta.b64 p, [%r10], %r20;
+    selp.u32 %r22, 1, 0, p;
+}
+    setp.eq.b32 %p6, %r22, 0;
+    @%p6 bra LOOP;
+DONE:
+    st.global.b32 [%rd1], %r1;
+"""
+        f = sync(body)
+        self.assertEqual(f.refusals, [])
+        self.assertEqual(kir_errors(f), [])
+        got = [
+            t[0] for t in evaluate(f, {"n": 1, "x": 0}) if t[0] in ("wait", "assume")
+        ]
+        self.assertEqual(got, ["wait"])
+        # a loop that repeats while the try_wait succeeds is no wait loop
+        f = sync(body.replace("setp.eq.b32 %p6", "setp.ne.b32 %p6"))
+        self.assertIn("try_wait", refusal(f))
+
     def test_flag_rules_refuse_the_rest(self):
         body = QUACK_PEEK.replace("PH", "%r20")
         for what, b in {
@@ -1344,6 +1380,53 @@ class AlignedMasks(unittest.TestCase):
             with self.subTest(extra):
                 f = sync(body, extra=extra)
                 self.assertIn("an address transformed by and.b32", refusal(f))
+
+
+class PerThreadInits(unittest.TestCase):
+    # TLX initializes a barrier array with one thread per slot: threads 0-3 the four slots
+    # of count 65 at smem+64, threads 4-7 the four of count 192 at smem+96
+    BODY = """
+    and.b32 %r53, %r1, 127;
+    add.s32 %r25, %r10, 64;
+    shl.b32 %r54, %r53, 3;
+    add.s32 %r55, %r25, %r54;
+    setp.lt.u32 %p20, %r53, 4;
+    @%p20 mbarrier.init.shared::cta.b64 [%r55], 65;
+    setp.ge.u32 %p21, %r53, 4;
+    setp.lt.u32 %p22, %r53, 8;
+    and.pred %p23, %p21, %p22;
+    @%p23 mbarrier.init.shared::cta.b64 [%r55], 192;
+    bar.sync 0;
+    @%p12 mbarrier.arrive.shared::cta.b64 _, [%r10+72];
+    @%p12 mbarrier.arrive.shared::cta.b64 _, [%r10+104];
+"""
+
+    def test_one_init_per_slot_of_each_issuing_thread(self):
+        f = sync(self.BODY)
+        self.assertEqual(f.refusals, [])
+        self.assertEqual([(b["name"], b["num"]["v"], b["count"]["v"]) for b in f.barriers],
+                         [("mbar_64", 4, 65), ("mbar_96", 4, 192)])  # fmt: skip
+        got = [t[:3] for t in evaluate(f, {"n": 1}) if t[0] in ("bar_init", "arrive")]
+        self.assertEqual(got, [("bar_init", "mbar_64", k) for k in range(4)]
+                         + [("bar_init", "mbar_96", k) for k in range(4)]
+                         + [("arrive", "mbar_64", 1), ("arrive", "mbar_96", 1)])  # fmt: skip
+        self.assertEqual(kir_errors(f), [])
+
+    def test_other_per_thread_inits_stay_refused(self):
+        for what, body in {
+            # threads 0-3 and 4-7 of one init initialize the same four slots
+            "two threads per slot": self.BODY.replace("shl.b32 %r54, %r53, 3;",
+                                                      "and.b32 %r56, %r53, 3;\n    shl.b32 %r54, %r56, 3;")
+                                             .replace("setp.lt.u32 %p20, %r53, 4;",
+                                                      "setp.lt.u32 %p20, %r53, 8;"),
+            # the issuing threads depend on a parameter
+            "a runtime choice of threads": self.BODY.replace("setp.lt.u32 %p20, %r53, 4;",
+                                                             "setp.lt.u32 %p20, %r53, %r2;"),
+        }.items():  # fmt: skip
+            with self.subTest(what):
+                self.assertNotEqual(body, self.BODY)
+                f = sync(body)
+                self.assertIn("mbarrier address varies across the threads", refusal(f))
 
 
 if __name__ == "__main__":

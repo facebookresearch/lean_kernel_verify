@@ -185,9 +185,11 @@ later is emitted on each path. `interp.py` translates it:
   (`ir_ops_ptx.md`, "mbarriers").
 * A peek (`regions._peeks`) is a `try_wait.parity p, [a], ph` (acquire) outside a wait
   loop whose result only decides whether a later wait runs, as CUTLASS's
-  `consumer_try_wait` / `producer_try_acquire` emit. Its result flows through flags: p, and
-  the registers an unguarded `mov.pred d, f` or `not.pred d, f` of a flag f writes, each
-  holding "the peek succeeded" or its negation on every path; any other writer of a flag
+  `consumer_try_wait` / `producer_try_acquire` and Triton's first try before its wait loop
+  emit. Its result flows through flags: p, and the registers an unguarded `mov.pred d, f`,
+  `not.pred d, f`, `selp.u32 d, 1, 0, f` (or 0, 1) or `setp.{ne,eq}.b32 d, f, 0` of a flag f
+  writes, each holding "the peek succeeded" or its negation on every path; any other writer
+  of a flag
   sets a constant (`mov.pred d, imm`, or a move of a register that only such movs write).
   A flag is read only by those moves and by branches `@f bra T` / `@!f bra T` that are
   taken exactly when the peek succeeded, each ending its block, whose fall-through runs

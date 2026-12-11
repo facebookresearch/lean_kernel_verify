@@ -736,3 +736,9 @@ First public release.
   swizzles when its bits stay below the symbol's alignment, each induction variable masked to
   its bounds; a counted loop's `for` variable is a basic induction variable too
   (`tests/ptx/test_handoffs.py` `test_swizzle_by_a_counter_below_the_alignment`).
+- PTX translation: an `mbarrier.init` whose address varies over its issuing threads, each
+  initializing its own slot of an array, the threads following from the thread index alone,
+  is one init per slot (two threads naming one slot stay refused); Triton's wait loop through
+  an integer (`selp.u32 r, 1, 0, p; setp.eq.b32 q, r, 0; @q bra L`) is a blocking wait and
+  its first try a peek (`tests/ptx/test_sync.py` `PerThreadInits`,
+  `test_triton_wait_loop_through_an_integer`).
