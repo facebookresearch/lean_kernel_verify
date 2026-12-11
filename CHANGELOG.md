@@ -742,3 +742,8 @@ First public release.
   an integer (`selp.u32 r, 1, 0, p; setp.eq.b32 q, r, 0; @q bra L`) is a blocking wait and
   its first try a peek (`tests/ptx/test_sync.py` `PerThreadInits`,
   `test_triton_wait_loop_through_an_integer`).
+- P1-2/P1-3: the shared bytes written outside the events (mbarrier objects, tcgen05.alloc's
+  slot, CLC responses) are checked against the bulk store sources and landings with their
+  footprints over the induction variables' bounds met with their own (a staging buffer
+  indexed by LLVM's `t srem 2^j` of a loop counter misses the alloc slot); the pruning keeps
+  the sources' own bounds (`tests/ptx/test_bulk.py` `InductionBoundsOfSources`).

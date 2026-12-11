@@ -476,6 +476,20 @@ def _range(tr, a, nbytes: int):
     return (fp[1], fp[2]) if fp is not None and len(fp) == 3 else None
 
 
+def _range_iv(tr, a, nbytes: int, iv):
+    """iv (_range) met with the footprint over the basic induction variables' bounds
+    (interp's Translator.iv_bounds, which records the use: a loop counter i >= 0 makes
+    LLVM's i srem 2^j lie in [0, 2^j)), for _check_fixed only: the bytes written outside
+    the events are checked against these finer intervals, pruning keeps _range's."""
+    if not tr.iv_steps:
+        return iv
+    fp = tr._footprint(a, nbytes, tr.iv_bounds)
+    r = (fp[1], fp[2]) if fp is not None and len(fp) == 3 else None
+    if r is None or iv is None:
+        return r or iv
+    return max(iv[0], r[0]), min(iv[1], r[1])
+
+
 # ------------------------------------------------------------------ events
 
 
@@ -498,6 +512,7 @@ def _write(st: State, tr, i, op, nbytes: int, what: str, sync=False, async_=Fals
     if not act:
         return
     iv = _range(tr, a, nbytes)
+    ivx = _range_iv(tr, a, nbytes, iv) if proxy else iv
     lanes = not (elect or sync)
     k = 2 if lanes else 1  # the offset's operand
     ops = (
@@ -511,7 +526,7 @@ def _write(st: State, tr, i, op, nbytes: int, what: str, sync=False, async_=Fals
     def build(v, j):
         e = {"op": "event", "ev": "smem_write", "sym": sym, "offsets": _splat(j(v[k])),
              "mask": None, "bytes": nbytes, "warp": j(v[0]), "loc": loc,
-             "_p1_2": (sym, iv, maybe, what, proxy)}  # fmt: skip
+             "_p1_2": (sym, iv, maybe, what, proxy), "_p1_2x": ivx}  # fmt: skip
         if lanes:
             e["lane"] = j(v[1])
         if cta is not None:
@@ -703,13 +718,15 @@ def store(st: State, tr, i, kind: str, src_op, nbytes: int, tmap_addr=None) -> N
         w, lane = tr.threads()[t]
         r.issuers.add((w, None if elect else lane))
     iv = _range(tr, a, nbytes)
+    ivx = _range_iv(tr, a, nbytes, iv)
     ops = [E.WARP] + ([] if elect else [E.LANE]) + [off] + ([tm[1]] if tm else [])
     loc = tr.loc()
 
     def build(v, j):
         k = 1 if elect else 2
         e = {"op": "event", "ev": "bulk_store", "kind": kind, "warp": j(v[0]), "sym": sym,
-             "src": j(v[k]), "bytes": nbytes, "loc": loc, "_p1_2": (sym, iv, False, "store")}  # fmt: skip
+             "src": j(v[k]), "bytes": nbytes, "loc": loc, "_p1_2": (sym, iv, False, "store"),
+             "_p1_2x": ivx}  # fmt: skip
         if not elect:
             e["lane"] = j(v[1])
         if tm:
@@ -866,11 +883,12 @@ def _check_fixed(
         st.fixed.append((sym, (off, off + 8), "an mbarrier object", loc, True))
     for sym, iv, what, loc, p13 in st.fixed:
         xs, ls = found.stores.get(sym, []), found.landings.get(sym, [])
+        xi, li = found.stores_iv.get(sym, []), found.landings_iv.get(sym, [])
         p13 = st.p13 and p13
-        if st.p12 and _meets(iv, xs):
+        if st.p12 and _meets(iv, xi):
             raise interp.Unsupported("shared memory", loc, f"P1-2: {what} may overlap a bulk "
                                      "store's shared-memory source (not modeled)")  # fmt: skip
-        if p13 and _meets(iv, xs + ls):
+        if p13 and _meets(iv, xi + li):
             raise interp.Unsupported("shared memory", loc, f"P1-3: {what} may overlap an "
                                      "async-proxy access of shared memory (not modeled)")  # fmt: skip
         if (st.p12 or p13) and None in xs:
@@ -930,11 +948,16 @@ class _Accesses:
         self.unbounded: list = []
         self.unbounded_landings: list = []
         self.bases: set = set()
+        # the stores' and landings' intervals with the induction variables' bounds
+        # (_range_iv), for _check_fixed
+        self.stores_iv: dict = {}
+        self.landings_iv: dict = {}
 
     def add(self, s: dict) -> None:
         if s["ev"] == "bulk_store":
             sym, iv = s["_p1_2"][:2]
             self.stores.setdefault(sym, []).append(iv)
+            self.stores_iv.setdefault(sym, []).append(s.get("_p1_2x", iv))
             if iv is None:  # no static bounds: checked per input (_misses)
                 self.unbounded.append(s)
             if "tmap" in s:
@@ -942,6 +965,8 @@ class _Accesses:
         elif s["ev"] == "smem_write" and not s["_p1_2"][2]:
             sym, iv, _maybe, _what, proxy_ = s["_p1_2"]
             (self.landings if proxy_ else self.generic).setdefault(sym, []).append(iv)
+            if proxy_:
+                self.landings_iv.setdefault(sym, []).append(s.get("_p1_2x", iv))
             if proxy_ and iv is None:  # (P1-3: checked per input, _misses)
                 self.unbounded_landings.append(s)
         elif s["ev"] == "smem_read" and not s["_p1_3"][2]:
@@ -982,6 +1007,7 @@ def _keeps(st: State, found, misses: dict, lmisses: dict):
     (_maybe). The landings get their slots (_slot_of)."""
 
     def keep(s) -> bool:
+        s.pop("_p1_2x", None)
         if "_slot" in s:
             _slot_of(s, s.pop("_slot"))
         if s["ev"] == "smem_read":  # (proxy.py)

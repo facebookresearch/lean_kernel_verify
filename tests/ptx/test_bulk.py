@@ -374,6 +374,44 @@ class RingIndexBounds(unittest.TestCase):
         )
 
 
+class InductionBoundsOfSources(unittest.TestCase):
+    # in a loop of n trips (a `while`), a store from smem + 16384 + ((2 i + 1) srem 4) << 13,
+    # i its counter, as LLVM writes the remainder with the sign bias taken from 2 i; the
+    # mbarrier object at smem + 8. Without i's bounds the remainder is in [-3, 3] and the
+    # source may reach the object; with i >= 0 (an induction variable) it is in [0, 3]
+    BODY = """
+    @%p3 mbarrier.init.shared::cta.b64 [%r10+8], 1;
+    ld.param.u32 %r30, [k_param_1];
+    mov.u32 %r40, 0;
+LOOP:
+    shl.b32 %r41, %r40, 1;
+    or.b32 %r42, %r41, 1;
+    shr.s32 %r43, %r41, 31;
+    shr.u32 %r44, %r43, 30;
+    add.s32 %r45, %r42, %r44;
+    and.b32 %r46, %r45, -4;
+    sub.s32 %r47, %r42, %r46;
+    shl.b32 %r48, %r47, 13;
+    add.s32 %r49, %r48, 16384;
+    add.s32 %r50, %r10, %r49;
+    @%p3 cp.async.bulk.global.shared::cta.bulk_group [%rd1], [%r50], 2048;
+    @%p3 cp.async.bulk.commit_group;
+    @%p3 cp.async.bulk.wait_group.read 0;
+    add.s32 %r40, %r40, 1;
+    setp.lt.s32 %p20, %r40, %r30;
+    @%p20 bra LOOP;
+"""
+
+    def test_objects_checked_with_the_induction_bounds(self) -> None:
+        f = p12(self.BODY)
+        self.assertEqual((f.refusals, f.p1), ([], ["P1-2"]))
+        self.assertEqual(kir_errors(f), [])
+        # i taken from a parameter: no bound, the source may reach the object
+        f = p12(self.BODY.replace("shl.b32 %r41, %r40, 1;", "shl.b32 %r41, %r30, 1;"))
+        self.assertIn("P1-2: an mbarrier object may overlap a bulk store's shared-memory "
+                      "source", refusal(f))  # fmt: skip
+
+
 class UnboundedSource(unittest.TestCase):
     # a store from smem + 2048 n (n a parameter: no static bound) with an mbarrier object at
     # smem+64 and tcgen05.alloc's slot at smem+72 (one run of shared bytes, [64, 76)), and a

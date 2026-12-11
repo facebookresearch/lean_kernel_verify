@@ -485,8 +485,9 @@ Two of one loop with steps a and b, a dividing b, keep v = ev + (b / a)(u - eu),
 `iv_bounds` substitutes before taking bounds (LLVM's `base + b * i` strength-reduced into a
 pointer stepped beside the counter i), and a x - (a 2^j) (x / 2^j) (the quotient
 truncated, LLVM's signed division) of an x >= 0 lies in [0, a (2^j - 1)]. These bounds
-serve only the rings above and P1-2's objects written outside the events (`P1-2 pass`);
-other footprints keep `bounds`.
+serve only the rings above, P1-2's objects written outside the events and the store
+sources and landings checked against them (`P1-2 pass`), and the footprints of the shared
+writes in a translation with channels (above); other footprints keep `bounds`.
 
 Where they give a ring none, `affine_bounds` (`Translator._ring_bounds`) takes every
 uniform loop-carried slot whose back edges add a constant (`Translator.iv_affine`: one
@@ -981,7 +982,11 @@ mbarrier objects (8 bytes per initialized slot), tensormap staging buffers
 responses (16 bytes); a write under a predicate that depends on data must not meet one
 either (it is no event). Such an object's bytes take the basic induction variables'
 bounds where its offset has none of its own ("Handoffs" above: CLC responses in a ring
-that a pointer stepped beside the loop counter indexes). Against a store source with
+that a pointer stepped beside the loop counter indexes), and the store sources and the
+async-proxy landings they are checked against take them too, met with their own
+(`bulk._range_iv`: a loop counter i >= 0 makes LLVM's i srem 2^j lie in [0, 2^j), so an
+epilogue staging buffer indexed by the tile counter misses tcgen05.alloc's slot; the
+pruning keeps the sources' own bounds). Against a store source with
 static bounds that is checked statically; one without static bounds (an offset from a loop-carried slot or a
 parameter, as in the CuTe NVFP4 backward's epilogue) is checked on each input, by P1-2
 alone: its `bulk_store` lists those bytes of its symbol in `misses` (`kir.md` change
