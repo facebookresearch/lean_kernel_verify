@@ -780,8 +780,90 @@ class NbPlainTest(unittest.TestCase):
         host_args = [
             (n, "tensor", k) for k, n in enumerate(["cu", "off", "tab", "big", "f"])
         ]
-        got = to_kir._nb_plain(dump, host_args, [("a", args)], T)
+        case = {"inputs": [{"name": "a"}]}
+        got = to_kir._nb_plain(dump, host_args, [("a", args)], T, case)
         self.assertEqual(got, {"off"})
+        # contents the case gives for the stale cu (metadata_contents) are plain
+        case = {"inputs": [{"name": "a", "metadata_contents": {"cu": [0, 3, 7]}}]}
+        got = to_kir._nb_plain(dump, host_args, [("a", args)], T, case)
+        self.assertEqual(got, {"cu", "off"})
+
+
+class GivenMetadataTest(unittest.TestCase):
+    """The case's metadata_contents: the contents of a metadata tensor that an earlier launch
+    writes, which the CPU run skipped (to_kir._given_data, Variant.inputs, _nb_recheck)."""
+
+    CU = {"kind": "tensor", "dtype": "int32", "shape": [4], "stride": [1],
+          "storage": [1 << 40, 16], "byte_offset": 0, "data": [0, 0, 0, 0]}  # fmt: skip
+
+    def test_given_data(self):
+        case = {"inputs": [{"name": "a", "metadata_contents": {"cu": [0, 3]}}, {"name": "b"}],
+                "metadata_contents": {"cu": [5]}}  # fmt: skip
+        self.assertEqual(to_kir._given_data(case, "a", "cu", self.CU), [0, 3, 0, 0])
+        self.assertEqual(to_kir._given_data(case, "b", "cu", self.CU), [5, 0, 0, 0])
+        self.assertIsNone(to_kir._given_data(case, "a", "off", self.CU))
+        # a strided view spans the elements between its own (dump records them so)
+        view = {**self.CU, "shape": [2], "stride": [3]}
+        self.assertEqual(to_kir._given_data(case, "a", "cu", view), [0, 3, 0, 0])
+        bad = [({"inputs": [{"name": "a", "metadata_contents": {"cu": [0] * 5}}]}, "a", self.CU,
+                "input a: metadata_contents of cu: 5 elements, the argument spans 4"),
+               (case, "a", {**self.CU, "dtype": "float32"}, "a float32 tensor, not an integer one"),
+               (case, "a#1", self.CU, "the input launches the kernel more than once")]  # fmt: skip
+        for c, launch, a, why in bad:
+            with self.assertRaises(Unsupported) as cm:
+                to_kir._given_data(c, launch, "cu", a)
+            self.assertIn(why, str(cm.exception))
+            self.assertEqual(cm.exception.kind, "error")
+
+    def test_inputs_take_the_given_contents(self):
+        case = {
+            "inputs": [
+                {"name": "a", "metadata_contents": {"cu": [0, 3, 9]}},
+                {"name": "b"},
+            ]
+        }
+        v = SimpleNamespace(case=case, host_args=[("cu", "tensor", None)], rec={"flags": {}},
+                            notes={}, k=SimpleNamespace(tensors={"cu": {"metadata": True}}),
+                            _tensor_params=lambda *a: None)  # fmt: skip
+        got = to_kir.Variant.inputs(
+            v, [("a", [self.CU]), ("b", [{**self.CU, "data": [1, 2, 3, 4]}])]
+        )
+        self.assertEqual(
+            [i["metadata"] for i in got], [{"cu": [0, 3, 9, 0]}, {"cu": [1, 2, 3, 4]}]
+        )
+
+    def nb_recheck(self, sources: list, case: dict, written=True):
+        """_nb_recheck of a variant whose P0-6 KIR reads metadata cu, launched once in input
+        a with cu's `sources`, after launch 0 that writes storage block 7 (or nothing): the
+        `exclude` translate_nb is called again with, or None if it is not."""
+        tmp = Path(tempfile.mkdtemp(prefix="lkv_cute_test_nb_"))
+        kir = tmp / "K.nb.json"
+        kir.write_text(json.dumps({"tensors": [{"name": "cu", "metadata": True}]}))
+        entry = {"nb": {"status": "checked", "kir": str(kir)}}
+        rec = {"params": [{"name": "cu", "constexpr": False, "leaves": ["cu"]}]}
+        launches = [("a", [{**self.CU, "sources": sources}])]
+        las = [{"launch_records": [{"params": [], "jit_params": []}]}]
+        calls = []
+
+        def again(*args, exclude=frozenset()):
+            calls.append(exclude)
+            return {"status": "checked", "kir": str(kir)}
+
+        with mock.patch.object(to_kir, "translate_nb", again):
+            to_kir._nb_recheck(
+                entry, case, {}, ([rec], launches, las), [{7: "m.W"} if written else {}]
+            )
+        return calls[0] if calls else None
+
+    def test_stale_metadata_leaves_the_p0_6_kir(self):
+        case = {"inputs": [{"name": "a"}]}
+        self.assertEqual(
+            self.nb_recheck([[7, 1]], case), {"cu"}
+        )  # computed after launch 0
+        self.assertIsNone(self.nb_recheck([[7, 0]], case))  # before it
+        self.assertIsNone(self.nb_recheck([[7, 1]], case, written=False))
+        given = {"inputs": [{"name": "a", "metadata_contents": {"cu": [0, 1]}}]}
+        self.assertIsNone(self.nb_recheck([[7, 1]], given))
 
 
 class ViewSpaceTest(unittest.TestCase):
@@ -986,11 +1068,11 @@ class ToKirRulesTest(unittest.TestCase):
                 str(cm.exception),
             )
 
-    def provenance(self, sources: list, reads: list, written: set):
+    def provenance(self, sources: list, reads: list, written: set, case=None):
         """_check_provenance on two launches of one input: launch 0 (kernel A, translated,
         writes the tensors in `written`) gets storage blocks 1 and 2; launch 1 (kernel B,
-        translated, reads metadata `cu` with `sources`) after host reads `reads`.
-        Returns launch 1's report entry."""
+        translated, reads metadata `cu` with `sources`) after host reads `reads`; `case`
+        the case file (its metadata_contents). Returns launch 1's report entry."""
 
         def variant(uses, meta):
             tensors = {
@@ -1011,8 +1093,33 @@ class ToKirRulesTest(unittest.TestCase):
                     {"compile": 1, "args": [{"kind": "tensor", "storage": [3, 64], "sources": sources}]}]}]}  # fmt: skip
         by_digest = {"A": [{"callable": "m.A"}], "B": [{"callable": "m.B"}]}
         results = {"A": (a, None, {}), "B": (b, None, {})}
-        to_kir._check_provenance(dump, by_digest, results)
+        writes = to_kir._check_provenance(dump, by_digest, results, case=case)
+        self.assertEqual(writes, [{1: "m.A"} if "x" in written else {}, {}])
         return results["B"][2]
+
+    def test_metadata_the_case_gives_is_not_refused(self):
+        # cu was computed from block 1 after launch 0 wrote it, but the case gives the
+        # contents launch 0 makes (metadata_contents), for this input or for every input
+        given = {"metadata_contents": {"cu": [0, 4]}}
+        for case in (
+            {"inputs": [{"name": "i", **given}]},
+            {"inputs": [{"name": "i"}], **given},
+        ):
+            self.assertNotIn("error", self.provenance([[1, 1]], [], {"x"}, case))
+        other = {"inputs": [{"name": "i"}, {"name": "j", **given}]}  # another input's
+        self.assertIn(
+            "metadata tensor cu of input i may hold data",
+            self.provenance([[1, 1]], [], {"x"}, other)["error"],
+        )
+        # a host read of the skipped write is refused whatever the case gives
+        read = {
+            "op": "TensorBase.item",
+            "loc": "k.py:7",
+            "after": 1,
+            "sources": [[1, 1]],
+        }
+        case = {"inputs": [{"name": "i", **given}]}
+        self.assertIn("the host reads data", self.provenance([[1, 1]], [read], {"x"}, case)["error"])  # fmt: skip
 
     def test_metadata_computed_from_a_skipped_write_is_refused(self):
         # cu (block 3) was computed on the host from block 1 after launch 0 wrote it.

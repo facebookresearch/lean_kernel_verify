@@ -737,6 +737,30 @@ def run_ptr_table(x, y, cu, other, target: str) -> None:
     cute.compile(_first_segment_host, _cute(y, 0), _cute(cu, 0))(y, cu)
 
 
+@cute.kernel
+def _segment_barrier_kernel(mY: cute.Tensor, mCu: cute.Tensor):
+    tidx, _, _ = cute.arch.thread_idx()
+    start = mCu[0]
+    if mCu[1] - start > 16:  # a named barrier the offsets decide: P0-6 reads them
+        cute.arch.barrier(barrier_id=1, number_of_threads=64)
+    if tidx < mCu[1] - start:
+        mY[start + tidx] = Float32(1.0)
+
+
+@cute.jit
+def _segment_barrier_host(mY: cute.Tensor, mCu: cute.Tensor):
+    _segment_barrier_kernel(mY, mCu).launch(grid=(1, 1, 1), block=(64, 1, 1))
+
+
+def run_ptr_table_bar(x, y, cu, other, target: str) -> None:
+    """run_ptr_table with a first-segment kernel whose named barrier the offsets decide."""
+    table = torch.tensor(
+        [(cu if target == "cu" else other).data_ptr()], dtype=torch.int64
+    )
+    cute.compile(_ptr_table_host, _cute(x, 0), _cute(table, 0))(x, table)
+    cute.compile(_segment_barrier_host, _cute(y, 0), _cute(cu, 0))(y, cu)
+
+
 def args_ptr_table(inp: dict):
     cu = torch.tensor([0, 10, 30, 60], dtype=torch.int32)
     return (

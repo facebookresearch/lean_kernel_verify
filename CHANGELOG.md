@@ -646,3 +646,8 @@ First public release.
   annotated by rows (`segments`, row ranges, `all_rows_of_segments`) is an error naming the
   launches' shapes (`tests/ttgir/test_ttgir.py`
   `test_launches_of_a_kernel_with_tensors_of_two_ranks`).
+- CuTe frontend: a case may give the contents of metadata that an earlier launch of the run
+  writes (`metadata_contents`, for one input or for every input), which the CPU host's skipped
+  launches leave stale; the P0-6 KIR of a variant whose metadata an earlier launch writes is
+  translated again with those tensors as data unless the case gives them
+  (`tests/cute/test_core.py`).

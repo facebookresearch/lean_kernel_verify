@@ -483,13 +483,17 @@ class Variant:
                 elif kind == "tensor":
                     self._tensor_params(name, info, a, params)
                     if self.k.tensors[name]["metadata"]:
-                        if "data" not in a:
+                        given = _given_data(self.case, in_name, name, a)
+                        if given is not None:
+                            meta[name] = given
+                        elif "data" not in a:
                             raise Unsupported(
                                 "cuda.launch_ex",
                                 "host",
                                 f"metadata tensor {name} has no recorded contents",
                             )
-                        meta[name] = a["data"]
+                        else:
+                            meta[name] = a["data"]
             inp = {
                 "name": in_name,
                 "params": params,
@@ -1015,25 +1019,27 @@ def _ptxas(rec: dict) -> str | None:
         return None
 
 
-def _nb_plain(dump: dict, host_args: list, launches: list, T) -> frozenset:
+def _nb_plain(dump: dict, host_args: list, launches: list, T, case: dict) -> frozenset:
     """translate.plain_tensors of a variant's launches (`launches`: (input, arguments)),
     for the P0-6 write set (translate_nb): integer tensors with recorded contents (`data`)
     holding no address, which no earlier launch of the run may write (a tensor whose
     "sources" an earlier launch may address, any of its tensor arguments or storages its
     integer arguments point into, may hold what that launch writes, which the CPU run
-    skipped)."""
+    skipped), or whose contents the case gives (`metadata_contents`, _given_data)."""
     may = [dict.fromkeys(_writes(None, la), la.get("kernel", "?"))
            for inp in dump["inputs"] for la in inp["launches"]]  # fmt: skip
     snaps, stale = [], []
-    for _n, la_args in launches:
+    for n, la_args in launches:
         snap, old = {}, set()
         for (name, kind, _i), a in zip(host_args, _flatten(la_args)):
             if kind != "tensor" or a.get("kind") != "tensor":
                 continue
             lo, size = a["storage"]
+            given = _given_data(case, n, name, a)
+            data = given if given is not None else a.get("data")
             snap[name] = {"kind": "tensor", "storage": [lo, lo + size],
-                          **({"values": a["data"]} if "data" in a else {})}  # fmt: skip
-            if _writer(a.get("sources") or [], may):
+                          **({"values": data} if data is not None else {})}  # fmt: skip
+            if given is None and _writer(a.get("sources") or [], may):
                 old.add(name)
         snaps.append(snap)
         stale.append(old)
@@ -1085,15 +1091,17 @@ def translate_p1_ptx(
 
 
 def translate_nb(case: dict, dump: dict, recs: list, launches: list, las: list,
-                 path: Path) -> dict:  # fmt: skip
+                 path: Path, exclude: frozenset = frozenset()) -> dict:  # fmt: skip
     """The P0-6 KIR of a variant (frontend/ptx/nbar.py) from its PTX, whatever the
     translation, written to `path`: its report entry, {"status": "checked", "kir"} or
     {"status": "refused" | "error", "error"} (refused as the P0 KIR is for a preferred
     cluster, preferred_cluster_gap). Integer loads of 1-D contiguous tensors whose
-    contents every launch recorded, that the kernel never writes and that share no storage
-    with a tensor it writes, are exact metadata loads (flat buffers, as in the P0
-    translation): the pass's write set (nbar.writes) is known before the pass, so it runs
-    once, on the PTX parsed once."""
+    contents every launch recorded (or the case gives, `metadata_contents`), that the
+    kernel never writes and that share no storage with a tensor it writes, are exact
+    metadata loads (flat buffers, as in the P0 translation), except those of the tensors
+    `exclude` names (data an earlier launch may write: run's _nb_recheck translates a
+    variant again without them): the pass's write set (nbar.writes) is known before the
+    pass, so it runs once, on the PTX parsed once."""
     gap = preferred_cluster_gap(las)
     if gap is not None:  # one geometry would be checked, as for the P0 KIR
         return {"status": "refused", "error": gap}
@@ -1108,14 +1116,16 @@ def translate_nb(case: dict, dump: dict, recs: list, launches: list, las: list,
         )
         args = [{n: a for (n, kind, _i), a in zip(v.host_args, _flatten(la_args)) if kind == "tensor"}
                 for _n, la_args in launches]  # fmt: skip
+        args = [{n: _with_given(case, ln, n, a) for n, a in got.items()}
+                for (ln, _a), got in zip(launches, args)]  # fmt: skip
         pol = T.policy("cute", src_root=dump["source"]["src"], params=table, **locs,
                        tensors={n: {"elem_bytes": t["elem_bytes"], **t["first"]}
                                 for n, t in v.k.tensors.items()},
                        max_iters=int(case.get("max_iters", 4096)))  # fmt: skip
-        plain = _nb_plain(dump, v.host_args, launches, T)
+        plain = _nb_plain(dump, v.host_args, launches, T, case)
         pol["nb_written"] = nbar.writes(text, fn.name, table, module, plain)
         written = set(pol["nb_written"] or ())
-        pol["nb_meta"] = frozenset(n for n in args[0] if all(
+        pol["nb_meta"] = frozenset(n for n in args[0] if n not in exclude and all(
             n in a and "data" in a[n] and len(a[n]["shape"]) == 1
             and (a[n]["shape"][0] <= 1 or list(a[n]["stride"]) == [1])
             and not any(_overlap(_byte_span(a[n]), _byte_span(a[w])) for w in written & set(a))
@@ -1144,6 +1154,12 @@ def translate_nb(case: dict, dump: dict, recs: list, launches: list, las: list,
     wpath = path.with_name(path.name.removesuffix(".nb.json") + ".nbw.json")
     wpath.write_text(json.dumps(wobj, separators=(",", ":")))
     return {"status": "checked", "kir": str(path), "witness": str(wpath)}
+
+
+def _with_given(case: dict, launch: str, name: str, a: dict) -> dict:
+    """A tensor argument with the contents the case gives it (_given_data) as its `data`."""
+    given = _given_data(case, launch, name, a) if a.get("kind") == "tensor" else None
+    return a if given is None else {**a, "data": given}
 
 
 def _nb_documents(facts, what: tuple) -> tuple:
@@ -1836,6 +1852,58 @@ def translate(case: dict, dump: dict, rec: dict, launches: list):
     return v, v.kir(launch, roles, barriers, v.inputs(launches))
 
 
+def _case_input(case: dict, name: str) -> str:
+    """The case input of a launch named `name` by _launches (`<input>#<k>` when the input
+    launches the variant more than once)."""
+    names = {i.get("name") for i in case.get("inputs", ())}
+    if name in names:
+        return name
+    base = name.rpartition("#")[0]
+    return base if base in names else name
+
+
+def _given(case: dict, input_name: str, tensor: str) -> list | None:
+    """The case's `metadata_contents` of `tensor` for a case input (its own, else the
+    case's), as the case gives them, or None."""
+    per = next((i for i in case.get("inputs", ()) if i.get("name") == input_name), {})
+    return next((g for src in (per, case)
+                 if (g := (src.get("metadata_contents") or {}).get(tensor)) is not None), None)  # fmt: skip
+
+
+def _given_data(case: dict, launch: str, tensor: str, a: dict) -> list | None:
+    """The case's `metadata_contents` of the integer tensor argument `a` named `tensor` at
+    the launch `launch` (_launches' name), by element offset from its data pointer as dump
+    records contents (host_patches.describe), zero-padded to the elements the argument
+    spans; None if the case gives none. The contents an earlier launch of the run writes,
+    which the CPU run skipped (trusted, as that launch computes them). Unsupported (error):
+    contents of a non-integer tensor, more elements than the argument spans, or an input
+    that launches the variant more than once (the case gives one contents per input)."""
+    base = _case_input(case, launch)
+    got = _given(case, base, tensor)
+    if got is None:
+        return None
+    where = f"input {base}: metadata_contents of {tensor}"
+    if base != launch:
+        raise Unsupported("case", "metadata_contents", f"{where}: the input launches the kernel "
+                          "more than once, and the case gives one contents per input", kind="error")  # fmt: skip
+    if a.get("dtype") not in ("int32", "int64"):
+        raise Unsupported("case", "metadata_contents", f"{where}: a {a.get('dtype')} tensor, "
+                          "not an integer one", kind="error")  # fmt: skip
+    span = _span(a)
+    if len(got) > span:
+        raise Unsupported("case", "metadata_contents", f"{where}: {len(got)} elements, the "
+                          f"argument spans {span}", kind="error")  # fmt: skip
+    return [int(v) for v in got] + [0] * (span - len(got))
+
+
+def _span(a: dict) -> int:
+    """The elements a tensor argument spans from its data pointer (its recorded contents'
+    length, host_patches.describe)."""
+    if any(n == 0 for n in a["shape"]):
+        return 0
+    return 1 + sum((n - 1) * st for n, st in zip(a["shape"], a["stride"]))
+
+
 def _writes(variant, launch: dict) -> list:
     """Storage blocks a launch may write: its written tensors, or, when the kernel was not
     translated, every tensor argument and every storage its integer arguments point into
@@ -1929,7 +1997,7 @@ def run(case_path: Path, out: Path, p1: bool = True, jobs: int = 1) -> list:
         }
         report.append(entry)
         if launches:  # P0-6 from the PTX, after the loop, whatever the translation does
-            nb_todo.append((entry, digest))
+            nb_todo.append((entry, digest, (recs, launches, las)))
         # "kind" of a variant that gets no KIR: "gap", a construct the frontend refuses by
         # design (not an error), or "error", a failure the case, the DSL or LKV must fix.
         if "stage" not in rec and not ptx:
@@ -1958,13 +2026,15 @@ def run(case_path: Path, out: Path, p1: bool = True, jobs: int = 1) -> list:
             entry["loc_quality"] = "line_only"
         if p1:
             entry["p1"] = passes.get("p1", digest)
-    for entry, digest in nb_todo:
+    for entry, digest, _v in nb_todo:
         entry["nb"] = passes.get("nb", digest)
     for inp in dump["inputs"]:
         if "host_error" in inp:
             report.append({"kernel": "(host)", "digest": "-", "inputs": [inp["name"]], "dsl": dump["dsl"]["version"],
                            "error": f"the host rejected input {inp['name']}: {inp['host_error']}"})  # fmt: skip
-    _check_provenance(dump, by_digest, results, writers)
+    writes = _check_provenance(dump, by_digest, results, writers, case)
+    for entry, _d, v in nb_todo:
+        _nb_recheck(entry, case, dump, v, writes)
     written = []
     for digest, (_variant, kir, entry) in results.items():
         path = kir_dir / f"{entry['kernel']}__{digest}.json"
@@ -1978,6 +2048,41 @@ def run(case_path: Path, out: Path, p1: bool = True, jobs: int = 1) -> list:
             entry["p1"] = _p1_entries(p1path, p1e, written, refused)
     (kir_dir / "report.json").write_text(json.dumps(report, indent=1))
     return written + [str(kir_dir / "report.json")]
+
+
+def _nb_recheck(entry: dict, case: dict, dump: dict, v: tuple, writes: list) -> None:
+    """A P0-6 KIR whose metadata tensors (exact loads, translate_nb) hold, at some launch,
+    data an earlier launch of the run may write (`writes`, _check_provenance's; the CPU run
+    skipped that launch, so the recorded contents are not what the kernel reads), unless the
+    case gives their contents: translated again without them (their loads are data), its
+    report entry replaced."""
+    nb = entry.get("nb") or {}
+    if nb.get("status") != "checked":
+        return
+    recs, launches, las = v
+    kir = json.loads(Path(nb["kir"]).read_text())
+    meta = {t["name"] for t in kir["tensors"] if t.get("metadata")}
+    if not meta:
+        return
+    records = [la["launch_records"][0] for la in las]
+    stale = set()
+    try:
+        params = _launch_params(recs[0], launches, records)
+        for name, args in launches:
+            for leaf, a in _named_args(params, args):
+                if (leaf in meta and _given(case, _case_input(case, name), leaf) is None
+                        and _writer(a.get("sources") or [], writes)):  # fmt: skip
+                    stale.add(leaf)
+    except Unsupported as e:  # as the P0-6 pass itself would have been
+        entry["nb"] = {"status": "error", "error": f"P0-6 metadata provenance: {e}"}
+        return
+    if not stale:
+        return
+    for key in ("kir", "witness"):
+        if key in nb:
+            Path(nb[key]).unlink(missing_ok=True)
+    entry["nb"] = translate_nb(case, dump, recs, launches, las, Path(nb["kir"]),
+                               exclude=frozenset(stale))  # fmt: skip
 
 
 def _split_kernels(digest: str, recs: list, launches: list, las: list) -> list:
@@ -2234,8 +2339,12 @@ def _view(variant):
 
 
 def _check_provenance(
-    dump: dict, by_digest: dict, results: dict, writers: dict | None = None
-) -> None:
+    dump: dict,
+    by_digest: dict,
+    results: dict,
+    writers: dict | None = None,
+    case: dict | None = None,
+) -> list:
     """Every launch is skipped, so data an earlier launch of the run may write keeps its
     CPU contents (the inputs run in one process, so a launch of one input may write what a
     later input reads, e.g. through a module-level cache). A translated variant must not
@@ -2244,7 +2353,9 @@ def _check_provenance(
     computation (its "sources", ttgir.host_reads). Launch indices are run-wide; a host
     read in an earlier input counts too (it may have filled a cache). A variant without
     a translation writes what `writers` gives for its digest (ptx_writer), else
-    anything it may address (_writes)."""
+    anything it may address (_writes). A metadata tensor whose contents the case gives
+    for the input (`metadata_contents`, _given) holds those. Returns the storage blocks
+    each launch of the run may write (run-wide, as _writer reads them)."""
     digest_of = {c["index"]: c["digest"] for c in dump["compiles"]}
     writes = []  # per launch of the run: storage blocks it may write -> its kernel
     for inp in dump["inputs"]:
@@ -2269,12 +2380,13 @@ def _check_provenance(
         reads += inp["host_reads"]
         for la in inp["launches"]:
             for d in _sub_digests(results, digest_of[la["compile"]]) or [None]:
-                _provenance_launch(results.get(d), la, inp, reads, writes, i)
+                _provenance_launch(results.get(d), la, inp, reads, writes, i, case)
             i += 1
+    return writes
 
 
 def _provenance_launch(
-    res, la: dict, inp: dict, reads: list, writes: list, i: int
+    res, la: dict, inp: dict, reads: list, writes: list, i: int, case: dict | None
 ) -> None:
     """_check_provenance's checks of one variant `res` (results' value, or None) at launch
     `la`, the run's i-th (once per kernel of a multi-kernel launch)."""
@@ -2285,6 +2397,7 @@ def _provenance_launch(
         if (
             kind == "tensor"
             and variant.k.tensors[name]["metadata"]
+            and (case is None or _given(case, inp["name"], name) is None)
             and (w := _writer(a["sources"], writes))
         ):
             entry["error"] = (

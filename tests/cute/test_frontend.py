@@ -491,6 +491,45 @@ class CuteFrontendTest(unittest.TestCase):
         )
         self.assertIn("_first_segment_host", kirs)
 
+    def test_metadata_contents_of_a_skipped_write(self):
+        # mCu may hold what the untranslated _ptr_table_host writes (the CPU run skipped
+        # it): the P0 KIR is refused and the P0-6 KIR reads mCu as data (its named barrier
+        # depends on it); with the contents the case gives (metadata_contents) both read
+        # those.
+        skip_unless_cute_dsl_loads(self)
+        notes = {"_segment_barrier_host": {"intended_writes": {"mY": [[0, 10]]}}}
+
+        def segment(inputs):
+            report, kirs, _ = run_case(
+                "given_cu", "run_ptr_table_bar", "args_ptr_table", inputs, notes
+            )
+            entry = next(e for e in report if e["kernel"] == "_segment_barrier_host")
+            nb = json.loads(Path(entry["nb"]["kir"]).read_text())
+            nb_meta = [t["name"] for t in nb["tensors"] if t.get("metadata")]
+            return (
+                entry,
+                kirs.get("_segment_barrier_host"),
+                nb_meta,
+                nb["case"]["inputs"],
+            )
+
+        entry, kir, nb_meta, _ = segment([{"name": "t", "target": "cu"}])
+        self.assertIn("metadata tensor mCu of input t may hold data", entry["error"])
+        self.assertIsNone(kir)
+        self.assertEqual(nb_meta, [])
+        given = [
+            0,
+            10,
+            20,
+        ]  # not the recorded [0, 10, 30, 60]: the KIRs read the case's
+        entry, kir, nb_meta, nb_inputs = segment(
+            [{"name": "t", "target": "cu", "metadata_contents": {"mCu": given}}]
+        )
+        self.assertNotIn("error", entry)
+        self.assertEqual(kir["case"]["inputs"][0]["metadata"]["mCu"], given + [0])
+        self.assertEqual(nb_meta, ["mCu"])
+        self.assertEqual(nb_inputs[0]["metadata"]["mCu"], given + [0])
+
     def test_failures_outside_the_host_sources_fail_the_dump(self):
         # Only an exception the exported sources raise (or a failed torch check) is the host
         # refusing the input; a direct @cute.jit call (no cute.compile) or a CUDA call on the

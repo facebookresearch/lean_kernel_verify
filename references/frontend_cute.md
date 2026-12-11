@@ -84,7 +84,10 @@ refused for reading data a skipped launch may write (as metadata or through a ho
 same reason and no P1 KIR is written;
 and, for every launched variant, `"nb"`:
 `checked` with the P0-6 KIR, or `refused` (P0-6 UNDECIDED) or `error` (a failure of the
-barrier pass, invalid P0-6 KIR: ERROR) with the message).
+barrier pass, invalid P0-6 KIR: ERROR) with the message; a P0-6 KIR whose exact metadata
+loads read a tensor holding, at some launch, data an earlier launch may write (the write
+sets of "Checked, not assumed") is translated again with that tensor's loads as data,
+unless the case gives its contents).
 `to_kir --no-p1` (and `lkv_cute run/to_kir --no-p1`) skips the P1 pass. `lkv_cute to_kir
 --jobs N` translates the passes of the variants (P0, P0-6, P1) in up to N forked
 processes, into the same files (`run` translates them one after another). One case per
@@ -106,7 +109,8 @@ Lean: `python3 -I frontend/emit_lean.py KIR.json -o K.lean && scripts/run_lean_c
     "tensors": {"mK": {"segments": {"dim": 0, "offsets": "mCuSeqlensK", "per": "batch"}, "role": "input"}},
     "intended_writes": {"mdK": "all_rows_of_segments"},
     "elision_flags": ["config.full_tiles"]}},
- "inputs": [{"name": "tail_multiwave", "...builder fields...": 0, "why": "..."}]}
+ "inputs": [{"name": "tail_multiwave", "...builder fields...": 0, "why": "...",
+             "metadata_contents": {"mTileCount": [7]}}]}
 ```
 
 * `entry` is called once per input with `builder(input) -> (args, kwargs, meta)` (CPU
@@ -126,6 +130,15 @@ Lean: `python3 -I frontend/emit_lean.py KIR.json -o K.lean && scripts/run_lean_c
   line), an error of the DSL or the frontend.
 * `dsl` (default `4.4.2`) is the CuTe DSL release the kernel's sources target:
   `scripts/lkv.py` runs `frontend/cute:lkv_cute` for 4.4.2 and `:lkv_cute_461` for 4.6.1.
+* `metadata_contents: {tensor: [int]}` (per input, else the case's) gives the contents of
+  a metadata tensor (a jit parameter leaf) that an earlier launch of the run writes: the
+  CPU run skips that launch, so the recorded contents are stale and the variant would be
+  refused ("Checked, not assumed"). The KIRs (P0, P1, P0-6) read the given contents
+  instead, by element offset from the data pointer as dump records contents, zero-padded
+  to the elements the argument spans; they are trusted as that launch computes them. An
+  integer tensor only, at most the elements it spans, and of an input that launches the
+  variant once (else an error); a host read of the stale data is refused whatever the
+  case gives.
 * `num_sms` is the device the host sees (P1, P2); grids and persistent tile tables
   derive from it. `max_iters` bounds every KIR `while` (exceeding it is a verdict error,
   never a pass).
@@ -210,9 +223,11 @@ Checked, not assumed:
   a launch of an earlier input counts, e.g. through a module-level cache; write sets come
   from the earlier kernel's KIR, or, when it was not translated, all its tensors and the
   storages its address hints point into; the PTX translation takes a refused variant's
-  write set from its PTX where that bounds it). Each is a hard error for the variant.
-  Contents are recorded by element offset from the data pointer (the elements between
-  those of a strided view included), as `load` indices are.
+  write set from its PTX where that bounds it). Each is a hard error for the variant,
+  except stale data whose contents the case gives (`metadata_contents`); the P0-6 KIR
+  reads such a tensor's loads as data instead (`"nb"` above). Contents are recorded by
+  element offset from the data pointer (the elements between those of a strided view
+  included), as `load` indices are.
 * host reads: P7 tracks where host data comes from, over the whole run. Every storage
   passed to a launch is a possible source from then on, and so is every storage an
   integer argument of the launch points into (an address hint: an integer scalar, or an

@@ -1174,9 +1174,10 @@ class CuteP1(unittest.TestCase):
         self.assertTrue(Path(p1["kir"]).exists())
         stale = "metadata tensor m of input n128 may hold data that k writes"
 
-        def refuse(dump, by_digest, results, writers=None):
+        def refuse(dump, by_digest, results, writers=None, case=None):
             for _v, _kir, entry in results.values():
                 entry["error"], entry["kind"] = stale, "gap"
+            return []  # no launch writes anything (the P0-6 metadata stays)
 
         with mock.patch.object(cute_to_kir, "_check_provenance", refuse):
             variant = self.run_kir()[0]

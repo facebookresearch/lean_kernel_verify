@@ -978,10 +978,13 @@ the named barriers and the values that decide them.
   `_input`'s checks (`_metadata_problem`: recorded, no view, contiguous, not stale, no
   storage shared with a written tensor; none for an input whose contents the case gives,
   `metadata_contents`), the CuTe hook as flat buffers of `<t>.nb_len`
-  elements (every launch recorded the contents, 1-D contiguous, no storage shared with a
-  written tensor). Both make those checks before the pass, with its write set
-  (`nbar.writes`, policy `nb_written`), so a tensor that fails them is uniform data and
-  the pass runs once, on the PTX parsed once.
+  elements (every launch recorded the contents or the case gives them,
+  `metadata_contents`; 1-D contiguous, no storage shared with a written tensor). Both make
+  those checks before the pass, with its write set (`nbar.writes`, policy `nb_written`),
+  so a tensor that fails them is uniform data and the pass runs once, on the PTX parsed
+  once; CuTe checks staleness after the P0 translations (their write sets), translating
+  the variant again without a stale tensor whose contents the case does not give
+  (`frontend_cute.md`).
   A spin loop's accepted value (every source a strong load of a uniform address its exit
   test accepted; also LLVM's rotated `if accept(v0) skip; else spin`) is published
   (`u`) in the register that holds it as loaded (or a copy) at every exit; a value
