@@ -29,7 +29,10 @@ integer slot whose entry holds the array's start: an induction variable), a barr
 index computed after a loop from registers the loop defines (also after a guarded loop,
 through an if-merged variable), an smem descriptor (bit
 operations on a shared address) carried in a loop; a select between two arrays on a
-uniform condition (an `if` of two events).
+uniform condition (an `if` of two events). Peeks (CUTLASS's try_wait before the wait it
+may skip): translated as failing, the wait under an assume naming the peek its flag holds
+(through `mov.pred`/`not.pred` flags, a constant flag needing none, address computation
+before the wait loop, quack's loop entered at two blocks); other uses refused.
 """
 
 import sys
@@ -179,7 +182,161 @@ SKIP:
 """
 
 
+# quack's producer_try_acquire: the peek of the next iteration's stage in a block that the
+# loop's latch and its preheader both reach next to its test (irreducible flow before node
+# splitting); its result reaches the branch through `not.pred` twice, the latch resets the
+# flag to a constant register when no iteration follows, and the wait's address is
+# computed between the branch and the wait loop.
+QUACK_PEEK = """
+    @%p12 mbarrier.init.shared::cta.b64 [%r10], 1;
+    @%p12 mbarrier.arrive.shared::cta.b64 _, [%r10];
+    mov.u32 %r20, 0;
+    mov.u32 %r21, 0;
+    mov.pred %p6, 0;
+    mov.pred %p7, %p6;
+    setp.lt.s32 %p8, %r2, 1;
+    @%p8 bra HEAD;
+PEEK:
+    add.s32 %r22, %r10, 0;
+    mbarrier.try_wait.parity.shared::cta.b64 %p5, [%r22], %r20;
+    not.pred %p7, %p5;
+HEAD:
+    setp.ge.s32 %p9, %r21, %r2;
+    @%p9 bra DONE;
+    not.pred %p13, %p7;
+    @%p13 bra SKIP;
+    add.s32 %r23, %r10, 0;
+{
+    .reg .pred P1;
+LAB_WAIT:
+    mbarrier.try_wait.parity.shared::cta.b64 P1, [%r23], PH, 10000000;
+    @P1 bra.uni WDONE;
+    bra.uni LAB_WAIT;
+WDONE:
+}
+SKIP:
+    @%p12 mbarrier.arrive.shared::cta.b64 _, [%r10];
+    mul.wide.s32 %rd2, %r21, 4;
+    add.s64 %rd3, %rd1, %rd2;
+    @%p12 st.global.b32 [%rd3], %r21;
+    xor.b32 %r20, %r20, 1;
+    add.s32 %r21, %r21, 1;
+    setp.gt.s32 %p14, %r2, %r21;
+    mov.pred %p7, %p6;
+    @%p14 bra PEEK;
+    bra.uni HEAD;
+DONE:
+"""
+
+
 class Peeks(unittest.TestCase):
+    def test_flags_through_moves_and_the_computation_before_the_wait(self):
+        f = sync(QUACK_PEEK.replace("PH", "%r20"), family="cute")
+        self.assertEqual(f.refusals, [])
+        self.assertEqual(kir_errors(f), [])
+        for n, phases in ((3, [0, 1, 0]), (0, [])):
+            trace = evaluate(f, {"n": n, "x": 0}, role=0)
+            got = [t for t in trace if t[0] in ("wait", "assume")]
+            self.assertEqual([t[3] for t in got], phases)
+            self.assertEqual([t[2] for t in trace if t[0] == "gstore"],
+                             [[k] for k in range(n)])  # fmt: skip
+        # the wait on another phase than the peek's: the assume stops the role
+        f = sync(QUACK_PEEK.replace("PH", "1"), family="cute")
+        got = [
+            t
+            for t in evaluate(f, {"n": 3, "x": 0}, role=0)
+            if t[0] in ("wait", "assume")
+        ]
+        self.assertEqual([t[0] for t in got], ["assume"])
+
+    def test_the_assume_names_the_peek_the_flag_holds(self):
+        # two peeks joined by a move on one path: the flag at the branch holds the first
+        # peek's result (slot 0) unless the move ran (then the second's, slot 1); the wait
+        # is on slot 1, so its assume holds only where the move ran, whichever peek ran last
+        f = sync(
+            """
+    @%p12 mbarrier.init.shared::cta.b64 [%r10], 1;
+    add.s32 %r22, %r10, 8;
+    @%p12 mbarrier.init.shared::cta.b64 [%r22], 1;
+    @%p12 mbarrier.arrive.shared::cta.b64 _, [%r10];
+    @%p12 mbarrier.arrive.shared::cta.b64 _, [%r22];
+    mov.u32 %r20, 0;
+    mbarrier.try_wait.parity.shared::cta.b64 %p5, [%r10], %r20;
+    mbarrier.try_wait.parity.shared::cta.b64 %p6, [%r22], %r20;
+    setp.eq.s32 %p8, %r2, 0;
+    @%p8 bra JOIN;
+    mov.pred %p5, %p6;
+JOIN:
+    @%p5 bra SKIP;
+{
+    .reg .pred P1;
+WAIT:
+    mbarrier.try_wait.parity.shared::cta.b64 P1, [%r22], %r20;
+    @!P1 bra.uni WAIT;
+}
+SKIP:
+    st.global.b32 [%rd1], %r1;
+""",
+            family="cute",
+        )
+        self.assertEqual(f.refusals, [])
+        self.assertEqual(kir_errors(f), [])
+        for n, want in ((0, ["assume"]), (1, ["wait"])):
+            got = [t[0] for t in evaluate(f, {"n": n, "x": 0}, role=0)
+                   if t[0] in ("wait", "assume")]  # fmt: skip
+            self.assertEqual(got, want)
+
+    def test_a_flag_holding_a_constant_needs_no_peek(self):
+        # the flag holds the peek's result (phase 0) where n == 0, else a constant "not
+        # complete": the wait (phase 1) runs then on hardware too, and its assume holds
+        f = sync(
+            """
+    @%p12 mbarrier.init.shared::cta.b64 [%r10], 1;
+    @%p12 mbarrier.arrive.shared::cta.b64 _, [%r10];
+    mov.u32 %r20, 0;
+    mbarrier.try_wait.parity.shared::cta.b64 %p5, [%r10], %r20;
+    setp.eq.s32 %p8, %r2, 0;
+    @%p8 bra JOIN;
+    mov.pred %p5, 0;
+JOIN:
+    @%p5 bra SKIP;
+{
+    .reg .pred P1;
+WAIT:
+    mbarrier.try_wait.parity.shared::cta.b64 P1, [%r10], 1;
+    @!P1 bra.uni WAIT;
+}
+SKIP:
+    st.global.b32 [%rd1], %r1;
+""",
+            family="cute",
+        )
+        self.assertEqual(f.refusals, [])
+        for n, want in ((0, ["assume"]), (1, ["wait"])):
+            got = [t[0] for t in evaluate(f, {"n": n, "x": 0}, role=0)
+                   if t[0] in ("wait", "assume")]  # fmt: skip
+            self.assertEqual(got, want)
+
+    def test_flag_rules_refuse_the_rest(self):
+        body = QUACK_PEEK.replace("PH", "%r20")
+        for what, b in {
+            "flag read elsewhere": body.replace("DONE:\n", "DONE:\n    selp.b32 %r25, 1, 0, %p7;\n"
+                                                "    add.s32 %r1, %r1, %r25;\n"),
+            "taken when the peek failed": body.replace("not.pred %p13, %p7;", "mov.pred %p13, %p7;"),
+            "another writer of data": body.replace("    mov.pred %p7, %p6;\n    @%p14",
+                                                   "    setp.ne.s32 %p7, %r2, 5;\n    @%p14"),
+            "computation live after the skip": body.replace("@%p12 st.global.b32 [%rd3], %r21;",
+                                                            "@%p12 st.global.b32 [%rd3], %r23;"),
+            "a store before the wait": body.replace("    add.s32 %r23, %r10, 0;\n",
+                                                    "    add.s32 %r23, %r10, 0;\n    st.global.b32 [%rd1], %r1;\n"),
+            "a flag of both polarities": body.replace("    mov.pred %p7, %p6;\n    @%p14",
+                                                      "    mov.pred %p7, %p5;\n    @%p14"),
+        }.items():  # fmt: skip
+            with self.subTest(what):
+                self.assertNotEqual(b, body)
+                f = sync(b, family="cute")
+                self.assertIn("try_wait", refusal(f))
+
     def test_peek_and_the_wait_it_skips(self):
         f = sync(PEEK.replace("PH", "%r20"), family="cute")
         self.assertEqual(f.refusals, [])

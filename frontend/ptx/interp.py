@@ -449,9 +449,8 @@ class Translator:
         self.clc_cancels: list = []  # sync.py: (response address, mbarrier) per try_cancel
         self.clc_reads: list = []  # sync.py: ClcResponse.read of every queried response
         self.clc_ring: list = []  # sync.py: response ring sites (_ring_site)
-        # Peeks (regions._peeks): the role variables holding the
-        # last peek's mbarrier offset and phase per predicate (translate.py initializes
-        # them), and each predicate's shared symbol
+        # Peeks (regions._peeks): the role variables of their flags (_peek_names;
+        # translate.py initializes them), and each group's shared symbol
         self.peek_vars: dict = {}
         self.peek_sym: dict = {}
         self.invals: list = []  # sync.py: (symbol, offset, instr) of each elided cycle
@@ -1000,6 +999,9 @@ class Translator:
             return
         if cls == "refuse":
             self.fail(i, why)
+        if self.peeks_model and (id(i) in self.tree.peek_moves
+                                 or id(i) in self.tree.peek_consts):  # fmt: skip
+            self._peek_flag(i)
         if cls == "control":
             return
         if id(i) in self.k.switches:
@@ -1024,36 +1026,55 @@ class Translator:
         return sym, u_off, u_ph
 
     def _peek(self, i) -> None:
-        """A peek (regions._peeks): translated as failing, its
-        predicate false, so the wait it guards runs; its mbarrier offset and phase are
-        kept in role variables, which each wait it may skip is assumed to match
-        (_peek_assume)."""
-        p = self.tree.peeks[id(i)]
+        """A peek (regions._peeks): translated as failing, its predicate false, so the
+        wait it guards runs; its mbarrier offset and phase are kept in the role variables
+        of its predicate (_peek_names), which each wait that a branch on a flag holding its
+        result may skip is assumed to match (_peek_assume)."""
+        p, group = self.tree.peeks[id(i)]
         sym, off, ph = self._peek_operands(i, "peek try_wait")
-        if self.peek_sym.setdefault(p, sym) != sym:
-            self.fail(i, f"peeks of predicate {p} on two shared symbols")
-        a, b = _peek_names(p)
-        self.peek_vars[a] = self.peek_vars[b] = 32
+        if self.peek_sym.setdefault(group, sym) != sym:
+            self.fail(i, f"peeks of the flags of {group} on two shared symbols")
+        a, b, c = self._peek_vars(p)
         self.emit({"op": "let", "var": a, "expr": self.json(off)})
         self.emit({"op": "let", "var": b, "expr": self.json(ph)})
+        self.emit({"op": "let", "var": c, "expr": self.json(E.const(1, 32))})
         self.env[p] = E.const(0, 1)
 
-    def _peek_assume(self, i, p: str, lines: tuple) -> None:
-        """At a wait that a peek's branch may skip: assume that it
-        waits on the mbarrier and phase of the last peek of predicate p, which makes a
-        peek that succeeded (the wait skipped) the same as the wait (regions._peeks)."""
+    def _peek_flag(self, i) -> None:
+        """A write of a flag (regions._peeks): a move of another flag copies its role
+        variables, a constant sets its source to 0 (_peek_names)."""
+        mv = self.tree.peek_moves.get(id(i))
+        if mv is not None:
+            for dst, src in zip(self._peek_vars(mv[0]), self._peek_vars(mv[1])):
+                if dst != src:
+                    self.emit({"op": "let", "var": dst,
+                               "expr": {"e": "var", "w": 32, "name": src}})  # fmt: skip
+        elif id(i) in self.tree.peek_consts:
+            c = self._peek_vars(self.tree.peek_consts[id(i)])[2]
+            self.emit({"op": "let", "var": c, "expr": self.json(E.const(0, 32))})
+
+    def _peek_vars(self, p: str) -> tuple:
+        names = _peek_names(p)
+        for v in names:
+            self.peek_vars[v] = 32
+        return names
+
+    def _peek_assume(self, i, f: str, group: str, lines: tuple) -> None:
+        """At a wait that a branch on flag f may skip: assume that f holds a constant or
+        the result of a peek on the wait's mbarrier and phase, which makes a peek that
+        succeeded (the wait skipped) the same as the wait (regions._peeks)."""
         sym, off, ph = self._peek_operands(i, "wait a peek may skip")
-        if self.peek_sym.get(p, sym) != sym:
+        if self.peek_sym.get(group, sym) != sym:
             self.fail(i, f"a wait a peek may skip is on another shared symbol than the "
-                         f"peeks of {p} (PTX lines {list(lines)})")  # fmt: skip
-        a, b = _peek_names(p)
-        self.peek_vars[a] = self.peek_vars[b] = 32
+                         f"peeks of {group} (PTX lines {list(lines)})")  # fmt: skip
+        a, b, c = self._peek_vars(f)
 
         def eq(x, name):
             return {"e": "cmp", "w": 1, "o": "eq", "a": self.json(x),
                     "b": {"e": "var", "w": 32, "name": name}}  # fmt: skip
 
-        cond = {"e": "bin", "w": 1, "o": "and", "a": eq(off, a), "b": eq(ph, b)}
+        same = {"e": "bin", "w": 1, "o": "and", "a": eq(off, a), "b": eq(ph, b)}
+        cond = {"e": "bin", "w": 1, "o": "or", "a": eq(E.const(0, 32), c), "b": same}
         self.emit({"op": "assume", "cond": cond,
                    "msg": f"a wait a peek may skip (peek try_wait at PTX lines "
                           f"{list(lines)}) waits on that peek's mbarrier and phase"})  # fmt: skip
@@ -4755,10 +4776,11 @@ def _fold(op, xs):
 
 
 def _peek_names(p: str) -> tuple:
-    """The role variables of predicate p's last peek: mbarrier
-    offset, phase (Translator._peek)."""
+    """The role variables of flag p (regions._peeks): the mbarrier offset and phase of the
+    peek whose result it holds, and its source (1: a peek, 0: a constant) (Translator._peek,
+    _peek_flag)."""
     q = p.lstrip("%").replace("%", "_")
-    return f"__peek_off_{q}", f"__peek_ph_{q}"
+    return f"__peek_off_{q}", f"__peek_ph_{q}", f"__peek_src_{q}"
 
 
 def _has_elect(e) -> bool:

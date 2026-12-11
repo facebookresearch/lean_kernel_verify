@@ -718,3 +718,8 @@ First public release.
   splitting before structuring (`cfg.build_split`, shared by the P0 and P1 passes, within a
   budget of copied instructions). Such a loop was refused (`tests/ptx/test_cfg.py`
   `test_build_split`, `tests/ptx/test_translate.py` `IrreducibleCycles`).
+- PTX translation: a peek (a try_wait outside a wait loop whose result only decides whether a
+  later wait runs, as CUTLASS's `consumer_try_wait` / `producer_try_acquire` emit) whose flag
+  reaches the branch through predicate moves (`mov.pred`, `not.pred`) is modeled: per flag, the
+  peeked (slot, phase) and whether it succeeded, with the wait it skips assumed to observe the
+  same phase. It was refused (`tests/ptx/test_sync.py` `Peeks`).

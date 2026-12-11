@@ -183,6 +183,23 @@ later is emitted on each path. `interp.py` translates it:
   (`ir_ops_ptx.md`, "Values").
 * The blocking wait loop around `mbarrier.try_wait.parity` is one `wait`
   (`ir_ops_ptx.md`, "mbarriers").
+* A peek (`regions._peeks`) is a `try_wait.parity p, [a], ph` (acquire) outside a wait
+  loop whose result only decides whether a later wait runs, as CUTLASS's
+  `consumer_try_wait` / `producer_try_acquire` emit. Its result flows through flags: p, and
+  the registers an unguarded `mov.pred d, f` or `not.pred d, f` of a flag f writes, each
+  holding "the peek succeeded" or its negation on every path; any other writer of a flag
+  sets a constant (`mov.pred d, imm`, or a move of a register that only such movs write).
+  A flag is read only by those moves and by branches `@f bra T` / `@!f bra T` that are
+  taken exactly when the peek succeeded, each ending its block, whose fall-through runs
+  register computation only (op table class value; no register it writes is live at T)
+  into the header of a wait loop whose exit leads to T through empty blocks. A peek that
+  succeeded saw the phase complete, so the wait it skips would return at once if it waits
+  on the same mbarrier and phase: the peek is translated as failing (p false), role
+  variables follow per flag the mbarrier offset and phase of the peek whose result it
+  holds (or that it holds a constant), and each such wait gets a KIR `assume` that its
+  flag holds a constant or the result of a peek of the wait's mbarrier and phase (an input
+  where it does not is undecided). The model's wait is later than the hardware's
+  successful peek, so it orders less. Any other `try_wait` outside a wait loop is refused.
 * A delay loop is translated as nothing (`regions.Delay`): a natural loop that reads a
   timer special register (`%clock`, `%clock_hi`, `%clock64`, `%globaltimer`,
   `%globaltimer_lo`, `%globaltimer_hi`), holds only branches, `nanosleep` and integer value

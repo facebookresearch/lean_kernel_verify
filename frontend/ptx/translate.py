@@ -760,10 +760,11 @@ def _role(k, tree, name, w0, nw, pol, gate=None) -> list:
             tr.stmts[:0] = [{"op": "let", "var": f"work_{f}", "expr": {"e": "const", "w": 64, "v": -1}}
                             for f in k.work_fields]  # fmt: skip
         tr.stmts[:0] = cluster.prologue(tr)  # the role's cluster barrier parity
-        # Peek variables: no peek yet (an offset of all ones, phase
-        # 2), so a wait a peek may skip reached with no peek before it breaks its assume
+        # Peek variables: no peek yet (a peek source with an offset of all ones and
+        # phase 2), so a wait a peek may skip reached with no peek or constant before it
+        # breaks its assume
         tr.stmts[:0] = [{"op": "let", "var": v, "expr": {"e": "const", "w": 32,
-                         "v": 2 if "_ph_" in v else -1}}
+                         "v": 2 if "_ph_" in v else 1 if "_src_" in v else -1}}
                         for v in sorted(tr.peek_vars)]  # fmt: skip
         if out and _idle(out[-1]) and _idle(tr) and out[-1].w0 + out[-1].nw == tr.w0:
             # warps that only park, split by LLVM's branches: one role

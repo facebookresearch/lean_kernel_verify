@@ -121,9 +121,13 @@ class Tree:
     body: list
     live_in: dict  # block -> frozenset of registers
     defs: dict  # loop header -> frozenset of registers its blocks may write
-    # id(peek try_wait) -> its predicate register, and the header
-    # of each Wait a peek's branch skips -> (that predicate, the peeks' lines) (_peeks)
+    # Peeks and their flags (_peeks): id(peek try_wait) -> (its predicate, its group),
+    # id(flag move) -> (destination, source flag), id(constant writer of a flag) -> the
+    # flag, the header of each Wait a branch skips -> (the branch's flag, its group, the
+    # group's peek lines)
     peeks: dict = field(default_factory=dict)
+    peek_moves: dict = field(default_factory=dict)
+    peek_consts: dict = field(default_factory=dict)
     peek_waits: dict = field(default_factory=dict)
 
 
@@ -142,26 +146,30 @@ def build(cfg, role, spins=None, delays=False):
     defs = {
         h: frozenset(r for b in blk for r in g.writes(b)) for h, blk in g.loops.items()
     }
-    return Tree(body, _liveness(g), defs, *_peeks(g))
+    live = _liveness(g)
+    return Tree(body, live, defs, *_peeks(g, live))
 
 
-def _peeks(g) -> tuple:
-    """The role's peeks: a `try_wait.parity p, [a], ph` (acquire,
-    the default semantics) outside a wait loop, as CUTLASS's consumer_try_wait /
-    producer_try_acquire emit, whose predicate p every other writer sets to a constant
-    or by another such peek, and which only `@p bra T` branches read, each the last
-    instruction of a block whose fall-through is the header of a Wait whose exit is T
-    (through empty blocks): p decides only whether that wait runs. A peek that succeeds
-    saw the phase complete, so the wait it skips would return at once if it waits on the
-    same mbarrier and phase: interp.py translates the peek as failing (p false) and
-    assumes at each such wait (a KIR assume, evaluated per input) that it waits on the
-    last peek's mbarrier and phase. Anything else stays refused (the op table). Returns
-    ({id(try_wait): p}, {Wait header: (p, the peeks' PTX lines)})."""
-    cands = [(b, i) for b in g.succ for i in g.instrs(b)
-             if ops.mnemonic(i.opcode) == WAIT and i.guard is None
-             and i.operands and i.operands[0][0] == "reg"]  # fmt: skip
-    if not cands:
-        return {}, {}
+def _peeks(g, live) -> tuple:
+    """The role's peeks: a `try_wait.parity p, [a], ph` (acquire, the default semantics)
+    outside a wait loop, as CUTLASS's consumer_try_wait / producer_try_acquire emit. Its result flows only through flags: p, and the registers
+    an unguarded `mov.pred d, f` or `not.pred d, f` of a flag f writes, each holding "the
+    peek succeeded" or its negation on every path (its polarity); every other writer of a
+    flag sets a constant (`mov.pred d, imm`, or a move of a register that only such movs
+    write). A flag is read only by those moves and by branches `@f bra T` / `@!f bra T`
+    taken exactly when the peek succeeded, each the last instruction of its block, whose
+    fall-through runs register computation only (op table class value, through blocks of
+    one successor; no register it writes is live at T) into the header of a Wait whose exit
+    is T (through empty blocks): the peek decides only whether that wait, and the
+    computation of its operands, runs. A peek that succeeded saw the phase complete, so the
+    wait it skips would return at once if it waits on the same mbarrier and phase:
+    interp.py translates the peek as failing (p false); role variables follow, per flag,
+    the mbarrier and phase of the peek whose result it holds, or that it holds a constant,
+    and at each such wait a KIR assume (evaluated per input) states that the flag of its
+    branch holds a constant or the result of a peek of the wait's mbarrier and phase.
+    Anything else stays refused (the op table). Returns ({id(try_wait): (p, group)},
+    {id(move): (d, f)}, {id(constant writer): d}, {Wait header: (the branch's flag,
+    group, the group's peek lines)}), a group named by its least peek predicate."""
     waits = {}
     for h in g.loops:
         try:
@@ -171,32 +179,121 @@ def _peeks(g) -> tuple:
         if w is not None:
             waits[h] = w
     in_loop = {id(w.instr) for w in waits.values()}
-    block_of = {id(i): b for b in g.succ for i in g.instrs(b)}
-    by_pred: dict = {}
-    for _b, i in cands:
-        if id(i) not in in_loop:
-            by_pred.setdefault(i.operands[0][1], []).append(i)
-    peeks, peek_waits = {}, {}
-    for p, tws in by_pred.items():
-        ids = {id(i) for i in tws}
-        writers = [i for i in g.fn.instructions() if p in dests(i)]
-        if not all(id(i) in ids or _const_mov(i) for i in writers):
+    where: dict = {}  # id(instr) -> the role's blocks holding it (node splitting: copies)
+    tws = {}
+    for b in g.succ:
+        for i in g.instrs(b):
+            where.setdefault(id(i), []).append(b)
+            if (ops.mnemonic(i.opcode) == WAIT and i.guard is None
+                    and id(i) not in in_loop and i.operands
+                    and i.operands[0][0] == "reg"):  # fmt: skip
+                tws[id(i)] = i
+    if not tws:
+        return {}, {}, {}, {}
+    defs: dict = {}
+    for i in g.fn.instructions():
+        for r in dests(i):
+            defs.setdefault(r, []).append(i)
+    pol, parent, bad = _flags(g, tws)
+    groups: dict = {}
+    for f in pol:
+        groups.setdefault(_root(parent, f), set()).add(f)
+    peeks, moves, consts, peek_waits = {}, {}, {}, {}
+    for flags in groups.values():
+        got = None if flags & bad else _flag_group(g, flags, pol, defs, tws, where,
+                                                   waits, live)  # fmt: skip
+        if got is None or any(h in peek_waits for h, _f in got[3]):
             continue
-        skipped = []
-        for r in g.readers(p):
-            h = _skipped_wait(g, r, p, block_of, waits)
-            if h is None:
-                break
-            skipped.append(h)
-        else:
-            if not skipped or not all(id(i) in block_of for i in tws):
+        peek, move, const, skipped = got
+        if len(dict(skipped)) != len(set(skipped)):
+            continue  # a wait skipped by branches on two flags
+        name = min(i.operands[0][1] for i in peek)
+        lines = tuple(sorted({i.line for i in peek}))
+        for i in peek:
+            peeks[id(i)] = (i.operands[0][1], name)
+        for i, d, f in move:
+            moves[id(i)] = (d, f)
+        for i, d in const:
+            consts[id(i)] = d
+        for h, f in skipped:
+            peek_waits[h] = (f, name, lines)
+    return peeks, moves, consts, peek_waits
+
+
+def _flags(g, tws) -> tuple:
+    """The flags of the peeks tws (_peeks): {flag: polarity} (True: holds "the peek
+    succeeded"), the union-find parents that join flags one moves into another, and the
+    flags reached with both polarities."""
+    pol, parent, bad, todo = {}, {}, set(), []
+    for i in tws.values():
+        p = i.operands[0][1]
+        if p not in pol:
+            pol[p], parent[p] = True, p
+            todo.append(p)
+    while todo:
+        f = todo.pop()
+        for j in g.readers(f):
+            mv = _flag_move(j)
+            if mv is None or mv[1] != f:
                 continue
-            for i in tws:
-                peeks[id(i)] = p
-            lines = tuple(sorted(i.line for i in tws))
-            for h in skipped:
-                peek_waits[h] = (p, lines)
-    return peeks, peek_waits
+            d, s = mv[0], pol[f] != mv[2]
+            if d not in pol:
+                pol[d], parent[d] = s, d
+                todo.append(d)
+            elif pol[d] != s:
+                bad.add(d)
+            parent[_root(parent, d)] = _root(parent, f)
+    return pol, parent, bad
+
+
+def _root(parent: dict, x: str) -> str:
+    while parent[x] != x:
+        x = parent[x]
+    return x
+
+
+def _flag_group(g, flags, pol, defs, tws, where, waits, live):
+    """(the peek try_waits, the flag moves (instr, d, f), the constant writers (instr, d),
+    the (header, flag) of each Wait a branch skips) of one group of flags (_peeks), else
+    None."""
+    peek, move, const = [], [], []
+    for f in sorted(flags):
+        for w in defs.get(f, ()):
+            mv = _flag_move(w)
+            if id(w) in tws:
+                peek.append(w)
+            elif mv is not None and mv[1] in flags:  # polarities agree (_flags)
+                move.append((w, f, mv[1]))
+            elif _const_mov(w) or (mv is not None and defs.get(mv[1])
+                                   and all(map(_const_mov, defs[mv[1]]))):  # fmt: skip
+                const.append((w, f))
+            else:
+                return None
+    skipped = []
+    for f in sorted(flags):
+        for r in g.readers(f):
+            mv = _flag_move(r)
+            if mv is not None and mv[0] in flags:
+                continue
+            if (r.base != "bra" or r.guard is None or r.guard[0] != f
+                    or pol[f] == r.guard[1] or id(r) not in where):  # fmt: skip
+                return None
+            for b in where[id(r)]:
+                h = _skipped_wait(g, b, r, waits, live)
+                if h is None:
+                    return None
+                skipped.append((h, f))
+    return (peek, move, const, skipped) if peek and skipped else None
+
+
+def _flag_move(i):
+    """(destination, source, negates) of an unguarded `mov.pred d, s` or `not.pred d, s`
+    of a register s, else None (_peeks)."""
+    if i.guard is not None or i.opcode not in ("mov.pred", "not.pred"):
+        return None
+    if len(i.operands) != 2 or i.operands[0][0] != "reg" or i.operands[1][0] != "reg":
+        return None
+    return i.operands[0][1], i.operands[1][1], i.opcode == "not.pred"
 
 
 def _const_mov(i) -> bool:
@@ -209,27 +306,34 @@ def _const_mov(i) -> bool:
     )
 
 
-def _skipped_wait(g, r, p, block_of, waits):
-    """The header of the Wait that reader r of predicate p skips (`@p bra T` ending its
-    block, whose fall-through is the Wait's header and T its exit, through empty
-    blocks), else None (_peeks)."""
-    if r.base != "bra" or r.guard != (p, False) or id(r) not in block_of:
+def _skipped_wait(g, b, r, waits, live):
+    """The header of the Wait that branch r, the last instruction of block b, skips: b's
+    fall-through runs register computation only (op table class value, through blocks of
+    one successor) into the Wait's header, whose exit leads to r's target T through empty
+    blocks, and no register that computation writes is live at T; else None (_peeks)."""
+    if g.instrs(b)[-1] is not r or len(g.succ[b]) != 2:
         return None
-    b = block_of[id(r)]
-    if g.instrs(b)[-1] is not r:
-        return None
-    succ = g.succ[b]  # (the branch's target block, the fall-through block)
-    if len(succ) != 2 or succ[1] not in waits:
-        return None
-    target, fall = succ
-    end = g.exit.get(fall)
-    seen = set()
+    target, x = g.succ[b]  # (the branch's target block, the fall-through block)
+    wrote, seen = set(), set()
+    while x not in waits:
+        if (
+            x in seen
+            or len(g.succ.get(x, ())) != 1
+            or not all(map(C._pure, g.instrs(x)))
+        ):
+            return None
+        seen.add(x)
+        wrote |= g.writes(x)
+        x = g.succ[x][0]
+    end = g.exit.get(x)
     while end is not None and end != target and end not in seen:
         seen.add(end)
         if g.instrs(end) or len(g.succ.get(end, ())) != 1:
             return None
         end = g.succ[end][0]
-    return fall if end == target else None
+    if end != target or wrote & live.get(target, frozenset()):
+        return None
+    return x
 
 
 class _Graph:

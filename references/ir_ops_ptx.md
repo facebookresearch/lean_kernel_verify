@@ -157,6 +157,7 @@ value.
 | `mbarrier.expect_tx.shared [a], b` | `expect_tx(bar(a), b)` | per issuing thread |
 | the wait pseudo-instruction | `wait(bar(a), parity)` | once per role |
 | `mbarrier.arrive(.expect_tx).shared::cluster`, `mbarrier.complete_tx` | "Thread barriers and clusters" | |
+| `mbarrier.try_wait.parity` as a peek | none (its result false) | `frontend_ptx.md`, "Control flow": the wait it may skip runs, under an assume |
 | `mbarrier.try_wait`, `mbarrier.test_wait` (any other use) | refused | they may return false spuriously; only the whole loop waits |
 | `mbarrier.inval.shared [a]` | the events of the private synchronous cycle it ends are removed, else `inval` (kir.md change 26) | below; a dynamic slot or a runtime condition: refused |
 | `mbarrier.arrive.relaxed`, `cp.async.mbarrier.arrive.noinc` | refused | not modeled |
@@ -416,8 +417,8 @@ its block, which goes on at the other side of the conditional branch that reache
 of the kernel (policy protocols, `frontend_ptx.md`, "Protocol regions"), a read of its
 outcome table `__proto<k>`.
 
-Refuse (a gap naming the instruction): `try_wait`/`test_wait` outside a wait loop, relaxed
-arrives, `mbarrier.inval` outside a private synchronous cycle,
+Refuse (a gap naming the instruction): `try_wait`/`test_wait` outside a wait loop (but a
+peek), relaxed arrives, `mbarrier.inval` outside a private synchronous cycle,
 `cp.async.mbarrier.arrive.noinc`, TMA im2col/gather4/scatter4, `tensormap.replace` in
 global memory, a carry-flag instruction under a predicate, `%warpid`, and a `call` of
 anything but `__assertfail` (a KIR `assert false` where it is reached: Triton's
