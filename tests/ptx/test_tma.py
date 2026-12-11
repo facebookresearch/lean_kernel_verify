@@ -450,6 +450,32 @@ class HostTtgir(unittest.TestCase):
                 TTGIR_PARAMS, blocks=blocks, threads=64)  # fmt: skip
         self.assertIn("its block [64, 64] has 2", f.refusals[0]["msg"])
 
+    def test_block_split_over_warps_in_a_p1_pass(self):
+        # warps 0 and 1 each store one box of the block (warp parity picks it, as TLX's
+        # epilogue) and thread 0 arrives on an mbarrier, which in a P1 pass splits warp 0
+        # off: each P1 role then issues one message of the block. The P0 pass keeps one
+        # tma_store of the block; a P1 pass has each message's bulk_store (the P1 specs read
+        # those, never the block's tma_store) instead of refusing the block
+        parity = (
+            "    shr.u32 %r11, %r1, 5;\n    and.b32 %r12, %r11, 1;\n"
+            "    shl.b32 %r13, %r12, 5;\n    add.s32 %r8, %r7, %r13;\n"
+            "    shl.b32 %r14, %r12, 12;\n    add.s32 %r15, %r6, %r14;\n"
+        )
+        store = STORE.replace("{%r7,", "{%r8,").replace("[%r6]", "[%r15]")
+        tail = ("    cp.async.bulk.commit_group;\n    cp.async.bulk.wait_group.read 0;\n"
+                "    @%p1 mbarrier.arrive.shared::cta.b64 _, [%r2];\n")  # fmt: skip
+        body = PRE.format(n=5) + TMAP32 + parity + store + tail
+        blocks = {"desc_x": [64, 64]}
+        p0 = run(body, TTGIR_PARAMS, blocks=blocks, threads=64)
+        self.assertEqual(p0.refusals, [])
+        self.assertEqual(len(events(p0, "tma_store")), 1)
+        f = run(body, TTGIR_PARAMS, blocks=blocks, threads=64, p1=["P1-2"])
+        self.assertEqual(f.refusals, [])
+        self.assertEqual(
+            sorted(e["src"]["v"] for e in events(f, "bulk_store")), [1024, 5120]
+        )
+        self.assertEqual(events(f, "tma_store"), [])
+
     def test_store_through_a_select_of_descriptors(self):
         # LLVM merges `if n > 3: store(desc_x, ..) else: store(desc_y, ..)` into one store
         # through a select of the two descriptors' addresses (and of the coordinates): the

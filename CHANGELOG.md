@@ -751,3 +751,7 @@ First public release.
   step) or `c <u ub` bounds its counter by its trips for swizzle terms (`Translator.iv_range`);
   the loop's translation is unchanged (`tests/ptx/test_handoffs.py`
   `test_swizzle_by_a_counter_below_the_alignment`).
+- P1 pass: a TMA store block whose messages a P1 role split leaves in different roles (TLX's
+  epilogue: warps 0 and 1 each store one box) keeps each message's `bulk_store` and emits no
+  block `tma_store`, which only the P0 specs read; it was refused as an incomplete block
+  (`tests/ptx/test_tma.py` `test_block_split_over_warps_in_a_p1_pass`).

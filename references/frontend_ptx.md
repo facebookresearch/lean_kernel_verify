@@ -945,7 +945,11 @@ after that instruction's landings (a P1 pass that splits the role per warp leave
 role part of the block's boxes: refused, as any incomplete block). A multicast load, one
 whose mbarrier is a select between arrays or one whose load computes the slot index only
 after the landing names none (P1-3 takes the order of such a landing with a generic access
-as undecided, U3, never a race: `specs.md` "P1-3").
+as undecided, U3, never a race: `specs.md` "P1-3"). A TMA store is one `bulk_store` per
+message, with that message's source; where a P1 pass leaves a role only some messages of a
+block (TLX's epilogue: warps 0 and 1 each store one box of the block, and a thread-0 arrive
+splits warp 0 off), that role gets its messages' `bulk_store`s and no `tma_store` of the
+block, which only the P0 specs read and the P0 pass emits (`tma._store_through`).
 `tensormap.cp_fenceproxy` is a `tmap_write` of each executing warp. A `bar.warp.sync` or
 `elect.sync` with the constant full member mask (-1) that every lane of every warp of the
 role executes, not under a data predicate, is a `warp_sync` of the role (`kir.md` change

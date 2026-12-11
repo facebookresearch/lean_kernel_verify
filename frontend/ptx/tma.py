@@ -539,6 +539,12 @@ class Tma:
                         "coords": [tr.json(c) for c in origin]}  # fmt: skip
                 tr.stmts_under(uni, stmt)
                 return
+            if tr.k.p1 is not None and self._split_messages(i, d):
+                # In a P1 pass a block's messages may lie in different bulk groups (a
+                # commit_group, a P1-2 event there, between them: TLX's per-subtile
+                # stores); the P1 specs read each message's bulk_store above, never the
+                # block's tma_store, which the P0 pass emits
+                return
             if not self._message(tr, i, d, d.msg, coords, None):
                 return  # a later message of a block: its first stands for it
         key = None  # a store several lanes of a warp may execute: the waterfall key
