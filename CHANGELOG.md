@@ -845,3 +845,12 @@ First public release.
   the waits' need are a note. P0-7's progress blocks at counter waits.
   A word with any other write keeps its spins translated as nothing (`tests/lean/counters`,
   `tests/ptx/test_interp.py` `Counters`, `tests/lean/kir_negative.py`).
+- PTX translation: a mask's thread-uniform and thread-varying parts are also split through a
+  negated `or` with no elect symbol (De Morgan: `not(a | b)` = `not a & not b`), the mask that
+  LLVM's `@p bra` past the body of `if (tid == 0 && n > 0)` leaves with
+  `p = or.pred(tid != 0, n <= 0)`. Before, the whole mask was thread-varying, and an event
+  whose issuing threads must be known statically (a shared-memory write in the P1-2 or P1-3
+  pass, a proxy fence, a tcgen05 issue) was refused under "a lane condition that depends on
+  runtime values"; now thread 0 issues it under a KIR `if` on `n > 0`. A disjunction, a
+  negated conjunction and a negated `or` with elect.sync stay one part
+  (`tests/ptx/test_interp.py` `MaskConjuncts`, `tests/ptx/test_bulk.py` `LaneConditions`).

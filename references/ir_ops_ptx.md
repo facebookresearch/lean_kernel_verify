@@ -65,7 +65,10 @@ Every normalized mnemonic has exactly one class. A mnemonic without a row is an 
 
 Notation. `mask` is the per-thread condition of the enclosing thread-varying branches
 and of the instruction's own `@p` guard; its thread-uniform part becomes a KIR `if`
-around the event. An instruction's issuing threads are the threads of the role with
+around the event. Its parts are its conjuncts: the operands of its `and`s and, by De
+Morgan, the negated operands of a negated `or` with no elect symbol (`not(a | b)` =
+`not a & not b`, the mask LLVM's `@p bra` past the body of `if (a && b)` leaves with
+`p = or.pred(!a, !b)`); any other condition is one part (`interp._conjuncts`). An instruction's issuing threads are the threads of the role with
 `mask` true. LANE, WARP and the elect symbols (true on the lane an `elect.sync` picks)
 are the thread model (`frontend_ptx.md`, "Threads and roles"). Per issuing thread means:
 one event if one thread issues it; else, for a global access, the TLX family emits one

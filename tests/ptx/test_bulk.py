@@ -34,7 +34,10 @@ execute (also a lane of such a store), a write under a data
 predicate that may overlap a source, an mbarrier object or tcgen05.alloc's slot inside a
 source, an mbarrier wait by part of a warp, a wait or write under a negated elect.sync or
 under elect.sync and a lane condition, a global store into a buffer holding the tensormaps
-of bulk stores. CLC responses in a ring indexed by a strength-reduced pointer beside the loop
+of bulk stores. LaneConditions: a write past LLVM's `@p bra` for `if (tid == 0 && n > 0)`
+(p = or.pred(tid != 0, n <= 0)) by thread 0 under a KIR `if` on n > 0; under a disjunction
+or a negated conjunction with n refused (a runtime lane condition), and with elect.sync in
+the `or` refused as before (another condition on the elected lane). CLC responses in a ring indexed by a strength-reduced pointer beside the loop
 counter: bounded by the basic induction variables (disjoint from a source: no refusal;
 inside one, or the counter's add skippable so it is no induction variable: refused). Pruning keeps a loop whose lets carry values out of it, drops the loops
 left empty and bounds a truncated offset as truncated; a landing whose load binds the
@@ -1018,6 +1021,41 @@ def in_kernel(drain: str, kp: list = KP) -> "T.Facts":
     pol = T.policy("ttgir", src_root="/src", params=T.param_table(recs, "ttgir", None, []),
                    tensors=tensors, **P12)  # fmt: skip
     return T.translate(text, "k", recs, pol)
+
+
+class LaneConditions(unittest.TestCase):
+    # `if (tid == 0 && n > 0) smem[16] = tid` as LLVM branches past it
+    SKIP = """
+    ld.param.b32 %r20, [k_param_1];
+    setp.ne.s32 %p20, %r1, 0;
+    setp.le.s32 %p21, %r20, 0;
+    or.pred %p22, %p20, %p21;
+    @%p22 bra SKIP;
+    st.shared.u32 [%r10+64], %r1;
+SKIP:
+"""
+
+    def test_thread_part_and_uniform_part(self) -> None:
+        # not(tid != 0 | n <= 0): thread 0, under the uniform n > 0 (a KIR if)
+        f = p12(self.SKIP + STEP)
+        self.assertEqual((f.refusals, kir_errors(f)), ([], []))
+        (i,) = [s for s in f.roles[0]["body"] if s["op"] == "if"]
+        (w,) = [s for s in statements(i["then"]) if s["op"] == "event"]
+        self.assertEqual((w["ev"], w["warp"]["v"], w["lane"]["v"], w["bytes"]),
+                         ("smem_write", 0, 0, 4))  # fmt: skip
+
+    def test_other_conditions_stay_whole(self) -> None:
+        # tid != 0 | n <= 0 (the bra inverted) and not(tid != 0 & n <= 0) depend on n in
+        # every lane: a data-predicated write, refused where it may overlap a bulk store
+        # source; not(!elect | n <= 0) keeps the elect symbol in one part
+        for skip in (self.SKIP.replace("@%p22 bra", "@!%p22 bra"),
+                     self.SKIP.replace("or.pred", "and.pred")):  # fmt: skip
+            self.assertIn("P1-2: a shared-memory write under a predicate that depends on "
+                          "data may overlap a bulk store source", refusal(p12(skip + STEP)))  # fmt: skip
+        elect = self.SKIP.replace("    or.pred %p22, %p20, %p21;",
+                                  "    not.pred %p24, %p2;\n    or.pred %p22, %p24, %p21;")  # fmt: skip
+        self.assertIn("also guarded by another condition on the elected lane",
+                      refusal(p12(elect + STEP)))  # fmt: skip
 
 
 class InKernelDescriptor(unittest.TestCase):

@@ -5371,8 +5371,16 @@ def _lowered(e):
 
 
 def _conjuncts(c) -> list:
-    if c[0] == "bin" and c[2] == "and" and c[1] == 1:
-        return _conjuncts(c[3]) + _conjuncts(c[4])
+    """The conjuncts of a mask: the operands of its `and`s and, by De Morgan, the negated
+    operands of a negated `or` with no elect symbol (not(a | b) = not a & not b: LLVM's
+    `@p bra` past the body of `if (a && b)`, with p = or.pred(!a, !b))."""
+    if c[0] == "bin" and c[1] == 1:
+        if c[2] == "and":
+            return _conjuncts(c[3]) + _conjuncts(c[4])
+        x = c[3]
+        if (c[2] == "xor" and E.is_const(c[4], 1) and x[0] == "bin" and x[2] == "or"
+                and not _has_elect(x)):  # fmt: skip
+            return _conjuncts(E.not1(x[3])) + _conjuncts(E.not1(x[4]))
     return [] if E.is_const(c, 1) else [c]
 
 

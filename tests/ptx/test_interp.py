@@ -14,7 +14,9 @@ the test of one bit of a packed predicate mask,
 the constant added to a shifted value LLVM shrank taken back to the closest to 0;
 per-thread events (Triton: one event over the threads, a replicated load over one thread
 per class; CuTe: a thread loop), a uniform predicate as a KIR `if`, a lane-varying one as
-a mask; elect.sync and holes H1-H3 (an elect-guarded event issued once per warp, the
+a mask; a mask's conjuncts (MaskConjuncts: `and`s, a negated `or` by De Morgan; a
+disjunction, a negated conjunction or a negated `or` with an elect symbol whole);
+elect.sync and holes H1-H3 (an elect-guarded event issued once per warp, the
 elected lane under another lane condition refused, an operand depending on the lane
 refused, an elect symbol carried in a per-thread variable refused, a full-mask shfl on
 part of a warp refused, on a runtime part asserted); shfl/vote; a divergent branch
@@ -1362,6 +1364,32 @@ LOOP:
         self.assertIn("'o': 'urem'", text)  # the CTA rank in a cluster of 2
         f = run(PRE + "    mov.u32 %r3, %warpid;\n    ret;\n")
         self.assertIn("%warpid may change", f.refusals[0]["msg"])
+
+
+class MaskConjuncts(unittest.TestCase):
+    """interp._conjuncts: the parts split_mask sorts into thread-uniform and thread-varying."""
+
+    A = E.cmp("ne", E.LANE, E.const(0, 32))  # thread-varying
+    B = E.cmp("sle", E.var("n", 32), E.const(0, 32))  # uniform
+    C = E.cmp("ne", E.WARP, E.const(1, 32))
+
+    def test_negated_or_splits(self):
+        A, B, C, nt = self.A, self.B, self.C, E.not1
+        nor = nt(E.bin("or", A, B))
+        self.assertEqual(interp._conjuncts(nor), [nt(A), nt(B)])
+        self.assertEqual(interp._conjuncts(nt(E.bin("or", E.bin("or", A, B), C))),
+                         [nt(A), nt(B), nt(C)])  # fmt: skip
+        self.assertEqual(interp._conjuncts(E.and1(C, nor)), [C, nt(A), nt(B)])
+        # not(not a | b) = a & not b
+        self.assertEqual(interp._conjuncts(nt(E.bin("or", nt(A), B))), [A, nt(B)])
+
+    def test_others_stay_whole(self):
+        # a disjunction, a negated conjunction or xor, and a negated disjunction with an
+        # elect symbol (its parts would be conjuncts on the elected lane)
+        A, B, nt = self.A, self.B, E.not1
+        for m in (E.bin("or", A, B), nt(E.and1(A, B)), nt(E.bin("xor", A, B)),
+                  nt(E.bin("or", nt(E.ELECT), B))):  # fmt: skip
+            self.assertEqual(interp._conjuncts(m), [m])
 
 
 class Review(unittest.TestCase):
