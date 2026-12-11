@@ -24,7 +24,9 @@ repeated region, of a tensor the kernel writes undecided); a switch `brx.idx` lo
 its compare chain (exact `if`s, a role split per warp, an index not provably in range
 refused); a class loop that leaves its dead registers unclassified; a cycle entered at
 two blocks (made reducible by node splitting), also before a loop whose rotated test
-leaves it to a path back to its header (the path copied into the loop); a call (refused,
+leaves it to a path back to its header (the path copied into the loop); class rounds
+that restore one snapshot each time (an exact inner loop's bindings of one round never
+read in the next), a lane table of a class symbol left unbound; a call (refused,
 P0-6 undecided); a
 warp-specialized kernel whose default may run no round (the workers' barriers under its
 decision, refused on a decision that is data); a nest of loops translated by classes
@@ -761,6 +763,59 @@ $OUT:
         self.assertLessEqual({"$A", "$X", "$Y"}, {b.split("~")[0] for b in f.split})
         self.assertEqual(sorted((s["status"], s["id"], s["rep"]) for s in sites(f)),
                          [("counted", 1, False)] * 2 + [("counted", 2, False)])  # fmt: skip
+
+    def test_class_rounds_restore_their_snapshot_afresh(self) -> None:
+        """A loop translated by classes (its exit reads a strong load) holding an exact
+        inner loop: each class round restores one snapshot, so a binding the inner loop
+        makes in a round (its carried values, its exit flag's condition) must not
+        survive into the next round, which drops its `let`s (interp.Translator.restore
+        copies the snapshot's bindings: a KIR variable read but never bound before)."""
+        f = facts("""
+    ld.param.u32 %r1, [k_param_1];
+    ld.param.u64 %rd1, [k_param_0];
+    mov.u32 %r2, 0;
+    mov.u32 %r9, 0;
+$OUTER:
+    mov.u32 %r5, 0;
+    mov.u32 %r6, 0;
+$INNER:
+    bar.sync 3, 128;
+    add.s32 %r6, %r6, 32;
+    add.s32 %r5, %r5, 1;
+    setp.lt.s32 %p2, %r5, %r1;
+    @%p2 bra $INNER;
+    add.s32 %r9, %r9, %r6;
+    ld.volatile.global.u32 %r3, [%rd1];
+    add.s32 %r2, %r2, %r3;
+    setp.eq.s32 %p1, %r3, 0;
+    @%p1 bra $OUTER;
+    ret;""")
+        self.ok(f)
+        (s,) = sites(f)
+        self.assertEqual((s["status"], s["kind"], s["certain"]), ("open", "loop", True))
+
+    def test_lane_table_of_a_class_symbol_is_not_bound(self) -> None:
+        """In a loop translated by classes, a shuffle of a value computed from a register
+        the round holds as a class symbol: its lane table (interp.scalarize) keeps the
+        entries as expressions, since no KIR `let` may read a class symbol (nbar._Nb.bind;
+        else the KIR reads the unbound variable `nb~<k>:%r4`)."""
+        f = facts("""
+    ld.param.u64 %rd1, [k_param_0];
+    mov.u32 %r1, %tid.x;
+    mov.u32 %r4, 0;
+$LOOP:
+    bar.sync 1, 128;
+    add.s32 %r5, %r4, %r1;
+    shfl.sync.bfly.b32 %r6, %r5, 1, 31, -1;
+    st.global.u32 [%rd1+4], %r6;
+    add.s32 %r4, %r4, 1;
+    ld.volatile.global.u32 %r3, [%rd1];
+    setp.eq.s32 %p1, %r3, 0;
+    @%p1 bra $LOOP;
+    ret;""")
+        self.ok(f)
+        (s,) = sites(f)
+        self.assertEqual((s["status"], s["kind"]), ("open", "loop"))
 
     def test_call_is_refused(self) -> None:
         f = facts("""

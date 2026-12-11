@@ -850,8 +850,12 @@ class Translator:
         self.stmts = stmts
         del self.stmts[n:]
         del self.barriers[nb:]
-        self.names, self.scopes, self.env = names, scopes, env
-        self.slot_facts, self.work_events, self.gs_bar = facts, works, bar
+        # Copies: a snapshot may be restored again (nbar's class rounds restore one
+        # snapshot per round), and the work after this restore must not change it (a
+        # binding made then would outlive the next restore, which drops its `let`).
+        self.names, self.env = dict(names), dict(env)
+        self.scopes = [list(x) for x in scopes]
+        self.slot_facts, self.work_events, self.gs_bar = dict(facts), works, bar
         if forget:
             self.forget(nc, more)
         del self.created[nc:]
@@ -869,7 +873,7 @@ class Translator:
         nfresh, norigin, ivs, cur, steps = more
         dead = frozenset(self.created[nc:] if dead is None else dead)
         self.nfresh, self.cur = nfresh, cur
-        self.slot_iv, self.iv_steps = ivs, steps
+        self.slot_iv, self.iv_steps = dict(ivs), dict(steps)  # (copies: restore)
         if not dead:
             return
         for x in list(itertools.islice(self.origin, norigin, None)):

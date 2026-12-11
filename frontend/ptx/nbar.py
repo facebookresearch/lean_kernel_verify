@@ -449,6 +449,14 @@ class _Nb(interp.Translator):
             raise _Symbolic()
         return super().json(e)
 
+    def bind(self, e, hint: str = "v"):
+        """interp's bind, except for an expression holding a class-loop symbol, which no
+        KIR `let` may read (a lane table's entries, scalarize): it stays the expression,
+        and json refuses it where it would reach the KIR."""
+        if self._symbolic(e):
+            return e
+        return super().bind(e, hint)
+
     def _emit_under(self, uni, stmt: dict) -> None:
         if not E.is_const(uni, 1) and self._symbolic(uni):
             self._rep(True, "under a condition uniform over the role, in a loop "
