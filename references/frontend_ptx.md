@@ -952,7 +952,7 @@ table. The tags are the legacy CuTe P1 pass's where the reason is the same
 | R5 | shapes and kinds outside `ir_ops_ptx.md`, an unknown M or N, an M other than 128 (cta_group::1) or 128 / 256 (cta_group::2), an N outside [8, 256], cta_group::2 without a cluster of CTA pairs |
 | R6 | an ld/st with part of a warp active, a lane-varying address or under a runtime lane condition; a cp/mma in a role of several warps, under a runtime lane condition, issued by several threads or with a lane-varying operand |
 | R7 | a named barrier or `tcgen05.wait` reached by part of the role, a named-barrier id or count that is not constant (one uniform per warp splits the role), a count that is not a positive multiple of 32; an mbarrier wait, arrive or commit under a runtime lane condition in a role of several warps |
-| R10 | a role whose cp/mma and commits are not all issued alike (an elected lane, or one fixed thread): P1-1 takes a commit to cover the same thread's earlier cp/mma |
+| R10 | a role whose cp/mma and commits are not all issued alike (an elected lane, or one fixed thread; the other lanes of an elect.sync, under its negation, are a kind of their own): P1-1 takes a commit to cover the same thread's earlier cp/mma |
 
 ### P1-2 pass
 

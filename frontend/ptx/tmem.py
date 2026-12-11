@@ -96,8 +96,8 @@ barrier or tcgen05.wait reached by part of the role, a named barrier id or count
 not a constant (one uniform per warp splits the role) or a count that is not a positive
 multiple of 32, an mbarrier wait, arrive or commit under a runtime lane condition in a
 role of several warps; R10 a role whose cp/mma and commits are not all issued alike
-(elected lane, or one fixed thread): P1-1 takes a commit as covering the same thread's
-earlier cp/mma.
+(elected lane, or one fixed thread; the other lanes of an elect.sync are a kind of their
+own): P1-1 takes a commit as covering the same thread's earlier cp/mma.
 """
 
 import re
@@ -524,12 +524,13 @@ def _low32_of(x):
 
 def _r10(translators: list, roles: list) -> None:
     """R10: each role issues its cp/mma and its commits by one kind of thread (the elected
-    lane, a fixed lane)."""
+    lane, a fixed lane; _issuer)."""
     for tr, r in zip(translators, roles):
         if r.async_ops and len(r.issuers) > 1:
             raise interp.Unsupported("tcgen05.commit", ", ".join(sorted(set(r.issuers.values()))),
                                      f"R10: role warps{tr.w0}_{tr.w0 + tr.nw - 1} issues its cp/mma and "
-                                     "commits by different threads (elected lane, fixed lane)")  # fmt: skip
+                                     "commits by different threads (elected lane, the other lanes of an "
+                                     "elect.sync, fixed lane)")  # fmt: skip
 
 
 def _mem(i):
@@ -588,9 +589,11 @@ def _field(e, lo: int, n: int):
 def _issuer(var, act):
     """Who issues an event under the thread-varying mask `var`: "elect" (the elected lane
     of an elect.sync over the full warp: the same lane for every elect.sync of the warp,
-    ISA elect.sync) or the issuing threads (threads() indices; None if unknown)."""
-    if any(interp._bare_elect(c) for c in interp._conjuncts(var)):
-        return "elect"
+    ISA elect.sync), "not elect" (the warp's other lanes, under a negated elect symbol) or
+    the issuing threads (threads() indices; None if unknown)."""
+    cs = [c for c in interp._conjuncts(var) if interp._bare_elect(c)]
+    if cs:
+        return "elect" if any(map(E.is_elect, cs)) else "not elect"
     return tuple(act) if act is not None else None
 
 

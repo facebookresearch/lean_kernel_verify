@@ -25,7 +25,9 @@ the alloc's address register (scalar, vector, pair destination) or a read wider 
 slot, and in P1-1 passes only, as the shuffle's broadcast (the P0 pass and a P1-2 pass alone
 keep data and lane tables); with a 512-column allocation (address 0) absolute addresses
 mix with relative ones. tcgen05.ld.red: the load's event, its reduction register data.
-Refusals R1, R2, R3, R5, R6, R7 and R10, and the P0 pass unchanged.
+Refusals R1, R2, R3, R5, R6, R7 and R10 (also an elected lane's MMA with a commit by the
+other lanes, under the negated elect symbol; their commits alone pass), and the P0 pass
+unchanged.
 """
 
 import sys
@@ -356,6 +358,31 @@ class CpMma(unittest.TestCase):
     @%p13 tcgen05.mma.cta_group::1.kind::f16 [%r9], %rd5, %rd6, %r46, 1;
     @%p12 tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%r10];""")
         self.assertIn("R10:", refusal(f))
+        # the commit under the negation of the elect.sync (directly, or and.pred with
+        # warp 0): the other 31 lanes, not the MMA's issuer (before, both were "elect")
+        mma = """
+    elect.sync %r23|%p13, -1;
+    mov.b32 %r46, 0x8200490;
+    @%p13 tcgen05.mma.cta_group::1.kind::f16 [%r9], %rd5, %rd6, %r46, 1;
+"""
+        commit = "    @{p} tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%r10];"
+        for other in ("", "    not.pred %p17, %p13;\n    and.pred %p18, %p11, %p17;\n"):
+            with self.subTest(other=other):
+                f = p1(mma + other + commit.format(p="%p18" if other else "!%p13"))
+                self.assertIn("R10: role warps0_0 issues its cp/mma and commits by different "
+                              "threads", refusal(f))  # fmt: skip
+        # by the elected lane both (another elect.sync elects the same lane): unchanged
+        self.assertEqual(
+            p1(
+                mma + "    elect.sync %r24|%p16, -1;\n" + commit.format(p="%p16")
+            ).refusals,
+            [],
+        )
+        # the other lanes' commit and no cp/mma: nothing for R10 to match
+        self.assertEqual(
+            p1("    elect.sync %r23|%p13, -1;\n" + commit.format(p="!%p13")).refusals,
+            [],
+        )
         f = p1("""
     mov.b32 %r46, 0x8200490;
     @%p12 tcgen05.mma.cta_group::1.kind::f16 [%r9], %rd5, %rd6, %r46, 1;

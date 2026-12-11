@@ -854,3 +854,10 @@ First public release.
   runtime values"; now thread 0 issues it under a KIR `if` on `n > 0`. A disjunction, a
   negated conjunction and a negated `or` with elect.sync stay one part
   (`tests/ptx/test_interp.py` `MaskConjuncts`, `tests/ptx/test_bulk.py` `LaneConditions`).
+- P1-1, PTX translation (R10): a commit or cp/mma under the negation of an elect.sync's
+  predicate (the warp's other lanes) is issued by a kind of thread of its own, no longer by
+  "the elected lane": an elected lane's MMA with such a commit is refused by R10 (P1-1 takes a
+  commit as covering the same thread's earlier cp/mma). Before, `tmem._issuer` read any
+  elect conjunct, negated or not, as the elected lane, so the pair passed R10 and P1-1 took
+  the other lanes' commit as completing the MMA (`tests/ptx/test_tmem.py`
+  `test_commit_issuers`).
