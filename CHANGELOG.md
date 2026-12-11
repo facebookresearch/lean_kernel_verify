@@ -723,3 +723,8 @@ First public release.
   reaches the branch through predicate moves (`mov.pred`, `not.pred`) is modeled: per flag, the
   peeked (slot, phase) and whether it succeeded, with the wait it skips assumed to observe the
   same phase. It was refused (`tests/ptx/test_sync.py` `Peeks`).
+- PTX translation: handoff channels between the runs of warps of a CuTe kernel's roles, each
+  run its own putter or getter, and a put by one lane (`if lane == 0`) of a value uniform in
+  the warp; footprints of shared writes in a translation with channels use the induction
+  variables' bounds and the swizzle-exact addresses (`tests/ptx/test_handoffs.py`
+  `CuteRoles`).

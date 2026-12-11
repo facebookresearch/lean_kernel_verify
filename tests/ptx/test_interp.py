@@ -1902,6 +1902,23 @@ class InductionBounds(unittest.TestCase):
         self.check(e, {"i": range(0, 2000)}, got)
         self.assertIsNone(interp.bounds_with(e, {"i": (-1, 65535)}))
 
+    def test_sign_of_a_value_of_known_sign(self) -> None:
+        # x >> 31 (arithmetic) of an x of known sign: LLVM's sign bias of a remainder, here
+        # taken from 2 i while the remainder is of 2 i + 1, is 0 for i >= 0
+        i = E.var("i", 32)
+        two = E.bin("shl", i, c32(1))
+        sign = E.bin("ashr", two, c32(31))
+        self.assertEqual(interp.bounds_with(sign, {"i": (0, 65535)}), (0, 0))
+        self.assertEqual(interp.bounds_with(sign, {"i": (-9, -1)}), (-1, -1))
+        self.assertIsNone(interp.bounds_with(sign, {"i": (-1, 65535)}))
+        self.assertIsNone(interp.bounds_with(E.bin("ashr", two, c32(1)), {"i": (0, 9)}))
+        x = E.bin("or", two, c32(1))
+        bias = E.bin("lshr", sign, c32(30))
+        rem = E.bin("sub", x, E.bin("and", E.bin("add", x, bias), c32(-4)))
+        self.assertEqual(interp.bounds_with(rem, {"i": (0, 65535)}), (0, 3))
+        self.assertEqual(interp.bounds(rem), (-3, 3))
+        self.check(rem, {"i": range(0, 2000)}, (0, 3))
+
     def test_correlated_induction_variables(self) -> None:
         # a CLC response ring: a pointer stepped by 16 beside the counter, less 32 per
         # two trips (the strength-reduced 230976 + 16 (i srem 2))

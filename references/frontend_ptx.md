@@ -390,11 +390,17 @@ huge `c` is not reported either).
 ## Handoffs
 
 A value one role stores in shared memory and another reads after an mbarrier wait (a
-mailbox: a work header) is Data to the reader, so a branch on it refuses the variant. In
-a TLX/Triton kernel (a CuTe role, a range of warps, gets no channels: translate.py), when
+mailbox: a work header) is Data to the reader, so a branch on it refuses the variant. When
 the translation is refused that way, the stores of every role are looked at
-(`Kernel.handoff_cands`): a 32-bit store of one value, the same in every
-thread of the role, under no mask, whose bytes are the same in every warp of the role
+(`Kernel.handoff_cands`). A role here is a TLX/Triton partition, or in a CuTe kernel one run
+of warps of a role (`warps<w0>_<w1>`, `Translator.hname`: CuTe's roles are ranges of warps
+split where their code branches on the warp); the first translation of a CuTe role goes on
+past such a refusal in one run of warps to the later runs (`split_role`'s `keep_going`),
+whose stores may put the value, and then refuses with the first. A candidate is a 32-bit
+store of one value, the same in every thread of the role, under no mask or under a condition
+on the thread index alone that holds for some thread of the role (a one-lane store, CuTe's
+`if lane == 0`: `Translator._put_mask`; no elect symbol, data or parameter in it), whose
+bytes are the same in every warp of the role
 (`st.shared.{b,u,s}32` at an address the same in every thread; `stmatrix
 .m8n8.x{1,2,4}.shared.b16`, not `.trans`, whose lanes 0 .. 8x-1 address 16-byte rows that
 are one run of bytes). Bytes stored that way by one role only, overlapping no other such
@@ -406,7 +412,13 @@ variant is translated again with them (translate.py):
   value (kir.md change 17). Any other write that may touch a channel (the shared writes
   the warp-specialize captures follow, `st.shared` and `stmatrix` included, and the
   mbarrier arrays) refuses the variant; one whose offsets have no static bounds gets a
-  KIR `assume` that its bytes miss the channel;
+  KIR `assume` that its bytes miss the channel. For these footprints a swizzle of an
+  address below its symbol's alignment keeps the address exact (`bulk.unswizzle`, as in a
+  P1-2 pass: CuTe's swizzled staging buffers, x ^ ((x >> S) & mask)), and a footprint that
+  may touch a channel or has no static bounds is taken again with the basic induction
+  variables' bounds (`Translator._handoff_footprint`, `iv_bounds`; an arithmetic shift
+  right by a constant keeps its operand's bounds floored, so LLVM's sign bias of an
+  x >= 0 is 0);
 * a 32-bit load under no mask of words of a channel after an mbarrier wait of the loading
   role (`ld.shared.{b,u,s}32` at an address the same in every thread, `ldmatrix` by the
   `stmatrix` rule) is a `handoff_get`: its destinations hold the value it binds. The

@@ -70,6 +70,7 @@ if __package__ in (None, ""):
 
 from ...frontend import kir  # noqa: E402
 from ...frontend.ptx import expr as E, interp, translate as T  # noqa: E402
+from .fixtures.kernels import run as run_family  # noqa: E402
 
 SRC = "/src"
 BODY = """
@@ -1054,6 +1055,154 @@ class GlobalRings(unittest.TestCase):
         # a word below every ring's (a claim cursor's) stays fine
         low = "    setp.eq.u32 %p31, %r1, 0;\n    @%p31 st.global.b32 [%rd2], %r20;\n"
         self.assertEqual(run_g(default=low).refusals, [])
+
+
+# A CuTe kernel (4 warps; CuTe roles are runs of warps) in the shape of quack's tile
+# scheduler: warp 1 waits on `empty` (smem2+8), lane 0 alone stores a record (tile, 2 tile,
+# tile, valid) with st.shared.v4 and arrives on `full` (smem2); warp 0 waits on `full`,
+# reads the record with ld.shared.v4, lane 0 arrives on `empty`, stops when it is not valid
+# and otherwise stores to x[tile]; warps 2-3 only exit. {extra} is warp 0's code after the
+# read (other shared writes). smem2 is aligned to 1024 bytes.
+CUTE_SCHED = """
+    mov.u32 %r1, %tid.x;
+    shr.u32 %r3, %r1, 5;
+    and.b32 %r4, %r1, 31;
+    ld.param.u64 %rd1, [k_param_0];
+    ld.param.b32 %r2, [k_param_1];
+    mov.u32 %r10, smem2;
+    setp.eq.s32 %p12, %r1, 0;
+    @%p12 mbarrier.init.shared::cta.b64 [%r10], 1;
+    @%p12 mbarrier.init.shared::cta.b64 [%r10+8], 1;
+    bar.sync 0;
+    setp.eq.s32 %p1, %r3, 1;
+    @%p1 bra $SCHED;
+    setp.ne.s32 %p2, %r3, 0;
+    @%p2 bra $DONE;
+    mov.u32 %r30, 0;
+    mov.u32 %r60, 0;
+$CLOOP:
+{
+    .reg .pred P1;
+$CW:
+    mbarrier.try_wait.parity.shared::cta.b64 P1, [%r10], %r30;
+    @!P1 bra.uni $CW;
+}
+    ld.shared.v4.u32 {%r31, %r32, %r33, %r34}, [smem2+16];
+    @%p12 mbarrier.arrive.shared::cta.b64 _, [%r10+8];
+    xor.b32 %r30, %r30, 1;
+    setp.eq.s32 %p3, %r34, 0;
+    @%p3 bra $DONE;
+    mul.wide.s32 %rd2, %r31, 4;
+    add.s64 %rd3, %rd1, %rd2;
+    @%p12 st.global.b32 [%rd3], %r32;
+{extra}    add.s32 %r60, %r60, 1;
+    bra.uni $CLOOP;
+$SCHED:
+    mov.u32 %r40, 0;
+    mov.u32 %r41, 0;
+$SLOOP:
+    xor.b32 %r42, %r41, 1;
+{
+    .reg .pred P2;
+$SW:
+    mbarrier.try_wait.parity.shared::cta.b64 P2, [%r10+8], %r42;
+    @!P2 bra.uni $SW;
+}
+    setp.lt.s32 %p4, %r40, %r2;
+    selp.u32 %r43, 1, 0, %p4;
+    shl.b32 %r44, %r40, 1;
+    setp.ne.s32 %p5, %r4, 0;
+    @%p5 bra $SKIPST;
+    st.shared.v4.u32 [smem2+16], {%r40, %r44, %r40, %r43};
+    mbarrier.arrive.shared::cta.b64 _, [%r10];
+$SKIPST:
+    xor.b32 %r41, %r41, 1;
+    add.s32 %r40, %r40, 1;
+    @%p4 bra $SLOOP;
+$DONE:
+    ret;
+"""
+
+# warp 0's swizzled staging write (CuTe's Swizzle<2, 4, 3> on the address itself: x ^ ((x
+# >> 3) & 48)) at smem2 + BASE + 16 lane
+CUTE_SWIZZLED = """    shl.b32 %r50, %r4, 4;
+    add.s32 %r51, %r10, %r50;
+    add.s32 %r52, %r51, BASE;
+    shr.u32 %r53, %r52, 3;
+    and.b32 %r54, %r53, 48;
+    xor.b32 %r55, %r54, %r52;
+    st.shared.v4.b32 [%r55], {%r31, %r31, %r31, %r31};
+"""
+
+# warp 0's write at smem2 + 1024 + ((2 i + 1) srem 4) * 512, i its loop counter, the
+# remainder as LLVM writes it with the sign bias taken from 2 i
+CUTE_SREM = """    shl.b32 %r61, %r60, 1;
+    or.b32 %r62, %r61, 1;
+    shr.s32 %r63, %r61, 31;
+    shr.u32 %r64, %r63, 30;
+    add.s32 %r65, %r62, %r64;
+    and.b32 %r66, %r65, -4;
+    sub.s32 %r67, %r62, %r66;
+    shl.b32 %r68, %r67, 9;
+    add.s32 %r69, %r10, %r68;
+    st.shared.b32 [%r69+1024], %r31;
+"""
+
+
+def run_sched(extra: str = "", body: str = "") -> "T.Facts":
+    return run_family(
+        (body or CUTE_SCHED).replace("{extra}", extra),
+        family="cute",
+        extra=".extern .shared .align 1024 .b8 smem2[];",
+    )
+
+
+class CuteRoles(unittest.TestCase):
+    def check(self, f: "T.Facts") -> None:
+        self.assertEqual(f.refusals, [])
+        puts, gets = events(f, "handoff_put"), events(f, "handoff_get")
+        self.assertEqual(sorted(puts), ["warps0_0", "warps1_1", "warps2_3"])
+        self.assertEqual(indices(puts["warps1_1"]), [0, 1, 2, 3])
+        self.assertEqual(indices(gets["warps0_0"]), [0, 1, 2, 3])
+        self.assertEqual({e["chan"] for e in puts["warps1_1"] + gets["warps0_0"]},
+                         {"%extern+16"})  # fmt: skip
+        self.assertFalse(puts["warps0_0"] or gets["warps1_1"] or puts["warps2_3"])
+        (store,) = events(f, "gstore")["warps0_0"]
+        self.assertIn(gets["warps0_0"][0]["var"], str(store["offsets"]))
+        self.assertEqual([e for e in kir.validate(kir_of(f)) if "handoff" in e], [])
+
+    def test_one_lane_record_put_between_runs_of_warps(self) -> None:
+        self.check(run_sched())
+
+    def test_no_channel_keeps_the_first_refusal(self) -> None:
+        base = run_sched(body=CUTE_SCHED.replace("[smem2+16], {", "[smem2+48], {"))
+        self.assertIn("reaches a branch condition", refusal(base))
+        for what, body in {
+            "the lane a parameter": CUTE_SCHED.replace("setp.ne.s32 %p5, %r4, 0;",
+                                                       "setp.ne.s32 %p5, %r4, %r2;"),
+            "no lane stores": CUTE_SCHED.replace(
+                "    st.shared.v4.u32 [smem2+16]",
+                "    setp.eq.s32 %p7, %r4, 1;\n    @%p7 st.shared.v4.u32 [smem2+16]"),
+            "a word that differs between lanes": CUTE_SCHED.replace(
+                "{%r40, %r44, %r40, %r43}", "{%r40, %r44, %r4, %r43}"),
+        }.items():  # fmt: skip
+            with self.subTest(what):
+                self.assertEqual(refusal(run_sched(body=body)), refusal(base))
+
+    def test_swizzled_writes_have_exact_footprints(self) -> None:
+        # a swizzle below the symbol's alignment keeps the address exact: a staging
+        # buffer at 1024 misses the channel, one at 0 may overwrite it
+        self.check(run_sched(CUTE_SWIZZLED.replace("BASE", "1024")))
+        f = run_sched(CUTE_SWIZZLED.replace("BASE", "0"))
+        self.assertIn("may overwrite the handoff channel %extern+16", refusal(f))
+
+    def test_footprints_use_the_induction_variables(self) -> None:
+        # i >= 0 (an induction variable), so 2 i has no sign bias and the remainder is in
+        # [0, 3]: the write lies in [1024, 2560); without i's bounds it might reach 0
+        self.check(run_sched(CUTE_SREM))
+        f = run_sched(CUTE_SREM.replace("    shl.b32 %r61, %r60, 1;\n",
+                                   "    shl.b32 %r61, %r2, 1;\n"))  # fmt: skip
+        self.assertIn("may overwrite the handoff channel %extern+16", refusal(f))
 
 
 if __name__ == "__main__":

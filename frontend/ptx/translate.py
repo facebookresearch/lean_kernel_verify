@@ -616,7 +616,7 @@ def _translate(
         translators += got
     if first is not None:  # (TTGIR partitions: a CuTe role is a range of warps)
         part = pol["roles"] == "partition"
-        channels = {**_channels(k, extern), **gring.channels(k)} if part else {}
+        channels = {**_channels(k, extern), **(gring.channels(k) if part else {})}
         if not channels or (handoffs is not None and set(channels) <= set(handoffs)):
             raise first
         raise _Handoffs(first, {**(handoffs or {}), **channels})
@@ -721,13 +721,17 @@ def role_warps(role, nwarps: int) -> tuple:
     return warps
 
 
-def split_role(make, tree, w0: int, nw: int, gate=None, finish=None) -> list:
+def split_role(make, tree, w0: int, nw: int, gate=None, finish=None,
+               keep_going: bool = False) -> list:  # fmt: skip
     """The translators of one role (every pass: nbar.py's too): translator `make(w0, nw)`
     runs the role's region tree from the top, again for each run of warps an
     interp.SplitWarps splits it into, in warp order. `gate`: a worker of a dispatch that
     may run no round, its region's first block (cfg.Role.gate, run_gated). `finish(out,
-    tr)` after each translation, `out` the translators kept so far: False leaves tr out."""
-    out, todo = [], [(w0, nw)]
+    tr)` after each translation, `out` the translators kept so far: False leaves tr out.
+    `keep_going`: after a data value reaches a root in one run of warps, the later runs
+    are translated too (their stores may put handoff channels, _channels), then the first
+    such refusal is raised, also in place of any later refusal."""
+    out, todo, first = [], [(w0, nw)], None
     while todo:
         a, n = todo.pop(0)
         tr = make(a, n)
@@ -740,12 +744,21 @@ def split_role(make, tree, w0: int, nw: int, gate=None, finish=None) -> list:
         except interp.SplitWarps as s:
             todo = s.groups + todo
             continue
+        except interp.DataRoot as e:
+            if not keep_going:
+                raise
+            first = first or e
+            continue
         except (interp.Unsupported, gsev.Restart):
+            if first is not None:
+                raise first from None
             raise
         except Exception as e:  # a bug of the core (an ExprError, ...): refused there
             tr.fail(tr.cur, f"{type(e).__name__}: {e}", "error")
         if finish is None or finish(out, tr):
             out.append(tr)
+    if first is not None:
+        raise first
     return out
 
 
@@ -772,8 +785,15 @@ def _role(k, tree, name, w0, nw, pol, gate=None) -> list:
             return False
         return True
 
-    return split_role(lambda a, n: interp.Translator(k, tree, a, n, name, (w0, nw)), tree,
-                      w0, nw, gate, finish)  # fmt: skip
+    def make(a: int, n: int) -> interp.Translator:
+        tr = interp.Translator(k, tree, a, n, name, (w0, nw))
+        if pol["roles"] == "warps":  # a CuTe role's run of warps puts or gets channels
+            tr.hname = f"warps{a}_{a + n - 1}"
+        return tr
+
+    # the first translation of a CuTe role (no channels yet) goes on past a data root
+    keep = k.handoffs is None and pol["roles"] == "warps"
+    return split_role(make, tree, w0, nw, gate, finish, keep_going=keep)
 
 
 def _novalue(k, tr) -> None:

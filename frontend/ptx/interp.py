@@ -152,7 +152,8 @@ class WarpData(Data):
 
 @dataclass(frozen=True)
 class AddrBits(Data):
-    """Data that is a shared-memory address under bit operations, in a P1-2 pass: shifts
+    """Data that is a shared-memory address under bit operations, in a P1-2 pass or a
+    translation with handoff channels (Translator.write): shifts
     and and / or / xor carry its expression `expr` on (Translator._value), so that a
     swizzle of the address can give an exact address again (bulk.unswizzle); everything
     else reads it as data."""
@@ -389,6 +390,9 @@ class Translator:
     def __init__(self, k: Kernel, tree, w0: int, nw: int, name: str, orig=None):
         self.k, self.tree = k, tree
         self.w0, self.nw, self.name = w0, nw, name
+        # the role in the handoff channels (Kernel.handoff_cands): its name, or (policy
+        # warps, translate._role) its run of warps `warps<w0>_<w1>`
+        self.hname = name
         # (first warp, warps) of the role before warp splitting (translate.split_role)
         self.ow0, self.onw = orig or (w0, nw)
         self.env: dict = {}
@@ -2956,7 +2960,7 @@ class Translator:
             return
         fp = self._footprint(a, nbytes)
         if handoffs:
-            self._handoff_clobber(i, fp)
+            self._handoff_clobber(i, self._handoff_footprint(a, nbytes))
         if caps is None or fp == () or (self.forks > 1 and not remote):
             return
         if (fp is not None and fp[0] != "dyn" and self.k.capture_forwarded
@@ -3113,6 +3117,25 @@ class Translator:
             runs.add((region, lo, lo + 16 * len(rows)))
         return runs.pop() if len(runs) == 1 else None
 
+    def _put_mask(self) -> bool:
+        """The mask of a handoff put allows it: none, or a condition on the thread index
+        alone (no elect symbol, no data or parameter) that holds for some thread of the role
+        (a one-lane store, CuTe's `if lane == 0`): some thread stores the value, which
+        _handoff_value / _word_values require to be one for every thread of the role."""
+        if E.is_const(self.mask, 1):
+            return True
+        if _has_elect(self.mask) or not all(
+            map(E.is_thread_var, E.free_vars(self.mask))
+        ):
+            return False
+        some = False
+        for w in range(self.w0, self.w0 + self.nw):
+            for m in self._warp_instances(self.mask, w):
+                if not E.is_const(m):
+                    return False
+                some = some or E.is_const(m, 1)
+        return some
+
     def _handoff_value(self, i):
         """The value a 32-bit handoff store writes into every 4-byte word of its bytes:
         its source register(s) (a stmatrix: a braced list of one per matrix), one value
@@ -3153,15 +3176,15 @@ class Translator:
         rows = self._handoff_rows(i)
         ring = self._ring_rows(i) if rows is None else None
         rows = rows or ring
-        ok = rows is not None and not maybe and E.is_const(self.mask, 1)
+        ok = rows is not None and not maybe and self._put_mask()
         val = self._handoff_value(i) if ok else None
         if val is not None:
-            self.k.handoff_cands.setdefault(rows, set()).add(self.name)
+            self.k.handoff_cands.setdefault(rows, set()).add(self.hname)
             if ring is not None:
                 self.k.handoff_rings.add(ring)
         rec = self._record_put(i, maybe) if val is None else None
         if rec is not None:
-            self.k.handoff_cands.setdefault(rec[0], set()).add(self.name)
+            self.k.handoff_cands.setdefault(rec[0], set()).add(self.hname)
             self.k.handoff_rings.add(rec[0])
         handoffs = self.k.handoffs
         if not handoffs:
@@ -3169,7 +3192,7 @@ class Translator:
         if rec is not None and self._record_put_event(rec):
             return
         for name, (region, lo, hi, putter, n) in handoffs.items():
-            if val is not None and rows == (region, lo, hi) and self.name == putter \
+            if val is not None and rows == (region, lo, hi) and self.hname == putter \
                     and bool(n) == (ring is not None):  # fmt: skip
                 stmt = {"op": "event", "ev": "handoff_put", "chan": name,
                         "value": self.json(val)}  # fmt: skip
@@ -3189,7 +3212,21 @@ class Translator:
         mem = next((x for x in i.operands if x[0] == "mem"), None)
         a = self.k.mem.address(self, mem) if mem is not None else None
         nb = 16 if i.opcode.startswith("stmatrix") else access_bytes(i.opcode)
-        self._handoff_clobber(i, self._footprint(a, nb))
+        self._handoff_clobber(i, self._handoff_footprint(a, nb))
+
+    def _handoff_footprint(self, a, nbytes: int | None):
+        """_footprint of a shared write in the translation with channels; where that may
+        touch a channel or has no static bounds, with the induction variables' bounds too
+        (iv_bounds: a loop counter i >= 0 makes LLVM's i srem n lie in [0, n))."""
+        fp = self._footprint(a, nbytes)
+        if fp is None or fp == ():
+            return fp
+        if fp[0] != "dyn" and not any(
+            fp[0] == region and fp[1] < hi and lo < fp[2]
+            for region, lo, hi, _putter, _n in (self.k.handoffs or {}).values()
+        ):
+            return fp
+        return self._footprint(a, nbytes, self.iv_bounds)
 
     def _handoff_clobber(self, i, fp) -> None:
         """A shared write other than a handoff put, with footprint fp (_footprint), in the
@@ -3232,7 +3269,7 @@ class Translator:
         if rows is None and ring is None:
             return False
         loads = self.k.handoff_loads if ring is None else self.k.handoff_ring_loads
-        loads.setdefault(rows or ring, set()).add(self.name)
+        loads.setdefault(rows or ring, set()).add(self.hname)
         if handoffs is None:
             return False
         get = self._handoff_get_event(i, handoffs, rows, ring)
@@ -3333,7 +3370,7 @@ class Translator:
         translation records its bytes as a ring candidate (Kernel.handoff_rings): a ring of
         (hi - lo) / 4 elements, word w of the record at offset o being element
         (o - lo) / 4 + w. Else None."""
-        if maybe or not E.is_const(self.mask, 1):
+        if maybe or not self._put_mask():
             return None
         got = self._record_access(i, True)
         if got is None:
@@ -3351,7 +3388,7 @@ class Translator:
         record put (a write that may touch a channel: the caller's _handoff_clobber)."""
         (region, lo, hi), off, vals, exact = rec
         for name, (cregion, clo, chi, putter, n) in (self.k.handoffs or {}).items():
-            if (cregion, clo, chi) != (region, lo, hi) or putter != self.name or not n:
+            if (cregion, clo, chi) != (region, lo, hi) or putter != self.hname or not n:
                 continue
             base = E.div_exact(E.bin("sub", off, E.const(lo, 32)), 4, self.slot_facts)
             if base is None:
@@ -3387,7 +3424,7 @@ class Translator:
         got = self._record_rows(region, off, nbytes)
         handoffs = self.k.handoffs
         for rows in {(region, c, c + nbytes), *([got[0]] if got else [])}:
-            self.k.handoff_ring_loads.setdefault(rows, set()).add(self.name)
+            self.k.handoff_ring_loads.setdefault(rows, set()).add(self.hname)
         if handoffs is None:
             return False
         b = got[0] if got is not None and got[1] else None
@@ -3535,20 +3572,21 @@ class Translator:
             # Bit operations on an address (a tcgen05 smem descriptor): the value depends
             # on where the buffer is, which the model does not know; but the peer-bit
             # mask of a CTA pair's barrier names the pair's even CTA (cluster.py), and in
-            # a P1-2 pass a swizzle below the symbol's alignment keeps the address exact
-            # (bulk.unswizzle).
+            # a P1-2 pass, or a translation with handoff channels (the footprints of the
+            # shared writes, _handoff_clobber), a swizzle below the symbol's alignment
+            # keeps the address exact (bulk.unswizzle).
             from . import bulk  # (they import this module)
             from .cluster import peer
 
             op = self.cur.opcode if self.cur else "?"
             origin = f"an address transformed by {op} at {self.loc()}"
-            p12 = bulk.of(self) is not None and any(
+            exact = (bulk.of(self) is not None or bool(self.k.handoffs)) and any(
                 n.startswith("%s:") for n in E.free_vars(v)
             )
             v = (
                 peer(self, v)
-                or (bulk.unswizzle(self, v) if p12 else None)
-                or (AddrBits(origin, v) if p12 else Data(origin))
+                or (bulk.unswizzle(self, v) if exact else None)
+                or (AddrBits(origin, v) if exact else Data(origin))
             )
         if not isinstance(v, Data):
             v = self.scalarize(v)
@@ -3728,8 +3766,8 @@ class Translator:
 
     def _result(self, i, mn, base, args, w, signed) -> list:
         """_value's results from its operands `args`: data if an operand is data, else the
-        arithmetic; a swizzle's bit operations on an address (AddrBits, P1-2) are exact,
-        for bulk.unswizzle."""
+        arithmetic; a swizzle's bit operations on an address (AddrBits: P1-2, handoff
+        channels) are exact, for bulk.unswizzle."""
         if base in ("shl", "shr", "and", "or", "xor") and any(
             isinstance(a, AddrBits) for a in args
         ):
@@ -4393,8 +4431,10 @@ def bounds_with(e, known: dict):
     """bounds(e) with the bounds `known` gives some variables (by name), and for an x
     those make >= 0, LLVM's x srem 2^j (bulk.py's narrowed-mask form, also shifted left by
     constants) in [0, 2^j) shifted: its bias is 0 there, so it is x mod 2^j (the
-    induction variables of Translator.iv_bounds). Memoized per call: the bounds of a
-    variable are the caller's."""
+    induction variables of Translator.iv_bounds); the sign x >> (w - 1) (arithmetic) of
+    an x of known sign is 0 or -1 (LLVM's sign bias of a remainder, also one taken from
+    another value than the remainder's, is 0 for an x those make >= 0). Memoized per
+    call: the bounds of a variable are the caller's."""
     if not known:
         return bounds(e)
     memo: dict = {}
@@ -4404,6 +4444,10 @@ def bounds_with(e, known: dict):
             return memo[x]
         if x[0] == "var" and x[2] in known:
             r = known[x[2]]
+        elif x[0] == "bin" and x[2] == "ashr" and E.is_const(x[4], E.width(x) - 1):
+            ia, r = rec(x[3]), None  # the sign of a value of known sign
+            if ia is not None and (ia[0] >= 0 or ia[1] < 0):
+                r = (0, 0) if ia[0] >= 0 else (-1, -1)
         else:
             r = _srem_nonneg(x, rec) or _trunc_rem(x, rec)
             r = r or _meet(E.interval(x), _bounds_parts(x, rec))
