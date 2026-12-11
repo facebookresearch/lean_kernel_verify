@@ -329,6 +329,20 @@ class ClusterBarrier(unittest.TestCase):
         )
         self.assertEqual(kir_errors(f), [])
 
+    def test_release_and_acquire_spelled_out(self):
+        # .release / .acquire are the defaults of arrive / wait (CuTe DSL
+        # inline PTX writes them): the same events as the plain forms
+        plain = run(PRE + CB)
+        spelled = run(
+            PRE
+            + CB.replace(
+                "barrier.cluster.arrive;", "barrier.cluster.arrive.release.aligned;"
+            ).replace("barrier.cluster.wait;", "barrier.cluster.wait.acquire.aligned;")
+        )
+        self.assertEqual(spelled.refusals, [])
+        self.assertEqual(events(spelled), events(plain))
+        self.assertEqual(kir_errors(spelled), [])
+
     def test_one_cta_and_refusals(self):
         f = run(PRE + CB, cluster=(1, 1, 1))
         self.assertEqual(f.refusals, [])

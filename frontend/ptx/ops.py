@@ -122,9 +122,10 @@ def _mnemonic(opcode):
                 break
     if base in ("ld", "st", "atom", "red"):
         out = _memory_op(out)
-    # tcgen05.mma: .collector::a::* names where A is kept between MMAs, not what it is.
+    # tcgen05.mma: .collector::a::* names where A is kept between MMAs, not what it is
+    # (so do .ws's .collector::b<k>::* for B).
     if out[:2] == ["tcgen05", "mma"]:
-        out = [t for t in out if not t.startswith("collector::a::")]
+        out = [t for t in out if not t.startswith(("collector::a::", "collector::b"))]
     # tcgen05.cp: LLVM writes .warpx4.32x128b, the ISA (and NVVM) .32x128b.warpx4.
     if out[:2] == ["tcgen05", "cp"]:
         warps = [t for t in out if t.startswith("warpx")]
@@ -461,6 +462,12 @@ _ROWS = [
                 "32x128b.warpx4",
             )  # fmt: skip
         ]
+        # the weight-stationary tcgen05.mma.ws, which the ISA allows with cta_group::1
+        # only: P0 reads it as tcgen05.mma, tmem.py refuses it (R5)
+        + [
+            f"tcgen05.mma.ws.cta_group::1.kind::{kind}"
+            for kind in ("f16", "tf32", "f8f6f4", "i8")
+        ]
         + [
             f"tcgen05.mma.{c}.kind::{kind}"
             for c in _CTA
@@ -509,7 +516,14 @@ _ROWS = [
         ]
         + [
             f"barrier.cluster.{op}{a}"
-            for op in ("arrive", "arrive.relaxed", "wait")
+            # .release / .acquire: the default semantics of arrive / wait, spelled out
+            for op in (
+                "arrive",
+                "arrive.release",
+                "arrive.relaxed",
+                "wait",
+                "wait.acquire",
+            )
             for a in ("", ".aligned")
         ],
     ),

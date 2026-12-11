@@ -260,6 +260,22 @@ class CpMma(unittest.TestCase):
         )
         self.assertEqual(kir_errors(f), [])
 
+    def test_weight_stationary(self):
+        # tcgen05.mma.ws (with its .collector::b<k>::* qualifier): P0 reads it as
+        # tcgen05.mma; the P1 pass has no TMEM footprint model for it (R5)
+        ws = """
+    elect.sync %r23|%p13, -1;
+    mov.b32 %r46, 0x8200490;
+    mov.b32 %r43, 256;
+    @%p13 tcgen05.mma.ws.cta_group::1.kind::f16.collector::b0::fill [%r43], %rd5, %rd6, %r46, 1;"""
+        plain = ws.replace(".ws", "").replace(".collector::b0::fill", "")
+        f = run(PRE + ALLOC + ws + "\n    ret;\n", family="cute", threads=32)
+        g = run(PRE + ALLOC + plain + "\n    ret;\n", family="cute", threads=32)
+        self.assertEqual(f.refusals, [])
+        self.assertEqual(events(f), events(g))
+        self.assertIn("R5: tcgen05.mma.ws.cta_group::1.kind::f16 (the weight-stationary MMA",
+                      refusal(p1(ws)))  # fmt: skip
+
     def test_cta_pair(self):
         f = p1(
             """

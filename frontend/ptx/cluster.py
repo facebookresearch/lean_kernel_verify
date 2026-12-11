@@ -63,10 +63,10 @@ is its own slot (no leader), the even CTA of its pair in every CTA with .cta_gro
 `leader`, anything else is refused.
 
 Events (the legacy frontend's, references/frontend_cute.md "Clusters"):
-  * barrier.cluster.arrive{.relaxed}{.aligned}: an `arrive` of every thread of the role
+  * barrier.cluster.arrive{.release,.relaxed}{.aligned}: an `arrive` of every thread of the role
     (counted: n = threads / threads_per_issue) on `cluster_barrier`, a frontend-made
     barrier of one slot in the cluster's CTA of rank 0 (`cta` 0) whose count is one
-    arrival per thread of the cluster; barrier.cluster.wait{.aligned}: a `wait` on it for
+    arrival per thread of the cluster; barrier.cluster.wait{.acquire}{.aligned}: a `wait` on it for
     the role's next phase, its parity the role variable `cluster_barrier_parity` (0 at
     the role's start, prologue; flipped after each wait). Reached by part of a role, or
     under a lane condition that depends on runtime values: refused (threads that exit

@@ -276,6 +276,24 @@ class ParseTest(unittest.TestCase):
         )
         self.assertEqual(self.ws.pragmas, [(76, "nounroll")])
 
+    def test_vector_registers(self):
+        # CUTLASS inline asm: `.reg .v4 .s32 abcd;` declares abcd.x .. abcd.w, and the
+        # bare name is the vector of them (here the source of a st.async)
+        text = (
+            ".version 9.3\n.target sm_100a\n.address_size 64\n.visible .entry k()\n{\n"
+            ".reg .b32 %r<4>;\n{\n.reg .v4 .s32 abcd;\nmov.s32 abcd.w, %r1;\n"
+            "st.async.shared::cluster.mbarrier::complete_tx::bytes.v4.s32 [%r2], abcd, [%r3];"
+            "\n}\n}\n"
+        )
+        fn = parse.parse(text).functions[0]
+        mov, st = fn.instructions()
+        comps = tuple(("reg", f"abcd.{c}#1") for c in "xyzw")
+        self.assertEqual(mov.operands[0], comps[3])
+        self.assertEqual(st.operands[1], ("vec", comps))
+        self.assertEqual({fn.regs[c[1]] for c in comps}, {"s32"})
+        with self.assertRaisesRegex(parse.PtxSyntaxError, "abcd.x declared twice"):
+            parse.parse(text.replace("mov.s32", ".reg .v2 .s32 abcd;\nmov.s32"))
+
     def test_syntax_errors_name_the_line(self):
         bad = [
             ("add.s32 %r9, %r1, 1", "undeclared register %r9"),
@@ -342,6 +360,11 @@ class OpsTest(unittest.TestCase):
                 "tcgen05.mma.cta_group::2.kind::f16.collector::a::use",
                 "tcgen05.mma.cta_group::2.kind::f16.collector::a::lastuse",
                 "tcgen05.mma.cta_group::2.kind::f16.collector::a::discard",
+            ),
+            (  # the weight-stationary MMA's B collector buffers
+                "tcgen05.mma.ws.cta_group::1.kind::f16",
+                "tcgen05.mma.ws.cta_group::1.kind::f16.collector::b0::fill",
+                "tcgen05.mma.ws.cta_group::1.kind::f16.collector::b3::lastuse",
             ),
             (
                 "cp.async.bulk.tensor.3d.shared::cta.global.tile.mbarrier::complete_tx::bytes.L2::cache_hint",

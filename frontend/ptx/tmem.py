@@ -341,6 +341,8 @@ class P1:
         }, what)  # fmt: skip
 
     def _mma(self, tr: interp.Translator, i, mn: str) -> None:
+        if mn.startswith("tcgen05.mma.ws."):  # (no TMEM footprint model)
+            tr.fail(i, f"R5: {mn} (the weight-stationary MMA is not in the table)")
         kind = re.search(r"kind::(\w+)", mn)
         kind = kind.group(1) if kind else "?"
         bs = kind in _BLOCK_SCALED

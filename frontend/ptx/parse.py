@@ -511,6 +511,13 @@ class _Scopes:
         d[name] = (kind, name if k == 0 else f"{name}#{k}")
         return d[name][1]
 
+    def declare_vector(self, name, comps, line):
+        """Declare a vector register: `name` resolves to ("vreg", its component names)."""
+        d = self.decls[self.current]
+        if name in d:
+            raise _Err(line, f"{name} declared twice in one scope")
+        d[name] = ("vreg", tuple(comps))
+
     def resolver(self, scope, line):
         """name -> ("reg"|"sym"|"sreg", resolved name), seen from `scope`."""
 
@@ -581,8 +588,22 @@ def _body(fn, items, files, strings):
 
 
 def _declaration(fn, scopes, text, line):
-    """A `.reg`, `.pragma` or variable declaration in a function body."""
-    if text.startswith(".reg"):
+    """A `.reg`, `.pragma` or variable declaration in a function body. A vector register
+    (`.reg .v4 .s32 abcd;`, CUTLASS inline asm) is its component registers abcd.x ..
+    abcd.w; the bare name as an operand is the vector of them (_operand)."""
+    vm = re.fullmatch(r"\.reg\s+\.v([24])\s+\.(\w+)\s+(.+)", text, re.S)
+    if vm:
+        for name in vm[3].split(","):
+            name = name.strip()
+            if not re.fullmatch(r"[%$A-Za-z_][\w$]*", name):
+                raise _Err(line, f"unsupported register declaration: {text}")
+            comps = tuple(
+                scopes.declare(f"{name}.{c}", "reg", line) for c in "xyzw"[: int(vm[1])]
+            )
+            for r in comps:
+                fn.regs[r] = vm[2]
+            scopes.declare_vector(name, comps, line)
+    elif text.startswith(".reg"):
         for name, typ in _regs(text, line):
             fn.regs[scopes.declare(name, "reg", line)] = typ
     elif text.startswith(".pragma"):
@@ -645,7 +666,7 @@ def _loc(text, line, files, strings, seen):
 # ---------------------------------------------------------------------------- instruction
 
 _INSTR = re.compile(r"(?:@(!?)\s*([%$\w]+)\s+)?([A-Za-z_][\w.:]*)\s*(.*)", re.S)
-_IDENT = re.compile(r"[%$A-Za-z_][\w$]*(?:\.[xyz])?")
+_IDENT = re.compile(r"[%$A-Za-z_][\w$]*(?:\.[xyzw])?")
 _INT = re.compile(r"([-+]?)(0[xX][0-9a-fA-F]+|0[bB][01]+|0[0-7]+|[1-9]\d*|0)U?")
 _DEC_FLOAT = re.compile(
     r"[-+]?(?:\d+\.\d*|\.\d+)(?:[eE][-+]?\d+)?|[-+]?\d+[eE][-+]?\d+"
@@ -742,5 +763,8 @@ def _operand(s, ident):
     if _DEC_FLOAT.fullmatch(s):
         return ("f64", struct.unpack("<Q", struct.pack("<d", float(s)))[0])
     if _IDENT.fullmatch(s):
-        return ident(s)
+        r = ident(s)
+        if r[0] == "vreg":  # a vector register: the vector of its components
+            return ("vec", tuple(("reg", c) for c in r[1]))
+        return r
     raise ValueError(f"unsupported operand {s!r}")
