@@ -71,6 +71,7 @@ and returns one event trace per (CTA, role).
 import Std.Data.HashMap
 import KV.IR
 import KV.BV
+import KV.Offs
 
 namespace KV
 
@@ -422,7 +423,7 @@ structure Slot where
   bar : Nat
   idx : Nat
   cta : Nat := 0
-  deriving Inhabited, BEq
+  deriving Inhabited, BEq, DecidableEq
 
 /-- A slot as a map key: (barrier array, index, rank of its CTA). -/
 def Slot.key (s : Slot) : Nat × Nat × Nat := (s.bar, s.idx, s.cta)
@@ -436,7 +437,8 @@ structure Who where
   deriving BEq, Inhabited
 
 /-- An evaluated event. Tensors are indices into `Host.tensors`; arrivals are already
-multiplied by the issuing thread count; memory offsets keep masked-in lanes only. -/
+multiplied by the issuing thread count; memory offsets keep masked-in lanes only, a global
+access's as arithmetic runs (`Offs`, KV/Offs.lean; `Offs.toList` lists them in lane order). -/
 inductive Ev where
   | barInit (s : Slot) (count : Int)
   /-- KIR change 26: `mbarrier.inval` of the slot: its lifetime ends. -/
@@ -453,9 +455,9 @@ inductive Ev where
   | landTx (s : Slot) (bytes : Int)
   | tmaStore (t : Nat) (coords : Array Int)
   | tmaReduce (t : Nat) (coords : Array Int)
-  | gload (t : Nat) (offsets : Array Int)
-  | gstore (t : Nat) (offsets : Array Int)
-  | gatomic (t : Nat) (offsets : Array Int)
+  | gload (t : Nat) (offsets : Offs)
+  | gstore (t : Nat) (offsets : Offs)
+  | gatomic (t : Nat) (offsets : Offs)
   | work (fields : Array (String × Int))
   /-- An `addr` node `what` (e.g. `mul(2048, 1048576)`) wrapped to `r` at width `w`; not `sure`:
   a shift whose operand adds constants LLVM may have shrunk to the bits the shift keeps
@@ -547,6 +549,40 @@ structure TEvent where
   loc : Loc
   /-- Current work item. -/
   work : Array (String × Int)
+
+/-- `l` and `e` are the same `landTx`, `arrive`, `expectTx` or `wait` event, at the same loc in
+the same work item (`sameEvent_eq`). -/
+def sameEvent (l e : TEvent) : Bool :=
+  (match l.ev, e.ev with
+    | .landTx s b, .landTx s' b' => decide (s = s' ∧ b = b')
+    | .arrive s n a v, .arrive s' n' a' v' => decide (s = s' ∧ n = n' ∧ a = a' ∧ v = v')
+    | .expectTx s b, .expectTx s' b' => decide (s = s' ∧ b = b')
+    | .wait s p, .wait s' p' => decide (s = s' ∧ p = p')
+    | _, _ => false) && decide (l.loc = e.loc) && decide (l.work = e.work)
+
+theorem sameEvent_eq {l e : TEvent} (h : sameEvent l e = true) : l = e := by
+  obtain ⟨ev, loc, work⟩ := l
+  obtain ⟨ev', loc', work'⟩ := e
+  simp only [sameEvent, Bool.and_eq_true, decide_eq_true_eq] at h
+  obtain ⟨⟨hev, rfl⟩, rfl⟩ := h
+  congr 1
+  split at hev <;> simp_all
+
+/-- `tr.push e` (`pushShared_eq`), with the trace's last event pushed again in place of `e`
+when they are the same small event (`sameEvent`): the events a loop repeats (e.g. the
+`complete_tx` landing of each of a warp group's threads) share one object. -/
+@[inline] def pushShared (tr : Array TEvent) (e : TEvent) : Array TEvent :=
+  tr.push (match tr.back? with
+    | some l => if sameEvent l e then l else e
+    | none => e)
+
+theorem pushShared_eq (tr : Array TEvent) (e : TEvent) : pushShared tr e = tr.push e := by
+  unfold pushShared
+  split
+  · split
+    · rename_i h; rw [sameEvent_eq h]
+    · rfl
+  · rfl
 
 /-- Why a role trace stopped before its end: an out-of-bounds metadata `load` (its
 `metaOob` event, the trace's last, a P0-1 violation) or an `assume` whose condition is
@@ -775,8 +811,10 @@ def throwAt {α : Type} (loc : Loc) (msg : String) : M α :=
 def throwK {α : Type} (loc : Loc) (kind : ErrKind) (msg : String) : M α :=
   throw { msg, loc, context := "", kind }
 
+/-- Appends the event to the trace (`pushShared`: a repeat of the last event shares its
+object). -/
 def emit (loc : Loc) (ev : Ev) : M Unit :=
-  modify fun s => { s with trace := s.trace.push { ev, loc, work := s.work } }
+  modify fun s => { s with trace := pushShared s.trace { ev, loc, work := s.work } }
 
 def asW (loc : Loc) (v : Val) (w : Nat) : M (BitVec w) :=
   if h : v.w = w then pure (h ▸ v.bv) else throwAt loc s!"width mismatch: i{v.w} used as i{w}"
@@ -1302,13 +1340,13 @@ def execEvent : Event → M Unit
     emit loc (.tmaReduce t cs)
   | .gload tensor offsets mask loc => do
     let (t, offs) ← globalAccess loc tensor offsets mask
-    emit loc (.gload t offs)
+    emit loc (.gload t (Offs.ofArray offs))
   | .gstore tensor offsets mask loc => do
     let (t, offs) ← globalAccess loc tensor offsets mask
-    emit loc (.gstore t offs)
+    emit loc (.gstore t (Offs.ofArray offs))
   | .gatomic tensor offsets mask loc => do
     let (t, offs) ← globalAccess loc tensor offsets mask
-    emit loc (.gatomic t offs)
+    emit loc (.gatomic t (Offs.ofArray offs))
   | .work fields loc => do
     let fs ← fields.toArray.mapM fun (k, e) => return (k, ← evalInt loc e)
     modify fun s => { s with work := fs }

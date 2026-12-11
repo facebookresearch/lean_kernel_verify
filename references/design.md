@@ -146,7 +146,10 @@ UNDECIDED; an instruction without a row of the PTX op table is an error, ERROR).
 
 - `IR.lean`: KIR AST.
 - `Eval.lean`: evaluates each role of each CTA on concrete inputs and produces
-  an event trace. Integer semantics use `BitVec`; a wrap on an address path (an
+  an event trace (a global access keeps its lanes' offsets as arithmetic runs, `Offs.lean`:
+  `Offs.ofArray` cuts them greedily, `Offs.toList` lists them again, proved to give the
+  offsets back (`toList_ofArray`), and the specs read them only through it; a repeat of the
+  last `landTx`, `arrive`, `expectTx` or `wait` event shares its object, `pushShared_eq`). Integer semantics use `BitVec`; a wrap on an address path (an
   `addr` add/sub/mul/shl that wraps or `addr` trunc that loses bits) is itself
   recorded as an event, and so is a metadata `load` outside its tensor, after
   which that role stops (later events depend on the unknown value; P0-1 fails,

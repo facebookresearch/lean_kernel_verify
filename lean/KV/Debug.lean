@@ -36,9 +36,9 @@ def kindNames : Array String := #["read", "write", "atomic", "tma_load"]
 /-- Tensor, access kind (index into `kindNames`) and `(offset, row)` elements of a global
 memory event; `none` for the other events. -/
 def access (h : Host) : Ev → Option (Nat × Nat × Array (Int × Int))
-  | .gload t offs => some (t, 0, offs.map fun o => (o, h.tensors[t]!.rowOf o))
-  | .gstore t offs => some (t, 1, offs.map fun o => (o, h.tensors[t]!.rowOf o))
-  | .gatomic t offs => some (t, 2, offs.map fun o => (o, h.tensors[t]!.rowOf o))
+  | .gload t offs => some (t, 0, offs.mapArray fun o => (o, h.tensors[t]!.rowOf o))
+  | .gstore t offs => some (t, 1, offs.mapArray fun o => (o, h.tensors[t]!.rowOf o))
+  | .gatomic t offs => some (t, 2, offs.mapArray fun o => (o, h.tensors[t]!.rowOf o))
   | .tmaStore t cs => some (t, 1, h.tensors[t]!.tmaElems cs)
   | .tmaReduce t cs => some (t, 2, h.tensors[t]!.tmaElems cs)
   | .tmaLoad t cs _ _ => some (t, 3, h.tensors[t]!.tmaElems cs)

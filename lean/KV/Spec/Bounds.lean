@@ -39,7 +39,7 @@ import KV.Spec.Common
 
 namespace KV.Bounds
 
-def LanesInAlloc (t : TensorInfo) (offs : Array Int) : Prop := ∀ o ∈ offs, t.inAlloc o = true
+def LanesInAlloc (t : TensorInfo) (offs : Offs) : Prop := ∀ o ∈ offs, t.inAlloc o = true
 
 def EventOk (h : Host) (e : TEvent) : Prop :=
   match e.ev with
@@ -70,13 +70,13 @@ def Holds (r : Run) : Prop := (r.elided = false → EventsOk r) ∧ NoMetaOob r
 instance (r : Run) : Decidable (Holds r) := by unfold Holds; infer_instance
 
 /-- `decide (LanesInAlloc t offs)`, the tensor's span computed once (`lanesInAllocB_iff`). -/
-def lanesInAllocB (t : TensorInfo) (offs : Array Int) : Bool :=
+def lanesInAllocB (t : TensorInfo) (offs : Offs) : Bool :=
   let sp := t.span
   offs.all (t.inAllocWith sp)
 
-theorem lanesInAllocB_iff (t : TensorInfo) (offs : Array Int) :
+theorem lanesInAllocB_iff (t : TensorInfo) (offs : Offs) :
     lanesInAllocB t offs = true ↔ LanesInAlloc t offs := by
-  simp only [lanesInAllocB, LanesInAlloc, Array.all_eq_true', TensorInfo.inAlloc_eq_with]
+  simp only [lanesInAllocB, LanesInAlloc, Offs.all_eq_true, TensorInfo.inAlloc_eq_with]
 
 /-- `decide (EventOk h e)`, with the tensor's span and the segment of the event's work item
 computed once per event instead of once per lane (`eventOkB_eq`). -/
@@ -95,8 +95,8 @@ def eventOkB (h : Host) (e : TEvent) : Bool :=
 
 theorem eventOkB_iff (h : Host) (e : TEvent) : eventOkB h e = true ↔ EventOk h e := by
   cases hev : e.ev <;>
-    simp only [eventOkB, EventOk, hev, lanesInAllocB_iff, Array.all_eq_true', decide_eq_true_eq,
-      Bool.and_eq_true] <;> simp
+    simp only [eventOkB, EventOk, hev, lanesInAllocB_iff, Array.all_eq_true', Offs.all_eq_true,
+      decide_eq_true_eq, Bool.and_eq_true] <;> simp
 
 theorem eventOkB_eq (h : Host) (e : TEvent) : eventOkB h e = decide (EventOk h e) := by
   rw [Bool.eq_iff_iff, decide_eq_true_iff]; exact eventOkB_iff h e
@@ -134,7 +134,9 @@ def boxWhat (h : Host) (e : TEvent) (t : Nat) (cs : Array Int) : String :=
   s!"{what h e t} box at {cs.toList} (box {h.tensors[t]!.decl.box})"
 
 /-- Lanes of a pointer access outside the allocation, as messages. -/
-def allocIssues (h : Host) (e : TEvent) (t : Nat) (offs : Array Int) : Array String :=
+def allocIssues (h : Host) (e : TEvent) (t : Nat) (lanes : Offs) : Array String :=
+  if lanesInAllocB h.tensors[t]! lanes then #[] else
+  let offs := lanes.toArray
   let info := h.tensors[t]!
   let sp := info.span
   let outside := offs.filter (!info.inAllocWith sp ·)
@@ -156,27 +158,33 @@ def eventIssues (h : Host) (e : TEvent) : Array String :=
   | .gstore t offs =>
     let info := h.tensors[t]!
     let sp := info.span
-    let rows := (offs.filter (info.inAllocWith sp)).map info.rowOf
-    allocIssues h e t offs ++ ((segIssue (h.segOf t e.work) rows).map (s!"{what h e t}: " ++ ·)).toArray
+    let c := h.segOf t e.work
+    -- every row is in an unsegmented tensor's segment (`segIssue` finds none)
+    let rows := if c matches .unsegmented then #[] else (offs.toArray.filter (info.inAllocWith sp)).map info.rowOf
+    allocIssues h e t offs ++ ((segIssue c rows).map (s!"{what h e t}: " ++ ·)).toArray
   | .tmaStore t cs =>
     ((segIssue (h.segOf t e.work) (h.tensors[t]!.tmaRows cs)).map (s!"{boxWhat h e t cs}: " ++ ·)).toArray
   | _ => #[]
 
 /-- Segment spills of reads and reductions (notes; they never fail P0-1). -/
 def eventNotes (h : Host) (e : TEvent) : Array String :=
-  let spill (pre : String) (t : Nat) (rows : Array Int) (read : Bool) :=
+  -- `rows` only for a segmented tensor: every row is in an unsegmented tensor's segment
+  -- (`segIssue` finds none)
+  let spill (pre : String) (t : Nat) (rows : Unit → Array Int) (read : Bool) :=
+    let c := h.segOf t e.work
+    if c matches .unsegmented then #[] else
     let (kind, why) := if read then ("read spill", "harmless only if the values are masked before use (value-level, not checked by P0)")
       else ("reduce spill", "harmless only if the reduction leaves the values there unchanged (e.g. it adds zero)")
-    ((segIssue (h.segOf t e.work) rows).map fun m => s!"{pre}: {kind}: {m}; {why}").toArray
-  let laneRows (t : Nat) (offs : Array Int) :=
+    ((segIssue c (rows ())).map fun m => s!"{pre}: {kind}: {m}; {why}").toArray
+  let laneRows (t : Nat) (offs : Offs) (_ : Unit) :=
     let ti := h.tensors[t]!
     let sp := ti.span
-    (offs.filter (ti.inAllocWith sp)).map ti.rowOf
+    (offs.toArray.filter (ti.inAllocWith sp)).map ti.rowOf
   match e.ev with
   | .gload t offs => spill (what h e t) t (laneRows t offs) true
   | .gatomic t offs => spill (what h e t) t (laneRows t offs) false
-  | .tmaLoad t cs _ _ => spill (boxWhat h e t cs) t (h.tensors[t]!.tmaRows cs) true
-  | .tmaReduce t cs => spill (boxWhat h e t cs) t (h.tensors[t]!.tmaRows cs) false
+  | .tmaLoad t cs _ _ => spill (boxWhat h e t cs) t (fun _ => h.tensors[t]!.tmaRows cs) true
+  | .tmaReduce t cs => spill (boxWhat h e t cs) t (fun _ => h.tensors[t]!.tmaRows cs) false
   | _ => #[]
 
 /-- Why `e.ev.isMetaOob = false` fails (empty iff it holds). -/

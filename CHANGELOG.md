@@ -263,6 +263,12 @@ First public release.
   process costs about 0.4 s to start). `--lean-files input|kir` writes one file per input or
   per KIR for all. Results are the same; a variant's Lean seconds are its files' sum, and a
   Lean error or timeout of one of its files is the variant's.
+- Smaller traces, the same values: an event that repeats the trace's last `landTx`, `arrive`,
+  `expectTx` or `wait` at the same loc and work item shares its object (`pushShared`,
+  `pushShared_eq`; e.g. a `complete_tx` per thread of a warp group), and a global access keeps
+  its lanes' offsets as arithmetic runs (`lean/KV/Offs.lean`: `Offs.ofArray` cuts them
+  greedily, `Offs.toList` gives them back in lane order, `toList_ofArray`; P0-1 and P0-3 read
+  them through `toList`, `∈` and `Offs.all`).
 - Lean: P0-1's decision computes a tensor's span and the work item's segment once per
   access instead of once per lane (`Bounds.eventOkB_eq`); P0-3's decision reads only the
   offsets a store writes (`Coverage.writeOkB_iff`, `Coverage.okB_eq`), and its targets and

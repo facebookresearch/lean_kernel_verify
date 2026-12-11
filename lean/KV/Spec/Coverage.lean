@@ -70,7 +70,7 @@ def HasIntent (h : Host) (t : TensorInfo) : Prop :=
 
 /-- Elements one event writes: (tensor, plain store?, (offset, row) pairs). -/
 def writes (h : Host) (e : TEvent) : Option (Nat × Bool × Array (Int × Int)) :=
-  let lanes (t : Nat) (offs : Array Int) := offs.map fun o => (o, h.tensors[t]!.rowOf o)
+  let lanes (t : Nat) (offs : Offs) := offs.mapArray fun o => (o, h.tensors[t]!.rowOf o)
   match e.ev with
   | .gstore t offs => some (t, true, lanes t offs)
   | .tmaStore t cs => some (t, true, h.tensors[t]!.tmaElems cs)
@@ -164,7 +164,7 @@ def writeOkB (h : Host) (tgs : Array Target) (e : TEvent) : Bool :=
 theorem writeOkB_iff (h : Host) (tgs : Array Target) (e : TEvent) :
     writeOkB h tgs e = true ↔ WriteOk h tgs e := by
   cases hev : e.ev <;> simp only [writeOkB, WriteOk, writes, hev] <;>
-    (try split) <;> simp only [Array.all_eq_true'] <;> simp
+    (try split) <;> (try simp only [Array.all_eq_true', Offs.all_eq_true]) <;> simp
 
 instance (h : Host) (t : TensorInfo) : Decidable (HasIntent h t) := by
   unfold HasIntent; infer_instance
