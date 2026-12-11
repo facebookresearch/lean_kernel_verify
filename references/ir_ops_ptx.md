@@ -344,6 +344,11 @@ Clusters (both families):
   bumped by `red.release.cluster.shared::cluster.add.u32` through a mapa address): no P0
   event, as `red.shared`; in the P1 pass an `smem_write` of the access's bytes (`async`,
   and `cta` through a mapa address), as `st.async`.
+* Counter words (KIR change 35, frontend_ptx.md "Control flow"): in the P0 translation with
+  counter words, `red.shared::cluster.add.u32` through a mapa address and `red`/`atom`
+  `.shared.add.u32` at a counter word are `ctr_add` events (per executing thread; `cta`: the
+  mapa rank), a scalar 32-bit `st.shared` of 0 there is a `ctr_init`, and a spin on it of
+  the counter shape a `ctr_wait`.
 * `barrier.cluster`: an arrive of every thread on `cluster_barrier`, a frontend-made
   barrier of one slot in the CTA of rank 0 counting one arrival per thread of the cluster;
   the role's j-th wait waits for phase j (`cluster_barrier_parity`, flipped after each

@@ -355,7 +355,9 @@ it names in `elision_flags` the flags that select a mask-elided fast path.
    from a timer it reads) is translated as nothing, assumed to end
    (`frontend_ptx.md`, "Control flow"); so is a spin on shared memory (a loop that waits
    for another thread's write of a shared-memory word), on whose variant P0-2 and P0-7 then
-   do not pass (`specs.md`, "Undecided specs: spins on shared memory"). The
+   do not pass (`specs.md`, "Undecided specs: spins on shared memory"), unless its word is a
+   counter word, whose zeroing, adds and spin P0-2 decides (kir.md change 35; the spin
+   ends by P0-7's optimistic progress, relative to that algorithm). The
    legacy CuTe table's rows for TMA stores follow the waterfall loop ptxas emits, and
    those for TMA loads and reduces the `elect.sync` the DSL emits (`ir_ops_cute.md`,
    "Issuing threads"; `tests/cute` checks the PTX). A TMA load

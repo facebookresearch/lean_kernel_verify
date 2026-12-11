@@ -373,6 +373,21 @@ follow items 1 to 3, 6 and 8.
     known values, frontend_ptx.md "The P0-6 barrier pass"; absent: none) and
     `captures_why` (a string: why the pass translated the variant again without
     captures). Audit only: Layer 2 ignores both and `emit_lean.py` emits nothing for them.
+35. **Counters.** A P0 KIR may declare `counters`, a non-empty list of distinct names of
+    counter words: a 32-bit shared-memory word per CTA that threads zero, add to and spin
+    on (frontend_ptx.md "Control flow": CuTe's pair counter, `while ld.acquire(counter) <=
+    done`, bumped from the other CTA with `red.release.cluster.shared::cluster.add`). Three
+    events name one: `ctr_init` {`ctr`}: the issuing CTA's word is set to 0; `ctr_add`
+    {`ctr`, `n` (w=32), `cta` (optional w=32 Expr, a rank of the cluster; absent: the issuing
+    CTA)}: an atomic add of `n` modulo 2^32 to that CTA's word; `ctr_wait` {`ctr`, `cmp` (one
+    of `sle`, `slt`, `ule`, `ult`), `bound` (w=32)}: a spin that reads the issuing CTA's word
+    until `word cmp bound` no longer holds. P0-2 decides them (specs.md "P0-2", counters: a
+    hang, a word never zeroed, an add or wait not ordered after its one zeroing), and P0-7's
+    progress blocks at a counter wait as at an mbarrier wait. `frontend/kir.py` rejects
+    `counters` in a P0-6 or P1 KIR, a value that is no non-empty list of distinct names, a
+    counter event in a KIR without `counters` or of a counter it does not declare, a `cmp`
+    outside the four and an `n` or `bound` of another width. IR.lean's `Event` gained the
+    three events (`CtrCmp`); old KIR stays valid and is decided as before.
 
 32. **Handoff reads at the most recent recorded wait, shown by the barrier ledgers.** A
     `handoff_get` (change 17) reads the value recorded at the putters' k-th `arrive` on s for
@@ -449,6 +464,8 @@ follow items 1 to 3, 6 and 8.
 - `representative` (optional, change 18): `["claims"]` when the KIR's claims take the
   representative schedule (the claiming CTAs claim in turn, specs.md "P0-7"); required
   with `gclaim` events. `scripts/lkv.py` reports every PASS of such a KIR UNDECIDED.
+- `counters` (optional, change 35, a P0 KIR only): the names of its counter words, which its
+  `ctr_init`, `ctr_add` and `ctr_wait` events name.
 - `spins` (optional, change 29, a P0 KIR only): the spins on shared memory the translation
   dropped, `[{"role", "loc", "line"}]`, assumed to end. `scripts/lkv.py` reports a PASS of
   P0-2 and of P0-7 on such a KIR UNDECIDED.
@@ -649,6 +666,9 @@ Tagged by `"ev"`; all carry `loc`.
 | `gdirty` (P0-6 witness)        | `tensor`, `index`: a write of the word whose value the run does not fix (change 23) |
 | `unknown` (P0-6 witness)       | `var`, `w` (1, 32 or 64), `why` (string): `var` is a value the run does not fix; a role that reads it stops (change 23) |
 | `rput`                         | `chan` (string), `ord` (w=32/64 Expr: the slot), `field` (int >= 0), `value` (Expr): the role writes field `field` of slot `ord` of relay channel `chan` (change 18) |
+| `ctr_init`                     | `ctr` (a declared counter): the issuing CTA's word of the counter is set to 0 (change 35) |
+| `ctr_add`                      | `ctr`, `n` (w=32), optional `cta` (w=32: a rank of the cluster): an atomic add of `n` modulo 2^32 to the counter's word in that CTA (absent: the issuing CTA's) (change 35) |
+| `ctr_wait`                     | `ctr`, `cmp` (`sle`, `slt`, `ule` or `ult`), `bound` (w=32): a spin that reads the issuing CTA's word of the counter until `word cmp bound` no longer holds (change 35) |
 | `rget`                         | `chan`, `ord`, `field`, `var`, `w` (1, 32 or 64): `var` := that field of the slot, written by an earlier role of the CTA or earlier in this role (change 18) |
 
 ## Inputs

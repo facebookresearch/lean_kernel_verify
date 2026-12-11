@@ -151,7 +151,8 @@ python3 -I $S/scripts/lkv.py check K.kir.json... --out DIR   # Layer 2 alone on 
   slot other roles use (P0-4), a bar_init after an inval (a second lifetime), another
   CTA's TMA bytes that balance only if a landing completes a later phase than its
   issue order shows (P0-4), a P0-2 or P0-7 PASS on a variant with a spin on shared memory
-  (assumed to end), a named barrier P0-6 cannot count or pair for certain
+  (assumed to end; not on a counter word), a counter word whose adds may wrap its test
+  (P0-2), a named barrier P0-6 cannot count or pair for certain
   (an `nb_open` not marked certain, or in a repeated region the witness run does not
   decide, a pairing that may depend on timing), P1-1
   pairs only the lockstep contents (U1) or a named barrier used with two counts in
@@ -317,7 +318,9 @@ A verdict depends on exactly these items (`design.md`, "Trust base"):
    derives from a timer it reads, `while clock64() - t0 < d: pass`) is translated as
    nothing: assumed, not checked, to end. So is a spin on shared memory (a loop that waits
    for another thread's write of a shared-memory word, `while ld.acquire(counter) <= done:
-   pass`): assumed to end, so P0-2 and P0-7 do not pass on its variant (UNDECIDED). Issue
+   pass`): assumed to end, so P0-2 and P0-7 do not pass on its variant (UNDECIDED), unless
+   its word is a counter word (zeroed once, then only added to) and its test a counter
+   wait's: then P0-2 decides that it ends (kir.md change 35). Issue
    counts follow what ptxas emits: a CuTe TMA store
    executed by a whole warp is one write per distinct (coordinates, shared-memory
    source) among its lanes (ptxas issues it in a waterfall loop; DSL 4.4.2 compiles

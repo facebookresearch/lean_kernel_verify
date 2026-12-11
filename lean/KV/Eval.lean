@@ -534,6 +534,12 @@ inductive Ev where
   value and its role stops there), a write of `w` the model does not fix (`gdirty`). -/
   | gtake (w : Word) (v : Option Int)
   | gdirty (w : Word)
+  /-- KIR change 35: counter `c`'s word in the CTA of rank `cta` of the cluster is zeroed (the
+  issuing CTA's), gets an add of `n` (0 ≤ n < 2^32), or a spin reads it while `word cmp bound`
+  holds (0 ≤ bound < 2^32: the 32 bits of the KIR's value; the issuing CTA's word). -/
+  | ctrInit (c : String) (cta : Nat)
+  | ctrAdd (c : String) (cta : Nat) (n : Int)
+  | ctrWait (c : String) (cta : Nat) (cmp : CtrCmp) (bound : Int)
   deriving BEq
 
 structure TEvent where
@@ -1515,6 +1521,12 @@ def execEvent : Event → M Unit
     modify fun st => { st with dirty := st.dirty.push w }
   | .unknown var _ why _ => do
     modify fun st => { st with env := st.env.erase var, poison := st.poison.insert var why }
+  | .ctr_init c loc => do emit loc (.ctrInit c (← read).rank)
+  | .ctr_add c n cta loc => do
+    let r ← ctaOf loc "ctr_add" cta
+    emit loc (.ctrAdd c r ((BitVec.ofInt 32 (← evalInt loc n)).toNat : Int))
+  | .ctr_wait c cmp bound loc => do
+    emit loc (.ctrWait c (← read).rank cmp ((BitVec.ofInt 32 (← evalInt loc bound)).toNat : Int))
 
 def setVar (x : String) (v : Val) : M Unit :=
   modify fun s => { s with env := s.env.insert x v }
@@ -1541,7 +1553,7 @@ def Event.locOf : Event → Loc
   | .tmap_write _ _ _ l | .warp_sync l
   | .handoff_put _ _ _ _ l | .handoff_get _ _ _ l | .gsig _ _ _ _ l | .gwait _ _ _ _ l
   | .gclaim _ _ _ _ _ l | .rput _ _ _ _ l | .rget _ _ _ _ _ l | .gtake _ _ _ _ _ l | .gdirty _ _ l
-  | .unknown _ _ _ l => l
+  | .unknown _ _ _ l | .ctr_init _ l | .ctr_add _ _ _ l | .ctr_wait _ _ _ l => l
 
 mutual
 def execStmt : Stmt → M Unit

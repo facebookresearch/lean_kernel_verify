@@ -833,3 +833,15 @@ First public release.
   its address names, e.g. through `mapa` another CTA's, with no mbarrier) has an op-table
   row: no P0 event, and in the P1 pass an `async` `smem_write` (`cta` through a mapa address),
   as `st.async`. It had no row, an error (`tests/ptx/test_bulk.py`, `test_captures.py`).
+- P0-2, PTX translation: counter words (references/kir.md change 35). A spin on a shared-memory
+  word that is zeroed once (`st.shared` of 0) and otherwise only added to (`red.shared::cluster
+  .add.u32` through `mapa`, or a local `red`/`atom.shared.add.u32`) is no longer assumed to
+  end: the P0 KIR has the events `ctr_init`, `ctr_add` and `ctr_wait` (a spin while `word cmp
+  bound`, cmp `sle`, `slt`, `ule` or `ult`, exactly as the PTX tests it) and the top-level
+  `counters`. P0-2 FAILs on a counter wait blocked at P0-7's optimistic progress fixpoint (a
+  missing add, a cycle through the spin), a word never zeroed, and an add or wait that
+  happens-before does not order after the word's one zeroing; it is undecided where the adds
+  may wrap the test or a word zeroed again is used out of that order (a reset); adds beyond
+  the waits' need are a note. P0-7's progress blocks at counter waits.
+  A word with any other write keeps its spins translated as nothing (`tests/lean/counters`,
+  `tests/ptx/test_interp.py` `Counters`, `tests/lean/kir_negative.py`).

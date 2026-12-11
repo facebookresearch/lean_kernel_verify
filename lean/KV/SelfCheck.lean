@@ -121,8 +121,10 @@ def resultRef (s : SpecId) (r : Run) : SpecResult :=
     { spec := s, holds := r.complete && decide (Bounds.Holds r),
       issues := (if r.assumeStopped || r.hangs then un else #[]) ++ Bounds.undecided r.certainPart ++ own,
       notes := Bounds.notes r, certain := !own.isEmpty }
-  | .tripCount => p0 (r.complete && decide (TripCount.HoldsWith Ls)) (TripCount.issues r.host Ls) (TripCount.notes r.host Ls)
-      (unconverged r.host Ls ++ TripCount.undecided r.host Ls)
+  | .tripCount =>
+    let o := Counters.analyze r Ls
+    p0 (r.complete && decide (TripCount.HoldsWith Ls) && o.ok) (TripCount.issues r.host Ls ++ o.fails)
+      (TripCount.notes r.host Ls ++ o.notes) (unconverged r.host Ls ++ TripCount.undecided r.host Ls ++ o.undec)
   | .coverage => p0 (r.complete && decide (Coverage.Holds r)) (Coverage.issues r.certainPart) (Coverage.notes r)
   | .barrier => p0 (r.complete && decide (Barrier.HoldsWith Ls)) (Barrier.issues r.host Ls)
       (Barrier.notes r.host Ls ++ Barrier.placedNotes r) (unconverged r.host Ls ++ Barrier.undecided r.host Ls)

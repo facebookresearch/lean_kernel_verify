@@ -7,7 +7,8 @@
 words (a take of a stored tag, of a tag no CTA stores, of tag 0), co-residency, a take that a
 named barrier keeps its store from (a hang), claims (feasible, a CTA that stops early, CTAs
 that synchronize), last-arriver tickets, claim turns the tagged words may contradict, relay slots (written,
-unwritten), a long take chain, a take of data and tickets of the CTAs of a cluster (quiet claims, none in a KIR that drops a spin).
+unwritten), a long take chain, a take of data and tickets of the CTAs of a cluster (quiet claims, none in a KIR that drops a spin
+or after a counter add).
 
     python3 -I tests/lean/gsync/make_fixtures.py OUT_DIR    (writes OUT_DIR/<fixture>.kir.json)
 
@@ -303,6 +304,23 @@ FIX["cluster_tickets_spins"] = {
     "spins": [{"role": "w", "loc": "cq.py:50", "line": 1}],
     "case": {"name": "cluster_tickets_spins",
              "inputs": [i for i in FIX["cluster_tickets"]["case"]["inputs"] if i["name"] == "quiet"]},
+}  # fmt: skip
+
+# Quiet tickets beside a counter word (KIR change 35): an add to the counter of rank 0 before the
+# claim leaves the claim quiet (counter_before: PASS); one after it synchronizes the CTAs (as an
+# arrive does): no claim is quiet, a limit (counter_after).
+CTR_INIT = ev("ctr_init", "cq.py:60", ctr="ct")
+CTR_ADD = ev("ctr_add", "cq.py:61", ctr="ct", n=c(1), cta=c(0))
+FIX["cluster_tickets_counter"] = {
+    **FIX["cluster_tickets"], "kernel": "cluster_tickets_counter",
+    "source": "tests/lean/gsync/cluster_tickets_counter", "counters": ["ct"],
+    "roles": [role("w", 1, [CTR_INIT, *cbar(0, "cq.py:9"), iff(mode_is(0), [CTR_ADD]),
+                            claim("cnt", "k", "cq.py:10"),
+                            iff(cmp("eq", var("k"), c(3)), [gstore("out", c(0), "cq.py:11")]),
+                            iff(mode_is(1), [dict(CTR_ADD, loc="cq.py:62")])])],
+    "case": {"name": "cluster_tickets_counter",
+             "inputs": [inp(name, {"MODE": m}, intended_writes={"out": "all"}, capacity={"ctas": 4})
+                        for name, m in (("counter_before", 0), ("counter_after", 1))]},
 }  # fmt: skip
 
 

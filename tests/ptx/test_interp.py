@@ -477,7 +477,12 @@ SPIN:
 SKIP:
     bar.sync 1, 128;
 """
-    STORE = DelayLoops.STORE.replace("%r1, 0", "%r1, 5")  # thread 5 stores n at x[2]
+    # thread 5 stores n at x[2] and into the spin's word (no zeroing: the word is no
+    # counter word, KIR change 35, so the spin stays translated as nothing)
+    STORE = DelayLoops.STORE.replace("%r1, 0", "%r1, 5").replace(
+        "    @%p1 st.global.b32 [%rd1+8], %r2;\n",
+        "    @%p1 st.global.b32 [%rd1+8], %r2;\n    @%p1 st.shared.u32 [smem+64], %r2;\n",
+    )
 
     def spin_line(self, body: str) -> int:
         """The PTX line of the spin's first instruction in the kernel of `body`."""
@@ -582,6 +587,222 @@ SKIP:
         self.assertEqual((f.refusals, f.spins), ([], []))
         ops = [s["op"] for r in f.roles for s in statements(r["body"])]
         self.assertIn("while", ops)
+
+
+class Counters(unittest.TestCase):
+    """Counter words (KIR change 35): the words spins on shared memory read, translated again
+    as counters where every write of the word is a zeroing (a scalar 32-bit store of 0) or an
+    add (`red.shared::cluster.add.u32` through mapa, or a local red/atom.shared.add.u32) of a
+    value that is no data: `ctr_init`, `ctr_add` (`cta`: the mapa rank) and, for a spin going on
+    exactly while `word cmp bound` (sle, slt, ule, ult; either operand order, negated or the
+    rotated loop), `ctr_wait`, with the top-level `counters`; no `spins` then. The E1 pair:
+    warp 1's elected lane zeroes smem+64 before a cluster barrier, per tile rank 0's thread 0
+    adds 1 to rank 1's word and rank 1's thread 0 spins while word <= the tile. A word some
+    other write may touch (a store of 1, a store or an add under a data predicate, an add of
+    data, an exchange, a cp.async, an mbarrier, a swizzled store at it) is no counter: the spin stays
+    translated as nothing (`spins`); a spin of another shape on a counter word too (equality,
+    word + 1, a bound the trip rewrites), and a second word with an add of data while the first
+    stays one. A swizzled store below the word misses it (bulk.unswizzle); a store without
+    static bounds is assumed to miss it (a KIR assume). The P1 pass has no counters."""
+
+    BODY = """
+    mov.u32 %r1, %tid.x;
+    ld.param.b32 %r2, [k_param_1];
+    ld.param.u64 %rd1, [k_param_0];
+    mov.u32 %r30, %cluster_ctarank;
+    shr.u32 %r3, %r1, 5;
+    setp.ne.s32 %p3, %r3, 1;
+    @%p3 bra INITED;
+    elect.sync %r4|%p4, -1;
+    not.pred %p7, %p4;
+    @%p7 bra INITED;
+    mov.u32 %r5, smem;
+    add.s32 %r6, %r5, 64;
+    st.shared.u32 [%r6], 0;
+INITED:
+    barrier.cluster.arrive.relaxed;
+    barrier.cluster.wait;
+    mov.b32 %r20, 0;
+LOOP:
+    setp.ge.s32 %p5, %r20, %r2;
+    @%p5 bra DONE;
+    setp.ne.s32 %p1, %r1, 0;
+    @%p1 bra NEXT;
+    setp.ne.s32 %p6, %r30, 0;
+    @%p6 bra SPIN;
+    mov.u32 %r7, smem;
+    add.s32 %r8, %r7, 64;
+    mov.b32 %r9, 1;
+    mapa.shared::cluster.u32 %r10, %r8, %r9;
+    red.release.cluster.shared::cluster.add.u32 [%r10], 1;
+    bra.uni NEXT;
+SPIN:
+    mov.u32 %r11, smem;
+    add.s32 %r12, %r11, 64;
+    ld.acquire.cluster.shared::cta.u32 %r13, [%r12];
+    setp.le.s32 %p2, %r13, %r20;
+    @%p2 bra SPIN;
+NEXT:
+    bar.sync 1, 128;
+    add.s32 %r20, %r20, 1;
+    bra.uni LOOP;
+DONE:
+    ret;
+"""
+
+    def ctr(self, f) -> list:
+        return [(r["name"], s["ev"], {k: v for k, v in s.items() if k in ("ctr", "cmp", "n", "cta")})
+                for r in f.roles for s in statements(r["body"])
+                if s["op"] == "event" and s["ev"].startswith("ctr_")]  # fmt: skip
+
+    def test_pair(self):
+        one, rank1 = c32(1), {"cta": {"e": "const", "w": 32, "v": 1}}
+        rotated = self.BODY.replace(
+            "    setp.le.s32 %p2, %r13, %r20;\n    @%p2 bra SPIN;\n",
+            "    setp.gt.s32 %p2, %r13, %r20;\n    @%p2 bra NEXT;\n    bra.uni SPIN;\n",
+        )
+        for what, body, cmp_, where in (
+            ("pair", self.BODY, "sle", rank1),
+            ("rotated", rotated, "sle", rank1),
+            ("operands swapped", self.BODY.replace("setp.le.s32 %p2, %r13, %r20", "setp.ge.s32 %p2, %r20, %r13"), "sle", rank1),
+            ("negated", self.BODY.replace("setp.le.s32 %p2, %r13, %r20;\n    @%p2", "setp.gt.s32 %p2, %r13, %r20;\n    @!%p2"), "sle", rank1),
+            ("unsigned <", self.BODY.replace("setp.le.s32 %p2, %r13, %r20", "setp.lo.u32 %p2, %r13, %r20"), "ult", rank1),
+            ("local add", self.BODY.replace("red.release.cluster.shared::cluster.add.u32 [%r10], 1", "red.shared.add.u32 [%r8], 1"), "sle", {}),
+        ):  # fmt: skip
+            for family in ("cute", "ttgir"):
+                with self.subTest(what=what, family=family):
+                    f = run(body, family=family, cluster=(2, 1, 1))
+                    self.assertEqual((f.refusals, f.spins, kir_errors(f)), ([], [], []))
+                    self.assertEqual(T.p0_top(f), {"counters": ["smem+64"]})
+                    evs = sorted(
+                        (ev, json.dumps(x, sort_keys=True)) for _r, ev, x in self.ctr(f)
+                    )
+                    want = [("ctr_add", json.dumps({"ctr": "smem+64", "n": E.to_json(one), **where}, sort_keys=True)),
+                            ("ctr_init", json.dumps({"ctr": "smem+64"})),
+                            ("ctr_wait", json.dumps({"cmp": cmp_, "ctr": "smem+64"}, sort_keys=True))]  # fmt: skip
+                    self.assertEqual(evs, want)
+        # the zeroing is warp 1's elected lane's (CuTe roles: warps1_1)
+        f = run(self.BODY, family="cute", cluster=(2, 1, 1))
+        self.assertEqual(
+            [r for r, ev, _x in self.ctr(f) if ev == "ctr_init"], ["warps1_1"]
+        )
+        # the P1 pass has no counters (the spin's load is its smem_read)
+        f = run(self.BODY, family="cute", cluster=(2, 1, 1), p1=["P1-3"])
+        self.assertEqual(
+            (f.refusals, self.ctr(f), T.p1_top(f).get("counters")), ([], [], None)
+        )
+
+    def test_other_writes_keep_the_spin(self):
+        data = "    ld.shared.u32 %r40, [smem+256];\n"
+        for what, body in {
+            "a zeroing to 1": self.BODY.replace("st.shared.u32 [%r6], 0", "st.shared.u32 [%r6], 1"),
+            "a store of another thread": self.BODY.replace(
+                "INITED:\n", "INITED:\n    setp.eq.s32 %p9, %r1, 5;\n    @%p9 st.shared.u32 [smem+64], %r2;\n"),
+            "a zeroing under a data predicate": self.BODY.replace(
+                "    st.shared.u32 [%r6], 0;\n", data + "    setp.ne.s32 %p9, %r40, 0;\n    @%p9 st.shared.u32 [%r6], 0;\n"),
+            "an add of data": self.BODY.replace(
+                "    red.release.cluster.shared::cluster.add.u32 [%r10], 1;\n",
+                data + "    red.release.cluster.shared::cluster.add.u32 [%r10], %r40;\n"),
+            # an add that may not happen: counted, it could release a spin that hangs
+            "an add under a data predicate": self.BODY.replace(
+                "    red.release.cluster.shared::cluster.add.u32 [%r10], 1;\n",
+                data + "    setp.ne.s32 %p9, %r40, 0;\n"
+                "    @%p9 red.release.cluster.shared::cluster.add.u32 [%r10], 1;\n"),
+            "a local add under a data predicate": self.BODY.replace(
+                "    red.release.cluster.shared::cluster.add.u32 [%r10], 1;\n",
+                data + "    setp.ne.s32 %p9, %r40, 0;\n    @%p9 red.shared.add.u32 [%r8], 1;\n"),
+            "an atom add under a data predicate": self.BODY.replace(
+                "    red.release.cluster.shared::cluster.add.u32 [%r10], 1;\n",
+                data + "    setp.ne.s32 %p9, %r40, 0;\n    @%p9 atom.shared.add.u32 %r41, [%r8], 1;\n"),
+            "an exchange": self.BODY.replace("st.shared.u32 [%r6], 0", "atom.shared.exch.b32 %r41, [%r6], 0"),
+            "a cp.async": self.BODY.replace(
+                "INITED:\n", "INITED:\n    cp.async.ca.shared.global [smem+64], [%rd1], 4;\n"),
+            "an mbarrier": self.BODY.replace(
+                "    st.shared.u32 [%r6], 0;\n", "    st.shared.u32 [%r6], 0;\n    mbarrier.init.shared::cta.b64 [smem+64], 1;\n"),
+        }.items():  # fmt: skip
+            with self.subTest(what=what):
+                f = run(body, family="cute", cluster=(2, 1, 1))
+                self.assertEqual(f.refusals, [])
+                self.assertEqual(
+                    (len(f.spins), self.ctr(f), T.p0_top(f).get("counters")),
+                    (1, [], None),
+                )
+
+    def test_two_words(self):
+        # a second word smem+128, zeroed and spun on alike, to which rank 0 adds data: no
+        # counter (its spin translated as nothing), while smem+64 stays one
+        body = self.BODY.replace(
+            "    st.shared.u32 [%r6], 0;\n", "    st.shared.u32 [%r6], 0;\n    st.shared.u32 [%r6+64], 0;\n").replace(
+            "    red.release.cluster.shared::cluster.add.u32 [%r10], 1;\n",
+            "    red.release.cluster.shared::cluster.add.u32 [%r10], 1;\n    ld.shared.u32 %r40, [smem+256];\n"
+            "    red.release.cluster.shared::cluster.add.u32 [%r10+64], %r40;\n").replace(
+            "NEXT:\n", "SPIN2:\n    ld.acquire.cluster.shared::cta.u32 %r16, [smem+128];\n"
+            "    setp.le.s32 %p10, %r16, %r20;\n    @%p10 bra SPIN2;\nNEXT:\n")  # fmt: skip
+        f = run(body, family="cute", cluster=(2, 1, 1))
+        self.assertEqual((f.refusals, len(f.spins), kir_errors(f)), ([], 1, []))
+        self.assertEqual(T.p0_top(f)["counters"], ["smem+64"])
+        self.assertEqual(
+            sorted(ev for _r, ev, _x in self.ctr(f)),
+            ["ctr_add", "ctr_init", "ctr_wait"],
+        )
+
+    def test_swizzled_and_ring_writes(self):
+        # the word at sbuf+32768 (aligned 1024): a CuTe-swizzled store of 16 bytes near
+        # sbuf+1024 (x ^ ((x >> 3) & 112), exact below the alignment: bulk.unswizzle) misses
+        # it; a store at sbuf + (n << 12), no static bounds, is assumed to miss it on each
+        # input (a KIR assume); the swizzled store near the word may hit it: no counter
+        body = self.BODY.replace("smem", "sbuf")
+        for r in ("%r6, %r5", "%r8, %r7", "%r12, %r11"):
+            body = body.replace(f"add.s32 {r}, 64", f"add.s32 {r}, 32768")
+        swz = ("    mov.u32 %r50, sbuf;\n    add.s32 %r51, %r50, 1024;\n    shr.u32 %r52, %r51, 3;\n"
+               "    and.b32 %r53, %r52, 112;\n    xor.b32 %r54, %r53, %r51;\n"
+               "    st.shared.v4.u32 [%r54], {%r1, %r1, %r1, %r1};\n")  # fmt: skip
+        ring = ("    shl.b32 %r55, %r2, 12;\n    mov.u32 %r56, sbuf;\n    add.s32 %r57, %r56, %r55;\n"
+                "    st.shared.u32 [%r57], %r1;\n")  # fmt: skip
+        extra = ".shared .align 1024 .b8 sbuf[65536];"
+        for what, w, counter, assumed in (("swizzled", swz, True, False), ("ring", ring, True, True),
+                                          ("swizzled at the word", swz.replace("1024", "32768"), False, False)):  # fmt: skip
+            with self.subTest(what=what):
+                f = run(
+                    body.replace("INITED:\n", "INITED:\n" + w),
+                    family="cute",
+                    cluster=(2, 1, 1),
+                    extra=extra,
+                )
+                self.assertEqual((f.refusals, kir_errors(f)), ([], []))
+                self.assertEqual((T.p0_top(f).get("counters"), len(f.spins)),
+                                 ((["sbuf+32768"], 0) if counter else (None, 1)))  # fmt: skip
+                msgs = {
+                    s["msg"]
+                    for r in f.roles
+                    for s in statements(r["body"])
+                    if s["op"] == "assume"
+                }
+                self.assertEqual(
+                    msgs,
+                    {"a shared write misses the counter word sbuf+32768"}
+                    if assumed
+                    else set(),
+                )
+
+    def test_other_tests_keep_the_spin(self):
+        # a counter word whose spin goes on while the word == the tile, or compares word + 1:
+        # its zeroing and adds are counter events, the spin is translated as nothing
+        for what, body in {
+            "equality": self.BODY.replace("setp.le.s32 %p2, %r13, %r20", "setp.eq.s32 %p2, %r13, %r20"),
+            "word + 1": self.BODY.replace("setp.le.s32 %p2, %r13, %r20", "add.s32 %r14, %r13, 1;\n    setp.le.s32 %p2, %r14, %r20"),
+            # the first trip tests the bound from before the loop, the others 7
+            "a bound the trip rewrites": self.BODY.replace(
+                "    setp.ne.s32 %p6, %r30, 0;\n", "    mov.b32 %r15, %r20;\n    setp.ne.s32 %p6, %r30, 0;\n").replace(
+                "    setp.le.s32 %p2, %r13, %r20;\n", "    setp.le.s32 %p2, %r13, %r15;\n    mov.b32 %r15, 7;\n"),
+        }.items():  # fmt: skip
+            with self.subTest(what=what):
+                f = run(body, family="cute", cluster=(2, 1, 1))
+                self.assertEqual((f.refusals, len(f.spins), kir_errors(f)), ([], 1, []))
+                self.assertEqual(
+                    sorted(ev for _r, ev, _x in self.ctr(f)), ["ctr_add", "ctr_init"]
+                )
+                self.assertEqual(T.p0_top(f)["counters"], ["smem+64"])
 
 
 class ShrunkConstants(unittest.TestCase):

@@ -194,6 +194,30 @@ waiting role's last wait, with presumed skips counted at the phase they skip to
    transaction event on a slot that completes and receives TMA bytes, and that no role
    waits on (the bytes land unobserved; P0-4 reports them too).
 
+Counter words (KIR change 35, `Counters.analyze`): per 32-bit shared-memory word of a CTA
+that `ctr_init` zeroes, `ctr_add` adds to (atomic, modulo 2^32) and `ctr_wait` spins on while
+`word cmp bound` holds (a counter wait does not stop its role trace). FAIL:
+
+5. a hang: a counter wait still blocked when no role instance can move in P0-7's optimistic
+   progress (`Global.G.progress`: every add takes effect when its event is reached; mbarrier
+   waits, named barriers and takes block as for P0-7), e.g. one add too few, or an add that
+   waits for what the spinning role does after its spin. The adds reached then bound those
+   of every execution that reaches the wait, and the word only grows, so the spin never ends;
+6. a word never zeroed: an add or a wait of a word with no `ctr_init` in its CTA;
+7. an add or a wait that sound happens-before (Ledger.lean `surelyBeforeAll`, without the
+   lockstep credit) does not order after the `ctr_init` of its word, zeroed once (the zero
+   store may erase the add; the spin may read the word before it is zeroed), e.g. an add
+   before the cluster barrier that follows the zeroing.
+
+UNDECIDED: such an add or wait of a word zeroed more than once (a reset on purpose, which the
+model does not follow: it sums every add); a word whose adds, summed as integers, reach 2^31
+while a signed test reads it, or 2^32 (it may wrap, so a released spin need not stay
+released); and, as for P0-7, a
+cluster whose barrier ledger does not converge or a progress analysis without fixpoint (the
+hang and order lines become `not decided`). Notes: adds beyond what the word's waits need.
+P0-2 does not decide which add releases which wait: with one adding thread the word takes
+its values in that thread's order.
+
 UNDECIDED (`TripCount.undecided`, a `not decided on this input` line per static waiter and
 slot): a static waiter with no wait, arrival or transaction event on a slot that completes
 and receives TMA bytes, while another role waits on the slot. The barrier events cannot tell
@@ -1356,8 +1380,9 @@ Statement (lean/KV/Spec/Global.lean). Optimistic progress: every role instance (
 runs as far as its waits allow when every store and arrival takes effect when its event is
 reached (an mbarrier wait passes once the arrivals reached on its slot cover its phase,
 the cluster ledger's `assumedPhase`; a named barrier's j-th sync once `j x count`
-arrivals are reached; a take once a store of its tag is), to the fixed point where no
-instance can move. P0-7 holds iff no take is
+arrivals are reached; a take once a store of its tag is; a counter wait, kir.md change 35,
+once the adds reached on its word fail its test), to the fixed point where no instance can
+move. P0-7 holds iff no take is
 blocked when no instance can move, and a take that needs a store of another CTA (outside
 its cluster) runs in a grid that fits the input's `capacity` (`ctas`, and `clusters` for a
 cluster launch): CUDA guarantees no dispatch order, so waiting CTAs could hold every slot
@@ -1366,8 +1391,8 @@ FAIL: a take blocked forever (`global wait never returns (hang)`: no store of th
 carries its tag, or the stores that do are never reached), a cross-CTA take in a grid over
 the capacity. A run in which some roles are blocked and every stopped role is (`Run.hangs`)
 leaves P0-1..P0-5 undecided (`role trace(s) are blocked forever at a take of a tagged
-word`). UNDECIDED: a take not reached because an mbarrier or named-barrier wait blocks first
-(P0-2), a cross-CTA take without a `capacity`, every verdict on a run whose cluster barrier
+word`). UNDECIDED: a take not reached because an mbarrier, named-barrier or counter wait
+blocks first (P0-2), a cross-CTA take without a `capacity`, every verdict on a run whose cluster barrier
 ledger does not converge (the mbarrier waits' progress rests on it), and a PASS on a KIR with
 `spins` (lkv.py: "Undecided specs: spins on shared memory"). Not checked: timeouts (a trap-on-timeout
 path is taken to be never taken), fairness between resident CTAs, writers outside the launch.
@@ -1440,9 +1465,10 @@ unaffected.
 
 The PTX translation drops a spin on shared memory, a loop whose only effect is a wait
 until another thread's write of a shared-memory word passes its exit test (CuTe's `while
-ld.acquire(counter) <= done: pass`, frontend_ptx.md "Control flow"): the KIR has no such
-words, so the spin is assumed to end, not checked, and the P0 KIR lists it in its top-level
-`spins` (kir.md change 29). Lean decides the KIR as if every spin ends: the role goes on
+ld.acquire(counter) <= done: pass`, frontend_ptx.md "Control flow"), unless its word is a
+counter word and its test a counter wait's (kir.md change 35, decided by P0-2's counter
+rules): the KIR has no such words, so the spin is assumed to end, not checked, and the P0
+KIR lists it in its top-level `spins` (kir.md change 29). Lean decides the KIR as if every spin ends: the role goes on
 past it, as past an mbarrier wait whose return P0-2 decides. Whether a spin ends is a hang
 question, so `scripts/lkv.py` (`SPIN_SPECS`) reports a PASS of P0-2 and of P0-7 on such a
 KIR as UNDECIDED, with a `not decided` line naming each spin (role, loc, PTX line), and
@@ -1699,7 +1725,8 @@ with at least one note, whatever their outcome (a PASS can have notes).
 - No interleavings are enumerated. Wait cycles that exist in the lockstep model
   (every arrival as early as the roles' waits allow) FAIL P0-2; deadlocks that
   depend on timing, ring depth or bytes that never land are P1. The cross-role
-  reasoning (happens-before, optimistic progress) uses mbarrier waits only:
+  reasoning (happens-before, optimistic progress) uses mbarrier waits only (counter
+  waits, kir.md change 35, add no edge; P0-2's counter rules block at them):
   named barriers and CTA syncs are not in a P0 KIR, which can only make it more
   conservative (e.g. an initialization arrival ordered by a CTA sync alone is
   not one). P1-1..P1-3 add them to their own happens-before (P0-6 checks their

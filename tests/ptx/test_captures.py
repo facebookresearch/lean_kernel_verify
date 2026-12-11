@@ -189,7 +189,7 @@ def reaches_a_hook(mn: str, cls: str) -> bool:
     smem = E.var("%s:global_smem", 32)
     tma_ = SimpleNamespace(staging_store=lambda *a: None, close_staging=lambda *a: None)
     mem = SimpleNamespace(address=lambda *a: smem, execute=lambda *a: None, tma=tma_)
-    stub = SimpleNamespace(k=SimpleNamespace(mem=mem, captures={}), uniform=lambda v: v,
+    stub = SimpleNamespace(k=SimpleNamespace(mem=mem, captures={}, counters={}), uniform=lambda v: v,
                            copy_size=lambda *a: 16,
                            _footprint=lambda *a: ("global_smem", 0, 16),
                            _capture_clobber=lambda *a, **kw: hits.append(mn),

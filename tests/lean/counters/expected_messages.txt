@@ -1,0 +1,8 @@
+# fixture, then a line its report must contain (run_all.sh, section 5).
+pair ctr.py:30: cta (1,0,0) role red: counter wait never returns (hang): it spins while counter dq of cta (1,0,0) <= (signed) 2, and the adds reached on the word total 2 when no role instance can move (2 add event(s) of the launch target it)
+pair ctr.py:30: cta (1,0,0) role red: counter wait never returns (hang): it spins while counter dq of cta (1,0,0) <= (signed) 0, and the adds reached on the word total 0 when no role instance can move (1 add event(s) of the launch target it)
+pair ctr.py:19: cta (0,0,0) role red: this counter add on counter dq of cta (1,0,0) is not ordered after the word's zeroing at ctr.py:10 (cta (1,0,0) role init) by happens-before: the zero store may erase the add
+pair counter dq of cta (1,0,0) is used (an add or a wait) but never zeroed in its CTA: no ctr_init, so its start value is unknown
+pair the adds to counter dq of cta (1,0,0) total 4, 1 more than its waits need (the last needs 3): those units release no wait
+pair not decided: the adds to counter dq of cta (1,0,0) total 2147483648: the word may wrap past its test's range (2^31, a signed test), so a spin released once need not stay released
+pair ctr.py:21: cta (0,0,0) role red: not decided: this counter add on counter dq of cta (1,0,0) is not ordered after the word's zeroing at ctr.py:33 (cta (1,0,0) role red) by happens-before (3 add events of the word are not), and the word is zeroed 2 times: a reset of the word is not modeled

@@ -236,6 +236,10 @@ class Facts:
     # the spins on shared memory translated as nothing: {"role", "loc", "line"} each
     # (interp.Translator.run_spin; p0_top)
     spins: list = field(default_factory=list)
+    # counter words (KIR change 35): the words the spins read (the candidates), and in the
+    # translation with counters each word's name (p0_top)
+    counter_cands: set = field(default_factory=set)
+    counters: dict = field(default_factory=dict)
     # policy protocols: [(proto.Region, proto.Record)] of the regions the roles reached
     protocols: list = field(default_factory=list)
 
@@ -328,9 +332,29 @@ def _translate_once(ptx_text: str, entry: str, launch_records: list, pol: dict,
         facts.refusals = [{"kind": kind, "msg": f"{first} (translated again "
                            f"with the handoff channel(s) {', '.join(channels or ())}: "
                            f"{facts.refusals[0]['msg']})"}]  # fmt: skip
+    if not facts.refusals and facts.counter_cands and not pol.get("p1"):
+        facts = _with_counters(facts, lambda f, p: guarded(f, lambda: run(
+            f, ptx_text, entry, launch_records, p, channels, module)), pol)  # fmt: skip
     if facts.refusals:
         facts.roles, facts.barriers, facts.tensors, facts.params = [], [], {}, {}
         facts.descs, facts.values, facts.tmem, facts.p1 = {}, [], None, []
+    return facts
+
+
+def _with_counters(facts, run, pol: dict):
+    """The P0 translation again with the words its spins read as counter words (KIR change
+    35, policy `_counters`: (region, offset) -> name): a word some write the pattern does not
+    allow may touch (interp.CounterBreak) is dropped and the rest translated again. It
+    replaces `facts` unless it refuses (the spins stay translated as nothing then)."""
+    words = sorted(facts.counter_cands)
+    while words:
+        again = Facts(facts.kernel)
+        try:
+            run(again, {**pol, "_counters": {w: f"{w[0]}+{w[1]}" for w in words}})
+        except interp.CounterBreak as e:
+            words.remove(e.word)
+            continue
+        return facts if again.refusals else again
     return facts
 
 
@@ -418,8 +442,12 @@ def _p1_each_alone(
 
 def p0_top(facts) -> dict:
     """The top-level fields of the P0 KIR of a P0 pass's Facts beyond the family's
-    assembly: `spins` where a role spins on shared memory (kir.md change 29)."""
-    return {"spins": list(facts.spins)} if facts.spins else {}
+    assembly: `spins` where a role spins on shared memory (kir.md change 29), `counters`
+    where the translation has counter words (change 35)."""
+    out = {"spins": list(facts.spins)} if facts.spins else {}
+    if facts.counters:
+        out["counters"] = sorted(facts.counters.values())
+    return out
 
 
 def p1_top(facts) -> dict:
@@ -436,10 +464,11 @@ def guarded(facts, run) -> bool:
     """Run `run()`, one variant's translation into `facts` (every pass: nbar.py's too): a
     refusal (interp.Unsupported, of its kind; a CfgError or RegionError: a gap) or any
     other exception is appended to facts.refusals, never raised, but _Handoffs (translate
-    the variant again with handoff channels). True if refused."""
+    the variant again with handoff channels) and interp.CounterBreak (again without that
+    counter word). True if refused."""
     try:
         run()
-    except _Handoffs:
+    except (_Handoffs, interp.CounterBreak):
         raise
     except interp.Unsupported as e:
         facts.refusals.append({"kind": e.kind, "msg": str(e)})
@@ -594,6 +623,7 @@ def _translate(
                  handoffs=handoffs)  # fmt: skip
     k.protocols = {r.k: r for r in regions}
     k.data_pred_ok = frozenset(pol.get("data_pred_ok") or ())
+    k.counters = dict(pol.get("_counters") or {})
     spins = None
     k.gring_grids = [tuple(r["grid"]) for r in records if r.get("grid")]
     if pol.get("gsync") is True:
@@ -612,8 +642,8 @@ def _translate(
             # channels, a role that reads one may put another (KIR change 28)
             first = first or e
             continue
-        except gsev.Restart:  # more sync tensors: translated again (_translate_gsync)
-            raise
+        except (gsev.Restart, interp.CounterBreak):
+            raise  # translated again (_translate_gsync, _with_counters)
         except Exception:
             if first is not None:  # the first refusal, as without handoffs
                 raise first from None
@@ -699,6 +729,7 @@ def _translate(
             )
             t["metadata"] = False
     _check_write_only(k, mem, loaded)
+    facts.counter_cands, facts.counters = set(k.counter_cands), dict(k.counters)
 
 
 def _check_write_only(k, mem, loaded: set) -> None:
@@ -760,7 +791,7 @@ def split_role(make, tree, w0: int, nw: int, gate=None, finish=None,
                 raise
             first = first or e
             continue
-        except (interp.Unsupported, gsev.Restart):
+        except (interp.Unsupported, gsev.Restart, interp.CounterBreak):
             if first is not None:
                 raise first from None
             raise

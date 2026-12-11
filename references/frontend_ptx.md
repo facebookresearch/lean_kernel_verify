@@ -247,6 +247,24 @@ later is emitted on each path. `interp.py` translates it:
   roles after it (no event: the specs' happens-before never rests on it). In the P1 pass
   each load is the `smem_read` of its word (P1-3), issued where the spin is. Any other
   loop with such loads is a loop as above, whose exit on data refuses the variant.
+* Counter words (KIR change 35): a P0 pass whose spins on shared memory load one 32-bit
+  word each, at an address the same constant in every thread (symbol plus offset), is
+  translated again with those words as counters (translate.py `_with_counters`). A word
+  stays one where every write that may touch its 4 bytes (`_footprint`, every kind of
+  `interp.SHARED_WRITERS`, mbarrier arrays; in this translation a CuTe swizzle of an address
+  below its symbol's alignment stays exact, `bulk.unswizzle`, as in a P1-2 pass, and a write
+  whose offsets have no static bounds is assumed, a KIR assume on each input, to miss the
+  words of its region) is its zeroing, a scalar 32-bit `st.shared` of 0 under no data
+  predicate (`ctr_init`), or an add of a value that is no data:
+  `red.shared::cluster.add.u32` through a mapa address (`ctr_add` with `cta`, the rank),
+  or a local `red`/`atom.shared.add.u32` (`ctr_add`); any other write drops the word
+  (`interp.CounterBreak`) and the rest is translated again, so a word whose writes do not
+  all follow the pattern keeps its spins translated as nothing. A spin on a counter word
+  whose loop goes on exactly while `word cmp bound` (sle, slt, ule, ult; the comparison as
+  setp wrote it, operands in either order or negated, for both loop forms) with a bound
+  that reads no loaded value and is the same on every trip is a `ctr_wait`, and no
+  `spins` entry; any other test keeps the spin translated as nothing. P0-2 decides the
+  counter events (specs.md "P0-2"). The P1 pass has no counters.
 
 ## Threads and roles
 

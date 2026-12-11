@@ -1,0 +1,24 @@
+# Counter fixtures (kir.md change 35; written by make_fixtures.py): fixture, input, then the
+# verdicts of P0-1 P0-2 P0-3 P0-4 P0-5 (run_all.sh, section 5). UNDECIDED: a refuted theorem
+# without a certain counterexample.
+#
+# pair: rank 0 adds to rank 1's counter word once per tile, rank 1 spins per tile t while
+# word <= t (CuTe's pair-dQ protocol), the word zeroed before a cluster barrier. One add per
+# tile (ok, also over no tiles: no_tiles), the last two tiles by one add of 2 (signal_n) and
+# unsigned `<` tests (unsigned_lt) PASS; an add too many is a note (extra_signal).
+pair                      ok               PASS PASS PASS PASS PASS
+pair                      no_tiles         PASS PASS PASS PASS PASS
+pair                      signal_n         PASS PASS PASS PASS PASS
+pair                      unsigned_lt      PASS PASS PASS PASS PASS
+pair                      extra_signal     PASS PASS PASS PASS PASS
+# A missing add (missing_signal) and an add that waits for an ack rank 1 sends after its spin
+# (cycle) leave a spin blocked at the progress fixpoint: a hang. An add before the cluster
+# barrier is not ordered after the zeroing (add_before_zero); a word never zeroed
+# (never_zeroed). One add of 2^31 may wrap the signed test: not decided (wrap), as a second
+# zeroing after the spins (reset: the model does not follow resets).
+pair                      missing_signal   PASS FAIL PASS PASS PASS
+pair                      cycle            PASS FAIL PASS PASS PASS
+pair                      add_before_zero  PASS FAIL PASS PASS PASS
+pair                      never_zeroed     PASS FAIL PASS PASS PASS
+pair                      wrap             PASS UNDECIDED PASS PASS PASS
+pair                      reset            PASS UNDECIDED PASS PASS PASS

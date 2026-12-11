@@ -87,6 +87,12 @@ structure TmemRect where
   ncols : Nat
   deriving Repr, Inhabited
 
+/-- KIR change 35: the comparison a counter spin repeats while it holds, the word on the left
+(`word cmp bound`: signed or unsigned, at most or below). -/
+inductive CtrCmp where
+  | sle | slt | ule | ult
+  deriving Repr, BEq, DecidableEq, Inhabited
+
 /-- What a bulk asynchronous store reads and writes (P1 KIR, P1-2): a TMA tensor store or
 reduce (`cp{.reduce}.async.bulk.tensor`, which also reads its tensormap), or a non-tensor
 bulk store or reduce (`cp{.reduce}.async.bulk.global.shared`). -/
@@ -270,6 +276,15 @@ inductive Event where
   is bound to none, and a role that reads it stops there (`why`); a scalar `select` reads only
   the operand it selects. -/
   | unknown (var : String) (w : Nat) (why : String) (loc : Loc)
+  /-- KIR change 35: the issuing CTA's word of counter `ctr` (a 32-bit shared-memory word,
+  one per CTA) is set to 0. -/
+  | ctr_init (ctr : String) (loc : Loc)
+  /-- KIR change 35: an atomic add of `n` (w=32, modulo 2^32) to counter `ctr`'s word in the
+  CTA of rank `cta` of the cluster (`none`: the issuing CTA). -/
+  | ctr_add (ctr : String) (n : Expr) (cta : Option Expr) (loc : Loc)
+  /-- KIR change 35: a spin that reads the issuing CTA's word of counter `ctr` until
+  `word cmp bound` (w=32) no longer holds. -/
+  | ctr_wait (ctr : String) (cmp : CtrCmp) (bound : Expr) (loc : Loc)
   deriving Repr, Inhabited
 
 inductive Stmt where

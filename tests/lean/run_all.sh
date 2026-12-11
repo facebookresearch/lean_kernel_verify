@@ -37,7 +37,9 @@
 #    column), nb/expected_messages.txt and nb/report_checks.txt.
 # 5. The same for every tests/lean/gsync fixture (global synchronization, kir.md change 18;
 #    written by gsync/make_fixtures.py into $LKV_TEST_OUT/gen/gsync) against gsync/expected.txt
-#    (P0-1..P0-5 and P0-7) and gsync/expected_messages.txt.
+#    (P0-1..P0-5 and P0-7) and gsync/expected_messages.txt, and for every tests/lean/counters
+#    fixture (cluster counters, kir.md change 35; counters/make_fixtures.py) against
+#    counters/expected.txt (P0-1..P0-5) and counters/expected_messages.txt.
 # 6. The same for every tests/lean/handoff fixture (handoffs through shared memory, kir.md
 #    changes 17, 22, 28, 32, 36; written by handoff/make_fixtures.py into $LKV_TEST_OUT/gen/handoff)
 #    against handoff/expected.txt (P0-1..P0-5) and handoff/expected_messages.txt.
@@ -206,7 +208,7 @@ check_fixtures() {
   done
 }
 
-for sub in p1 p1_2 p1_3 nb gsync handoff; do
+for sub in p1 p1_2 p1_3 nb gsync handoff counters; do
   python3 -I "$T/$sub/make_fixtures.py" "$OUT/gen/$sub" || bad "$sub/make_fixtures.py"
 done
 check_fixtures "" "$T" P0-1 P0-2 P0-3 P0-4 P0-5
@@ -225,6 +227,9 @@ check_fixtures nb "$OUT/gen/nb" P0-6
 # Global-synchronization fixtures (kir.md change 18; written by gsync/make_fixtures.py): the five
 # P0 verdicts, then P0-7, per input against gsync/expected.txt.
 check_fixtures gsync "$OUT/gen/gsync" P0-1 P0-2 P0-3 P0-4 P0-5 P0-7
+# Counter fixtures (kir.md change 35; written by counters/make_fixtures.py): the five P0
+# verdicts per input against counters/expected.txt.
+check_fixtures counters "$OUT/gen/counters" P0-1 P0-2 P0-3 P0-4 P0-5
 
 # Handoff fixtures (kir.md changes 17, 22, 28, 32, 36; written by handoff/make_fixtures.py): the five P0
 # verdicts per input against handoff/expected.txt.

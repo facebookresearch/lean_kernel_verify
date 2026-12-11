@@ -22,7 +22,8 @@ Entry points.
   certain), after a role trace stopped (below), for P0-2 and P0-4 on a cluster
   whose barrier ledger does not converge (Ledger.lean, `unconverged`), for P0-2 on a slot
   that a static waiter misses while another role waits on it (TripCount.lean, `undecided`:
-  a missing wait or slots split between roles by design), for P0-4 on a slot
+  a missing wait or slots split between roles by design) or a counter word whose adds may
+  wrap its test (Counters.lean, KIR change 35), for P0-4 on a slot
   whose transaction bytes break it only through landers' landings (roles that land bytes on
   it without arriving or expecting there) that may complete
   a later phase than their issue order shows (Ledger.lean, "Landers"), for P0-6 on an
@@ -59,12 +60,13 @@ import KV.Spec.StoreReuse
 import KV.Spec.ProxyFence
 import KV.Spec.Global
 import KV.Spec.Handoff
+import KV.Spec.Counters
 
 namespace KV
 
 def SpecId.Holds : SpecId → Run → Prop
   | .bounds, r => r.complete ∧ Bounds.Holds r
-  | .tripCount, r => r.complete ∧ TripCount.Holds r
+  | .tripCount, r => r.complete ∧ TripCount.Holds r ∧ Counters.Holds r = true
   | .coverage, r => r.complete ∧ Coverage.Holds r
   | .barrier, r => r.complete ∧ Barrier.Holds r
   | .maskElision, r => r.complete ∧ MaskElision.Holds r
@@ -79,7 +81,7 @@ enum compiles to code that evaluates every arm before the switch, so each spec's
 every spec). -/
 def SpecId.holdsB (s : SpecId) (r : Run) : Bool :=
   if s matches .bounds then r.complete && decide (Bounds.Holds r)
-  else if s matches .tripCount then r.complete && decide (TripCount.Holds r)
+  else if s matches .tripCount then r.complete && decide (TripCount.Holds r) && Counters.Holds r
   else if s matches .coverage then r.complete && decide (Coverage.Holds r)
   else if s matches .barrier then r.complete && decide (Barrier.Holds r)
   else if s matches .maskElision then r.complete && decide (MaskElision.Holds r)
@@ -90,7 +92,7 @@ def SpecId.holdsB (s : SpecId) (r : Run) : Bool :=
   else Global.Holds r
 
 instance (s : SpecId) (r : Run) : Decidable (s.Holds r) :=
-  decidable_of_iff (s.holdsB r = true) (by cases s <;> simp [SpecId.holdsB, SpecId.Holds])
+  decidable_of_iff (s.holdsB r = true) (by cases s <;> simp [SpecId.holdsB, SpecId.Holds, and_assoc])
 
 /-- Spec `s` holds on the evaluation `x`: a run whose open handoff reads its barrier ledgers
 show (`Run.handoffsShown`, KIR change 32; a read they do not show is a limit of the model, as
@@ -134,6 +136,8 @@ structure Shared where
   proxy : Thunk ProxyFence.ClusterPairs
   /-- P0-7's analysis (`Global.analyze` with the barrier ledgers). -/
   global : Thunk Global.Outcome
+  /-- P0-2's counter rules (`Counters.analyze` with the barrier ledgers, KIR change 35). -/
+  counters : Thunk Counters.Outcome
 
 /-- The shared analyses of `r` with its barrier ledgers `Ls` (`r.ledgers`) and P1 ledgers `L1`
 (`r.ledgersP1`). -/
@@ -150,7 +154,8 @@ def Shared.ofLedgers (r : Run) (Ls : Thunk Ledgers) (L1 : Thunk Ledgers := Thunk
     tmem := Thunk.mk fun _ => TmemReuse.withPairs (TmemReuse.cols r) (TmemReuse.p1Ctas r L1.get),
     store := Thunk.mk fun _ => StoreReuse.withPairs (StoreReuse.ctxs r L1.get),
     proxy := Thunk.mk fun _ => ProxyFence.withPairs (ProxyFence.ctxs r L1.get),
-    global := Thunk.mk fun _ => Global.analyze r Ls.get }
+    global := Thunk.mk fun _ => Global.analyze r Ls.get,
+    counters := Thunk.mk fun _ => Counters.analyze r Ls.get }
 
 def Shared.of (r : Run) : Shared := Shared.ofLedgers r (Thunk.mk fun _ => r.ledgersPar)
 
@@ -166,7 +171,7 @@ def Shared.maskElision (sh : Shared) (r : Run) : Bool := !r.elided || (sh.events
 /-- `s.holdsB r` from the shared analyses `sh = Shared.of r` (`holdsWith_of`). -/
 def SpecId.holdsWith (s : SpecId) (r : Run) (sh : Shared) : Bool :=
   if s matches .bounds then r.complete && sh.bounds r
-  else if s matches .tripCount then r.complete && decide (TripCount.HoldsWith sh.ledgers.get)
+  else if s matches .tripCount then r.complete && decide (TripCount.HoldsWith sh.ledgers.get) && sh.counters.get.ok
   else if s matches .coverage then r.complete && sh.coverage r
   else if s matches .barrier then r.complete && decide (Barrier.HoldsWith sh.ledgers.get)
   else if s matches .maskElision then r.complete && sh.maskElision r
@@ -202,12 +207,15 @@ theorem holdsWith_of (s : SpecId) (r : Run) : s.holdsWith r (Shared.of r) = s.ho
   have hg : (Shared.of r).global.get = Global.analyze r r.ledgers := by
     show Global.analyze r r.ledgersPar = _
     rw [Run.ledgersPar_eq]
+  have hk : (Shared.of r).counters.get = Counters.analyze r r.ledgers := by
+    show Counters.analyze r r.ledgersPar = _
+    rw [Run.ledgersPar_eq]
   cases s <;> cases h : r.complete <;>
-    simp [SpecId.holdsWith, SpecId.holdsB, h, hb, hc, hm, ht, hs, hp, hl, hn, hg, TripCount.Holds,
-      Barrier.Holds, NamedBarriers.decide_holds, Global.Holds]
+    simp [SpecId.holdsWith, SpecId.holdsB, h, hb, hc, hm, ht, hs, hp, hl, hn, hg, hk, TripCount.Holds,
+      Barrier.Holds, NamedBarriers.decide_holds, Global.Holds, Counters.Holds]
 
 theorem decide_holds (s : SpecId) (r : Run) : decide (s.Holds r) = s.holdsB r := by
-  have e : s.Holds r ↔ s.holdsB r = true := by cases s <;> simp [SpecId.holdsB, SpecId.Holds]
+  have e : s.Holds r ↔ s.holdsB r = true := by cases s <;> simp [SpecId.holdsB, SpecId.Holds, and_assoc]
   rw [Bool.eq_iff_iff, decide_eq_true_iff]
   exact e
 
@@ -301,7 +309,9 @@ def SpecId.resultWith (s : SpecId) (r : Run) (sh : Shared) : SpecResult :=
       notes := Bounds.notes r, certain := !own.isEmpty }
   | .tripCount =>
     let Ls := sh.ledgers.get
-    p0 (TripCount.issues r.host Ls) (TripCount.notes r.host Ls) (unconverged r.host Ls ++ TripCount.undecided r.host Ls)
+    let o := sh.counters.get
+    p0 (TripCount.issues r.host Ls ++ o.fails) (TripCount.notes r.host Ls ++ o.notes)
+      (unconverged r.host Ls ++ TripCount.undecided r.host Ls ++ o.undec)
   | .coverage =>
     -- `Coverage.issues r.certainPart` and `Coverage.notes r` from the shared targets and
     -- ledgers: `r.certainPart` is `r` unless a trace stopped at an `assume`

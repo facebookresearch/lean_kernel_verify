@@ -399,6 +399,12 @@ def event(s):
                     str(s["w"]), loc)  # fmt: skip
     if ev in WITNESS_ARGS:  # KIR change 23
         return witness_ctor(s, loc)
+    if ev == "ctr_init":  # KIR change 35
+        return ctor(ev, lstr(s["ctr"]), loc)
+    if ev == "ctr_add":
+        return ctor(ev, lstr(s["ctr"]), expr(s["n"]), opt_expr(s.get("cta")), loc)
+    if ev == "ctr_wait":
+        return ctor(ev, lstr(s["ctr"]), "." + s["cmp"], expr(s["bound"]), loc)
     raise AssertionError(ev)
 
 

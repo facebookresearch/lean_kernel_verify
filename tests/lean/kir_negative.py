@@ -38,8 +38,8 @@ def generated(sub):
 
 
 def load(sub, name):
-    """Fixture `name` of tests/lean/`sub` ("": tests/lean; p1, p1_2, p1_3, nb, gsync: as its
-    make_fixtures.py writes it)."""
+    """Fixture `name` of tests/lean/`sub` ("": tests/lean; p1, p1_2, p1_3, nb, gsync, counters:
+    as its make_fixtures.py writes it)."""
     if sub:
         return generated(sub)[name]
     with open(os.path.join(HERE, f"{name}.kir.json")) as f:
@@ -1282,6 +1282,58 @@ P1_3_MUTATIONS = [
 ]
 
 
+COUNTER_MUTATIONS = [
+    (
+        "pair",
+        "a counter event of an undeclared counter (KIR change 35)",
+        lambda k: gs_ev(k, "ctr_init").update(ctr="nope"),
+        "unknown counter 'nope'",
+    ),
+    (
+        "pair",
+        "counter events without counters",
+        lambda k: k.pop("counters"),
+        "a counter event in a KIR without 'counters'",
+    ),
+    (
+        "pair",
+        "counters that are no list",
+        lambda k: k.update(counters="dq"),
+        "expected a non-empty list of distinct names",
+    ),
+    (
+        "pair",
+        "a counter declared twice",
+        lambda k: k.update(counters=["dq", "dq"]),
+        "expected a non-empty list of distinct names",
+    ),
+    (
+        "pair",
+        "a spin with an equality test",
+        lambda k: gs_ev(k, "ctr_wait").update(cmp="eq"),
+        "expected one of ['sle', 'slt', 'ule', 'ult']",
+    ),
+    (
+        "pair",
+        "an add of a 64-bit value",
+        lambda k: gs_ev(k, "ctr_add").update(n=c(1, 64)),
+        "must have w=32",
+    ),
+    (
+        "pair",
+        "a spin bound of 64 bits",
+        lambda k: gs_ev(k, "ctr_wait").update(bound=c(1, 64)),
+        "must have w=32",
+    ),
+    (
+        "pair",
+        "counters in a P0-6 KIR",
+        lambda k: k.update(nbar={}),
+        "only a P0 KIR has 'counters'",
+    ),
+]
+
+
 # The mutation tables, with the directory of their fixtures
 TABLES = (
     ("", MUTATIONS),
@@ -1297,6 +1349,8 @@ TABLES = (
     ("gsync", GSYNC_MUTATIONS),
     # P0-6 witness KIR fixtures (tests/lean/nb, references/kir.md change 23)
     ("nb", WITNESS_MUTATIONS),
+    # Counter fixtures (tests/lean/counters, references/kir.md change 35)
+    ("counters", COUNTER_MUTATIONS),
 )
 
 

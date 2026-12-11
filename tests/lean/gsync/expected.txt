@@ -61,3 +61,7 @@ cluster_tickets           lockstep_needed  UNDECIDED UNDECIDED UNDECIDED UNDECID
 cluster_tickets           grouped          UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED
 # The quiet tickets in a KIR that drops a spin (KIR change 29): no claim is quiet, a limit.
 cluster_tickets_spins     quiet            UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED
+# Quiet tickets beside a counter word (KIR change 35): an add before the claim (counter_before),
+# after it a release that orders the claims: a limit (counter_after).
+cluster_tickets_counter   counter_before   PASS PASS PASS PASS PASS PASS
+cluster_tickets_counter   counter_after    UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED

@@ -128,6 +128,16 @@ class Unsupported(Exception):
         self.op, self.loc, self.why, self.kind = op, loc, why, kind
 
 
+class CounterBreak(Exception):
+    """In the translation with counter words (Kernel.counters): `word` is no counter (a
+    write the pattern does not allow may touch it, `why`); translate.py translates again
+    without it."""
+
+    def __init__(self, word: tuple, why: str):
+        super().__init__(why)
+        self.word, self.why = word, why
+
+
 class DataRoot(Unsupported):
     """A data value reaches a root (the slice soundness error, Translator.as_int)."""
 
@@ -154,8 +164,9 @@ class WarpData(Data):
 
 @dataclass(frozen=True)
 class AddrBits(Data):
-    """Data that is a shared-memory address under bit operations, in a P1-2 pass or a
-    translation with handoff channels (Translator.write): shifts
+    """Data that is a shared-memory address under bit operations, in a P1-2 pass, a
+    translation with handoff channels (Translator.write) or one with counter words (KIR
+    change 35): shifts
     and and / or / xor carry its expression `expr` on (Translator._value), so that a
     swizzle of the address can give an exact address again (bulk.unswizzle); everything
     else reads it as data."""
@@ -268,6 +279,11 @@ class Kernel:
     # policy protocols: proto.Region by index, and what the roles' translations recorded
     protocols: dict = field(default_factory=dict)
     protocol_records: dict = field(default_factory=dict)
+    # Counter words (KIR change 35, frontend_ptx.md "Control flow"): (region, byte offset)
+    # -> name in the translation with counters (translate.py), and the words that spins on
+    # shared memory read (run_spin), the candidates of that translation
+    counters: dict = field(default_factory=dict)
+    counter_cands: set = field(default_factory=set)
 
     @property
     def ncta(self) -> int:
@@ -473,6 +489,8 @@ class Translator:
         # PTX line of each spin on shared memory translated as nothing -> its loc
         # (run_spin; translate.py: the KIR's top-level `spins`)
         self.spins: dict = {}
+        # the counter word's zeroing or add being run (_shared_drop)
+        self._ctr_ok = None
 
     # ---------------------------------------------------------------- basics
     def loc(self, i=None) -> str:
@@ -2051,18 +2069,18 @@ class Translator:
     def run_spin(self, node: R.Spin) -> None:
         """A spin on shared memory (regions.Spin), translated as nothing: its registers
         are Data after it, and its end is assumed, not checked (`spins`: the KIR's
-        top-level `spins`, on which lkv.py reports P0-2 and P0-7 undecided). Its exit
-        test, each load's value an unknown one (the same in every thread and trip), must
-        be the same in every thread that runs it, on every trip until the loop's
-        registers repeat (at most 4): one wait of those threads for a value of the words,
-        not a test of each thread's own. In a P1 pass each load is its smem_read
-        (proxy.py), issued where the spin is."""
+        top-level `spins`, on which lkv.py reports P0-2 and P0-7 undecided), or on a
+        counter word a counter wait (_end_spin). Its exit test, each load's value an
+        unknown one (the same in every thread and trip), must be the same in every thread
+        that runs it, on every trip until the loop's registers repeat (at most 4): one wait
+        of those threads for a value of the words, not a test of each thread's own. In a P1
+        pass each load is its smem_read (proxy.py), issued where the spin is."""
         body = self.k.mem.cfg.blocks[node.header].instrs[:-1]
         head, guard = body[0], node.branch.guard  # (regions._spin: loads, `@p bra`)
         assert guard is not None
         loads = {id(i) for i in node.loads}
         defs = sorted(self.tree.defs[node.header])
-        env0, prev = dict(self.env), None
+        env0, prev, tests, word = dict(self.env), None, [], None
         act = self.active(self.split_mask()[1])
         act = None if act is None else set(act)
         for trip in range(4):
@@ -2074,11 +2092,14 @@ class Translator:
                 self.cur = i
                 if trip == 0 and self.k.p1 is not None:
                     self.k.p1.execute(self, i, ops.mnemonic(i.opcode))
+                if trip == 0 and len(loads) == 1 and re.search(r"\.[bsu]32$", i.opcode):
+                    word = self._word(self.k.mem.address(self, i.operands[1]))
                 (r,) = R.dests(i)
                 w = _reg_width(self.k.fn.regs.get(r, "b32"))
                 self.env[r] = E.var(f"spin_{i.line}", w)
             self.cur = node.branch
             c = self.env.get(guard[0])
+            tests.append(c)
             if not isinstance(c, tuple):
                 self.fail(node.branch, "a spin on shared memory whose exit test reads data "
                                        "other than the words it loads (slice soundness)")  # fmt: skip
@@ -2096,11 +2117,154 @@ class Translator:
             self.fail(node.branch, "a spin on shared memory whose registers do not repeat "
                                    "within 4 trips (divergent loop)")  # fmt: skip
         self.env = env0
+        self._end_spin(node, head, word, tests)
         for r in defs:
             self.env[r] = Data(
                 f"{r} after the spin on shared memory at {self.loc(head)}"
             )
-        self.spins[head.line] = self.loc(head)
+
+    def _end_spin(self, node: R.Spin, head, word, tests: list) -> None:
+        """A spin's record (run_spin): its word, the 32-bit word its one load reads at one
+        constant address (None if it is none), is a counter candidate in a P0 pass
+        (Kernel.counter_cands); on a counter word, an exit test of the counter shape the
+        same on every trip (`tests`) makes it a `ctr_wait` (KIR change 35), else it is in
+        `spins` (translated as nothing)."""
+        if word is not None and self.k.p1 is None:
+            self.k.counter_cands.add(word)
+        test = None
+        if word in self.k.counters and all(t == tests[0] for t in tests):
+            (load,) = node.loads
+            test = self._ctr_test(node, tests[0], E.var(f"spin_{load.line}", 32))
+        if test is None:
+            self.spins[head.line] = self.loc(head)
+            return
+        op, bound = test
+        name, loc = self.k.counters[word], self.loc(head)
+        self.cur = head
+        self.thread_event([bound], lambda v, j: {"op": "event", "ev": "ctr_wait",
+                          "ctr": name, "cmp": op, "bound": j(v[0]), "loc": loc}, tag="ctr")  # fmt: skip
+
+    def _word(self, a) -> tuple | None:
+        """(region, byte offset) of shared address a (window or generic) if it is a shared
+        symbol plus an offset that is one constant in every thread of the role, else None:
+        a counter word's identity (KIR change 35)."""
+        from .mem import peel  # (it imports this module)
+
+        if a is None or isinstance(a, Data):
+            return None
+        p = peel(a)
+        if p is None or p[0][2][:3] not in ("%s:", "%S:"):
+            return None
+        off = self.uniform(E.resize(p[1], 32, False))
+        if off is None or not E.is_const(off):
+            return None
+        return self._region(p[0][2][3:]), off[2]
+
+    def _ctr_test(self, node: R.Spin, c, lv) -> tuple | None:
+        """(cmp, bound) if the spin goes on exactly while `lv cmp bound` holds (lv: its load's
+        32-bit value; cmp sle, slt, ule or ult; bound w=32, not reading lv), from its branch
+        condition c (taken: another trip, or the exit), with the comparison and its operands
+        as setp wrote them (either order) or negated; else None (KIR change 35)."""
+        guard = node.branch.guard
+        if guard is None:  # (a spin's branch is conditional: regions.Spin)
+            return None
+        neg, back = guard[1], node.branch.operands[0][1] == node.header
+        taken = E.not1(c) if neg else c
+        cont = taken if back else E.not1(taken)
+        negated = cont[0] == "bin" and cont[2] == "xor" and E.is_const(cont[4], 1)
+        if negated:
+            cont = cont[3]
+        if cont[0] != "cmp" or cont[1] not in _CTR_SWAP:
+            return None
+        op, a, b = cont[1], cont[2], cont[3]
+        if b == lv and a != lv:
+            op, a, b = _CTR_SWAP[op], b, a
+        if negated:
+            op = _CTR_NOT[op]
+        if (a != lv or op not in ("sle", "slt", "ule", "ult") or isinstance(b, Data)
+                or E.width(b) != 32 or lv[2] in E.free_vars(b)):  # fmt: skip
+            return None
+        return op, b
+
+    def _counter_store(self, i, maybe: bool) -> bool:
+        """A st.shared in the translation with counter words (KIR change 35): a scalar
+        32-bit store of 0 at a word, under no data predicate (`maybe`), is its zeroing, a
+        `ctr_init` per executing thread (True); any other store that may touch a word
+        drops the word (CounterBreak)."""
+        mem = next((x for x in i.operands if x[0] == "mem"), None)
+        a = self.k.mem.address(self, mem) if mem is not None else None
+        w = self._word(a)
+        if (
+            w in self.k.counters
+            and not maybe
+            and re.fullmatch(r"st\.shared(::cta)?\.[bsu]32", i.opcode)
+        ):
+            v = self.operand_value(i.operands[1], 32)
+            if not isinstance(v, Data) and E.is_const(v, 0):
+                name, loc = self.k.counters[w], self.loc()
+                self.thread_event([], lambda _v, _j: {"op": "event", "ev": "ctr_init",
+                                  "ctr": name, "loc": loc}, tag="ctr")  # fmt: skip
+                return True
+        self._counter_clobber(i, a, access_bytes(i.opcode))
+        return False
+
+    def _counter_add(self, i, mn: str, maybe: bool = False) -> bool:
+        """An add to a counter word (KIR change 35): `red.shared.add.u32 [w], n`,
+        `atom.shared.add.u32 d, [w], n` (d Data) or, through a mapa address (cluster.Remote),
+        `red.shared::cluster.add.u32`, of a value n that is no data, under no data predicate
+        (`maybe`): a `ctr_add` per executing thread (`cta`: the rank the mapa address names).
+        False if it is none; an add of data, or one that may not happen (a counted add could
+        release a spin that hangs), drops the word (CounterBreak), as a zeroing under a data
+        predicate does (_counter_store)."""
+        from . import cluster  # (it imports this module)
+
+        adds = ("red.shared.add", "atom.shared.add", "red.shared::cluster.add")
+        if mn not in adds or not i.opcode.endswith(".add.u32"):
+            return False
+        k = 1 if mn.startswith("atom") else 0
+        a = cluster._address(self, i.operands[k])
+        remote = isinstance(a, cluster.Remote)
+        w = self._word(a.addr if remote else a)
+        if w not in self.k.counters:
+            return False
+        if maybe:
+            raise CounterBreak(w, f"{i.opcode} at {self.loc(i)} adds to the word under a data "
+                                  "predicate (it may not happen)")  # fmt: skip
+        n = self.operand_value(i.operands[k + 1], 32)
+        if isinstance(n, Data):
+            raise CounterBreak(w, f"{i.opcode} at {self.loc(i)} adds data to the word")
+        where = cluster._cta(self, i, a.cta) if remote else {}
+        name, loc = self.k.counters[w], self.loc()
+
+        def build(v, j):
+            e = {"op": "event", "ev": "ctr_add", "ctr": name, "n": j(v[0]), "loc": loc}
+            if where:
+                e["cta"] = j(v[1])
+            return e
+
+        self.thread_event([n] + ([where["cta"]] if where else []), build, tag="ctr")
+        return True
+
+    def _counter_clobber(self, i, a, nbytes) -> None:
+        """A shared write other than a counter word's zeroing or add (_counter_store,
+        _counter_add) that may touch a word's 4 bytes (_footprint) drops the word; one whose
+        offsets have no static bounds (a ring index carried through a loop) is assumed to
+        miss the words of its region on each input (a KIR assume, as _capture_assume)."""
+        from . import bulk  # (it imports this module)
+
+        if not self.k.counters or i is self._ctr_ok:
+            return
+        fp = self._footprint(a, nbytes, bulk._iv)  # (a swizzled offset: bulk.unswizzle)
+        for region, off in self.k.counters:
+            if fp and fp[0] == "dyn" and fp[1] == region:
+                o, n = E.ext(fp[2], 64, True), fp[3]
+                below = E.cmp("sle", E.bin("add", o, E.const(n, 64)), E.const(off, 64))
+                self.assume(E.bin("or", below, E.cmp("sge", o, E.const(off + 4, 64))),
+                            f"a shared write misses the counter word {region}+{off}")  # fmt: skip
+                continue
+            if any(_covers(fp, region, b) for b in range(off, off + 4)):
+                raise CounterBreak((region, off), f"{i.opcode} at {self.loc(i)} may write "
+                                                  "the word")  # fmt: skip
 
     def _polled(self, i) -> None:
         """A load of a timed poll (regions.Delay `loads`), which the model skips with its
@@ -2750,6 +2914,16 @@ class Translator:
         happen). It may also write warp-specialize captures (_capture_store,
         _capture_write) and handoff channels (_handoff_store)."""
         kind = shared_write(mn)
+        # a counter word's zeroing or add: no write of it (_counter_clobber)
+        self._ctr_ok = None
+        if self.k.counters and kind == "st.shared" and self._counter_store(i, maybe):
+            self._ctr_ok = i
+        elif (
+            self.k.counters
+            and kind in ("atom.shared", "red.cluster")
+            and self._counter_add(i, mn, maybe)
+        ):
+            self._ctr_ok = i
         if kind in ("st.shared", "stmatrix"):
             self._handoff_store(i, maybe)
         if kind == "st.shared":
@@ -3097,6 +3271,7 @@ class Translator:
         offset's instances over the role's threads) is computed only for a write that can
         matter: in the translation with handoff channels, and for the captures not in a
         kernel without them, nor after the second fork barrier."""
+        self._counter_clobber(i, a, nbytes)
         handoffs = bool(self.k.handoffs) and not checked
         caps = self.k.captures
         if not handoffs and (caps is None or (self.forks > 1 and not remote)):
@@ -3193,6 +3368,7 @@ class Translator:
 
         kind, ops_, mem = shared_write(mn), i.operands, self.k.mem
         tracked = self.k.captures is not None or (self.k.handoffs and not checked)
+        tracked = tracked or bool(self.k.counters)
         if kind is None or not tracked:
             return None
         if kind in ("st.async", "red.cluster", "cp.async", "bulk.load", "bulk.cluster"):
@@ -3223,8 +3399,13 @@ class Translator:
 
     # ------------------------------------------- handoffs through shared memory
     def _tracked(self) -> bool:
-        """Every shared write is followed: for the captures or the handoff channels."""
-        return self.k.captures is not None or bool(self.k.handoffs)
+        """Every shared write is followed: for the captures, the handoff channels or the
+        counter words."""
+        return (
+            self.k.captures is not None
+            or bool(self.k.handoffs)
+            or bool(self.k.counters)
+        )
 
     def _handoff_rows(self, i):
         """The bytes (region, lo, hi) a 32-bit handoff access writes or reads in each warp
@@ -3716,16 +3897,20 @@ class Translator:
             # on where the buffer is, which the model does not know; but the peer-bit
             # mask of a CTA pair's barrier names the pair's even CTA (cluster.py), a mask
             # that keeps every bit the symbol's alignment does not fix only clears offset
-            # bits (cluster.masked), and in a P1-2 pass, or a translation with handoff
-            # channels (the footprints of the shared writes, _handoff_clobber), a swizzle
-            # below the symbol's alignment keeps the address exact (bulk.unswizzle).
+            # bits (cluster.masked), and in a P1-2 pass, a translation with handoff channels
+            # (the footprints of the shared writes, _handoff_clobber) or one with counter
+            # words (the footprints of the writes that may touch them), a swizzle below the
+            # symbol's alignment keeps the address exact (bulk.unswizzle).
             from . import bulk  # (they import this module)
             from .cluster import masked, peer
 
             op = self.cur.opcode if self.cur else "?"
             origin = f"an address transformed by {op} at {self.loc()}"
-            exact = (bulk.of(self) is not None or bool(self.k.handoffs)) and any(
-                n.startswith("%s:") for n in E.free_vars(v)
+            shared = any(n.startswith("%s:") for n in E.free_vars(v))
+            exact = shared and (
+                bulk.of(self) is not None
+                or bool(self.k.handoffs)
+                or bool(self.k.counters)
             )
             v = (
                 peer(self, v)
@@ -4342,6 +4527,10 @@ def check_capture_barriers(k: Kernel, arrays: list) -> None:
             if region == _region(k, s) and lo < a + 8 * n and a < hi:
                 raise Unsupported("handoffs", name, f"the handoff channel {name} overlaps "
                                   f"an mbarrier array ({s} + {a}, {n} entries)")  # fmt: skip
+        for region, off in k.counters:  # (KIR change 35)
+            if region == _region(k, s) and off < a + 8 * n and a < off + 4:
+                raise CounterBreak((region, off), f"the word lies in an mbarrier array "
+                                                  f"({s} + {a}, {n} entries)")  # fmt: skip
 
 
 _BOUNDS: dict = {}
@@ -4789,6 +4978,13 @@ def _rem_magic(x, m, negated: bool, rec=None):
         hi = -((-max(t)) // big) + d - d * cc[0] - 1  # < max t / 2^K + d - d min c
         out = (lo, hi) if out is None else (min(out[0], lo), max(out[1], hi))
     return out
+
+
+# A counter spin's comparison with its operands swapped, and negated (_ctr_test)
+_CTR_SWAP = {"slt": "sgt", "sle": "sge", "sgt": "slt", "sge": "sle",
+             "ult": "ugt", "ule": "uge", "ugt": "ult", "uge": "ule"}  # fmt: skip
+_CTR_NOT = {"slt": "sge", "sle": "sgt", "sgt": "sle", "sge": "slt",
+            "ult": "uge", "ule": "ugt", "ugt": "ule", "uge": "ult"}  # fmt: skip
 
 
 def _covers(fp, region: str, byte: int) -> bool:

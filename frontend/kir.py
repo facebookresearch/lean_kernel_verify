@@ -141,6 +141,10 @@ Rules of kir.md beyond its field tables, which lean/KV relies on:
   non-empty list of {"role": a role's name, "loc": a string, "line": a positive int}: the
   spins on shared memory the translation dropped, assumed to end (lkv.py reports P0-2 and
   P0-7 undecided on it). Lean does not read it.
+* Counters (kir.md, change 35): a P0 KIR may declare "counters", a non-empty list of distinct
+  names of shared-memory counter words (one per CTA), which its events `ctr_init` {"ctr"},
+  `ctr_add` {"ctr", "n" (w=32), "cta" (optional, w=32: a rank of the cluster)} and `ctr_wait`
+  {"ctr", "cmp": "sle" | "slt" | "ule" | "ult", "bound" (w=32)} name; P0-2 decides them.
 * P0-6 witness KIR (kir.md, change 23; file suffix .nbw.json): a P0-6 KIR whose "nbar" has
   "witness" true (a boolean) may also declare sync tensors and carry `gsig` and `gclaim` (then
   "representative"), and only it has `gtake` {"tensor", "index", "accept", "var", "w"} (the
@@ -238,7 +242,13 @@ EVENT_FIELDS = {
     "gtake": ({"tensor", "index", "accept", "var", "w"}, set()),
     "gdirty": ({"tensor", "index"}, set()),
     "unknown": ({"var", "w", "why"}, set()),
+    "ctr_init": ({"ctr"}, set()),
+    "ctr_add": ({"ctr", "n"}, {"cta"}),
+    "ctr_wait": ({"ctr", "cmp", "bound"}, set()),
 }
+# The counter events (change 35) and the comparisons of a counter spin
+CTR_EVENTS = ("ctr_init", "ctr_add", "ctr_wait")
+CTR_CMPS = ("sle", "slt", "ule", "ult")
 SYNC_EVENTS = ("gsig", "gwait", "gclaim", "gtake", "gdirty")
 # The sync events of a P0-6 witness KIR (change 23), and those only it has
 WITNESS_EVENTS = ("gsig", "gclaim", "gtake", "gdirty", "unknown")
@@ -298,6 +308,7 @@ TOP_FIELDS = {
 TOP_OPTIONAL = {"target", "compiler", "tmem", "cluster", "nbar", "p1", "cta_threads"}
 TOP_OPTIONAL |= {"representative"}  # change 18: the claims' representative schedule
 TOP_OPTIONAL |= {"spins"}  # change 29: spins on shared memory translated as nothing
+TOP_OPTIONAL |= {"counters"}  # change 35: shared-memory counter words
 CLUSTER_FIELDS = ("cta", "cta_mask")
 TENSOR_FIELDS = {
     "name",
@@ -355,6 +366,7 @@ class _Checker:
         self.role_index = None  # index of the role being checked
         self.handoffs = []  # (role index, put?, channel, path) of each handoff event
         self.claims = 0  # gclaim events seen
+        self.ctr_uses = []  # (path, counter) of each counter event (change 35)
 
     def err(self, path, msg):
         self.errors.append(f"{path}: {msg}")
@@ -761,7 +773,9 @@ class _Checker:
                     path,
                     f"{ev} writes '{name}', declared role 'input': declare it 'output' (P0-3 checks it) or 'workspace'",
                 )
-        if self._witness_routed(ev):
+        if ev in CTR_EVENTS:
+            self.ctr_event(path, ev, s, scope)
+        elif self._witness_routed(ev):
             self.witness_event(path, ev, s, scope)
         elif self.nbar or ev in ("nb_open", "nb_rep"):
             self.nb_event(path, ev, s, scope)
@@ -1448,7 +1462,36 @@ class _Checker:
             self.err("$.representative", "a KIR with gclaim events names 'claims'")
         if "spins" in k:
             self.spins(k)
+        self.counters(k)
         self.case(k["case"])
+
+    def ctr_event(self, path, ev, s, scope):
+        """ctr_init / ctr_add / ctr_wait (kir.md, change 35); `counters` checks the names."""
+        self.ctr_uses.append((path, s["ctr"]))
+        if ev == "ctr_add":
+            self.expr_w(f"{path}.n", s["n"], scope)
+        if ev == "ctr_wait":
+            if s["cmp"] not in CTR_CMPS:
+                self.err(f"{path}.cmp", f"expected one of {list(CTR_CMPS)}")
+            self.expr_w(f"{path}.bound", s["bound"], scope)
+
+    def counters(self, k):
+        """Change 35: `counters`, a P0 KIR's non-empty list of distinct counter names, one of
+        which every counter event names."""
+        cs = k.get("counters")
+        if cs is None:
+            for path, _c in self.ctr_uses:
+                self.err(f"{path}.ctr", "a counter event in a KIR without 'counters'")
+            return
+        if any(f in k for f in ("nbar", "tmem", "p1")):
+            self.err("$.counters", "only a P0 KIR has 'counters'")
+        if not (isinstance(cs, list) and cs and len(set(map(str, cs))) == len(cs)
+                and all(isinstance(c, str) and c for c in cs)):  # fmt: skip
+            self.err("$.counters", "expected a non-empty list of distinct names")
+            return
+        for path, c in self.ctr_uses:
+            if c not in cs:
+                self.err(f"{path}.ctr", f"unknown counter {c!r}")
 
     def spins(self, k):
         """Change 29: a P0 KIR's `spins`, a non-empty list of {"role": a role's name, "loc":
