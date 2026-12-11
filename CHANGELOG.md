@@ -672,3 +672,6 @@ First public release.
   18) for CuTe kernels too, whose assembly emits the sync tensors (also a counter that only
   claims touch), `representative` and P0-7's `capacity` (`tests/ptx/test_proto.py`,
   `tests/ptx/test_integration.py` `CuteProbe.test_claims`, `test_claim_only_counter`).
+- PTX translation: the `let`s nothing reads are dropped before the metadata tensors are
+  collected, so a loop slot of an integer load that only reaches data makes no metadata
+  tensor (`tests/ptx/test_mem.py` `test_loop_slot_of_a_data_load`).

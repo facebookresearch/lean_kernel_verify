@@ -640,6 +640,7 @@ def _translate(
              "body": tr.stmts}  # fmt: skip
         if k.handoffs and name != tr.name and pol["roles"] == "partition":
             r["group"] = tr.name  # the parts of a partition (KIR change 17)
+        _drop_dead_lets(r["body"])
         mark_addr({"roles": [r]})
         facts.roles.append(r)
         facts.work_events += tr.work_events
@@ -916,6 +917,54 @@ def _mark(node) -> None:
     kind = _kind(node)
     if kind == "trunc" or kind == "bin" and node["o"] in _ADDR_OPS:
         node["addr"] = True
+
+
+def _var_refs(x, out: set) -> None:
+    """Add the variables x reads (its Expr `var` nodes, at any depth) to out."""
+    if isinstance(x, dict):
+        if x.get("e") == "var":
+            out.add(x["name"])
+        for v in x.values():
+            _var_refs(v, out)
+    elif isinstance(x, list):
+        for v in x:
+            _var_refs(v, out)
+
+
+def _drop_dead_lets(body: list) -> None:
+    """Remove the `let`s of a role body whose variable nothing reads: no event, condition,
+    loop bound, assert or assume, nor a `let` of a variable one of those reads (by name,
+    regardless of where: a variable read anywhere keeps every binding of it). The
+    interpreter emits a value only where a root needs it, but a loop carries every register
+    live at its header or exit in a slot, bound at every back and exit edge, also one that
+    only reaches data (an integer global load a pipelined loop issues an iteration early,
+    unpacked into floats). Such a `let` reads no tensor through a `load` that matters (the
+    access is a `gload` event of its own, which P0-1 checks), so its tensor is no metadata
+    tensor (translate's `loaded`)."""
+    lets: dict = {}  # variable -> the variables its bindings read
+    used: set = set()
+    for s in _statements(body):
+        if s["op"] == "let":
+            _var_refs(s["expr"], lets.setdefault(s["var"], set()))
+        else:
+            _var_refs(
+                {k: v for k, v in s.items() if k not in ("then", "else", "body")}, used
+            )
+    todo = list(used)
+    while todo:
+        for v in lets.get(todo.pop(), ()):
+            if v not in used:
+                used.add(v)
+                todo.append(v)
+
+    def prune(stmts: list) -> None:
+        stmts[:] = [s for s in stmts if s["op"] != "let" or s["var"] in used]
+        for s in stmts:
+            for k in ("then", "else", "body"):
+                if isinstance(s.get(k), list):
+                    prune(s[k])
+
+    prune(body)
 
 
 def _statements(stmts):

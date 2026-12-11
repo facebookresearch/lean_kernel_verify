@@ -50,7 +50,8 @@ refuses it); a vector access covers its consecutive elements with a `range`. A l
 value is extended to its register by the load type's signedness (ISA ld). An integer ld.global whose
 elements are the register's width also yields `load(T, [index])` as its value: a value
 the role uses only for data costs nothing, one that reaches a root makes T a metadata
-tensor (translate.py finds the loads in the KIR). Its index is replaced by 0 where the
+tensor (translate.py finds the loads in the KIR, after dropping the `let`s nothing reads,
+such as a loop slot of a value that only reaches data). Its index is replaced by 0 where the
 mask is false, so a lane that does not read never makes the load fail; the predicated
 instruction's own select keeps the old value there (KIR evaluates only the chosen arm).
 A strong load (ops.strong: .volatile, .relaxed, .acquire; also .cv) reads what another

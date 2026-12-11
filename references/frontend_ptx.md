@@ -337,7 +337,9 @@ PTX is not SSA: registers are mutable slots, a `mov` on a loop latch is the loop
 copy. A register holds an exact integer expression or Data: a value the model drops
 (floating point, shared- and tensor-memory contents, data loads, an address transformed
 by bit operations). Nothing is emitted for a value until a root needs it: an event
-operand, a branch condition, an address, a predicate, a barrier field, a work anchor.
+operand, a branch condition, an address, a predicate, a barrier field, a work anchor (a
+loop slot's `let`s are bound at every back and exit edge; those nothing reads are dropped
+once the role is translated, translate.py `_drop_dead_lets`).
 Then each thread-uniform subexpression is bound by a `let` at its instruction's location.
 Data that reaches a root refuses the variant (`data value from <origin> reaches <use>
 (slice soundness)`): the frontend never guesses a dropped value (a value handed off
@@ -462,7 +464,10 @@ two parameter addresses. The element offset is the byte offset over
 the element size, provably exact, else the access is refused. An integer global load of
 the register's width whose value reaches a root is a metadata read,
 KIR `load(T, [index])`, and T is a metadata tensor whose recorded contents the input
-carries; not a strong load (`.volatile`, `.relaxed`, `.acquire`, also `.cv`), whose
+carries (a loop slot carries every register live at the loop's header or exit, so a role's
+`let`s that nothing reads are dropped first: no event, condition, loop bound, assert or
+assume, nor a `let` they read, reads them; e.g. a pipelined loop's integer load of packed
+floats issued an iteration early makes no metadata tensor); not a strong load (`.volatile`, `.relaxed`, `.acquire`, also `.cv`), whose
 location another thread may write while the kernel runs, nor a load of a floating-point
 tensor (TTGIR: its recorded dtype), whose contents are never recorded: its value is Data. The family
 assembly checks that the contents are those the kernel reads (`frontend_ttgir.md`,

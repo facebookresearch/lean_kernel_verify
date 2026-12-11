@@ -1068,11 +1068,14 @@ class ToKirRulesTest(unittest.TestCase):
                 str(cm.exception),
             )
 
-    def provenance(self, sources: list, reads: list, written: set, case=None):
+    def provenance(
+        self, sources: list, reads: list, written: set, case=None, meta=True
+    ):
         """_check_provenance on two launches of one input: launch 0 (kernel A, translated,
         writes the tensors in `written`) gets storage blocks 1 and 2; launch 1 (kernel B,
-        translated, reads metadata `cu` with `sources`) after host reads `reads`; `case`
-        the case file (its metadata_contents). Returns launch 1's report entry."""
+        translated, reads `cu` with `sources`, as metadata if `meta`) after host reads
+        `reads`; `case` the case file (its metadata_contents). Returns launch 1's report
+        entry."""
 
         def variant(uses, meta):
             tensors = {
@@ -1086,7 +1089,7 @@ class ToKirRulesTest(unittest.TestCase):
         a = variant(
             {"x": {"gstore"} if "x" in written else {"gload"}, "y": {"gload"}}, set()
         )
-        b = variant({"cu": {"gload"}}, {"cu"})
+        b = variant({"cu": {"gload"}}, {"cu"} if meta else set())
         dump = {"compiles": [{"index": 0, "digest": "A"}, {"index": 1, "digest": "B"}],
                 "inputs": [{"name": "i", "host_reads": reads, "launches": [
                     {"compile": 0, "args": [{"kind": "tensor", "storage": [1, 64]}, {"kind": "tensor", "storage": [2, 64]}]},
@@ -1134,6 +1137,8 @@ class ToKirRulesTest(unittest.TestCase):
         self.assertNotIn(
             "error", self.provenance([[1, 0]], [], {"x"})
         )  # computed before launch 0
+        # read only as data (no `load` of it in the translation): stale data is fine
+        self.assertNotIn("error", self.provenance([[1, 1]], [], {"x"}, meta=False))
 
     def test_host_read_of_a_skipped_write_before_a_launch_is_refused(self):
         read = {

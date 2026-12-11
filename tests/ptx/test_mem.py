@@ -30,6 +30,7 @@ thread-varying test refused); a non-constant init and an unresolvable offset ref
 """
 
 import itertools
+import json
 import sys
 import tempfile
 import unittest
@@ -62,6 +63,13 @@ PRE = """
 
 def offset_text(ev):
     return str(ev["offsets"])
+
+
+def _all_statements(stmts):
+    for s in stmts:
+        yield s
+        for k in ("then", "else", "body"):
+            yield from _all_statements(s.get(k, []))
 
 
 class Global(unittest.TestCase):
@@ -378,6 +386,43 @@ LOOP:
             len(events(cute, "gload")), 3
         )  # per thread, in one thread loop
         self.assertEqual(len([s for s in cute.roles[0]["body"] if s["op"] == "for"]), 1)
+
+    def test_loop_slot_of_a_data_load(self):
+        # a pipelined loop issues the next iteration's integer load early: its value is carried
+        # in a slot, bound at the back edge; used only as float data, nothing reads the slot,
+        # so its `let` is dropped and x is no metadata tensor (no recorded contents needed);
+        # used as an offset, it is one
+        body = """
+    mov.u32 %r1, %tid.x;
+    ld.param.u64 %rd1, [k_param_0];
+    ld.param.u64 %rd4, [k_param_1];
+    mul.wide.u32 %rd2, %r1, 4;
+    add.s64 %rd3, %rd1, %rd2;
+    add.s64 %rd5, %rd4, %rd2;
+    ld.global.u32 %r5, [%rd3];
+    mov.u32 %r6, 0;
+$L__BB0_1:
+    USE
+    ld.global.u32 %r5, [%rd3+512];
+    add.s32 %r6, %r6, 1;
+    setp.lt.s32 %p1, %r6, 4;
+    @%p1 bra $L__BB0_1;
+    ret;
+"""
+        data = """mov.b32 %f1, %r5;
+    add.f32 %f2, %f1, 0f3F800000;
+    st.global.f32 [%rd5], %f2;"""
+        index = """mul.wide.u32 %rd6, %r5, 4;
+    add.s64 %rd7, %rd4, %rd6;
+    st.global.b32 [%rd7], %r6;"""
+        f = run(body.replace("USE", data), ptrs=("x", "y"), scalars=())
+        self.assertEqual(f.refusals, [])
+        self.assertFalse(f.tensors["x"]["metadata"])
+        lets = [s for s in _all_statements(f.roles[0]["body"]) if s["op"] == "let"]
+        self.assertFalse(any('"load"' in json.dumps(s["expr"]) for s in lets))
+        f = run(body.replace("USE", index), ptrs=("x", "y"), scalars=())
+        self.assertEqual(f.refusals, [])
+        self.assertTrue(f.tensors["x"]["metadata"])
 
     def test_metadata_load(self):
         f = run(
