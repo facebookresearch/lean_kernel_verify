@@ -783,7 +783,13 @@ def _named_args(params: list, args: list) -> list:
     """(leaf name, argument) of a launch's arguments in _flatten order: the launch passes
     the jit function's parameters `params` (_launch_params) in order, each a value per
     leaf of its compile-time parameter; constexpr parameters and an explicit stream take
-    no host argument."""
+    no host argument. Where host_patches recorded the leaves' positions in the compile
+    argument's (named)tuple nesting ("paths"), each launch value is
+    the leaf at its position: a field the compile made a constant (a Python bool or enum
+    in an arguments tuple: quack's EpilogueArguments.add_to_output, rounding_mode) is a
+    compile leaf without a launch value (None in the launch), which _passes_through refuses
+    if a kernel parameter passes it through; a launch value at a position where the compile
+    argument has no leaf is an error."""
     if len(params) != len(args):
         raise Unsupported("cuda.launch_ex", "host", f"{len(args)} launch arguments for the parameters "
                                                     f"{[p['name'] for p in params]}", kind="error")  # fmt: skip
@@ -791,6 +797,16 @@ def _named_args(params: list, args: list) -> list:
     for p, a in zip(params, args):
         values = _flatten([a])
         if p["constexpr"] or not values:
+            continue
+        if "paths" in p:  # by position: _flatten_at
+            at = dict(zip(map(tuple, p["paths"]), p["leaves"]))
+            got = _flatten_at(a)
+            stray = [list(q) for q, _ in got if q not in at]
+            if stray:
+                raise Unsupported("cuda.launch_ex", "host", f"argument {p['name']}: launch values at "
+                                                            f"{stray}, where its compile argument has no leaf "
+                                                            f"(leaves {p['leaves']} at {p['paths']})")  # fmt: skip
+            out += [(at[q], v) for q, v in got]
             continue
         if len(values) != len(p["leaves"]):
             raise Unsupported("cuda.launch_ex", "host", f"argument {p['name']}: {len(values)} launch values "
@@ -813,9 +829,27 @@ def _launch_params(rec: dict, launches: list, records: list) -> list:
     agree (a CuTe DSL kernel usually takes its stream last; without jit_params nothing
     can be checked), else the one choice of single-leaf parameters that does (a choice
     whose launch values are no leaves of their parameters does not); none, or several,
-    is an error: shifted names bind annotations and metadata to the wrong tensors."""
+    is an error: shifted names bind annotations and metadata to the wrong tensors.
+    A launch may also pass no value for the Constexpr parameters (the DSL's compiled
+    function takes the runtime values only: `compiled(*ptrs, stream)` after
+    `cute.compile(fn, *ptrs, mnk, clusters, stream)`): if no choice
+    agrees with every parameter, the same choice is made among the non-constexpr ones."""
     params = rec["params"]
     nargs = len(launches[0][1])
+    good = _skip_choices(params, nargs, launches, records)
+    if not good and any(p["constexpr"] for p in params):
+        params = [p for p in params if not p["constexpr"]]
+        good = _skip_choices(params, nargs, launches, records)
+    if len(good) != 1:
+        why = "several choices" if good else "no choice"
+        raise Unsupported("cuda.launch_ex", "host", f"{nargs} launch arguments for {len(rec['params'])} parameters: {why} "
+                          "of the skipped ones agrees with the LaunchRecords' jit_params", kind="error")  # fmt: skip
+    return [p for k, p in enumerate(params) if k not in good[0]]
+
+
+def _skip_choices(params: list, nargs: int, launches: list, records: list) -> list:
+    """_launch_params' choices of skipped (stream) parameters among `params` that agree
+    with the launches and their records."""
     skippable = [
         k for k, p in enumerate(params) if not p["constexpr"] and len(p["leaves"]) == 1
     ]
@@ -833,15 +867,9 @@ def _launch_params(rec: dict, launches: list, records: list) -> list:
     streams = tuple(k for k, p in enumerate(params) if p.get("env_stream"))
     trailing = tuple(range(nargs, len(params)))
     if streams:
-        good = [streams] if fits(streams) else []
-    else:
-        good = [trailing] if fits(trailing) else [
-            c for c in itertools.combinations(skippable, max(0, len(params) - nargs)) if fits(c)]  # fmt: skip
-    if len(good) != 1:
-        why = "several choices" if good else "no choice"
-        raise Unsupported("cuda.launch_ex", "host", f"{nargs} launch arguments for {len(params)} parameters: {why} "
-                          "of the skipped ones agrees with the LaunchRecords' jit_params", kind="error")  # fmt: skip
-    return [p for k, p in enumerate(params) if k not in good[0]]
+        return [streams] if fits(streams) else []
+    return [trailing] if fits(trailing) else [
+        c for c in itertools.combinations(skippable, max(0, len(params) - nargs)) if fits(c)]  # fmt: skip
 
 
 def _passes_through(named: list, record: dict) -> bool:
@@ -1208,6 +1236,7 @@ def _ptx_variant(case: dict, dump: dict, recs: list, launches: list, las: list):
     for (_n, args), r in zip(launches, records):
         _check_candidates(_named_args(launched, args), r)
     v = PtxVariant(case, dump, rec, launched, launches[0][1])
+    v.notes = _entry_notes(v.notes, records[0]["entry"])
     leaves = [x for p in rec["params"] if not p["constexpr"] for x in p["leaves"]]
     table = _jit_named(T.param_table(records, "cute", fn, leaves), records, v.k.tensors)
     return v, text, fn, records, table, module
@@ -1227,6 +1256,16 @@ def _overlap(x, y) -> bool:
     return (
         x is not None and y is not None and x[0] == y[0] and x[1] < y[2] and y[1] < x[2]
     )
+
+
+def _flatten_at(a: dict, path: tuple = ()) -> list:
+    """(index path, value) of _flatten([a]), in its order: the positions of the values in
+    the argument's tuple nesting (host_patches._leaves_at)."""
+    if a["kind"] == "tuple":
+        return [x for i, item in enumerate(a["items"]) for x in _flatten_at(item, path + (i,))]  # fmt: skip
+    if a["kind"] == "none" or (a["kind"] == "opaque" and a.get("type") == "CUstream"):
+        return []
+    return [(path, a)]
 
 
 def _flatten(args: list) -> list:
@@ -1871,6 +1910,10 @@ def run(case_path: Path, out: Path, p1: bool = True, jobs: int = 1) -> list:
     if ptx:  # shows in lkv.py's logs/to_kir.log that the switch arrived
         print("[to_kir] LKV_FRONTEND=ptx: translating the PTX", file=sys.stderr)
     variants = [(d, recs, *_launches(dump, recs)) for d, recs in by_digest.items()]
+    if ptx:  # one variant per kernel of a multi-kernel jit function
+        variants = [sv for v in variants for sv in _split_kernels(*v)]
+        for d, recs, _l, _las in variants:
+            by_digest.setdefault(d, recs)
     passes = _Passes(case, dump, ptx)
     for digest, recs, launches, las in variants:
         passes.plan(digest, recs, launches, las, p1, kir_dir)
@@ -1935,6 +1978,50 @@ def run(case_path: Path, out: Path, p1: bool = True, jobs: int = 1) -> list:
             entry["p1"] = _p1_entries(p1path, p1e, written, refused)
     (kir_dir / "report.json").write_text(json.dumps(report, indent=1))
     return written + [str(kir_dir / "report.json")]
+
+
+def _split_kernels(digest: str, recs: list, launches: list, las: list) -> list:
+    """A jit function that launches several kernels in one host call
+    (each launch carries k > 1 LaunchRecords, the same PTX entries in the same order, e.g.
+    a deterministic reduction's main kernel and its two reduce kernels): one variant per
+    kernel, digest `<digest>_k<i>`, whose launches carry the i-th record only, so each is
+    translated as a launch of its own (the PTX module is the compile's; _ptx_variant takes
+    the record's entry). Unchanged when every launch has one record, or when the launches
+    disagree in their records (then _ptx_variant refuses). Per-kernel case notes:
+    _entry_notes."""
+    ks = {len(la.get("launch_records", [])) for la in las}
+    k = ks.pop() if len(ks) == 1 else 0
+    if k < 2 or any(la.get("capture_error") for la in las):
+        return [(digest, recs, launches, las)]
+    if any(
+        len({la["launch_records"][i]["entry"] for la in las}) != 1 for i in range(k)
+    ):
+        return [(digest, recs, launches, las)]
+    return [(f"{digest}_k{i}", recs, launches,
+             [{**la, "launch_records": [la["launch_records"][i]]} for la in las])
+            for i in range(k)]  # fmt: skip
+
+
+def _sub_digests(results: dict, digest: str) -> list:
+    """The variants of a compile digest: itself, or its kernels' (_split_kernels)."""
+    if digest in results:
+        return [digest]
+    return sorted(d for d in results if d.startswith(f"{digest}_k"))
+
+
+def _entry_notes(notes: dict, entry: str) -> dict:
+    """The case notes of one kernel of a multi-kernel jit function:
+    `kernels.<class>.entries.<kernel function>` (the PTX entry is
+    `kernel_cutlass_<kernel function>_...`) over the class's other notes; the class's notes
+    when it has no "entries"."""
+    per = notes.get("entries")
+    if not per:
+        return notes
+    hit = [k for k in per if entry.startswith(f"kernel_cutlass_{k}_")]
+    if len(hit) != 1:
+        raise Unsupported("case", "kernels", f"kernel {entry}: {len(hit)} of the class's entries "
+                                             f"{sorted(per)} match it", kind="error")  # fmt: skip
+    return {**{k: v for k, v in notes.items() if k != "entries"}, **per[hit[0]]}
 
 
 def _launches(dump: dict, recs: list) -> tuple:
@@ -2163,13 +2250,17 @@ def _check_provenance(
     for inp in dump["inputs"]:
         for la in inp["launches"]:
             digest = digest_of[la["compile"]]
-            pres = results.get(digest)
             kernel = by_digest[digest][0]["callable"]
-            if pres and "error" not in pres[2]:
-                variant = pres[0]
-            else:
-                variant = (writers or {}).get(digest)
-            writes.append(dict.fromkeys(_writes(variant, la), kernel))
+            w: dict = {}
+            # A multi-kernel launch writes what its kernels write
+            for d in _sub_digests(results, digest) or [digest]:
+                pres = results.get(d)
+                if pres and "error" not in pres[2]:
+                    variant = pres[0]
+                else:
+                    variant = (writers or {}).get(d)
+                w.update(dict.fromkeys(_writes(variant, la), kernel))
+            writes.append(w)
     reads, i = (
         [],
         0,
@@ -2177,29 +2268,38 @@ def _check_provenance(
     for inp in dump["inputs"]:
         reads += inp["host_reads"]
         for la in inp["launches"]:
-            res = results.get(digest_of[la["compile"]])
-            if res is not None and "error" not in res[2]:
-                variant, entry = res[0], res[2]
-                for (name, kind, _i), a in zip(variant.host_args, _flatten(la["args"])):
-                    if (
-                        kind == "tensor"
-                        and variant.k.tensors[name]["metadata"]
-                        and (w := _writer(a["sources"], writes))
-                    ):
-                        entry["error"] = (
-                            f"metadata tensor {name} of input {inp['name']} may hold data that {w} writes "
-                            "(directly or through host computation), but the CPU host skipped that launch"
-                        )
-                        entry["kind"] = "gap"  # skipped launches: a known limit
-                for r in reads:
-                    if r["after"] <= i and (w := _writer(r["sources"], writes)):
-                        entry["error"] = (
-                            f"input {inp['name']}: before launch {i} the host reads data ({r['op']} at "
-                            f"{r['loc']}) that {w} may write; the CPU host skipped that launch, so it may "
-                            "branch or size the launch differently"
-                        )
-                        entry["kind"] = "gap"
+            for d in _sub_digests(results, digest_of[la["compile"]]) or [None]:
+                _provenance_launch(results.get(d), la, inp, reads, writes, i)
             i += 1
+
+
+def _provenance_launch(
+    res, la: dict, inp: dict, reads: list, writes: list, i: int
+) -> None:
+    """_check_provenance's checks of one variant `res` (results' value, or None) at launch
+    `la`, the run's i-th (once per kernel of a multi-kernel launch)."""
+    if res is None or "error" in res[2]:
+        return
+    variant, entry = res[0], res[2]
+    for (name, kind, _i), a in zip(variant.host_args, _flatten(la["args"])):
+        if (
+            kind == "tensor"
+            and variant.k.tensors[name]["metadata"]
+            and (w := _writer(a["sources"], writes))
+        ):
+            entry["error"] = (
+                f"metadata tensor {name} of input {inp['name']} may hold data that {w} writes "
+                "(directly or through host computation), but the CPU host skipped that launch"
+            )
+            entry["kind"] = "gap"  # skipped launches: a known limit
+    for r in reads:
+        if r["after"] <= i and (w := _writer(r["sources"], writes)):
+            entry["error"] = (
+                f"input {inp['name']}: before launch {i} the host reads data ({r['op']} at "
+                f"{r['loc']}) that {w} may write; the CPU host skipped that launch, so it may "
+                "branch or size the launch differently"
+            )
+            entry["kind"] = "gap"
 
 
 def _writer(sources: list, writes: list):

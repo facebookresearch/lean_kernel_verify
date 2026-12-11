@@ -1409,6 +1409,28 @@ class JitNames(unittest.TestCase):
         with self.assertRaisesRegex(cute_to_kir.Unsupported, "no choice"):
             cute_to_kir._launch_params(rec, [("a", args)], [record])
 
+    def test_constexpr_parameters_not_passed(self):
+        # A compiled function takes the runtime values only: `cute.compile(run, x_ptr,
+        # mnk, clusters, stream)`, launched as `compiled(x_ptr, stream)`; the explicit
+        # stream (last) takes no launch value. A record that does not agree is no choice.
+        params = [{"name": n, "constexpr": n in ("mnk", "clusters"), "leaves": [n]}
+                  for n in ("x_ptr", "mnk", "clusters", "stream")]  # fmt: skip
+        t = {"kind": "tensor", "dtype": "int32", "shape": [3], "stride": [1],
+             "storage": [4096, 12], "byte_offset": 0}  # fmt: skip
+        args = [t, {"kind": "opaque", "type": "CUstream"}]
+        record = {"params": [{"kind": "ptr", "value": 4096, "fields": []}],
+                  "jit_params": [{"arg": "x_ptr", "leaf": "x_ptr"}]}  # fmt: skip
+        launched = cute_to_kir._launch_params(
+            {"params": params}, [("a", args)], [record]
+        )
+        self.assertEqual([p["name"] for p in launched], ["x_ptr", "stream"])
+        self.assertEqual(
+            [n for n, _ in cute_to_kir._named_args(launched, args)], ["x_ptr"]
+        )
+        record["params"][0]["value"] = 8192
+        with self.assertRaisesRegex(cute_to_kir.Unsupported, "no choice"):
+            cute_to_kir._launch_params({"params": params}, [("a", args)], [record])
+
     def test_environment_stream_in_the_middle(self):
         # A launch passes no value for the TVM-FFI environment stream (host_patches marks
         # it env_stream). Unmarked, skipping it or the descriptor after it fits the
@@ -1436,6 +1458,112 @@ class JitNames(unittest.TestCase):
             {"params": params}, [("a", args)], [record]
         )
         self.assertEqual([p["name"] for p in launched], ["mA", "opt", "mDesc", "mS"])
+
+    def test_leaves_bound_by_position(self):
+        # quack 0.3.11's GemmDefaultSm100 launch: the compile's
+        # arguments tuples hold Python constants (EpilogueArguments.add_to_output and
+        # rounding_mode, SchedulerArguments.raster_order: leaves of the compile) that the
+        # launch passes as None, so the launch has fewer values than the leaves; with the
+        # leaves' positions ("paths", host_patches._leaves_at) each launch value binds to
+        # the leaf at its position. The environment stream takes no launch value.
+        def tensor(ptr):
+            return {"kind": "tensor", "dtype": "bfloat16", "shape": [64, 64],
+                    "stride": [64, 1], "storage": [ptr, 8192], "byte_offset": 0}  # fmt: skip
+
+        none = {"kind": "none"}
+        leaves = {"mA": ([["mA"], [[]]]), "mB": ([["mB"], [[]]]), "mD": ([["mD"], [[]]]),
+                  "mC": ([[], []]),
+                  "epi": ([["epi_mRow", "epi_add", "epi_round"], [[2], [4], [5]]]),
+                  "sched": ([["sched_max", "sched_raster", "sched_swz"], [[0], [1], [2]]]),
+                  "varlen": ([[], []]), "stream": ([["stream"], [[]]]),
+                  "mSFA": ([[], []]), "trace": ([[], []])}  # fmt: skip
+        params = [{"name": n, "constexpr": False, "leaves": lv, "paths": ps}
+                  for n, (lv, ps) in leaves.items()]  # fmt: skip
+        params[7]["env_stream"] = True
+        args = [tensor(4096), tensor(16384), tensor(32768), none,
+                {"kind": "tuple", "items": [none, none, tensor(65536), none, none, none, none]},
+                {"kind": "tuple", "items": [{"kind": "scalar", "type": "int", "value": 4}, none,
+                                            {"kind": "scalar", "type": "int", "value": 8}, none]},
+                none, none, none]  # fmt: skip
+        record = {"params": [{"kind": "ptr", "value": v, "fields": []}
+                             for v in (4096, 16384, 32768, 65536)]
+                            + [{"kind": "scalar", "size": 4, "value": 8}],
+                  "jit_params": [{"arg": "mA", "leaf": "mA"}, {"arg": "mB", "leaf": "mB"},
+                                 {"arg": "mD", "leaf": "mD"},
+                                 {"arg": "epi", "leaf": "epi_mRow"},
+                                 {"arg": "sched", "leaf": "sched_swz"}]}  # fmt: skip
+        launched = cute_to_kir._launch_params(
+            {"params": params}, [("a", args)], [record]
+        )
+        self.assertEqual(
+            [p["name"] for p in launched],
+            ["mA", "mB", "mD", "mC", "epi", "sched", "varlen", "mSFA", "trace"],
+        )
+        named = cute_to_kir._named_args(launched, args)
+        self.assertEqual(
+            [n for n, _ in named],
+            ["mA", "mB", "mD", "epi_mRow", "sched_max", "sched_swz"],
+        )
+        self.assertEqual(dict(named)["epi_mRow"]["storage"][0], 65536)
+        self.assertEqual(dict(named)["sched_swz"]["value"], 8)
+        # without the positions (an older dump) the counts differ: no choice
+        bare = [{k: v for k, v in p.items() if k != "paths"} for p in params]
+        with self.assertRaisesRegex(cute_to_kir.Unsupported, "no choice"):
+            cute_to_kir._launch_params({"params": bare}, [("a", args)], [record])
+        # a launch value where the compile argument has no leaf
+        odd = [
+            *args[:4],
+            {**args[4], "items": [none, none, tensor(65536), tensor(1 << 20), none]},
+            *args[5:],
+        ]
+        with self.assertRaisesRegex(
+            cute_to_kir.Unsupported, "where its compile argument has no leaf"
+        ):
+            cute_to_kir._named_args(launched, odd)
+        with self.assertRaisesRegex(cute_to_kir.Unsupported, "no choice"):
+            cute_to_kir._launch_params({"params": params}, [("a", odd)], [record])
+        # a kernel parameter passing through a leaf the launch has no value for
+        record["jit_params"][3] = {"arg": "epi", "leaf": "epi_add"}
+        with self.assertRaisesRegex(cute_to_kir.Unsupported, "no choice"):
+            cute_to_kir._launch_params({"params": params}, [("a", args)], [record])
+
+
+class MultiKernelLaunches(unittest.TestCase):
+    """A jit function launching several kernels: one variant per
+    kernel (_split_kernels) with its own case notes (_entry_notes)."""
+
+    def test_split_and_notes(self):
+        def la(*entries):
+            return {"args": [], "launch_records": [{"entry": e} for e in entries]}
+
+        ents = ("kernel_cutlass_det_kernel_x_0", "kernel_cutlass_reduce1_kernel_x_0")
+        las = [la(*ents), la(*ents)]
+        got = cute_to_kir._split_kernels("abc", ["rec"], [("a", []), ("b", [])], las)
+        self.assertEqual([d for d, *_ in got], ["abc_k0", "abc_k1"])
+        self.assertEqual(
+            [[r["entry"] for x in g[3] for r in x["launch_records"]] for g in got],
+            [[ents[0]] * 2, [ents[1]] * 2],
+        )
+        # one record per launch, or launches that disagree: unchanged
+        one = [la(ents[0])]
+        self.assertEqual(cute_to_kir._split_kernels("abc", [], [], one)[0][0], "abc")
+        odd = [la(*ents), la(ents[1], ents[0])]
+        self.assertEqual(cute_to_kir._split_kernels("abc", [], [], odd)[0][0], "abc")
+        self.assertEqual(
+            cute_to_kir._sub_digests({"abc_k0": 1, "abc_k1": 2, "x": 3}, "abc"),
+            ["abc_k0", "abc_k1"],
+        )
+        notes = {"why": "w", "entries": {"det_kernel": {"intended_writes": {"mDX": "all"}},
+                                         "reduce1_kernel": {"intended_writes": {"mP2": "all"}}}}  # fmt: skip
+        self.assertEqual(
+            cute_to_kir._entry_notes(notes, ents[0]),
+            {"why": "w", "intended_writes": {"mDX": "all"}},
+        )
+        self.assertEqual(cute_to_kir._entry_notes({"a": 1}, ents[0]), {"a": 1})
+        with self.assertRaisesRegex(
+            cute_to_kir.Unsupported, "0 of the class's entries"
+        ):
+            cute_to_kir._entry_notes(notes, "kernel_cutlass_reduce2_kernel_x_0")
 
 
 class Descriptors(unittest.TestCase):

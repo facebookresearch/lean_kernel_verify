@@ -11,8 +11,9 @@ variant digest is taken from (the PTX capture must not change it) and gets its P
 cubin, and every launch gets the LaunchRecord its compiled host code makes, with the
 parameter bytes it built, the CUtensorMap decoded, addresses resolved to the named
 tensors and the parameters named by position from the trace ("jit_params"), also where
-addresses cannot tell (a zero-length tensor; one tensor passed under two jit names).
-Needs the CuTe DSL (no GPU): buck target :test_ptx_capture.
+addresses cannot tell (a zero-length tensor; one tensor passed under two jit names), and
+raw pointer arguments of a jit method resolved to the tensors host code read their
+addresses from. Needs the CuTe DSL (no GPU): buck target :test_ptx_capture.
 """
 
 import ctypes
@@ -100,6 +101,89 @@ def run(a, b, n, tvm_ffi):
 def args(inp):
     base = torch.zeros(256, 96, dtype=torch.bfloat16)
     return [base[:, 16:80], torch.zeros(128), inp["n"], inp["tvm_ffi"]], {}, {}
+"""
+
+
+# Raw pointer arguments (cute.runtime.make_ptr) of a jit method compiled as a bound method:
+# a pointer at a tensor's data pointer stands for that tensor, one at an address host code
+# computed inside a tensor stays opaque.
+PTR_KERNELS = """
+import cutlass
+import cutlass.cute as cute
+import torch
+from cutlass.cute.runtime import make_ptr
+
+
+@cute.kernel
+def bump(mX: cute.Tensor, mY: cute.Tensor, n: cutlass.Int32):
+    tidx, _, _ = cute.arch.thread_idx()
+    if tidx < n:
+        mY[tidx] = mX[tidx] + 1.0
+
+
+class Bump:
+    def __init__(self):
+        self.vectorize = True
+
+    @cute.jit
+    def run(self, x_ptr: cute.Pointer, y_ptr: cute.Pointer, n: cutlass.Int32):
+        mX = cute.make_tensor(x_ptr, cute.make_layout((128,)))
+        mY = cute.make_tensor(y_ptr, cute.make_layout((128,)))
+        bump(mX, mY, n).launch(grid=(1, 1, 1), block=(128, 1, 1))
+
+
+def _ptr(t, offset=0):
+    return make_ptr(cutlass.Float32, t.data_ptr() + offset, cute.AddressSpace.gmem, assumed_align=16)
+
+
+def run(x, y, n, offset):
+    compiled = cute.compile(Bump().run, _ptr(x), _ptr(y), n)
+    compiled(_ptr(x), _ptr(y, offset), n)
+
+
+def args(inp):
+    return [torch.zeros(128), torch.zeros(256), inp["n"], inp["offset"]], {}, {}
+"""
+
+
+# Host code that checks and requests CUDA placement (P14), enters torch.cuda.device and
+# reads the stream handle (P12, P13), launches with min_blocks_per_mp > 1 (the DSL asks the
+# device's shared memory per SM, P15), and checks that a CPU copy the builder marks
+# HOST is on the host.
+PLACE_KERNELS = """
+import cutlass
+import cutlass.cute as cute
+import torch
+from cutlass.cute.runtime import from_dlpack
+
+
+@cute.kernel
+def bump(mX: cute.Tensor, n: cutlass.Int32):
+    tidx, _, _ = cute.arch.thread_idx()
+    if tidx < n:
+        mX[tidx] = mX[tidx] + 1.0
+
+
+@cute.jit
+def launch(mX: cute.Tensor, n: cutlass.Int32):
+    bump(mX, n).launch(grid=(1, 1, 1), block=(128, 1, 1), min_blocks_per_mp=2)
+
+
+def run(x, h, n):
+    assert x.is_cuda and x.device.type == "cuda" and x.get_device() == 0
+    assert h.is_cpu and h.device.type == "cpu"
+    y = torch.zeros(128, device="cuda")
+    assert y.is_cuda
+    with torch.cuda.device(x.device):
+        assert torch.cuda.current_stream(x.device).cuda_stream == 0
+        compiled = cute.compile(launch, from_dlpack(x), n)
+        compiled(from_dlpack(x), n)
+
+
+def args(inp):
+    h = torch.zeros(2, dtype=torch.int32)
+    setattr(h, "_lkv_host", True)
+    return [torch.zeros(128), h, inp["n"]], {}, {}
 """
 
 
@@ -268,6 +352,80 @@ class PtxCaptureTest(unittest.TestCase):
                 [{"from": ["mA2"]}, {"from": ["mA2"]}, {"arg": "mB", "leaf": "mB"},
                  {"arg": "n", "leaf": "n"}, {"arg": "mB2", "leaf": "mB2"}],
             )  # fmt: skip
+
+    def test_raw_pointer_arguments_of_a_bound_method(self):
+        skip_unless_cute_dsl_loads(self)
+        src = Path(tempfile.mkdtemp(prefix="lkv_ptx_capture_src_"))
+        (src / "lkv_ptr_kernels.py").write_text(PTR_KERNELS)
+        case = {
+            "name": "ptr",
+            "source": {"package": "lkv_ptr_kernels.py", "src": str(src)},
+            "entry": "lkv_ptr_kernels:run",
+            "builder": f"{src / 'lkv_ptr_kernels.py'}:args",
+            "num_sms": 2,
+            "dsl": DSL,
+            "inputs": [
+                {"name": "exact", "n": 100, "offset": 0},
+                {"name": "inside", "n": 100, "offset": 64},
+            ],
+        }
+        recorded = run_dump(case, src)
+        self.assert_compiles(recorded, [False, False])
+        for c in recorded["compiles"]:
+            # A bound method is named and switched by its object.
+            self.assertEqual(c["callable"], "lkv_ptr_kernels.Bump")
+            self.assertEqual(c["flags"], {"vectorize": True})
+            # each leaf's position in its argument (to_kir binds a launch's values to the
+            # leaves by position, _named_args)
+            self.assertEqual([p["paths"] for p in c["params"]], [[[]], [[]], [[]]])
+        for inp in recorded["inputs"]:
+            (launch,) = inp["launches"]
+            self.assertNotIn("capture_error", launch)
+            x, y, n = launch["args"]
+            # x_ptr is x's data pointer, host code read it: recorded as the tensor x.
+            self.assertEqual(
+                (x["kind"], x["shape"], x["dtype"]), ("tensor", [128], "float32")
+            )
+            (r,) = launch["launch_records"]
+            self.assertNotIn("jit_params_error", r)
+            self.assertEqual(
+                r["jit_params"],
+                [{"from": ["x_ptr"]}, {"from": ["y_ptr"]}, {"arg": "n", "leaf": "n"}],
+            )
+            px, py, _ = r["params"]
+            self.assertEqual(
+                [(c["tensor"], c["match"]) for c in px["fields"][0]["tensor"]],
+                [("x_ptr", "exact")],
+            )
+            if inp["name"] == "exact":
+                self.assertEqual((y["kind"], y["shape"]), ("tensor", [256]))
+                self.assertEqual(
+                    [(c["tensor"], c["match"]) for c in py["fields"][0]["tensor"]],
+                    [("y_ptr", "exact")],
+                )
+            else:
+                # 64 bytes into y: an address host code computed, no tensor stands for it.
+                self.assertEqual(y, {"kind": "opaque", "type": "_Pointer"})
+                self.assertNotIn("tensor", py["fields"][0])
+
+    def test_cuda_placement_device_and_stream_on_the_host(self):
+        skip_unless_cute_dsl_loads(self)
+        src = Path(tempfile.mkdtemp(prefix="lkv_ptx_capture_src_"))
+        (src / "lkv_place_kernels.py").write_text(PLACE_KERNELS)
+        case = {
+            "name": "place",
+            "source": {"package": "lkv_place_kernels.py", "src": str(src)},
+            "entry": "lkv_place_kernels:run",
+            "builder": f"{src / 'lkv_place_kernels.py'}:args",
+            "num_sms": 2,
+            "dsl": DSL,
+            "inputs": [{"name": "n100", "n": 100}],
+        }
+        recorded = run_dump(case, src)
+        (inp,) = recorded["inputs"]
+        self.assertNotIn("host_error", inp)
+        (launch,) = inp["launches"]
+        self.assertNotIn("capture_error", launch)
 
     def test_unexact_parameter_names_are_refused(self):
         # (Runs after the dumps above: test methods run in name order.)

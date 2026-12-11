@@ -34,7 +34,13 @@ patches"); nothing else on the host path is changed:
      the run's ttgir.host_reads.HostReads, which dump.py activates around each host
      call), then calls the compiled function: the DSL's JIT host code runs natively and
      its kernel launches reach P9 (Launch.records). A failure of that run is recorded on
-     the launch (capture_error); the recorded arguments do not depend on it.
+     the launch (capture_error); the recorded arguments do not depend on it. A raw
+     global pointer argument (cute.runtime.make_ptr) is recorded as the torch tensor it
+     stands for, if exactly one: a live tensor whose data_ptr() host code read as its
+     address, of the pointer's element width (_pointee, as the TLX/Triton dump's patch 17
+     resolves pointer arguments); any other pointer stays opaque, so the kernel's
+     accesses through it have no tensor provenance. The jit function may be a bound
+     method (cute.compile(obj.run, ...)): its parameters are the method's, `self` bound.
   P8 torch.Tensor.pin_memory returns a copy of the tensor (is_pinned is True): page-
      locked host memory needs a driver, and pinning changes how copies to the device
      run, not the data.
@@ -275,14 +281,19 @@ def _ints(d: dict) -> list:
     return d.get("data", []) if d["kind"] == "tensor" and d["dtype"] == "int64" else []
 
 
-def _torch_args(values, runtime_tensor: type):
+def _torch_args(values, runtime_tensor: type, pointee=None):
     """Launch arguments with every CuTe runtime tensor (`runtime_tensor`, from_dlpack)
-    replaced by the torch tensor whose memory it wraps (P4)."""
+    replaced by the torch tensor whose memory it wraps (P4), and every raw pointer by the
+    tensor `pointee` resolves it to, if any (P6, _pointee)."""
     if isinstance(values, (tuple, list)):
-        items = [_torch_args(v, runtime_tensor) for v in values]
+        items = [_torch_args(v, runtime_tensor, pointee) for v in values]
         return (
             type(values)(*items) if hasattr(values, "_fields") else type(values)(items)
         )
+    if pointee is not None:
+        got = pointee(values)
+        if got is not None:
+            return got
     if isinstance(values, runtime_tensor):
         if getattr(values, "_lkv_source", None) is None:
             raise RuntimeError(
@@ -291,6 +302,39 @@ def _torch_args(values, runtime_tensor: type):
             )
         return values._lkv_source
     return values
+
+
+def _pointee(value, reads) -> torch.Tensor | None:
+    """The torch tensor a raw pointer launch argument stands for (P6), or None: a
+    global or generic cute.runtime pointer (make_ptr) whose address is the data pointer
+    host code read (`data_ptr()`, HostReads.tensors_at) of live tensors that agree in
+    dtype, shape, strides and storage offset, with the pointer's element width. None for
+    any other value, and for a pointer with no such tensor (an address host code
+    computed, e.g. inside a tensor), with several different ones, or of another element
+    width: it stays opaque."""
+    from cutlass.cute import AddressSpace  # noqa: PLC0415 - the DSL is imported by now
+    from cutlass.cute.runtime import _Pointer  # noqa: PLC0415
+
+    if not isinstance(value, _Pointer):
+        return None
+    if getattr(value, "_addr_space", None) not in (
+        AddressSpace.gmem,
+        AddressSpace.generic,
+    ):
+        return None
+    raw = getattr(value, "_pointer", None)
+    address = raw if isinstance(raw, int) else getattr(raw, "value", None)
+    if not isinstance(address, int) or address == 0:
+        return None
+    found = reads.tensors_at(address)
+    signatures = {
+        (t.dtype, tuple(t.shape), tuple(t.stride()), t.storage_offset()) for t in found
+    }
+    if len(signatures) != 1:
+        return None
+    t = found[-1]
+    width = getattr(getattr(value, "_dtype", None), "width", None)
+    return t if width == 8 * t.element_size() else None
 
 
 def _flat(values) -> list:
@@ -322,6 +366,17 @@ def _leaf_names(name: str, value) -> list:
     return [n for n, _ in _leaves(name, value)]
 
 
+def _leaves_at(value, path: tuple = ()) -> list:
+    """(index path, value) of _leaves' leaves, in its order: the positions of the leaves in
+    the argument's (named)tuple nesting (Compile.params "paths", which bind a launch's
+    values to the leaves by position, to_kir._named_args)."""
+    if value is None:
+        return []
+    if isinstance(value, (tuple, list)):
+        return [x for i, v in enumerate(value) for x in _leaves_at(v, path + (i,))]
+    return [(path, value)]
+
+
 def _positional(fn, args, kwargs, compile_call: bool = False) -> list:
     """`args` and `kwargs` of a call of the jit function `fn` (a function or an object
     whose `__call__` is jitted) as one positional list in parameter order, defaults
@@ -330,8 +385,8 @@ def _positional(fn, args, kwargs, compile_call: bool = False) -> list:
     keywords that are not parameters of `fn` are cute.compile's own (`options=...`) and are
     left out. A call that does not fit the signature is a frontend error (RuntimeError
     raised here, not a host rejection)."""
-    method = not inspect.isfunction(fn)
-    sig = inspect.signature(type(fn).__call__ if method else fn)
+    target, method = _signature_target(fn)
+    sig = inspect.signature(target)
     if compile_call:
         kwargs = {
             k: v for k, v in kwargs.items() if k in sig.parameters and k != "self"
@@ -348,10 +403,26 @@ def _positional(fn, args, kwargs, compile_call: bool = False) -> list:
     return list(bound.args[1:] if method else bound.args)
 
 
+def _signature_target(fn) -> tuple:
+    """(the function whose signature a call of the jit function `fn` binds, whether its
+    first parameter is bound): a plain function; a bound method's function (`self`
+    bound); an object whose `__call__` is jitted."""
+    if inspect.ismethod(fn):
+        return fn.__func__, True
+    if inspect.isfunction(fn):
+        return fn, False
+    return type(fn).__call__, True
+
+
+def _jit_object(fn):
+    """The object a jit function belongs to: a bound method's `self`, else `fn`."""
+    return fn.__self__ if inspect.ismethod(fn) else fn
+
+
 def _params(fn, args) -> list:
-    target = fn if inspect.isfunction(fn) else type(fn).__call__
+    target, method = _signature_target(fn)
     sig = inspect.signature(target)
-    names = [p for p in sig.parameters if p != "self"]
+    names = list(sig.parameters)[1:] if method else list(sig.parameters)
     out = []
     for i, a in enumerate(args):
         name = names[i] if i < len(names) else f"arg{i}"
@@ -360,6 +431,7 @@ def _params(fn, args) -> list:
             "name": name,
             "constexpr": "Constexpr" in str(ann),
             "leaves": _leaf_names(name, a),
+            "paths": [list(q) for q, _ in _leaves_at(a)],
         }
         if getattr(a, "use_tvm_ffi_env_stream", False):
             p["env_stream"] = True  # a TVM-FFI launch passes no value for it
@@ -371,6 +443,7 @@ def _flags(obj, prefix: str = "", depth: int = 0) -> dict:
     """Boolean attributes of a jit object and of its dataclass-valued attributes (two
     levels: `config.elide_full_tile_mask`, `config.optimizations.use_early_k_release`):
     the host-selected variant switches."""
+    obj = _jit_object(obj) if not prefix else obj
     if inspect.isfunction(obj):
         return {}
     items = (
@@ -388,7 +461,7 @@ def _flags(obj, prefix: str = "", depth: int = 0) -> dict:
 
 
 def _qualname(fn) -> str:
-    obj = fn if inspect.isfunction(fn) else type(fn)
+    obj = fn if inspect.isfunction(fn) else type(_jit_object(fn))
     return f"{obj.__module__}.{obj.__qualname__}"
 
 
@@ -933,9 +1006,18 @@ def _launch_leaves(params: list, torch_args) -> list:
     of its compile parameter, leaf by leaf (`params`, Compile.params but those the launch
     passes no argument for: a TVM-FFI function takes no environment stream, wherever it
     sits, so the arguments after one go to the parameters after it); an argument whose
-    leaves differ in number from its parameter's is left out."""
+    leaves differ in number from its parameter's is left out. Where the compile recorded
+    the leaves' positions ("paths"), each launch leaf is the compile leaf at its position
+    (a field the compile made a constant may be None in the launch),
+    and an argument with a leaf at a position no compile leaf has is left out."""
     out = []
     for p, a in zip(params, torch_args):
+        if "paths" in p:
+            at = dict(zip(map(tuple, p["paths"]), p["leaves"]))
+            got = _leaves_at(a)
+            if all(q in at for q, _ in got):
+                out += [(at[q], t) for q, t in got]
+            continue
         leaves = _leaves(p["name"], a)
         if len(leaves) == len(p["leaves"]):
             out += [(name, t) for name, (_, t) in zip(p["leaves"], leaves)]
@@ -983,8 +1065,63 @@ def _compile_copy(dsl, mlir: str, pipeline, arch: str, stem: str) -> tuple:
         dsl.compiler_provider._post_compile_hook = hook
 
 
+class _CudaDevice0:
+    """torch.cuda.device on the CPU host (P12): a no-op context for device 0."""
+
+    def __init__(self, device):
+        if not _is_device0(device, allow_none=True):
+            raise RuntimeError(
+                f"torch.cuda.device({device!r}): the CPU-only host has CUDA device 0 only"
+            )
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+def _is_device0(device, allow_none: bool = False) -> bool:
+    """`device` names CUDA device 0 (a cpu device stands for it); -1 with allow_none."""
+    dev = torch.device(device) if isinstance(device, str) else device
+    if isinstance(dev, torch.device):
+        return dev.type == "cpu" or (dev.type == "cuda" and dev.index in (None, 0))
+    return dev is None or (
+        type(dev) is int and (dev == 0 or (allow_none and dev == -1))
+    )
+
+
+class _DefaultStream0:
+    """Stand-in for device 0's default stream (P13): only the handle `cuda_stream`."""
+
+    cuda_stream = 0
+
+    def __getattr__(self, name):
+        raise AttributeError(
+            f"the CPU-only stand-in of torch.cuda.current_stream() has only `cuda_stream`, "
+            f"not {name!r}"
+        )
+
+
+def _current_stream0(device=None) -> _DefaultStream0:
+    if not _is_device0(device):
+        raise RuntimeError(
+            f"torch.cuda.current_stream({device!r}): the CPU-only host has CUDA device 0 only"
+        )
+    return _DefaultStream0()
+
+
+def _current_raw_stream0(device_index=0) -> int:
+    if not _is_device0(device_index):
+        raise RuntimeError(
+            f"torch._C._cuda_getCurrentRawStream({device_index!r}): the CPU-only host has "
+            "CUDA device 0 only"
+        )
+    return 0
+
+
 def _patch_devices(patch, num_sms: int) -> None:
-    """P1-P4, P8, P10."""
+    """P1-P4, P8, P10, P12."""
     import cutlass.utils
     from cutlass.cute import runtime as cute_runtime
 
@@ -1000,6 +1137,40 @@ def _patch_devices(patch, num_sms: int) -> None:
     patch(torch.cuda, "get_device_properties", lambda *a, **k: props)
     patch(torch.cuda, "get_device_capability", lambda *a, **k: (10, 0))
     patch(torch.cuda, "current_device", lambda: 0)
+    # P12 (as the TLX/Triton dump's patch 12): torch.cuda.device(device) makes device 0
+    # current, which it already is; a cpu device stands for it (the case's tensors live on
+    # the CPU), -1 is torch's "no device". Any other device raises.
+    patch(torch.cuda, "device", _CudaDevice0)
+    # P13 (as the TLX/Triton dump's patch 11): torch.cuda.current_stream(device 0) is a
+    # stand-in for its default stream with only the handle `cuda_stream` = 0.
+    patch(torch.cuda, "current_stream", _current_stream0)
+    # P13b: torch._C._cuda_getCurrentRawStream(device 0), the raw handle of the same stream.
+    patch(torch._C, "_cuda_getCurrentRawStream", _current_raw_stream0)
+
+    # P15: the DSL's own device-attribute query
+    # (base_dsl.runtime.cuda.get_device_attribute: cuDeviceGet + cuDeviceGetAttribute) on
+    # the CPU host. A launch with min_blocks_per_mp > 1 asks it for the shared memory per
+    # multiprocessor to set the kernel's preferred carveout (cutlass_dsl/cutlass.py
+    # _build_kernel_attrs); answered as an SM100 device does (233472 bytes per SM, 232448
+    # opt-in per block, as P1's properties); any other attribute raises.
+    from cutlass.base_dsl.runtime import cuda as dsl_cuda
+
+    attr = dsl_cuda.cuda.CUdevice_attribute
+    known = {
+        attr.CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_MULTIPROCESSOR: 233472,
+        attr.CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN: 232448,
+        attr.CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT: num_sms,
+    }
+
+    def device_attribute(attribute, device_id: int = 0):
+        if device_id != 0 or attribute not in known:
+            raise RuntimeError(
+                f"get_device_attribute({attribute!r}, device {device_id}): not modeled "
+                "by the CPU-only dump"
+            )
+        return known[attribute]
+
+    patch(dsl_cuda, "get_device_attribute", device_attribute)
 
     hw = cutlass.utils.HardwareInfo
     patch(hw, "__init__", lambda self, device_id=0: None)
@@ -1263,7 +1434,9 @@ def installed(num_sms: int, lineinfo_check: bool = False):
         def launch(*call_args, **call_kwargs):
             positional = tuple(_positional(fn, call_args, call_kwargs))
             with rec.reads.paused():
-                torch_args = _torch_args(positional, cute_runtime._Tensor)
+                torch_args = _torch_args(
+                    positional, cute_runtime._Tensor, lambda v: _pointee(v, rec.reads)
+                )
                 args = [describe(a) for a in torch_args]
                 tensors = [a for a in _flat(torch_args) if isinstance(a, torch.Tensor)]
                 described = [d for d in _flat(args) if d["kind"] == "tensor"]

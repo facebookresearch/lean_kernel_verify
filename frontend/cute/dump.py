@@ -280,7 +280,7 @@ def _run(
         host_rejection,
     )
     from ..ttgir.host_reads import HostReads  # noqa: PLC0415
-    from . import host_patches, stage  # noqa: PLC0415
+    from . import host_patches, placement, stage  # noqa: PLC0415
 
     builder = _load_builder(case_path, case["builder"])
     entry = _resolve(case["entry"])
@@ -314,8 +314,12 @@ def _run(
                 continue
             first, first_read = len(rec.launches), len(rec.reads.reads)
             record = {"name": inp["name"]}
-            with rec.reads:
+            # P14: the builder's tensors stand for tensors on CUDA
+            # device 0 and CUDA placement requests are served on the CPU, as the TLX/Triton
+            # dump's CudaOnCpu does (placement.py).
+            with placement.CudaOnCpu(), rec.reads:
                 args, kwargs, record["meta"] = builder(inp)
+                placement.mark_tensors((args, kwargs))
                 try:
                     entry(*args, **kwargs)
                 except Exception as e:  # noqa: BLE001 - the host refusing an input is a result
