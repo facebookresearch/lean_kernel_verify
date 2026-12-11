@@ -334,14 +334,15 @@ def _below(tr, g, k: int) -> bool:
     """g holds no address and no bit at k or above (unswizzle: a swizzle term computed apart
     from the address, e.g. a loop counter's bits `c << 5`): its bits that may be one
     (expr._ones), each basic induction variable of the role's loops (Translator.iv_steps)
-    masked to the bits its bounds leave (iv_bounds, which records the use)."""
+    masked to the bits its bounds leave (iv_range: over its loop's trips, which a latch
+    test `c != 4` may bound; it records the use)."""
     if E.reserved(g):  # (an address base or another value the frontend resolves)
         return False
     mapping = {}
     for n in E.free_vars(g):
         if n in tr.iv_steps:
             w = tr.iv_steps[n][2]
-            b = tr.iv_bounds(E.var(n, w))
+            b = tr.iv_range(n)
             if b is None or b[0] < 0:
                 return False
             mapping[n] = E.bin(

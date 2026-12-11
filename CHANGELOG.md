@@ -747,3 +747,7 @@ First public release.
   footprints over the induction variables' bounds met with their own (a staging buffer
   indexed by LLVM's `t srem 2^j` of a loop counter misses the alloc slot); the pruning keeps
   the sources' own bounds (`tests/ptx/test_bulk.py` `InductionBoundsOfSources`).
+- PTX translation: a `while` loop whose latch test is `c != ub` (ub - lb a multiple of the
+  step) or `c <u ub` bounds its counter by its trips for swizzle terms (`Translator.iv_range`);
+  the loop's translation is unchanged (`tests/ptx/test_handoffs.py`
+  `test_swizzle_by_a_counter_below_the_alignment`).

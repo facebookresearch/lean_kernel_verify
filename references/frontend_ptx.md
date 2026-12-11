@@ -968,9 +968,11 @@ A shared-memory address swizzled as the CuTe DSL's layouts are, (base + off) ^
 g(base + off) with g reading and setting only bits below the symbol's alignment, is
 base + (off ^ g(off)), and so is (base + off) ^ g for a g that holds no address and has
 no bit at or above the alignment (a swizzle term computed apart, e.g. a loop counter's
-`c << 5`; its bits from `expr._ones`, each induction variable masked to its bounds:
-`bulk._below`) (`bulk.unswizzle`, P1-2 passes and translations with handoff channels
-only: elsewhere such an address is data). A TMA through a packed sub-byte descriptor covers its shared image: 16U4_ALIGN16B
+`c << 5`; its bits from `expr._ones`, each induction variable masked to its bounds over
+its loop's trips, which a `while`'s latch test `c != 4` or `c <u 4` bounds as a counted
+loop's would: `bulk._below`, `Translator.iv_range`, `_latch_count`) (`bulk.unswizzle`,
+P1-2 passes and translations with handoff channels only: elsewhere such an address is
+data). A TMA through a packed sub-byte descriptor covers its shared image: 16U4_ALIGN16B
 and 16U6_ALIGN16B put each 8 / 12 packed bytes at the start of 16 shared bytes,
 16U4_ALIGN8B packs them (measured: `tests/ptx/test_gpu_tma_subbyte.py`). A
 `smem_write` that cannot meet any store source of its symbol is dropped, and so are the

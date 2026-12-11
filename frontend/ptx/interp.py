@@ -428,6 +428,8 @@ class Translator:
         # basic induction variable (iv_bounds); after its loop, with loop ("exit", name)
         # and one trip more (its exit value)
         self.iv_steps: dict = {}
+        # id(loop) -> the trips its latch test bounds a `while` to (_latch_count, iv_range)
+        self.loop_trips: dict = {}
         # slot name -> (entry, step, width, loop, budget) for every uniform slot whose
         # loop's back edges add the step (one `add r, r, step`, or `mov r, t` of one
         # `add t, r, step`, writes it in the loop), whatever its entry, during its loop
@@ -1482,6 +1484,10 @@ class Translator:
         counted = self._counted(node, carried)
         if counted is not None:
             carried = [r for r in carried if r != counted[0]]
+        else:  # a `while` whose latch test bounds its trips (iv_range)
+            got = self._latch_count(node, carried)
+            if got is not None:
+                self.loop_trips[id(node)] = -(-(got[2] - got[1]) // got[3])
         kinds = [None] * len(carried)
         caps = [None] * len(carried)  # trailing zeros assumed for offset slots
         seeds = [None] * len(carried)  # entry values of registers read after it only
@@ -1544,6 +1550,17 @@ class Translator:
         latch test, constant step > 0 and ub, and iv constant on entry with lb < ub and
         no i32 wrap of its last value: then `for iv in [lb, ub) step step` runs the same
         iterations. Else None (a `while`)."""
+        got = self._latch_count(node, carried)
+        if got is None or got[5] != "lt.s32":
+            return None
+        return (*got[:5], self.fresh("i"))
+
+    def _latch_count(self, node: R.Loop, carried: list):
+        """(register, lb, ub, step, latch If, test) of a rotated counted loop as _counted
+        takes it, its test `iv <s ub` ("lt.s32", _counted's `for`), `iv <u ub` with lb >= 0
+        ("lt.u32", the same test) or `iv != ub` with ub - lb a multiple of step ("ne": iv
+        reaches ub exactly, LLVM's test of a loop of known trips); the loop runs at most
+        (ub - lb) / step trips (rounded up) whichever it is. Else None."""
         latch = node.body[-1] if node.body else None
         if (
             not isinstance(latch, R.If)
@@ -1560,13 +1577,17 @@ class Translator:
         if not defs or defs[-1][1].guard is not None:
             return None
         k_setp, setp = defs[-1]
-        want = "setp.lt.s32" if cont_is_p else "setp.ge.s32"
+        m = re.fullmatch(r"setp\.(lt|ge|ne|eq)\.([su]32|b32)", setp.opcode)
         if (
-            setp.opcode != want
+            m is None
+            or len(setp.operands) != 3
             or setp.operands[1][0] != "reg"
             or setp.operands[2][0] != "imm"
+            or (m[1] in ("lt", "ge") and m[2] == "b32")
+            or (m[1] in ("lt", "ne")) != cont_is_p
         ):
             return None
+        test = "ne" if m[1] in ("ne", "eq") else f"lt.{m[2]}"
         iv, ub = setp.operands[1][1], setp.operands[2][1]
         incs = [
             i
@@ -1586,9 +1607,11 @@ class Translator:
         if lb is None or not E.is_const(lb) or not lb[2] < ub:
             return None
         lb = lb[2]
+        if (test == "lt.u32" and lb < 0) or (test == "ne" and (ub - lb) % step):
+            return None  # (an unsigned test of a negative start; iv stepping over ub)
         if lb + -(-(ub - lb) // step) * step > 2**31 - 1:
             return None
-        return iv, lb, ub, step, latch, self.fresh("i")
+        return iv, lb, ub, step, latch, test
 
     def _loop_once(self, node, carried, kinds, caps, seeds, counted, steps):
         ivs, iv_steps, budget, loose = steps
@@ -1874,6 +1897,21 @@ class Translator:
         inside = E.bin("and", E.cmp("sge", o, E.const(lo, 64)),
                        E.cmp("sle", o, E.const(hi - nbytes, 64)))  # fmt: skip
         self.assume(inside, what)
+
+    def iv_range(self, n: str):
+        """Signed bounds of basic induction variable n (iv_steps) over its loop's trips, the
+        budget or fewer where its loop's latch test bounds them (loop_trips, _latch_count),
+        recording the use (iv_used); None if n is none or its values leave its width."""
+        v = self.iv_steps.get(n)
+        if v is None:
+            return None
+        entry, step, w, loop, budget = v
+        trips = min(budget, self.loop_trips.get(loop, budget))
+        ends = (entry, entry + step * max(trips - 1, 0))
+        if not (-(1 << (w - 1)) <= min(ends) and max(ends) < 1 << (w - 1)):
+            return None
+        self.iv_used.add(n)
+        return min(ends), max(ends)
 
     def iv_bounds(self, e):
         """Signed bounds of e from the basic induction variables (iv_steps), or None (a

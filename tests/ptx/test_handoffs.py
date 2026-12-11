@@ -1223,6 +1223,21 @@ class CuteRoles(unittest.TestCase):
         f = run_sched(CUTE_COUNTER_SWIZZLE.replace("shl.b32 %r53, %r56, 5;",
                                                    "shl.b32 %r53, %r56, 9;"))  # fmt: skip
         self.assertIn("may overwrite the handoff channel %extern+16", refusal(f))
+        # the inner loop's test as LLVM also writes it, `c != 4` or `c <u 4`: counted too;
+        # `c != 5` with c stepping by 2 never holds (a `while`: c's bounds are the budget's)
+        for test, ok in (("setp.ne.s32 %p8, %r56, 4;", True), ("setp.lt.u32 %p8, %r56, 4;", True),
+                         ("setp.ne.s32 %p8, %r56, 5;", False)):  # fmt: skip
+            with self.subTest(test):
+                body = CUTE_COUNTER_SWIZZLE.replace("setp.lt.s32 %p8, %r56, 4;", test)
+                if not ok:
+                    body = body.replace(
+                        "add.s32 %r56, %r56, 1;", "add.s32 %r56, %r56, 2;"
+                    )
+                f = run_sched(body)
+                if ok:
+                    self.check(f)
+                else:
+                    self.assertIn("may overwrite the handoff channel", refusal(f))
 
     def test_footprints_use_the_induction_variables(self) -> None:
         # i >= 0 (an induction variable), so 2 i has no sign bias and the remainder is in
