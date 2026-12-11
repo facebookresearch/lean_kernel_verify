@@ -185,7 +185,7 @@ def execute(st: State, tr, i, mn: str, maybe: bool = False) -> None:
         kind = "bulk_reduce" if mn.startswith("cp.reduce") else "bulk"
         return store(st, tr, i, kind, i.operands[1], _size(st, tr, i, 2))
     kind = interp.shared_write(mn)
-    if kind in ("st.async", "bulk.cluster"):  # into another CTA, or the issuing one
+    if kind in ("st.async", "red.cluster", "bulk.cluster"):  # into a CTA of the cluster
         return _into_cta(st, tr, i, mn, kind)
     if kind == "bulk.load":
         return landing(st, tr, i, i.operands[0], _size(st, tr, i, 2), proxy=True)
@@ -207,9 +207,10 @@ def execute(st: State, tr, i, mn: str, maybe: bool = False) -> None:
 
 
 def _into_cta(st: State, tr, i, mn: str, kind: str) -> None:
-    """st.async / red.async (`st.async`, generic-proxy writes) and a shared::cluster bulk
-    copy or reduce (`bulk.cluster`, which lands through the async proxy; PTX ISA): a write
-    into another CTA of the cluster, or the issuing one."""
+    """st.async / red.async (`st.async`) and red.shared::cluster (`red.cluster`, no
+    mbarrier), generic-proxy writes, and a shared::cluster bulk copy or reduce
+    (`bulk.cluster`, which lands through the async proxy; PTX ISA): a write into another
+    CTA of the cluster, or the issuing one."""
     cluster_copy = kind == "bulk.cluster"
     nbytes = _size(st, tr, i, 2) if cluster_copy else interp.write_bytes(i.opcode)
     holder = None

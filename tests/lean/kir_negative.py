@@ -447,6 +447,30 @@ def split_putter(k):  # handoff: the putter as two parts of one role group
 
 MUTATIONS = [
     (
+        "pipeline_ok",
+        "spins that are no list (KIR change 29)",
+        lambda k: k.update(spins={"role": "producer", "loc": "k.py:1", "line": 3}),
+        "expected a non-empty list",
+    ),
+    (
+        "pipeline_ok",
+        "no spins in a spins list",
+        lambda k: k.update(spins=[]),
+        "expected a non-empty list",
+    ),
+    (
+        "pipeline_ok",
+        "a spin of a role the KIR does not have",
+        lambda k: k.update(spins=[{"role": "nobody", "loc": "k.py:1", "line": 3}]),
+        "expected {role: a role's name",
+    ),
+    (
+        "pipeline_ok",
+        "a spin without its PTX line",
+        lambda k: k.update(spins=[{"role": "producer", "loc": "k.py:1"}]),
+        "expected {role: a role's name",
+    ),
+    (
         "inval_lifetime",
         "an inval without its index (KIR change 26)",
         lambda k: next(e for e in k["roles"][0]["body"] if e.get("ev") == "inval").pop(
@@ -866,6 +890,11 @@ MUTATIONS = [
 # (fixture, description, mutation): valid KIR after the mutation
 ACCEPTED = [
     ("handoff", "the putters of a channel: the parts of one role group", split_putter),
+    (
+        "pipeline_ok",
+        "spins (KIR change 29)",
+        lambda k: k.update(spins=[{"role": "consumer", "loc": "k.py:1", "line": 3}]),
+    ),
     ("pipeline_ok", "target sm_103", lambda k: k.update(target="sm_103")),
     (
         "pipeline_ok",
@@ -902,6 +931,14 @@ ACCEPTED = [
 
 
 P1_MUTATIONS = [
+    (
+        "s2t_race",
+        "spins in a P1 KIR (KIR change 29)",
+        lambda k: k.update(
+            spins=[{"role": k["roles"][0]["name"], "loc": "k.py:1", "line": 3}]
+        ),
+        "only a P0 KIR has 'spins'",
+    ),
     (
         "s2t_race",
         "zero base with 256 columns",

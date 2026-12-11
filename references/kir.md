@@ -354,6 +354,20 @@ follow items 1 to 3, 6 and 8.
     no role can run first in, are a limit. `frontend/kir.py` no longer refuses a putter's
     read; the PTX translation finds such channels in further translations (frontend_ptx.md,
     "Handoffs").
+29. **Spins on shared memory.** A P0 KIR may carry a top-level `spins`, a non-empty list
+    of `{"role", "loc", "line"}`: per spin on shared memory the translation dropped
+    (frontend_ptx.md "Control flow": a loop that waits until another thread's write of a
+    shared-memory word passes its exit test), the role that runs it, its loc and the PTX
+    line of its first instruction. Such a spin is assumed to end. Lean reads only whether
+    the field is present (`emit_lean.py` emits `spins := true`, IR.lean's `Kernel.spins`):
+    a dropped spin synchronizes where the role traces show nothing, so the representative
+    claim order counts no claim as quiet (Eval.lean `claimQuiet`, specs.md "P0-7");
+    `scripts/lkv.py` reports a PASS of P0-2 and
+    of P0-7 on the KIR as UNDECIDED, naming each spin, and notes on a FAIL that it assumes
+    they end (specs.md "Undecided specs: spins on shared memory"). `frontend/kir.py` rejects
+    it in a P0-6 or P1 KIR, a value that is no non-empty list, and an entry that is no
+    object of exactly those fields with `role` a role of the KIR, `loc` a string and `line`
+    a positive int. Old KIR stays valid and is decided as before.
 34. **P0-6 capture fields (informational).** A P0-6 KIR's `nbar` may carry `captured` (an
     integer: the warp-specialize capture bytes the barrier pass forwarded to a worker as
     known values, frontend_ptx.md "The P0-6 barrier pass"; absent: none) and
@@ -435,6 +449,9 @@ follow items 1 to 3, 6 and 8.
 - `representative` (optional, change 18): `["claims"]` when the KIR's claims take the
   representative schedule (the claiming CTAs claim in turn, specs.md "P0-7"); required
   with `gclaim` events. `scripts/lkv.py` reports every PASS of such a KIR UNDECIDED.
+- `spins` (optional, change 29, a P0 KIR only): the spins on shared memory the translation
+  dropped, `[{"role", "loc", "line"}]`, assumed to end. `scripts/lkv.py` reports a PASS of
+  P0-2 and of P0-7 on such a KIR UNDECIDED.
 - `cluster` (optional, change 11): the thread-block cluster dims, three
   positive ints (default `[1, 1, 1]`, no clusters). Consecutive CTAs form a
   cluster: CTA `(x, y, z)` is in cluster `(x / cx, y / cy, z / cz)` with rank

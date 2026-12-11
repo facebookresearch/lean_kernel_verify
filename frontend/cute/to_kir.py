@@ -1062,12 +1062,13 @@ def translate_ptx(case: dict, dump: dict, recs: list, launches: list, las: list)
     v, text, fn, records, table, module, pol = _ptx_pass(
         case, dump, recs, launches, las
     )
-    facts = _ptx("translate").translate(text, fn.name, records, pol, module)
+    T = _ptx("translate")
+    facts = T.translate(text, fn.name, records, pol, module)
     if facts.refusals:
         where = Path(recs[0]["ptx"]["file"]).name
         refusal = facts.refusals[0]
         raise Unsupported("PTX", where, refusal["msg"], kind=refusal["kind"])
-    return v, v.assemble(facts, table, launches, records)
+    return v, v.assemble(facts, table, launches, records) | T.p0_top(facts)
 
 
 def _ptxas(rec: dict) -> str | None:

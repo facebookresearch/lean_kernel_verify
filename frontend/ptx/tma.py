@@ -166,9 +166,10 @@ PREFIXES = ("cp.async.bulk", "cp.reduce.async.bulk", "tensormap.")  # mem.py rou
 # st/atom/red and atom/red.shared (compared with the buffers' bytes) and tensormap.replace
 # (a buffer's own): stmatrix, cp.async, TMA and bulk copies and bulk reduces into shared
 # memory, mbarrier objects (a tcgen05.commit arrives on one), tcgen05.alloc's address, a
-# CLC response, st.async/red.async.
+# CLC response, st.async/red.async, red.shared::cluster.
 CLOSE_ALL = frozenset({"stmatrix", "cp.async", "bulk.load", "bulk.cluster", "st.async",
-                       "tma.load", "clc", "tcgen05.alloc", "mbarrier.inval", "mbarrier"})  # fmt: skip
+                       "red.cluster", "tma.load", "clc", "tcgen05.alloc", "mbarrier.inval",
+                       "mbarrier"})  # fmt: skip
 # The compilers whose TMA / bulk issuing (module doc) was measured on hardware: CuTe DSL
 # 4.4.2's embedded nvPTXCompiler, DSL 4.6.1's, Triton's ptxas-blackwell (CUDA 13.3), CUDA
 # 13.0 and 12.8 ptxas (12.8 on sm_100a only: it cannot target sm_103a).

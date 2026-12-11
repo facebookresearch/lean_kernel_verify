@@ -2284,11 +2284,14 @@ def takenWords (r : Run) : Std.HashSet Word := Id.run do
 
 /-- CTA `ci`'s claims on word `w` are quiet: every role of the CTA that claims on `w` makes no
 event after its first claim on `w` that may let another role or CTA synchronize with it
-(`mayRelease`; `taken`: `takenWords`), its trace did not stop early, and the CTA is in no
-`Input.syncGroups` group (whose synchronization the trace does not show). Then no event of
+(`mayRelease`; `taken`: `takenWords`), its trace did not stop early, the CTA is in no
+`Input.syncGroups` group and the KIR drops no spin (KIR change 29: `Kernel.spins`), whose
+synchronization the traces do not show. Then no event of
 another role or CTA follows such a claim in every execution: the claim can be delayed past any
 other CTA's claim, so its turn is free. -/
 def claimQuiet (r : Run) (taken : Std.HashSet Word) (ci : Nat) (w : Word) : Bool := Id.run do
+  -- KIR change 29: dropped spins on shared memory synchronize where the traces show nothing
+  if r.host.kernel.spins then return false
   if r.host.input.syncGroups.any (fun g => g.length > 1 && g.contains ci) then return false
   let some c := r.ctas[ci]? | return false
   let wide := fun (w' : Word) => r.host.syncWidth w'.t == 64

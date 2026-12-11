@@ -13,3 +13,4 @@ claims the representative claim order: CTA 0 reaches CTA 1 (tagged words, cluste
 claim_turns the representative claim order: CTA 1 reaches CTA 0 (tagged words, cluster or protocol region), but claims on ctr[0] 1 time(s) in turn 1 against turn 0
 stale st.py:23: cta (1,0,0) role w: tagged word mail[0]: the store of tag 2 carries data, not the integer this take's value is used as
 cluster_tickets the representative claim order: CTA 1 reaches CTA 0 (tagged words, cluster or protocol region), but claims on cnt[0] 1 time(s) in turn 1 against turn 0
+cluster_tickets_spins the representative claim order: CTA 1 reaches CTA 0 (tagged words, cluster or protocol region), but claims on cnt[0] 1 time(s) in turn 1 against turn 0

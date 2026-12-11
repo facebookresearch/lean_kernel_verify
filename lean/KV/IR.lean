@@ -375,6 +375,10 @@ structure Kernel where
   a spin accepted are those of the stores its test accepts and claims take the representative
   schedule; Eval.lean `evalWitness` evaluates it, and only its certain findings count. -/
   witness : Bool := false
+  /-- KIR change 29: the KIR's `spins` (spins on shared memory the translation dropped) is
+  present: synchronization the role traces do not show, so Eval.lean's `claimQuiet` counts
+  no claim as quiet. -/
+  spins : Bool := false
   deriving Repr
 
 /-- P0-3 target region of one output tensor: rows of its segment dim (dim 0 without

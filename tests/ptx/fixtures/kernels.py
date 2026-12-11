@@ -104,7 +104,8 @@ def kir_errors(facts) -> list:
                             "metadata": True})  # fmt: skip
             metadata[n] = [0] * 4 ** len(strides)
     obj = {"kir_version": 1, "kernel": "k", "source": "k.py", "ir": "ptx", "target": "sm_100",
-           **T.p1_top(facts),  # a P1 pass's: tmem (P1-1), p1 and cta_threads (P1-2)
+           # a P1 pass's: tmem (P1-1), p1 and cta_threads (P1-2); else a P0 pass's spins
+           **(T.p1_top(facts) or T.p0_top(facts)),
            **({"cluster": list(facts.cluster)} if facts.cluster != (1, 1, 1) else {}),
            **({"representative": list(facts.representative)} if facts.representative else {}),
            "grid": [{"e": "const", "w": 32, "v": 1}] * 3,

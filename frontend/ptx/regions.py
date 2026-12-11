@@ -39,6 +39,16 @@ instruction says) becomes a tree of
                             also reads global words with strong loads, ends once its
                             timer passes a deadline, and each load repeats an access of
                             the role before it (interp.py `_polled`)
+    Spin(header, exit, blocks, loads, branch)
+                            a spin on shared memory (_spin; `delays`, as Delay): a loop
+                            of one block (or one and a `bra` back to it) of integer
+                            computation and strong loads (`.relaxed`, `.acquire`,
+                            `.volatile`) of shared memory at addresses that do not change
+                            from one trip to the next, whose exit test derives from those
+                            loads: only another thread's write can end it, e.g. CuTe's
+                            `while ld.acquire(counter) <= done: pass`. No other memory
+                            access, event, warp collective or timer. interp.py translates
+                            it as nothing (`run_spin`); its end is assumed, not checked
     Wait(instr, header)     the blocking wait pseudo-instruction (_wait): a loop
                             that is exactly `L: try_wait.parity p, [a], ph(, hint); @!p bra
                             L` or `L: try_wait...; @p bra D; bra L; D:`, or Triton's `L:
@@ -99,6 +109,15 @@ class Delay:
     exit: str
     blocks: frozenset
     loads: tuple = ()  # a timed poll's loads (_poll)
+
+
+@dataclass
+class Spin:
+    header: str
+    exit: str
+    blocks: frozenset
+    loads: tuple  # its strong ld.shared instructions
+    branch: parse.Instr  # the header's last instruction, `@p bra`: its exit test
 
 
 @dataclass
@@ -523,6 +542,9 @@ class _Scope:
         loads = _poll(g, h) if g.delays else None
         if loads:
             return Delay(h, g.exit[h], g.loops[h], tuple(loads))
+        spin = _spin(g, h) if g.delays else None
+        if spin is not None:
+            return spin
         return Loop(h, _Scope(g, h).seq(h, EXIT), g.exit[h], g.loops[h])
 
 
@@ -669,6 +691,97 @@ def _ends_by_time(g, h, blk, instrs, written) -> bool:
     if neg:  # exits once p is false: p = t & x, t false once past
         return cmp(p, False) or (join == "and" and any(cmp(q, False) for q in arms))
     return cmp(p, True) or (join == "or" and any(cmp(q, True) for q in arms))
+
+
+def _spin(g, h):
+    """Spin(...) if the loop at h is a spin on shared memory, else None: its shape is one
+    block, or one and a block of just `bra h` (_spin_branch); its other instructions are
+    `nanosleep`, integer value rows and strong loads of shared memory (_spin_loads), each at
+    an address the same on every trip (_fixed_at); and the branch's predicate derives from
+    those loads (an exit that does not is no data: such a loop translates as any other)."""
+    br = _spin_branch(g, h)
+    body = g.instrs(h)[:-1]
+    loads = _spin_loads(body) if br is not None else None
+    if not loads or not all(_fixed_at(body, i) for i in loads):
+        return None
+    dep = {r for i in loads for r in dests(i)}  # what derives from the loads
+    changed = True
+    while changed:
+        changed = False
+        for i in body:
+            if reads_of(i) & dep and not set(dests(i)) <= dep:
+                dep.update(dests(i))
+                changed = True
+    if br.guard[0] not in dep:
+        return None
+    return Spin(h, g.exit[h], g.loops[h], tuple(loads), br)
+
+
+def _spin_branch(g, h):
+    """The `@p bra` that ends the header of the loop at h if the loop is `L: ...; @p bra L`
+    or `L: ...; @p bra D; bra L; D:`, else None (_spin)."""
+    blk, ins, ex = g.loops[h], g.instrs(h), g.exit[h]
+    br = ins[-1] if ins else None
+    if br is None or br.base != "bra" or br.guard is None or br.operands[0][0] != "sym":
+        return None
+    target = br.operands[0][1]
+    if blk == {h}:
+        return br if target == h and g.succ[h] == (h, ex) else None
+    if len(blk) != 2:
+        return None
+    (m,) = blk - {h}
+    tail = g.instrs(m)
+    ok = (target == ex and g.succ[h] == (ex, m) and g.succ[m] == (h,) and len(tail) == 1
+          and tail[0].base == "bra" and tail[0].guard is None)  # fmt: skip
+    return br if ok else None
+
+
+def _spin_loads(body: list):
+    """The loads of a spin's body if it holds only `nanosleep`, integer value rows (no warp
+    collective, no timer or performance counter) and unguarded scalar strong loads of
+    shared memory (`ld{.relaxed,.acquire,.volatile}...shared{::cta}`), else None (_spin)."""
+    loads = []
+    for i in body:
+        try:
+            cls = ops.classify(i)[0]
+        except ops.UnknownInstruction:
+            return None
+        mn = ops.mnemonic(i.opcode)
+        if mn == "ld.shared":
+            if not ops.strong(i.opcode) or i.guard is not None or len(dests(i)) != 1:
+                return None
+            loads.append(i)
+        elif mn != "nanosleep" and (
+            cls != "value" or mn.split(".")[0] in _COLLECTIVES
+            or any(op[0] == "sreg" and _ticks(op[1]) for op in i.operands)
+        ):  # fmt: skip
+            return None
+    return loads
+
+
+def _ticks(sreg: str) -> bool:
+    """A special register whose value changes while a thread runs: a timer or a
+    performance-monitoring counter (ISA: Special Registers)."""
+    return sreg in TIMERS or re.fullmatch(r"%pm\d+(_64)?", sreg) is not None
+
+
+def _fixed_at(body: list, load) -> bool:
+    """The address of `load`, an instruction of the straight-line loop body `body` (its
+    trips run it in order), is the same on every trip: a symbol or immediate base, or a
+    register that holds one value there on every trip: one the loop never writes, or one
+    an unguarded value instruction before `load` wrote from such registers alone (a
+    register the trip writes only after `load` still holds the previous trip's value, or on
+    the first trip the one from before the loop)."""
+    base = load.operands[1][1] if load.operands[1][0] == "mem" else None
+    if base is None or base[0] != "reg":
+        return base is not None
+    fixed = {r for i in body for r in reads_of(i)} - {r for i in body for r in dests(i)}
+    for i in body:
+        if i is load:
+            return base[1] in fixed
+        same = i.guard is None and i.base != "ld" and reads_of(i) <= fixed
+        fixed = fixed | set(dests(i)) if same else fixed - set(dests(i))
+    return False
 
 
 def _wait(g, h):

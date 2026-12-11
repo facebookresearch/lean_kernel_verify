@@ -634,6 +634,7 @@ def emit(
     out += ["  witness := true"] * (
         k.get("nbar", {}).get("witness") is True
     )  # change 23
+    out += ["  spins := true"] * bool(k.get("spins"))  # change 29
     out.append("")
     inputs = []
     elision = llist(map(lstr, k["case"].get("elision_flags", [])))

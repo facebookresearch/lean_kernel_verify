@@ -137,6 +137,10 @@ Rules of kir.md beyond its field tables, which lean/KV relies on:
   `sym` written outside the P1-2 events, `what` naming the writes; on an input where the
   bytes the store reads, [src, src + bytes) with `src` read signed, meet a run, P1-2 is
   undecided (the store's order with those writes is not modeled). Nothing else reads it.
+* Spins (kir.md, change 29): a P0 KIR (no "nbar", "tmem" or "p1") may carry "spins", a
+  non-empty list of {"role": a role's name, "loc": a string, "line": a positive int}: the
+  spins on shared memory the translation dropped, assumed to end (lkv.py reports P0-2 and
+  P0-7 undecided on it). Lean does not read it.
 * P0-6 witness KIR (kir.md, change 23; file suffix .nbw.json): a P0-6 KIR whose "nbar" has
   "witness" true (a boolean) may also declare sync tensors and carry `gsig` and `gclaim` (then
   "representative"), and only it has `gtake` {"tensor", "index", "accept", "var", "w"} (the
@@ -293,6 +297,7 @@ TOP_FIELDS = {
 }
 TOP_OPTIONAL = {"target", "compiler", "tmem", "cluster", "nbar", "p1", "cta_threads"}
 TOP_OPTIONAL |= {"representative"}  # change 18: the claims' representative schedule
+TOP_OPTIONAL |= {"spins"}  # change 29: spins on shared memory translated as nothing
 CLUSTER_FIELDS = ("cta", "cta_mask")
 TENSOR_FIELDS = {
     "name",
@@ -1441,7 +1446,27 @@ class _Checker:
             self.err("$.representative", "expected a list of 'claims'")
         elif self.claims and "claims" not in rep:
             self.err("$.representative", "a KIR with gclaim events names 'claims'")
+        if "spins" in k:
+            self.spins(k)
         self.case(k["case"])
+
+    def spins(self, k):
+        """Change 29: a P0 KIR's `spins`, a non-empty list of {"role": a role's name, "loc":
+        a string, "line": a positive int (the spin's PTX line)}."""
+        sp = k["spins"]
+        if any(f in k for f in ("nbar", "tmem", "p1")):
+            self.err("$.spins", "only a P0 KIR has 'spins'")
+        rs = k["roles"] if isinstance(k["roles"], list) else []
+        roles = {tag(r, "name") for r in rs} - {None}
+        if not isinstance(sp, list) or not sp:
+            self.err("$.spins", "expected a non-empty list")
+            return
+        for j, x in enumerate(sp):
+            if not (isinstance(x, dict) and set(x) == {"role", "loc", "line"}
+                    and tag(x, "role") in roles and isinstance(x["loc"], str)
+                    and is_int(x["line"]) and x["line"] >= 1):  # fmt: skip
+                self.err(f"$.spins[{j}]", "expected {role: a role's name, loc: a string, "
+                                          "line: a positive int}")  # fmt: skip
 
     def tensor(self, path, t, host):
         is_desc = isinstance(t, dict) and t.get("kind") == "desc"

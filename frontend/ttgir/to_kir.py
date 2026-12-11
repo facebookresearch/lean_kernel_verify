@@ -1696,8 +1696,7 @@ def build_ptx(
                     synthetic=facts.values)  # fmt: skip
     if geometry is not None:
         doc["case"]["name"] += geometry_suffix(geometry)
-    if p1:
-        doc |= T.p1_top(facts)
+    doc |= T.p1_top(facts) if p1 else T.p0_top(facts)
     if facts.representative:  # kir.md change 18
         doc["representative"] = list(facts.representative)
     return (doc, results) if p1 else doc

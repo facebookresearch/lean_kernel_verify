@@ -199,7 +199,9 @@ slot): a static waiter with no wait, arrival or transaction event on a slot that
 and receives TMA bytes, while another role waits on the slot. The barrier events cannot tell
 a missing wait of that role from the slots of one array split between roles by design
 (replicated or ping-pong consumers, each waiting on its own slots), so P0-2 is refuted
-without a certain counterexample there; the other rules' lines stay certain.
+without a certain counterexample there; the other rules' lines stay certain. On a P0 KIR
+with `spins` (spins on shared memory the translation dropped, assumed to end) lkv.py
+reports a PASS as UNDECIDED ("Undecided specs: spins on shared memory").
 
 Notes (`TripCount.notes`), with the slot and loc: phases that complete after the
 phase a role's last wait needs (e.g. CUTLASS `producer_tail`'s trailing
@@ -1365,8 +1367,9 @@ carries its tag, or the stores that do are never reached), a cross-CTA take in a
 the capacity. A run in which some roles are blocked and every stopped role is (`Run.hangs`)
 leaves P0-1..P0-5 undecided (`role trace(s) are blocked forever at a take of a tagged
 word`). UNDECIDED: a take not reached because an mbarrier or named-barrier wait blocks first
-(P0-2), a cross-CTA take without a `capacity`, and every verdict on a run whose cluster barrier
-ledger does not converge (the mbarrier waits' progress rests on it). Not checked: timeouts (a trap-on-timeout
+(P0-2), a cross-CTA take without a `capacity`, every verdict on a run whose cluster barrier
+ledger does not converge (the mbarrier waits' progress rests on it), and a PASS on a KIR with
+`spins` (lkv.py: "Undecided specs: spins on shared memory"). Not checked: timeouts (a trap-on-timeout
 path is taken to be never taken), fairness between resident CTAs, writers outside the launch.
 
 Protocol outcomes (frontend_ptx.md, "Protocol regions"): an input `<input>@proto:<tensor>:<v>`
@@ -1432,6 +1435,23 @@ parity of an unrelated role's trip count). The P1 specs' precise ledger
 F1/F2 within the cluster, P1-3 F1/F2) are not certain (they rest on one round's lockstep contents)
 and follow a `not decided` line; their PASS, which uses sound happens-before only, is
 unaffected.
+
+## Undecided specs: spins on shared memory
+
+The PTX translation drops a spin on shared memory, a loop whose only effect is a wait
+until another thread's write of a shared-memory word passes its exit test (CuTe's `while
+ld.acquire(counter) <= done: pass`, frontend_ptx.md "Control flow"): the KIR has no such
+words, so the spin is assumed to end, not checked, and the P0 KIR lists it in its top-level
+`spins` (kir.md change 29). Lean decides the KIR as if every spin ends: the role goes on
+past it, as past an mbarrier wait whose return P0-2 decides. Whether a spin ends is a hang
+question, so `scripts/lkv.py` (`SPIN_SPECS`) reports a PASS of P0-2 and of P0-7 on such a
+KIR as UNDECIDED, with a `not decided` line naming each spin (role, loc, PTX line), and
+keeps a FAIL, noted: in every run where the spins end it hangs or breaks the protocol as
+reported, and in one where a spin does not end the kernel hangs there. The other specs
+stand: they read the role traces as if every wait returns, a spin's included, and the
+happens-before of P0-4's phases and of P1-1..P1-3 has no edge from a spin (a missing
+order never makes them pass; they may report a pair or a stale wait that the spin
+orders).
 
 ## Evaluation errors
 

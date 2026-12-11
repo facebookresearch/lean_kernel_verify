@@ -9,6 +9,8 @@
 
 Facts of a Triton warp-specialized kernel (roles default / partition<k> with their warps,
 the barrier its default initializes and arrives on and its partition waits on), KIR-valid;
+a worker state whose region only spins on shared memory keeps its role (no padding), the
+role its `spins` entry names;
 addr marks per role (a let name used in two roles is marked only where it feeds an
 address, R5) and none on a mul.hi or sign-extension expansion; KIR locs (the innermost frame below the
 source root with the family's prefix, inherited without a loc; DSL 4.4.2's line-only
@@ -164,6 +166,22 @@ class Contract(unittest.TestCase):
             f.tensors, {"x": {"uses": ["gstore"], "metadata": False, "elem_bytes": 4}}
         )
         self.assertEqual(kir_errors(f), [])
+
+    def test_worker_that_only_spins_has_a_role(self):
+        # state 1 (warps 4, 5) spins on shared memory between its fork barriers and emits
+        # nothing: no padding (its region does more than synchronize, cfg.py), so its role
+        # stays, the one the KIR's `spins` names; as padding it had no role
+        spin = ("$PAD1:\n    barrier.sync 1;\nSPIN:\n    ld.acquire.cta.shared::cta.u32 %r40, [smem+64];\n"
+                "    setp.eq.s32 %p21, %r40, 0;\n    @%p21 bra SPIN;\n    barrier.sync 1;\n")  # fmt: skip
+        text = WS.replace("$PAD1:\n    barrier.sync 1;\n    barrier.sync 1;\n", spin)
+        f = ws_facts(text)
+        self.assertEqual(f.refusals, [])
+        self.assertEqual([(r["name"], r["warps"]) for r in f.roles],
+                         [("default", 4), ("partition0", 1), ("partition1", 2)])  # fmt: skip
+        self.assertEqual([s["role"] for s in f.spins], ["partition1"])
+        self.assertEqual(kir_errors(f), [])
+        self.assertEqual([(r["name"], r["warps"]) for r in ws_facts().roles],
+                         [("default", 4), ("partition0", 1)])  # fmt: skip
 
     def test_generic_shared_write_is_refused(self):
         # a generic store may rewrite a worker's state byte, which the dispatch

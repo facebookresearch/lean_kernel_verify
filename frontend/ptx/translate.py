@@ -233,6 +233,9 @@ class Facts:
     refusals: list = field(default_factory=list)
     # "claims" when the KIR leans on a representative schedule (gsev.py)
     representative: list = field(default_factory=list)
+    # the spins on shared memory translated as nothing: {"role", "loc", "line"} each
+    # (interp.Translator.run_spin; p0_top)
+    spins: list = field(default_factory=list)
     # policy protocols: [(proto.Region, proto.Record)] of the regions the roles reached
     protocols: list = field(default_factory=list)
 
@@ -411,6 +414,12 @@ def _p1_each_alone(
             facts = alone
         results.update(got)
     return facts
+
+
+def p0_top(facts) -> dict:
+    """The top-level fields of the P0 KIR of a P0 pass's Facts beyond the family's
+    assembly: `spins` where a role spins on shared memory (kir.md change 29)."""
+    return {"spins": list(facts.spins)} if facts.spins else {}
 
 
 def p1_top(facts) -> dict:
@@ -658,6 +667,8 @@ def _translate(
         mark_addr({"roles": [r]})
         facts.roles.append(r)
         facts.work_events += tr.work_events
+        facts.spins += [{"role": name, "loc": loc, "line": line}
+                        for line, loc in sorted(tr.spins.items())]  # fmt: skip
     loaded = {
         n["tensor"]
         for r in facts.roles

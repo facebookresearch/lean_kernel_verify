@@ -17,6 +17,7 @@ rows of the address-providing lanes); a generic ld of a shared address; the prox
 (`cluster` for no state
 space and .shared::cluster, none for .global, one thread's with `warp`); an arrive of every
 thread or of one lane per warp right after a warp sync `every` (not without the warp sync);
+the load of a spin on shared memory (translated as nothing) as thread 0's smem_read;
 a cp.async landing without `proxy`; a CLC response as an async-proxy landing naming its
 mbarrier, in a 2-CTA cluster one per CTA naming that CTA's (`cta`, KIR change 24); the
 top-level `p1` and `cta_threads`; a read disjoint from every landing pruned; P1-3's events
@@ -184,6 +185,30 @@ class Events(unittest.TestCase):
         self.assertFalse(
             {"smem_read", "proxy_fence", "smem_write"} & {e["ev"] for e in events(p0)}
         )
+
+    def test_spin_reads_its_word(self) -> None:
+        # a spin on shared memory of thread 0 (regions.Spin, translated as nothing): its
+        # load is the smem_read of its word by thread 0, once where the spin is; pruned
+        # where no landing meets the word, and none in the P0 pass
+        spin = ("    @!%p5 bra SKIP;\nSPIN:\n    ld.acquire.cta.shared::cta.u32 %r40, [%r10+64];\n"
+                "    setp.eq.s32 %p21, %r40, 0;\n    @%p21 bra SPIN;\nSKIP:\n")  # fmt: skip
+        f = p13(LOAD + spin)
+        self.assertEqual((f.refusals, [s["role"] for s in f.spins]), ([], [W0]))
+        (r,) = events(f, "smem_read")
+        self.assertEqual((r["bytes"], r["offsets"]["a"]["v"], r["warp"]["v"], r["lane"]["v"]),
+                         (4, 64, 0, 0))  # fmt: skip
+        self.assertEqual(kir_errors(f), [])
+        # its address computed in the loop before the load (the same on every trip)
+        inside = spin.replace(
+            "SPIN:\n", "SPIN:\n    mov.u32 %r41, smem;\n    add.s32 %r42, %r41, 64;\n"
+        )
+        f = p13(LOAD + inside.replace("[%r10+64]", "[%r42]"))
+        (r,) = events(f, "smem_read")
+        self.assertEqual((f.refusals, r["offsets"]["a"]["v"]), ([], 64))
+        f = p13(LOAD + spin.replace("[%r10+64]", "[%r10+3000]"))
+        self.assertEqual((f.refusals, events(f, "smem_read")), ([], []))
+        p0 = run(PRE + LOAD + spin + "\n    ret;\n", threads=128)
+        self.assertEqual((p0.refusals, events(p0, "smem_read")), ([], []))
 
     def test_reading_threads(self) -> None:
         # lane 0 of each warp: one event with a mask; the elected lane of warp 0: one thread

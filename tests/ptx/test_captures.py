@@ -18,7 +18,7 @@ asynchronous write may land after it), between the store and its first fork barr
 partition0 read it (refused); a write elsewhere leaves the capture alone. Kinds: a TMA
 landing, a cp.async and a bulk copy, a generic store through cvta.shared (the direct
 dispatch does not refuse it) or a data address (any byte), atom/red.shared, stmatrix, tcgen05.alloc's address slot, an
-st.async landing or a shared::cluster bulk reduce from the other CTA of a cluster (after
+st.async landing, a red.shared::cluster or a shared::cluster bulk reduce from the other CTA of a cluster (after
 the writer's second fork barrier: no barrier of this CTA orders it), a CLC response, mbarrier objects (their arrays, after
 every role). A footprint through a ring-buffer index (x % k as LLVM writes it) is bounded,
 unless the arithmetic may wrap at its width; one through a strength-reduced loop-carried
@@ -464,6 +464,19 @@ class Captures(unittest.TestCase):
             )
             self.assertEqual(
                 run(2, **{hook: st.replace("AT", "128")}).refusals, [], hook
+            )
+
+    def test_reduction_from_another_cta(self) -> None:
+        # red.shared::cluster into the other CTA's capture, as st.async (no mbarrier)
+        red = ("    mov.u32 %r50, %cluster_ctarank;\n    xor.b32 %r51, %r50, 1;\n"
+               "    add.s32 %r52, %r30, AT;\n    mapa.shared::cluster.u32 %r53, %r52, %r51;\n"
+               "    @{elect} red.release.cluster.shared::cluster.add.u32 [%r53], 1;\n")  # fmt: skip
+        for hook in ("late", "after"):
+            self.assertIn(
+                OVERWRITE, refusal(run(2, **{hook: red.replace("AT", "32")})), hook
+            )
+            self.assertEqual(
+                run(2, **{hook: red.replace("AT", "128")}).refusals, [], hook
             )
 
     def test_bulk_reduce_from_another_cta(self) -> None:

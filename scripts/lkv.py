@@ -183,6 +183,9 @@ GLOBAL_ON: list = []
 # Eval.lean `claimTurnsFeasible` refuses a schedule the run's cross-CTA order may contradict).
 SCHEDULE_SPECS = {"claims": tuple(LABELS + LABELS_NB + LABELS_GLOBAL + LABELS_P1)}
 SCHEDULE_WHY = {"claims": "the claiming CTAs claim in turn"}
+# kir.md change 29: the specs of hangs, which a KIR's `spins` (spins on shared memory the
+# translation dropped, assumed to end) leave undecided where they pass (_spins)
+SPIN_SPECS = ("P0-2", "P0-7")
 
 
 def labels_p0(nb=False):
@@ -770,7 +773,31 @@ def parse_lean(text, k, status):
                     f"report lists {len(s['notes']) + s['notes_more']}"
                 )
             _representative(k, label, s)
+            _spins(k, label, s)
     return [inputs[n] for n in names]
+
+
+def _spins(k, label, s):
+    """SPIN_SPECS on a KIR with `spins` (kir.md change 29): a PASS is UNDECIDED, as whether
+    each spin ends is not checked; a FAIL stays (a hang in every run where the spins end,
+    and one where a spin does not hangs there), noted."""
+    spins = k.get("spins") or ()
+    if label not in SPIN_SPECS or not spins:
+        return
+    where = ", ".join(
+        f"{x['role']} at {x['loc']} (PTX line {x['line']})" for x in spins
+    )
+    if s["outcome"] == "PASS":
+        s["outcome"] = "UNDECIDED"
+        s["counterexamples"].append({"loc": spins[0]["loc"], "context": "spin on shared memory",
+                                     "msg": f"not decided: {len(spins)} spin(s) on shared memory "
+                                            f"translated as nothing, assumed to end ({where}): "
+                                            "whether each ends is not checked"})  # fmt: skip
+    elif s["outcome"] == "FAIL":
+        s["notes"].append({"loc": spins[0]["loc"], "context": "spin on shared memory",
+                           "msg": f"the FAIL assumes that the spin(s) on shared memory end "
+                                  f"({where}); one that does not hangs there"})  # fmt: skip
+        s["note_count"] += 1
 
 
 def _representative(k, label, s):

@@ -227,6 +227,26 @@ later is emitted on each path. `interp.py` translates it:
   has (`Translator._polled`), so its bounds are checked there; else the variant is refused.
   Its convergence is trusted like the delay loop's end: every lane leaves it after the same
   number of trips.
+* A spin on shared memory is translated as nothing too (`regions.Spin`,
+  `Translator.run_spin`): a natural loop of one block, or of one and a block of just `bra`
+  back to it, holding only integer value rows, `nanosleep` and unguarded scalar strong
+  loads (`.relaxed`, `.acquire`, `.volatile`) of shared memory (`ld...shared{::cta}`),
+  each at an address that is the same on every trip (a symbol, a register the loop never
+  writes, or one the trip writes before the load from such registers alone), with no warp
+  collective, timer or performance counter, and whose exit test derives from those loads:
+  only another thread's write of the words ends it (`while ld.acquire(counter) <= done:
+  pass` on a counter another CTA bumps with `red.release.cluster.shared::cluster.add`).
+  The model has no shared-memory values, so its registers are Data after it (a root they
+  reach refuses the variant), and its end is assumed, not checked: each spin's role, loc
+  and PTX line are in the P0 KIR's top-level `spins` (kir.md change 29), on which lkv.py
+  reports a P0-2 or P0-7 PASS as UNDECIDED (`specs.md`, "Undecided specs"). Its exit test,
+  each load an unknown value (the same in every thread and trip), must be the same in
+  every thread that runs it (thread 0 alone under a thread condition, or several threads
+  with one test), on every trip until the loop's registers repeat (at most 4); else, or
+  where it reads data from before the loop, the variant is refused. Nothing orders other
+  roles after it (no event: the specs' happens-before never rests on it). In the P1 pass
+  each load is the `smem_read` of its word (P1-3), issued where the spin is. Any other
+  loop with such loads is a loop as above, whose exit on data refuses the variant.
 
 ## Threads and roles
 
@@ -1434,6 +1454,7 @@ parser cannot read, an internal error): ERROR. Common reasons:
 |---|---|
 | `data value from ... reaches ... (slice soundness)` | a dropped value (float, shared or tensor memory contents, a data load) decides an event, a branch, an address or a predicate; the origin names the instruction and line that produced it |
 | `irreducible control flow beyond the node splitting budget`, `the loop at ... exit edges`, `N ret/exit`, `guarded ret`, `trap at line N is not reached by one conditional branch` | a control-flow shape outside the supported ones |
+| `a loop under a thread-varying condition (divergent loop)`, `a loop exits or continues under a thread-varying condition (divergent loop)`, `a spin on shared memory whose exit test differs between the threads that run it (divergent loop)` | a loop that some threads of a role run and others do not, or leave on other trips; a spin on shared memory ("Control flow") is translated where its threads share one exit test |
 | `warp-specialize dispatch (<item>): ...` | a TLX dispatch that does not match the protocol (a Triton change of its lowering) |
 | `a generic write of shared memory in a warp-specialized kernel`, `atom.shared... in a warp-specialized kernel` | a TLX kernel with a switch-loop dispatch (state bytes) that writes shared memory through `cvta.shared` or a shared atomic (a direct dispatch refuses neither) |
 | `mbarrier.inval of a slot that is not a constant offset, or under a condition ...` | an inval at a dynamic slot, or under a runtime condition (any other is an `inval` event, kir.md change 26) |
@@ -1516,6 +1537,8 @@ the all-preferred geometry.
   of the putter pairs with an arrive of the getter after the get, not where they are
   ordered through a third role or a chain of slots; a ring's words whose offsets have no
   static bounds (even with the basic induction variables) make no ring.
+* A spin on shared memory ("Control flow") is assumed to end: P0-2 and P0-7 are not
+  decided on a variant with one (lkv.py), and its wait orders nothing in the model.
 * Memory ordering is not modeled: `.volatile`, `.relaxed`/`.acquire` and scopes change
   no event. A weak integer global load reads the input's recorded contents; a strong one
   (`.volatile`, `.relaxed`, `.acquire`) or a `.cv` one is Data, as another thread may

@@ -7,7 +7,7 @@
 words (a take of a stored tag, of a tag no CTA stores, of tag 0), co-residency, a take that a
 named barrier keeps its store from (a hang), claims (feasible, a CTA that stops early, CTAs
 that synchronize), last-arriver tickets, claim turns the tagged words may contradict, relay slots (written,
-unwritten), a long take chain, a take of data and tickets of the CTAs of a cluster (quiet claims).
+unwritten), a long take chain, a take of data and tickets of the CTAs of a cluster (quiet claims, none in a KIR that drops a spin).
 
     python3 -I tests/lean/gsync/make_fixtures.py OUT_DIR    (writes OUT_DIR/<fixture>.kir.json)
 
@@ -294,6 +294,16 @@ FIX["cluster_tickets"]["cluster"] = [2, 1, 1]
 FIX["cluster_tickets"]["barriers"] = [
     {"name": "cluster_barrier", "count": c(64), "num": c(1)}
 ]
+
+# The same quiet tickets in a KIR that drops a spin (KIR change 29, `spins`): synchronization the
+# traces do not show, so no claim is quiet: a limit of the model.
+FIX["cluster_tickets_spins"] = {
+    **FIX["cluster_tickets"], "kernel": "cluster_tickets_spins",
+    "source": "tests/lean/gsync/cluster_tickets_spins",
+    "spins": [{"role": "w", "loc": "cq.py:50", "line": 1}],
+    "case": {"name": "cluster_tickets_spins",
+             "inputs": [i for i in FIX["cluster_tickets"]["case"]["inputs"] if i["name"] == "quiet"]},
+}  # fmt: skip
 
 
 def fixtures():

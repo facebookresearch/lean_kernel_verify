@@ -88,7 +88,8 @@ Events (the legacy frontend's, references/frontend_cute.md "Clusters"):
 A load (TMA or bulk) must write the issuing CTA's shared memory unless it multicasts:
 a destination Remote of another rank is refused (the mbarrier must be in the destination
 CTA, and KIR has no remote tma_load). mbarrier.complete_tx and any other use of a Remote
-are gaps (ld/st/atom/red on .shared::cluster have no op table row: errors).
+are gaps (ld/st/atom on .shared::cluster have no op table row: errors; red.shared::cluster
+writes the shared memory its address names with no P0 event, interp.SHARED_WRITERS).
 
 Issuing. A remote arrive and a commit follow the ISA (per executing
 thread, as their shared::cta forms). The ptxas lowering of a multicast or cta_group::2 TMA

@@ -14,7 +14,8 @@ when it cannot meet a store source, a TMA store through an in-kernel descriptor 
 `tmap` and the cp_fenceproxy's `tmap_write`; the top-level `p1`, none without a bulk store;
 the role split by a thread-0 arrive (parts named <partition>_w<a>_<b>); a load's landing
 naming its mbarrier (`bar`, `idx`), its tma_load next; a shared::cluster bulk copy or
-reduce into the peer CTA (an `async` smem_write with `cta`); the `let`s nothing
+reduce or a red.shared::cluster into the peer CTA (an `async` smem_write with `cta`; the
+red no P0 event); the `let`s nothing
 reads dropped (a split part's per-lane loads would make their tensors metadata); a store
 several lanes of a warp execute, one event per lane; a store source with no static bounds
 listing in `misses` (KIR change 19) the runs of the objects written outside the events and of
@@ -822,6 +823,24 @@ class RemoteWrite(unittest.TestCase):
         (x,) = events(f, "smem_write")
         self.assertEqual((x["bytes"], x.get("async"), "cta" in x), (512, True, True))
         self.assertEqual(kir_errors(f), [])
+
+    def test_reduction_into_the_peer(self) -> None:
+        # red.shared::cluster through a mapa address (no mbarrier): a write of the peer's
+        # shared memory, 4 bytes per executing thread; no P0 event
+        body = self.BODY.replace(
+            "    @%p12 cp.async.bulk.shared::cluster.shared::cta.mbarrier::complete_tx::bytes "
+            "[%r32], [%r10+8192], 512, [%r33];\n",
+            "    @%p12 red.release.cluster.shared::cluster.add.u32 [%r32], 1;\n",
+        )
+        f = run(body, family="cute", threads=32, cluster=(2, 1, 1), **P12)
+        self.assertEqual((f.refusals, f.p1), ([], ["P1-2"]))
+        (x,) = events(f, "smem_write")
+        self.assertEqual((x["bytes"], x.get("async"), "cta" in x), (4, True, True))
+        self.assertEqual(kir_errors(f), [])
+        p0 = run(body, family="cute", threads=32, cluster=(2, 1, 1))
+        self.assertEqual((p0.refusals, events(p0, "smem_write")), ([], []))
+        # the mbarrier init and the bulk store's footprint
+        self.assertEqual([e["ev"] for e in events(p0)], ["bar_init", "gstore"])
 
 
 class Refusals(unittest.TestCase):

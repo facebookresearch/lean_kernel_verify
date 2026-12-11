@@ -121,7 +121,7 @@ refused where an event or a per-thread slot needs it.
 | `atom.global.{add,min,max,inc,dec,and,or,xor,exch,cas}`, `red.global.*`, generic `atom`/`red` on a global address, `red.async.global.add` | `gatomic` per issuing thread, of the vector's elements | `atom.exch` is a `gstore`; atom results are Data; red.async names no mbarrier (no completion to model) |
 | `cp.async.{ca,cg}.shared.global [d], [s], n{, src-size \| ignore-src}` | `gload` of n bytes at s per issuing thread | constant n; a src-size of 0 (or a true ignore-src) reads nothing, any other src-size must be n (a KIR assert); commit/wait groups are drops |
 | `discard.global.L2 [a], 128` | refused | a weak write of an indeterminate value to the 128-byte line (ISA: discard): its model would need the line's bounds in its tensor and a role for the tensor whose bytes it destroys (a scratch buffer) |
-| generic `ld`/`st`/`atom`/`red` on a shared address, `atom.shared.*`, `red.shared.*` (`.shared::cta` too) | none | Data (refused, if it writes, in a TLX kernel with a switch-loop dispatch: its state bytes are checked against `st.shared` only; a direct dispatch has none); through `ld`/`st`/`atom`/`red.global` or `red.async`: an error (the hardware faults) |
+| generic `ld`/`st`/`atom`/`red` on a shared address, `atom.shared.*`, `red.shared.*` (`.shared::cta` too), `red.shared::cluster.*` (the shared memory of the CTA its address names: through a mapa address another CTA's) | none | Data (refused, if it writes, in a TLX kernel with a switch-loop dispatch: its state bytes are checked against `st.shared` only; a direct dispatch has none); through `ld`/`st`/`atom`/`red.global` or `red.async`: an error (the hardware faults) |
 | `ld.local`/`st.local`, generic `ld`/`st` on a local address | none | the thread's own local memory (LLVM's `__local_depot`): a store must stay inside its variable (a KIR assert per thread); a load is the value the same thread stored at the same constant offset and width earlier in the basic block, unpredicated, else Data |
 
 An address is a tensor's base (a pointer parameter, or a pointer field of a struct
@@ -272,7 +272,7 @@ shared memory, also give these events in the P1 KIR:
 | TMA load, bulk g2s, `cp.async.{ca,cg}` | `smem_write` (`async`) of the landing (a TMA load's hardware box, a packed format's shared image; `bar`, `idx` and `leader` of its `tma_load`'s slot where it has one); a multicast TMA load: one per CTA of its constant mask (`cta`), no slot |
 | `tensormap.cp_fenceproxy` | `tmap_write` per executing warp |
 | `bar.warp.sync -1`, `elect.sync d\|p, -1` (the constant full member mask) executed by every lane of every warp of the role, not under a data predicate | `warp_sync` of the role (kir.md change 20), dropped from a role left with no store and no write; any other mask, a lane condition, part of the role or a data predicate: no event (an order left out) |
-| `st.async`, `red.async`, `cp{.reduce}.async.bulk.shared::cluster.shared` into another CTA | `smem_write` (`async`, `cta`: the destination's rank) |
+| `st.async`, `red.async`, `red.shared::cluster`, `cp{.reduce}.async.bulk.shared::cluster.shared` into another CTA | `smem_write` (`async`, `cta`: the destination's rank) |
 | `mbarrier.*` (but `mbarrier.inval`, which the P1 pass refuses), `tensormap.replace.*.shared`, `tcgen05.alloc`, `clusterlaunchcontrol.try_cancel` | no event: their bytes must miss every store source: checked statically against a source with static bounds, per input by P1-2 against one without (the store's `misses`, kir.md change 19: undecided, U5, where they meet) |
 | a global store or atomic (`gstore`, `gatomic`: `st`, `atom`, `red`, a non-tensor bulk store or reduce) into a buffer that holds a bulk store's tensormap | refused |
 
@@ -283,7 +283,7 @@ source reads and the async-proxy landings, the generic writes, the warp syncs), 
 |---|---|
 | TMA load, bulk g2s, `cp{.reduce}.async.bulk.shared::cluster.shared` into another CTA | their `smem_write`s with `proxy` `"async"`; a multicast TMA load's (no `leader`): each with its destination CTA's slot (`bar`, `idx`, `cta`) |
 | `clusterlaunchcontrol.try_cancel...` | `smem_write` (`async`, `proxy` `"async"`) of the 16-byte response at `[resp]`, naming the CLC `tma_load`'s slot; with `.multicast::cluster::all` in a cluster, one per CTA (`cta`, its slot) |
-| `cp.async.{ca,cg}`, `st.async`, `red.async` | their `smem_write`s, no `proxy` (generic proxy) |
+| `cp.async.{ca,cg}`, `st.async`, `red.async`, `red.shared::cluster` | their `smem_write`s, no `proxy` (generic proxy) |
 | `ld.shared`, generic `ld` of a shared address | `smem_read` of the vector width times the element size: one event of the executing threads (offsets over the role's threads, `mask`), or per thread |
 | `ldmatrix.sync.aligned.m8n8.x{1,2,4}`, `.m16n16.x{1,2}` | `smem_read` of 16 bytes per address-providing lane (the first 8 or 16 rows' lanes); other shapes refused |
 | `fence.proxy.async`, `.shared::cta`, `.shared::cluster`, `membar.proxy.async{...}` | `proxy_fence` (`cluster` for no state space and `.shared::cluster`): of the role where every thread executes it, else per thread; under a data predicate or a runtime lane condition refused |
@@ -338,8 +338,12 @@ Clusters (both families):
   executing thread, bytes the access's (vector width x element size; the data is not
   modeled). Outside a cluster of several CTAs, or through addresses that are not mapa
   results: refused. `mbarrier.complete_tx` and any other use of a mapa address: refused;
-  `ld`, `st`, `atom` and `red` on `.shared::cluster` have no row (an error, "Drop and
-  refuse").
+  `ld`, `st` and `atom` on `.shared::cluster` have no row (an error, "Drop and refuse").
+* `red.shared::cluster.<op> [a], v` (ISA red: a reduction into the shared memory of the
+  CTA the shared::cluster address names, with no mbarrier, e.g. a counter of another CTA
+  bumped by `red.release.cluster.shared::cluster.add.u32` through a mapa address): no P0
+  event, as `red.shared`; in the P1 pass an `smem_write` of the access's bytes (`async`,
+  and `cta` through a mapa address), as `st.async`.
 * `barrier.cluster`: an arrive of every thread on `cluster_barrier`, a frontend-made
   barrier of one slot in the CTA of rank 0 counting one arrival per thread of the cluster;
   the role's j-th wait waits for phase j (`cluster_barrier_parity`, flipped after each
@@ -405,7 +409,7 @@ Drop (no P0 event; results are Data; the P1-2 pass reads the shared-memory write
 `stmatrix`, `bar.warp.sync` and the `cp.async.bulk` commit/wait groups, the P1-3 pass also
 `ld.shared`, `ldmatrix` and the proxy fences: "TMA and bulk copies"):
 floating-point arithmetic, comparison, moves
-and conversions (`<op>.f`), `ld.shared`/`st.shared` and `atom`/`red.shared` (except the
+and conversions (`<op>.f`), `ld.shared`/`st.shared`, `atom`/`red.shared` and `red.shared::cluster` (except the
 tensormap staging buffer's zeroing, the CLC response read and a TLX worker's load of a
 warp-specialize capture the default stored, `frontend_ptx.md`, "Threads and roles"; a
 shared write still closes the staging buffers it may overlap, `frontend_ptx.md`, "TMA

@@ -59,3 +59,5 @@ cluster_tickets           private          PASS PASS PASS PASS PASS PASS
 cluster_tickets           lockstep_after   PASS PASS PASS PASS PASS PASS
 cluster_tickets           lockstep_needed  UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED
 cluster_tickets           grouped          UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED
+# The quiet tickets in a KIR that drops a spin (KIR change 29): no claim is quiet, a limit.
+cluster_tickets_spins     quiet            UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED

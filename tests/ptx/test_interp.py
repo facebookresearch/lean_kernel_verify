@@ -46,10 +46,11 @@ if __package__ in (None, ""):
     sys.modules["lkv_root"] = _root
     __package__ = "lkv_root.tests.ptx"  # noqa: A001
 
-from ...frontend.ptx import expr as E, interp, mem  # noqa: E402
+from ...frontend.ptx import expr as E, interp, mem, translate as T  # noqa: E402
 from .fixtures.kernels import (  # noqa: E402
     evaluate,
     events,
+    kernel,
     kir_errors,
     run,
     statements,
@@ -449,6 +450,138 @@ DONE:
             with self.subTest(what):
                 f = run(PRE + body + self.STORE)
                 self.assertIn("reaches a branch condition", f.refusals[0]["msg"])
+
+
+class SharedSpins(unittest.TestCase):
+    """A spin on shared memory (regions.Spin): thread 0 waits until a word in shared
+    memory, which another thread or CTA writes, exceeds n (CuTe's `while
+    ld.acquire(counter) <= done: pass`) is translated as nothing, its registers Data after
+    it, and recorded in Facts.spins (the KIR's `spins`, kir.md change 29: P0-2 and P0-7
+    undecided, lkv.py); the named barrier after it and every thread's events still run.
+    Also the rotated form, under no thread condition, and in two threads with one exit
+    test. Refused: the polled value used after the loop; threads that run it with exit
+    tests that differ, a test that changes on every trip or reads data from before the loop;
+    and, as loops under a thread condition, a loop with an event, a weak load, an address
+    that moves between trips, a timer or performance counter read or a warp collective."""
+
+    SPIN = """
+    setp.ne.s32 %p1, %r1, 0;
+    @%p1 bra SKIP;
+SPIN:
+    mov.u32 %r11, smem;
+    add.s32 %r12, %r11, 64;
+    ld.acquire.cluster.shared::cta.u32 %r13, [%r12];
+    setp.le.s32 %p2, %r13, %r2;
+    @%p2 bra SPIN;
+    fence.proxy.async.global;
+SKIP:
+    bar.sync 1, 128;
+"""
+    STORE = DelayLoops.STORE.replace("%r1, 0", "%r1, 5")  # thread 5 stores n at x[2]
+
+    def spin_line(self, body: str) -> int:
+        """The PTX line of the spin's first instruction in the kernel of `body`."""
+        lines = kernel(PRE + body + self.STORE).splitlines()
+        return lines.index("    mov.u32 %r11, smem;") + 1
+
+    def test_spin_is_nothing(self):
+        rotated = self.SPIN.replace(
+            "setp.le.s32 %p2, %r13, %r2;\n    @%p2 bra SPIN;\n",
+            "setp.gt.s32 %p2, %r13, %r2;\n    @%p2 bra DONE;\n    bra.uni SPIN;\nDONE:\n",
+        )
+        for what, body in {
+            "thread 0": self.SPIN,
+            "rotated": rotated,
+            "relaxed, nanosleep": self.SPIN.replace("ld.acquire.cluster", "ld.relaxed.cta")
+            .replace("    @%p2 bra SPIN;", "    nanosleep.u32 20;\n    @%p2 bra SPIN;"),
+            "every thread": self.SPIN.replace("    @%p1 bra SKIP;\n", ""),
+            "threads 0 and 1": self.SPIN.replace("setp.ne.s32 %p1, %r1, 0", "setp.gt.u32 %p1, %r1, 1"),
+        }.items():  # fmt: skip
+            for family in ("cute", "ttgir"):
+                with self.subTest(what=what, family=family):
+                    f = run(PRE + body + self.STORE, family=family)
+                    self.assertEqual((f.refusals, kir_errors(f)), ([], []))
+                    ops = [s["op"] for r in f.roles for s in statements(r["body"])]
+                    self.assertNotIn("while", ops)
+                    self.assertEqual(
+                        [(s["role"], s["line"]) for s in f.spins],
+                        [(f.roles[0]["name"], self.spin_line(body))],
+                    )
+                    self.assertEqual(
+                        [t for t in evaluate(f, {"n": 3}) if t[0] == "gstore"],
+                        [("gstore", "x", [2])],
+                    )
+        # no spin: no `spins` (P0-2 and P0-7 decided as before)
+        f = run(PRE + self.STORE, family="cute")
+        self.assertEqual((f.refusals, f.spins, T.p0_top(f)), ([], [], {}))
+
+    def test_polled_value_after_the_loop(self):
+        # the spin's registers are Data after it: a root they reach refuses the variant
+        for use, why in (
+            ("    mul.wide.u32 %rd4, %r13, 4;\n    add.s64 %rd5, %rd1, %rd4;\n"
+             "    st.global.b32 [%rd5], %r2;\n",
+             "data value from %r13 after the spin on shared memory"),
+            ("    @%p2 st.global.b32 [%rd1+4], %r2;\n",
+             "data value from %p2 after the spin on shared memory"),
+            ("    setp.eq.s32 %p3, %r13, 7;\n    @%p3 st.global.b32 [%rd1+4], %r2;\n",
+             "reaches the predicate of an event"),
+        ):  # fmt: skip
+            body = self.SPIN.replace("SKIP:\n", use + "SKIP:\n")
+            f = run(PRE + body + self.STORE, family="cute")
+            self.assertIn(why, f.refusals[0]["msg"])
+
+    def test_exit_tests_that_differ(self):
+        # threads 0 and 1 each wait for the word to exceed their own thread index
+        body = self.SPIN.replace("setp.ne.s32 %p1, %r1, 0", "setp.gt.u32 %p1, %r1, 1")
+        body = body.replace("setp.le.s32 %p2, %r13, %r2", "setp.le.s32 %p2, %r13, %r1")
+        f = run(PRE + body + self.STORE, family="cute")
+        self.assertIn("exit test differs between the threads", f.refusals[0]["msg"])
+        # thread 0 alone: one test
+        body = body.replace("setp.gt.u32 %p1, %r1, 1", "setp.ne.s32 %p1, %r1, 0")
+        self.assertEqual(run(PRE + body + self.STORE, family="cute").refusals, [])
+        # a test whose registers change on every trip (a trip count) is not shown the same
+        # on every trip
+        body = self.SPIN.replace(
+            "setp.le.s32 %p2, %r13, %r2",
+            "add.s32 %r14, %r14, 1;\n    setp.le.s32 %p2, %r13, %r14",
+        )
+        f = run(PRE + "    mov.b32 %r14, 0;\n" + body + self.STORE, family="cute")
+        self.assertIn("registers do not repeat within 4 trips", f.refusals[0]["msg"])
+        # a test on data from before the loop (a shared load) cannot be shown the same
+        body = self.SPIN.replace(
+            "setp.le.s32 %p2, %r13, %r2", "setp.le.s32 %p2, %r13, %r9"
+        )
+        f = run(
+            PRE + "    ld.shared.u32 %r9, [smem+128];\n" + body + self.STORE,
+            family="cute",
+        )
+        self.assertIn(
+            "exit test reads data other than the words it loads", f.refusals[0]["msg"]
+        )
+
+    def test_other_loops_stay_loops(self):
+        for what, body in {
+            "event": self.SPIN.replace("    @%p2 bra SPIN;", "    st.global.b32 [%rd1+12], %r2;\n    @%p2 bra SPIN;"),
+            "weak load": self.SPIN.replace("ld.acquire.cluster.shared::cta", "ld.shared"),
+            "moving address": self.SPIN.replace("    mov.u32 %r11, smem;\n    add.s32 %r12, %r11, 64;\n",
+                                                "    add.s32 %r12, %r12, 4;\n"),
+            "timer": self.SPIN.replace("    @%p2 bra SPIN;", "    mov.u64 %rd9, %clock64;\n    @%p2 bra SPIN;"),
+            "counter": self.SPIN.replace("    @%p2 bra SPIN;", "    mov.u32 %r20, %pm0;\n    @%p2 bra SPIN;"),
+            "collective": self.SPIN.replace("    @%p2 bra SPIN;",
+                                            "    shfl.sync.idx.b32 %r20, %r13, 0, 31, -1;\n    @%p2 bra SPIN;"),
+        }.items():  # fmt: skip
+            with self.subTest(what):
+                f = run(PRE + body + self.STORE, family="cute")
+                self.assertIn("divergent loop", f.refusals[0]["msg"])
+        # an exit the loads do not decide: a loop as before (here under no thread condition)
+        body = self.SPIN.replace("    @%p1 bra SKIP;\n", "").replace(
+            "setp.le.s32 %p2, %r13, %r2",
+            "add.s32 %r14, %r14, 1;\n    setp.le.s32 %p2, %r14, %r2",
+        )
+        f = run(PRE + "    mov.b32 %r14, 0;\n" + body + self.STORE, family="cute")
+        self.assertEqual((f.refusals, f.spins), ([], []))
+        ops = [s["op"] for r in f.roles for s in statements(r["body"])]
+        self.assertIn("while", ops)
 
 
 class ShrunkConstants(unittest.TestCase):

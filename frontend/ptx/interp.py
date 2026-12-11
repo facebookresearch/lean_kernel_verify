@@ -106,6 +106,7 @@ SHARED_WRITERS = (
     ),  # fmt: skip
     (r"cp\.async\.bulk\.shared", "bulk.load"),
     (r"(st|red)\.async\.shared", "st.async"),
+    (r"red\.shared::cluster\.", "red.cluster"),  # (no mbarrier: a write, as st.async's)
     (r"cp\.async\.bulk\.tensor\.\dd\.shared", "tma.load"),
     (r"clusterlaunchcontrol\.try_cancel", "clc"),
     (r"tcgen05\.alloc", "tcgen05.alloc"),
@@ -469,6 +470,9 @@ class Translator:
         # for every thread that surely runs (mem_event): what a timed poll's loads may
         # repeat (run, regions.Delay)
         self.accessed: list = []
+        # PTX line of each spin on shared memory translated as nothing -> its loc
+        # (run_spin; translate.py: the KIR's top-level `spins`)
+        self.spins: dict = {}
 
     # ---------------------------------------------------------------- basics
     def loc(self, i=None) -> str:
@@ -990,6 +994,9 @@ class Translator:
                     self._polled(i)
                 for r in self.tree.defs[node.header]:
                     self.env[r] = Data(f"{r} after the delay loop at {self.loc(head)}")
+            elif isinstance(node, R.Spin):
+                self.flush()
+                self.run_spin(node)
             elif node in (R.CONTINUE, R.BREAK):
                 self.flush()
                 self.end_iteration(node == R.BREAK)
@@ -2041,6 +2048,60 @@ class Translator:
         return {"op": "for", "var": t, "lb": _c32(0), "ub": _c32(32 * self.nw), "step": _c32(1),
                 "body": body, "loc": items[0][3]}  # fmt: skip
 
+    def run_spin(self, node: R.Spin) -> None:
+        """A spin on shared memory (regions.Spin), translated as nothing: its registers
+        are Data after it, and its end is assumed, not checked (`spins`: the KIR's
+        top-level `spins`, on which lkv.py reports P0-2 and P0-7 undecided). Its exit
+        test, each load's value an unknown one (the same in every thread and trip), must
+        be the same in every thread that runs it, on every trip until the loop's
+        registers repeat (at most 4): one wait of those threads for a value of the words,
+        not a test of each thread's own. In a P1 pass each load is its smem_read
+        (proxy.py), issued where the spin is."""
+        body = self.k.mem.cfg.blocks[node.header].instrs[:-1]
+        head, guard = body[0], node.branch.guard  # (regions._spin: loads, `@p bra`)
+        assert guard is not None
+        loads = {id(i) for i in node.loads}
+        defs = sorted(self.tree.defs[node.header])
+        env0, prev = dict(self.env), None
+        act = self.active(self.split_mask()[1])
+        act = None if act is None else set(act)
+        for trip in range(4):
+            for i in body:
+                if id(i) not in loads:
+                    if ops.mnemonic(i.opcode) != "nanosleep":
+                        self.step(i)
+                    continue
+                self.cur = i
+                if trip == 0 and self.k.p1 is not None:
+                    self.k.p1.execute(self, i, ops.mnemonic(i.opcode))
+                (r,) = R.dests(i)
+                w = _reg_width(self.k.fn.regs.get(r, "b32"))
+                self.env[r] = E.var(f"spin_{i.line}", w)
+            self.cur = node.branch
+            c = self.env.get(guard[0])
+            if not isinstance(c, tuple):
+                self.fail(node.branch, "a spin on shared memory whose exit test reads data "
+                                       "other than the words it loads (slice soundness)")  # fmt: skip
+            if _has_elect(c) or not (
+                (self.uniform(c) is not None) if act is None
+                else len({id(x) for k, x in enumerate(self.instances(c)) if k in act}) < 2
+            ):  # fmt: skip
+                self.fail(node.branch, "a spin on shared memory whose exit test differs "
+                                       "between the threads that run it (divergent loop)")  # fmt: skip
+            state = [self.env.get(r) for r in defs]
+            if state == prev:
+                break
+            prev = state
+        else:
+            self.fail(node.branch, "a spin on shared memory whose registers do not repeat "
+                                   "within 4 trips (divergent loop)")  # fmt: skip
+        self.env = env0
+        for r in defs:
+            self.env[r] = Data(
+                f"{r} after the spin on shared memory at {self.loc(head)}"
+            )
+        self.spins[head.line] = self.loc(head)
+
     def _polled(self, i) -> None:
         """A load of a timed poll (regions.Delay `loads`), which the model skips with its
         loop: its address must have one value for every thread and be one that an access
@@ -2697,7 +2758,7 @@ class Translator:
         elif kind == "stmatrix":  # (tma.CLOSE_ALL)
             self.k.mem.tma.close_staging(self)
             self._capture_write(i, mn, checked=True)
-        elif kind == "atom.shared":  # as a generic one (mem.py)
+        elif kind in ("atom.shared", "red.cluster"):  # as a generic one (mem.py)
             self.k.mem.execute(self, i, mn)
             self._capture_write(i, mn)
 
@@ -3134,9 +3195,9 @@ class Translator:
         tracked = self.k.captures is not None or (self.k.handoffs and not checked)
         if kind is None or not tracked:
             return None
-        if kind in ("st.async", "cp.async", "bulk.load", "bulk.cluster"):
+        if kind in ("st.async", "red.cluster", "cp.async", "bulk.load", "bulk.cluster"):
             a = cluster._address(self, ops_[0])
-            if kind == "st.async":
+            if kind in ("st.async", "red.cluster"):
                 return self._capture_clobber(
                     i, a, access_bytes(i.opcode), asynchronous=True, remote=True
                 )
@@ -4810,7 +4871,7 @@ def _starts(node, block: str) -> bool:
         return node.name == block
     if isinstance(node, R.If):
         return node.block == block
-    return isinstance(node, (R.Loop, R.Wait, R.Delay)) and node.header == block
+    return isinstance(node, (R.Loop, R.Wait, R.Delay, R.Spin)) and node.header == block
 
 
 def _effects(seq) -> bool:

@@ -314,9 +314,12 @@ _ROWS = [
         "drop",
         "shared memory atomics (ISA: atom, red on .shared): shared memory is no event, "
         "an atom's results are Data; a write of shared memory, as a generic atom/red "
-        "on a shared address (mem.py)",
+        "on a shared address (mem.py); red on .shared::cluster writes the shared memory "
+        "of the CTA its address names (a mapa result: another CTA's), as st.async does "
+        "but with no mbarrier (interp.SHARED_WRITERS: red.cluster)",
         [f"atom.shared.{op}" for op in _RED_OPS + ("exch", "cas")]
-        + [f"red.shared.{op}" for op in _RED_OPS],
+        + [f"red.shared.{op}" for op in _RED_OPS]
+        + [f"red.shared::cluster.{op}" for op in _RED_OPS],
     ),
     (
         "event",

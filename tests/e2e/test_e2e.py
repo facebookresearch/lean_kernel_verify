@@ -416,6 +416,49 @@ class Unit(unittest.TestCase):
             "witnessed by a feasible schedule", inp["specs"]["P0-3"]["notes"][-1]["msg"]
         )
 
+    def test_spins_leave_hangs_undecided(self):
+        # kir.md change 29: on a P0 KIR with `spins` (spins on shared memory translated as
+        # nothing, assumed to end) a P0-2 PASS is undecided and a P0-2 FAIL stays, noted;
+        # the other specs are left as they are
+        k = {**ONE_INPUT, "spins": [{"role": "r", "loc": "k.py:4", "line": 40}]}
+        (inp,) = lkv_py.parse_lean(LEAN_OUT, k, 1)
+        outcomes = {label: s["outcome"] for label, s in inp["specs"].items()}
+        self.assertEqual(outcomes, {"P0-1": "PASS", "P0-2": "UNDECIDED", "P0-3": "FAIL",
+                                    "P0-4": "PASS", "P0-5": "PASS"})  # fmt: skip
+        (c,) = inp["specs"]["P0-2"]["counterexamples"]
+        self.assertEqual(c["loc"], "k.py:4")
+        self.assertTrue(c["msg"].startswith("not decided: 1 spin(s) on shared memory"))
+        self.assertIn("r at k.py:4 (PTX line 40)", c["msg"])
+        hang = LEAN_OUT.replace(
+            "P0-2 role trip-count agreement: PASS\n",
+            "P0-2 role trip-count agreement: FAIL\n"
+            "  k.py:9: cta (0,0,0) role r: wait never returns (hang)\n",
+        ).replace("VERDICT a P0-2 PASS", "VERDICT a P0-2 FAIL") + REFUTATION.replace(
+            "coverage", "tripCount"
+        )
+        (inp,) = lkv_py.parse_lean(hang, k, 1)
+        s = inp["specs"]["P0-2"]
+        self.assertEqual(
+            (s["outcome"], s["note_count"], len(s["notes"])), ("FAIL", 1, 1)
+        )
+        self.assertIn(
+            "assumes that the spin(s) on shared memory end", s["notes"][0]["msg"]
+        )
+        (inp,) = lkv_py.parse_lean(LEAN_OUT, ONE_INPUT, 1)  # no spins: P0-2 passes
+        self.assertEqual(inp["specs"]["P0-2"]["outcome"], "PASS")
+        # with sync tensors P0-7 too
+        k = {**k, "tensors": [{"name": "w", "sync": {"width": 64}}]}
+        text = (
+            LKV_CHECK_OUT.replace(
+                "VERDICT a P0-1 PASS",
+                "P0-7 global waits reached, co-residency: PASS\nVERDICT a P0-1 PASS",
+            ).replace("VERDICT a P0-5 PASS", "VERDICT a P0-5 PASS\nVERDICT a P0-7 PASS")
+            + "THEOREM a P0-7 PASS\n"
+        )
+        (inp,) = lkv_py.parse_lean(text, k, 0)
+        self.assertEqual({lb: inp["specs"][lb]["outcome"] for lb in ("P0-1", "P0-2", "P0-7")},
+                         {"P0-1": "PASS", "P0-2": "UNDECIDED", "P0-7": "UNDECIDED"})  # fmt: skip
+
     def test_witness_fail_decides_an_undecided_input(self):
         # kir.md change 23: a P0-6 witness KIR (`<v>.nbw`) is one execution of its P0-6 KIR's
         # model: its FAIL of an input replaces that input's UNDECIDED (noted with what it

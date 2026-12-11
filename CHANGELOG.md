@@ -817,3 +817,19 @@ First public release.
   delayed past any other CTA's, so the turn check (`claimTurnProblems`) no longer requires them
   to come first. The CTAs of a cluster reach each other, so a ticket word claimed by several
   CTAs of one cluster was always a limit of the model (`tests/lean/gsync` `cluster_tickets`).
+- PTX translation: a spin on shared memory is translated as nothing: a loop of one block (or
+  of one and a `bra` back to it) of integer value rows, `nanosleep` and strong loads
+  (`.relaxed`, `.acquire`, `.volatile`) of shared-memory words at addresses the same on every
+  trip, whose exit test derives from those loads, such as a CuTe thread 0's `while
+  ld.acquire(counter) <= done: pass` on a counter another CTA bumps. Before, such a loop
+  refused the variant (a loop under a thread-varying condition, or its exit on data). Its
+  registers are Data after it, its exit test must be the same in every thread that runs it,
+  and its end is assumed, not checked: the P0 KIR lists it in its top-level `spins`
+  (references/kir.md change 29), on which `lkv.py` reports a PASS of P0-2 and P0-7 as
+  UNDECIDED and notes a FAIL. In the P1 pass its loads are `smem_read`s (P1-3)
+  (`tests/ptx/test_interp.py` `SharedSpins`, `tests/ptx/test_proxy.py`,
+  `tests/e2e/test_e2e.py` `test_spins_leave_hangs_undecided`).
+- PTX translation: `red.shared::cluster.<op>` (a reduction into the shared memory of the CTA
+  its address names, e.g. through `mapa` another CTA's, with no mbarrier) has an op-table
+  row: no P0 event, and in the P1 pass an `async` `smem_write` (`cta` through a mapa address),
+  as `st.async`. It had no row, an error (`tests/ptx/test_bulk.py`, `test_captures.py`).

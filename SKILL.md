@@ -150,7 +150,8 @@ python3 -I $S/scripts/lkv.py check K.kir.json... --out DIR   # Layer 2 alone on 
   that loses bits only through a term LLVM zero-extended (P0-1), an mbarrier.inval of a
   slot other roles use (P0-4), a bar_init after an inval (a second lifetime), another
   CTA's TMA bytes that balance only if a landing completes a later phase than its
-  issue order shows (P0-4), a named barrier P0-6 cannot count or pair for certain
+  issue order shows (P0-4), a P0-2 or P0-7 PASS on a variant with a spin on shared memory
+  (assumed to end), a named barrier P0-6 cannot count or pair for certain
   (an `nb_open` not marked certain, or in a repeated region the witness run does not
   decide, a pairing that may depend on timing), P1-1
   pairs only the lockstep contents (U1) or a named barrier used with two counts in
@@ -314,7 +315,10 @@ A verdict depends on exactly these items (`design.md`, "Trust base"):
    hard errors, and so are data values that reach an address, a mask or a barrier
    operand (slice soundness). A delay loop (integer computation in which every register
    derives from a timer it reads, `while clock64() - t0 < d: pass`) is translated as
-   nothing: assumed, not checked, to end. Issue counts follow what ptxas emits: a CuTe TMA store
+   nothing: assumed, not checked, to end. So is a spin on shared memory (a loop that waits
+   for another thread's write of a shared-memory word, `while ld.acquire(counter) <= done:
+   pass`): assumed to end, so P0-2 and P0-7 do not pass on its variant (UNDECIDED). Issue
+   counts follow what ptxas emits: a CuTe TMA store
    executed by a whole warp is one write per distinct (coordinates, shared-memory
    source) among its lanes (ptxas issues it in a waterfall loop; DSL 4.4.2 compiles
    with its embedded ptxas 12.9.83); a TMA load or reduce is one per executing lane,
