@@ -1197,6 +1197,19 @@ the named barriers and the values that decide them.
   per-lane data (e.g. a varlen tile scheduler's warp scan of sequence lengths) keys too.
   A barrier-free If on an exact condition uniform over the role around a loop is
   interp's KIR `if` (else its arms run under the mask), so the loop can be exact.
+  An exact loop carries a register whose value holds a symbol (a class-u value, which no
+  KIR expression reads) without a slot, as a fresh symbol of its own
+  (`carried_symbol`), where its entry value is one value over the role and it is dead
+  after the loop: each back edge must leave it one value too (else it is carried as data,
+  as interp carries a register the body turns into data). It is one value over the role
+  before warp splitting too where its entry value is and each back edge leaves it so
+  (else the loop is translated again with it not so), as a class loop's symbols are, so
+  the parts of a split role share the keys of the regions whose conditions it reaches.
+  A branch or mask around a
+  barrier, or an exit of a loop holding one, computed from it, and such a register live
+  after the loop, make the loop translated by classes, as before (e.g. a TMEM address an
+  epilogue loop steps, from the read-back of `tcgen05.alloc`'s slot: before, a class loop
+  whose `nb_rep` regions the parts of a split role key apart).
 - **Shape.** As in the P0 translation, irreducible flow is made reducible by node
   splitting and a loop with exits to several blocks gets a copy of a path that only
   returns to its header (`cfg.build_split`, "Control flow"); the copies are counted in the

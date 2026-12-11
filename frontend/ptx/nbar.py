@@ -114,15 +114,22 @@ Control flow (regions.py tree; registers live across it as in interp.py):
   any other condition (lanes of a warp differ, or data of class l, w, t) is divergent:
   both arms are translated and every barrier reached in them is an `nb_open`.
 * A loop is first translated exactly (interp.Translator.run_loop: a KIR `for`/`while`),
-  which needs every exit condition exact and uniform. Else its classes are iterated to a
-  fixed point (the registers it writes that are live at its header or after its exit
-  start as their entry classes, every back and exit edge joins in; the others reach no
-  barrier decision and are not classified) and its exit class is the join of its exit
-  conditions' classes: a loop holding a barrier is an `nb_rep` region (its body once,
-  between `nb_rep` begin and end events) if that class is u, else divergent (its body
-  once, every barrier an `nb_open`). A loop without a barrier only computes values.
-  Inside an enclosing loop's fixed-point round, whose statements are dropped, that
-  last pass is skipped (_class_loop).
+  which needs every exit condition exact and uniform. A register it carries whose value
+  holds a symbol (no KIR expression reads one) takes no slot: where its entry value is u
+  and it is dead after the loop it is a fresh symbol of its own (carried_symbol), u at
+  every header by induction (each back edge must leave it u, else it is carried as
+  data), and `ou` where its entry value is and each back edge leaves it so (else the
+  loop is translated again with it not `ou`); an If or uniform mask around a barrier, or an exit of a loop
+  holding one, on an exact value computed from it raises _Fallback (as one live after
+  the loop does at its slot), so only values depend on it. Else its classes are
+  iterated to a fixed point (the registers it writes that are live at its header or
+  after its exit start as their entry classes, every back and exit edge joins in; the
+  others reach no barrier decision and are not classified) and its exit class is the
+  join of its exit conditions' classes: a loop holding a barrier is an `nb_rep` region
+  (its body once, between `nb_rep` begin and end events) if that class is u, else
+  divergent (its body once, every barrier an `nb_open`). A loop without a barrier only
+  computes values. Inside an enclosing loop's fixed-point round, whose statements are
+  dropped, that last pass is skipped (_class_loop).
 An `nb_open` is `certain` when the model admits participants that diverge: thread-index
 constants that differ (an elect.sync leader), or nondet data (warps may read different
 values, and a spin loop's warps leave it in different iterations), for every divergent
@@ -487,6 +494,9 @@ class _Nb(interp.Translator):
 
     def _emit_under(self, uni, stmt: dict) -> None:
         if not E.is_const(uni, 1) and self._symbolic(uni):
+            # (a mask a carried symbol decides: carried_symbol)
+            if self._reads_carried(uni):
+                raise _Fallback()
             self._rep(True, "under a condition uniform over the role, in a loop "
                             "translated by classes")  # fmt: skip
             self.flush()
@@ -1162,10 +1172,14 @@ class _Nb(interp.Translator):
         if exits and top is not None and _controls(node):
             if exact and top["bars"] and cu is None and self.per_warp(c):
                 self.split_per_warp(c)
+            if top["bars"] and self._reads_carried(c):
+                raise _Fallback()  # a carried symbol decides barriers (carried_symbol)
             top["exits"].append((self.klass(c), self._certain(c), self._origin(c)))
         if not bars:
             self._value_if(node, c, dec)
             return
+        if self._reads_carried(c):
+            raise _Fallback()  # a carried symbol decides barriers (carried_symbol)
         if (
             cu is not None
             and not E.is_const(cu)
@@ -1459,7 +1473,8 @@ class _Nb(interp.Translator):
             snap = self.snapshot()
             hoisted = self.hoist[-1][0] if self.hoist else []
             nh = len(hoisted)
-            self.nb.append({"mode": "exact", "bars": bars})
+            self.nb.append({"mode": "exact", "bars": bars, "node": node, "syms": set(),
+                            "sym_of": {}, "not_ou": set()})  # fmt: skip
             try:
                 super().run_loop(node)
                 return
@@ -1472,6 +1487,46 @@ class _Nb(interp.Translator):
             self.restore(snap)
             del hoisted[nh:]
         self._class_loop(node, bars)
+
+    def carried_symbol(self, node, r, v) -> bool:
+        """An exact loop carries a register whose entry value holds a class symbol (which
+        no KIR expression reads: json), one value over the role, and that is dead after the
+        loop as a symbol of its own (carried_data; module doc)."""
+        return (isinstance(v, tuple) and self._symbolic(v) and self.klass(v)[0] == "u"
+                and self._sym_carry(node, r))  # fmt: skip
+
+    def _sym_carry(self, node, r) -> bool:
+        top = self.nb[-1] if self.nb else None
+        return (top is not None and top["mode"] == "exact" and top["node"] is node
+                and r not in self.tree.live_in.get(node.exit, frozenset()))  # fmt: skip
+
+    def carried_data(self, r, v, kind):
+        """interp's; a carried symbol (kind "sym") is a fresh one of its own, if its entry
+        value is one value over the role (else data: end_iteration carries it so): at
+        every header, as each back edge leaves it so (end_iteration). It is one value over
+        the role before warp splitting too (sym_ou: the parts of a split role then share
+        the keys of the regions it reaches, as a class loop's symbols) where its entry
+        value is, until a back edge leaves it otherwise (end_iteration: the loop is then
+        translated again with the symbol not `ou`)."""
+        w = _width(self.k.fn.regs.get(r, ""))
+        cls = self.klass(v) if v is not None else None
+        if kind != "sym" or not w or cls is None or cls[0] != "u":
+            return super().carried_data(r, v, kind)
+        self.ctx["nsym"] += 1
+        name = f"nb~{self.ctx['nsym']}:{r}"
+        top = self.nb[-1]
+        top["syms"].add(name)
+        top["sym_of"][r] = name
+        if cls[3] and r not in top["not_ou"]:
+            self.ctx["sym_ou"].add(name)
+        return E.var(name, w)
+
+    def _reads_carried(self, c) -> bool:
+        """Whether the exact value c is computed from a symbol an exact loop carries."""
+        if not isinstance(c, tuple):
+            return False
+        syms = set().union(*(x.get("syms", ()) for x in self.nb))
+        return bool(syms) and not syms.isdisjoint(E.free_vars(c))
 
     def end_iteration(self, brk: bool) -> None:
         top = self.nb[-1] if self.nb else None
@@ -1492,8 +1547,26 @@ class _Nb(interp.Translator):
                  self.cur.line if self.cur else 0)  # fmt: skip
         for k, r in enumerate(carried):
             v = self.env.get(r)
+            if (
+                kinds[k] == "sym"
+                and not brk
+                and (not isinstance(v, tuple) or self.klass(v)[0] != "u")
+            ):
+                kinds[k] = "data"  # a carried symbol no longer one value: data, as any
+                raise interp._Widen()
+            if (kinds[k] == "sym" and not brk and top is not None
+                    and top.get("sym_of", {}).get(r) in self.ctx["sym_ou"]
+                    and not self.klass(v)[3]):  # fmt: skip
+                top["not_ou"].add(
+                    r
+                )  # (no longer one value over the role before splitting)
+                raise interp._Widen()
             if slots[k] is not None and (v is None or isinstance(v, interp.Data)):
                 kinds[k] = "data"  # a register carried as data, read in the loop
+                raise interp._Widen()
+            if (slots[k] is not None and isinstance(v, tuple) and self._symbolic(v)
+                    and top is not None and self._sym_carry(top.get("node"), r)):  # fmt: skip
+                kinds[k] = "sym"  # its slot would hold a class symbol: one of its own
                 raise interp._Widen()
         super().end_iteration(brk)
 

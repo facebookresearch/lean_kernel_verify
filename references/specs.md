@@ -590,7 +590,10 @@ data the pass classifies as uniform:
    the role before warp splitting, so such a collective keys the split roles' regions);
 6. values in a loop translated by classes: a register uniform at every entry and back
    edge is a fresh uniform symbol (its exact uses stay exact; no KIR expression reads
-   it).
+   it); so is, in a loop translated exactly, a register uniform at every entry and back
+   edge whose value holds such a symbol, if it is dead after the loop and no branch or
+   mask around a barrier, nor an exit of a loop holding one, is computed from it (else
+   that loop is translated by classes; frontend_ptx.md "The P0-6 barrier pass").
 
 Not uniform: strong loads (`.volatile`, `.relaxed`, `.acquire`, `.cv`) of global or
 shared memory, atomics' results, `%clock`/`%globaltimer`, `mbarrier.test_wait`/`try_wait`

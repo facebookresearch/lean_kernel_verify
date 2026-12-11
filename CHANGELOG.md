@@ -796,3 +796,16 @@ First public release.
   `nbar.captures_why`; `tests/ptx/test_nbar.py` `CaptureTest`, `tests/lean/nb`
   `assume_stop`). The witness pass shares this code: before, it recorded a capture stored
   in an arm of a branch on data and emitted no assume for a write without static bounds.
+- P0-6: a register an exact loop carries whose value holds a class symbol (a uniform value
+  the pass holds as a symbol, which no KIR expression reads) is carried as a fresh symbol
+  of its own instead of a KIR slot, so the loop stays exact: where its entry value is one
+  value over the role, every back edge leaves it so (else it is carried as data), it is
+  dead after the loop, and no branch or mask around a barrier, nor an exit of a loop
+  holding one, is computed from it (else the loop is translated by classes, as before).
+  The symbol is one value over the role before warp splitting too where its entry value
+  is and each back edge leaves it so (else the loop is translated again with it not so),
+  as a class loop's symbols are, so the parts of a split role share the keys of the
+  regions it reaches. Before, such a register (e.g. a TMEM address an epilogue loop steps, computed from the
+  read-back of the `tcgen05.alloc` slot) made the loop a class loop, whose `nb_rep`
+  regions the parts of a role split by warps key apart, leaving their shared barrier
+  undecided (`tests/ptx/test_nbar.py` `CarriedSymbolTest`).

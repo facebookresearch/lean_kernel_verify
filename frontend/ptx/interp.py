@@ -1632,9 +1632,11 @@ class Translator:
                 # learned from the body: the seed) will do.
                 w = _reg_width(self.k.fn.regs.get(r, "b32"))
                 v = seed if seed is not None else E.const(0, w)
-            if isinstance(v, Data) or v is None or kind == "data":
+            if kind is None and self.carried_symbol(node, r, v):
+                kinds[k] = kind = "sym"
+            if isinstance(v, Data) or v is None or kind in ("data", "sym"):
                 slots.append(None)
-                env[r] = Data(f"{r} carried by the loop at {self.loc()}")
+                env[r] = self.carried_data(r, v, kind)
                 continue
             base = self.k.mem.slot_base(self, v)
             vk = kind or self.kind_of(v)
@@ -1701,6 +1703,16 @@ class Translator:
             self.pop_scope(mark)
         body, self.stmts = self.stmts, saved
         return body, slots, go, exits
+
+    def carried_symbol(self, node, r, v) -> bool:
+        """Whether loop node carries register r, of entry value v, without a slot as a
+        symbol of its own (the P0-6 pass, nbar.py); never here."""
+        return False
+
+    def carried_data(self, r, v, kind):
+        """The header value of a register a loop carries without a slot: data, or (kind
+        "sym": carried_symbol) the P0-6 pass's symbol."""
+        return Data(f"{r} carried by the loop at {self.loc()}")
 
     def _loop_work(self, node) -> dict:
         """The work fields a loop body starts with: those the enclosing region defined

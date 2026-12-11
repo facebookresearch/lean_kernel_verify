@@ -55,9 +55,13 @@ object included; reads the op table lacks or refuses do not), nor for a read at 
 address (a divergent loop); a vector read of a capture and unknown bytes; a write without
 static bounds keeps the capture under KIR assumes (in a thread loop for per-lane offsets),
 not in a loop translated by classes; a conflict, a refusal or assumes no capture needs
-translate the variant again without captures.
+translate the variant again without captures. A register an exact loop carries whose
+value holds a class symbol (CarriedSymbolTest): a fresh symbol of its own, the loop exact,
+from its entry or from a back edge; a barrier branch, mask or inner loop exit on it, or a
+use after the loop: the loop by classes; a back edge that leaves it per thread: data.
 """
 
+import json
 import sys
 import unittest
 from collections.abc import Iterable, Iterator
@@ -352,6 +356,34 @@ def captured(**hooks: str) -> str:
     h = {**_CAPTURED, **hooks}
     h["w7"] = h["w7"].replace("{late}", h["late"])
     return CAPTURED.format(**h)
+
+
+# One role (4 warps): a loop on n syncs barrier 2 (128 threads) and carries %r50, whose
+# entry value (`entry`) is data of a shared load at a uniform address (a class-u symbol),
+# stepped by `step` and used as a shared store address (`body`); `after` follows the loop.
+CARRY = """
+    mov.u32 %r1, %tid.x;
+    ld.param.u64 %rd1, [k_param_0];
+    ld.param.b32 %r20, [k_param_1];
+    mov.u32 %r30, smem;
+{entry}    mov.u32 %r70, 0;
+    setp.lt.s32 %p12, %r20, 1;
+    @%p12 bra $END;
+$LOOP:
+{body}    bar.sync 2, 128;
+{step}    add.s32 %r70, %r70, 1;
+    setp.lt.s32 %p13, %r70, %r20;
+    @%p13 bra $LOOP;
+$END:
+{after}    ret;"""
+_CARRY = {"entry": "    ld.shared.b32 %r50, [smem+0];\n",
+          "body": "    st.shared.b32 [%r50], %r70;\n",
+          "step": "    add.s32 %r50, %r50, 64;\n", "after": ""}  # fmt: skip
+
+
+def carry(**hooks: str) -> str:
+    """CARRY with the hooks given (the others as _CARRY)."""
+    return CARRY.format(**{**_CARRY, **hooks})
 
 
 def assumes(f: "nbar.Facts") -> list[str]:
@@ -1516,6 +1548,115 @@ class CaptureTest(unittest.TestCase):
         self.repeated(f)
         self.assertIn("refused with them", f.captures_why)
         self.assertIn("a test refusal", f.captures_why)
+
+
+class CarriedSymbolTest(unittest.TestCase):
+    """A register an exact loop carries whose value holds a class symbol (nbar.py module
+    doc, carried_symbol): CARRY's %r50."""
+
+    @staticmethod
+    def bar(f: "nbar.Facts", i: int = 2) -> dict:
+        (s,) = [s for s in f.sites if s["id"] == i]
+        return s
+
+    def exact(self, f: "nbar.Facts") -> None:
+        """Barrier 2 is counted in a KIR loop, which reads no symbol."""
+        self.assertEqual(f.refusals, [])
+        d = doc(f)
+        self.assertEqual(kir.validate(d), [])
+        self.assertEqual(
+            (self.bar(f)["status"], self.bar(f)["rep"]), ("counted", False)
+        )
+        (loop,) = [x for r in f.roles for x in _stmts(r["body"])
+                   if x["op"] in ("for", "while")]  # fmt: skip
+        self.assertEqual(
+            [e["id"]["v"] for e in _stmts(loop["body"]) if e.get("ev") == "named_bar"],
+            [2],
+        )
+        self.assertNotIn("nb~", json.dumps(d))
+
+    def repeated(self, f: "nbar.Facts") -> None:
+        """The loop is translated by classes (an nb_rep region), as before."""
+        self.assertEqual(f.refusals, [])
+        self.assertEqual((self.bar(f)["status"], self.bar(f)["rep"]), ("counted", True))
+
+    def test_symbol_carried_by_an_exact_loop(self) -> None:
+        self.exact(facts(carry()))
+        # a register whose slot would take a class symbol at a back edge (entry 0, plus a
+        # shared load at a uniform address each trip)
+        self.exact(facts(carry(entry="    mov.u32 %r50, 0;\n",
+                               step="    ld.shared.b32 %r52, [smem+8];\n"
+                                    "    add.s32 %r50, %r50, %r52;\n")))  # fmt: skip
+        with mock.patch.object(nbar._Nb, "carried_symbol", lambda *a: False):
+            self.repeated(facts(carry()))  # (before: the loop by classes)
+
+    def test_symbol_that_decides_falls_back(self) -> None:
+        # a barrier decided by an exact value computed from it, the loop's exit on it, or
+        # a use after the loop: the loop is translated by classes
+        decide = ("    setp.eq.u32 %p14, %r50, 4096;\n    @%p14 bra $SKIP;\n"
+                  "    bar.sync 3, 128;\n$SKIP:\n")  # fmt: skip
+        under = "    setp.eq.u32 %p14, %r50, 4096;\n    @%p14 bar.sync 3, 128;\n"
+        leave = ("    setp.eq.u32 %p14, %r50, 4096;\n    @%p14 bra $END;\n")  # fmt: skip
+        # (an inner loop holding barrier 3 that it leaves on the symbol: by classes too)
+        inner = ("    mov.u32 %r80, 0;\n$INNER:\n    bar.sync 3, 128;\n"
+                 "    add.s32 %r80, %r80, 1;\n    setp.lt.u32 %p15, %r80, %r50;\n"
+                 "    @%p15 bra $INNER;\n")  # fmt: skip
+        for hooks in ({"body": decide}, {"body": under}, {"body": leave}, {"body": inner},
+                      {"after": "    st.shared.b32 [%r50], %r1;\n"}):  # fmt: skip
+            with self.subTest(hooks=hooks):
+                self.repeated(facts(carry(**hooks)))
+
+    def test_symbol_no_longer_one_value_is_data(self) -> None:
+        # a step that differs between the threads: %r50 is carried as data from then on,
+        # so a load through it is data that may differ, and barrier 3 under it an nb_open
+        body = ("    ld.shared.b32 %r60, [%r50];\n    setp.eq.u32 %p14, %r60, 0;\n"
+                "    @%p14 bra $SKIP;\n    bar.sync 3, 128;\n$SKIP:\n")  # fmt: skip
+        f = facts(carry(body=body, step="    add.s32 %r50, %r50, %r1;\n"))
+        self.assertEqual(f.refusals, [])
+        self.assertEqual(self.bar(f, 3)["status"], "open")
+        self.assertEqual(
+            (self.bar(f)["status"], self.bar(f)["rep"]), ("counted", False)
+        )
+
+    def test_symbol_one_value_over_the_role_before_splitting(self) -> None:
+        """A carried symbol is one value over the role before warp splitting too (sym_ou)
+        where its entry value is and every back edge leaves it so: the parts of a split
+        role then share the keys of the regions it reaches (_sign), as a class loop's
+        symbols. A step that differs between the warps of that role (the warp index, one
+        value in a part of one warp) makes it not `ou`: the loop is translated again."""
+        seen: list[tuple[int, bool]] = []
+        orig = nbar._Nb.carried_data
+
+        def spy(tr: "nbar._Nb", r: str, v: object, kind: object) -> object:
+            out = orig(tr, r, v, kind)
+            if kind == "sym" and isinstance(out, tuple):
+                seen.append((tr.w0, out[2] in tr.ctx["sym_ou"]))
+            return out
+
+        with mock.patch.object(nbar._Nb, "carried_data", spy):
+            self.exact(facts(carry()))
+        self.assertTrue(seen and all(ou for _w, ou in seen), seen)
+        # the role split at warp 0 (barrier 4 of warp 0 alone), the step the warp index
+        split = ("    shr.u32 %r4, %r1, 5;\n    setp.eq.u32 %p20, %r4, 0;\n"
+                 "    @!%p20 bra $S;\n    bar.sync 4, 32;\n$S:\n")  # fmt: skip
+        # (an entry at a per-warp address: one value in warp 0's part, not over the role)
+        warp = ("    shr.u32 %r4, %r1, 5;\n    shl.b32 %r61, %r4, 2;\n"
+                "    add.s32 %r62, %r30, %r61;\n    ld.shared.b32 %r50, [%r62];\n")  # fmt: skip
+        for entry, step, want in ((_CARRY["entry"], "", True),
+                                  (_CARRY["entry"], "    add.s32 %r50, %r50, %r4;\n", False),
+                                  (warp, "", False)):  # fmt: skip
+            seen.clear()
+            with (
+                self.subTest(entry=entry, step=step),
+                mock.patch.object(nbar._Nb, "carried_data", spy),
+            ):
+                f = facts(carry(entry=entry, body=split + _CARRY["body"],
+                                step=step + _CARRY["step"]))  # fmt: skip
+                self.assertEqual(f.refusals, [])
+                last = {}
+                for w0, ou in seen:
+                    last[w0] = ou
+                self.assertEqual(last.get(0), want, seen)
 
 
 class WitnessTest(unittest.TestCase):
