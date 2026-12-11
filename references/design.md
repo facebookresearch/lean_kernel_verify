@@ -13,9 +13,9 @@ compiler output: the PTX (by default; frontend/ptx/, frontend_ptx.md) or the IR
    |  frontend/*/to_kir.py   Layer 1: op table + program slicing -> KIR (JSON)
    v
 KIR program (roles, structured control flow, integer expressions, events)
-   |  frontend/emit_lean.py  KIR -> Lean source
+   |  frontend/emit_lean.py  KIR -> Lean file + data files (frontend/emit_data.py)
    v
-Lean: KV.Kernel value + KV.Inputs value
+Lean: KV.Kernel value + KV.Input values, decoded from the data files (lean/KV/Load.lean)
    |  lean/KV                Layer 2: evaluator -> per-role event traces -> P0 and P1 specs
    v
 verdict per spec (theorem or counterexample with IR loc -> source file:line)
@@ -197,10 +197,14 @@ UNDECIDED; an instruction without a row of the PTX op table is an error, ERROR).
   the same pairs in the same order (`p1/s2t_drain_scale`, sized for the window search's
   cost, runs without self-checks: the references are quadratic); `lean/KV/Profile.lean`
   (debug only, `emit_lean.py --profile LOG[:N]`) times the phases of one evaluation, or
-  dumps every issue and note of every spec. `frontend/emit_lean.py` writes an Expr or
-  TExpr of the role bodies whose Lean text is longer than 256 characters once, as a
-  definition `sx<n>` used wherever the text recurs (`SHARE_MIN`), so Lean elaborates a
-  repeated subterm once; the values are the same.
+  dumps every issue and note of every spec. Lean does not elaborate a KIR: the Lean file
+  `frontend/emit_lean.py` writes reads the kernel and each input from a data file
+  (`lkv_kernel%`, `lkv_input%`; `frontend/emit_data.py` writes a string table, the Expr and
+  TExpr nodes in tables, each distinct node once, then the fields), which the total decoder
+  `lean/KV/Load.lean` turns into the values, so loading is linear in the KIR and a recurring
+  subterm is decoded once and shared (`emit_lean.py --text` writes the Lean terms instead,
+  with an Expr or TExpr whose text is longer than 256 characters once as a definition
+  `sx<n>`; `tests/lean/load_roundtrip.py` checks that both give the same values).
 - Verdicts are theorems for each concrete input in the case file (T1: trusts the Lean
   compiler). `#lkv_check` (lean/KV/Command.lean) evaluates the kernel on the input once,
   compiled as `native_decide` compiles its decision, adds the axiom that the evaluation's
@@ -370,7 +374,10 @@ it names in `elision_flags` the flags that select a mask-elided fast path.
    pointer into their storage: to_kir) and no launch the CPU run skipped wrote them.
 3. `native_decide`'s trust (Lean compiler; one compiled evaluation per input) for
    whole-trace verdicts, including the Lean runtime's tasks, which run independent parts
-   of the evaluation in parallel (`parMap`, whose value is `Array.map`'s).
+   of the evaluation in parallel (`parMap`, whose value is `Array.map`'s). The kernel and
+   inputs a theorem is about are what the total decoder `lean/KV/Load.lean` makes of the
+   text of the KIR's data files (`frontend/emit_data.py` writes them from the KIR's JSON),
+   as they were the Lean terms `emit_lean.py --text` writes.
 4. The phase ledger (`lean/KV/Spec/Ledger.lean`) for P0-2 and P0-4: its
    classification of waits (happens-before over the role traces, each role taken
    as one thread in lockstep), its lockstep phase contents (fixed per-role

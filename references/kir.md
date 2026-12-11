@@ -3,7 +3,8 @@
 KIR is the only interface between Layer 1 (frontends) and Layer 2 (Lean).
 Frontends emit it as JSON; `frontend/kir.py` checks it against this contract
 (also inside the frontends, before a KIR file is written) and
-`frontend/emit_lean.py` turns it into Lean constructors of `lean/KV/IR.lean` one
+`frontend/emit_lean.py` turns it into the values of `lean/KV/IR.lean` (data files
+`lean/KV/Load.lean` decodes, or with `--text` Lean constructor terms) one
 to one (same names, same field order: table fields, then `w`, then `addr`, then
 `loc`; except a TExpr's `shape` before its `w`, `tmem`'s `cta_mask` before
 `site`, `nb_rep`'s `begin` as `isBegin`, `smem_write`'s `bar`, `idx` and `leader`

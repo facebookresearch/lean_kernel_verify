@@ -236,6 +236,19 @@ First public release.
 - emit_lean.py writes an Expr or TExpr whose Lean text is longer than 256 characters once,
   as a definition `sx<n>` used at every place it recurs (a large repeated subterm is
   elaborated once; the values, and so the verdicts, are the same).
+- Lean reads a KIR's kernel and inputs from data files instead of elaborating them as Lean
+  terms: emit_lean.py (with `-o`, and lkv.py) writes `<variant>.kernel.lkvd` and one
+  `<variant>.input<i>.lkvd` per input (`frontend/emit_data.py`: a string table, the
+  expression nodes in tables, each distinct node once, then the fields), and the Lean file
+  defines `kernel := lkv_kernel% "..."` and each input `:= lkv_input% "..."`, which read the
+  file, check that it decodes and elaborate to `KV.Load.kernel "<its text>"`
+  (`KV.Load.input`; `lean/KV/Load.lean`, a total decoder). The theorems are about the
+  decoded values, the compiled evaluation decodes the same literal, and loading grows
+  linearly with the KIR: a KIR whose inputs hold 190M metadata values (755 MB of JSON) loads
+  in seconds; elaborating its 1.4 GB of Lean terms had not finished after hours. Verdicts and
+  reports are unchanged. `emit_lean.py --text` writes the Lean-terms form;
+  `tests/lean/load_roundtrip.py` (run_all.sh) checks on every fixture that both forms give
+  the same values, and that malformed data is rejected.
 - Lean: P0-1's decision computes a tensor's span and the work item's segment once per
   access instead of once per lane (`Bounds.eventOkB_eq`); P0-3's decision reads only the
   offsets a store writes (`Coverage.writeOkB_iff`, `Coverage.okB_eq`), and its targets and

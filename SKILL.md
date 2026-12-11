@@ -337,7 +337,8 @@ A verdict depends on exactly these items (`design.md`, "Trust base"):
 3. **`native_decide` (T1)**: the Lean compiler and runtime (its tasks run independent
    parts of the evaluation in parallel) and the native `libKV.so` (`#lkv_check`
    adds, per input, the axiom that the compiled evaluation's decisions are what it
-   computed, as `native_decide` adds `e = true`).
+   computed, as `native_decide` adds `e = true`). The kernel and inputs are what the
+   total decoder `lean/KV/Load.lean` makes of the KIR's data files.
 4. **The ledger algorithm** for P0-2 and P0-4, argued sound in Ledger.lean but
    not proved: a PASS there means "the ledger found no violation".
 5. **P1-1 only:** the P1 op-table rows (TMEM footprints, the scale-factor

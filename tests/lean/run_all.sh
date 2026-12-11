@@ -55,8 +55,12 @@
 #    of a p1_2 fixture, ProxyFence.pairs on every input of a p1_3 fixture, and each wherever the
 #    KIR names its spec); one `SELFCHECK <input> OK`
 #    line per input. The fixtures of NO_SELFCHECK below have none. emit_shared.py: the
-#    emitted Lean's shared terms (`sx<n>`) are defined before their uses and emits from
-#    several threads equal the serial ones.
+#    emitted Lean's shared terms (`sx<n>`, emit_lean.py --text) are defined before their uses
+#    and emits from several threads equal the serial ones.
+# 7. load_roundtrip.py: the Lean files above read each fixture's kernel and inputs from data
+#    files (frontend/emit_data.py, lean/KV/Load.lean); for every fixture of 2.-5. the values
+#    decoded from them equal the values Lean elaborates from the fixture's Lean terms
+#    (emit_lean.py --text), and data the decoder must reject is rejected.
 #
 # Generated fixtures, Lean files and outputs are kept in $LKV_TEST_OUT (default ${TMPDIR:-/tmp}/lkv_lean_tests_$USER).
 set -uo pipefail
@@ -238,6 +242,9 @@ check_fixtures handoff "$OUT/gen/handoff" P0-1 P0-2 P0-3 P0-4 P0-5
 # 7. self-checks
 "$S/scripts/run_lean_check.sh" "$T/fast_paths.lean" >"$OUT/fast_paths.out" 2>&1 || bad "fast_paths.lean (output in $OUT/fast_paths.out)"
 grep -q "error" "$OUT/fast_paths.out" && bad "fast_paths.lean: errors (output in $OUT/fast_paths.out)"
+
+# 7. KIR data files
+python3 -I "$T/load_roundtrip.py" "$OUT/roundtrip" "$T" "$OUT"/gen/*/ || bad "load_roundtrip.py"
 
 if (( failures )); then
   echo "run_all: $failures check(s) failed ($nfix fixtures, outputs in $OUT)"

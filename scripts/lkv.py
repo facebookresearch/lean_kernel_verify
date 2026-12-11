@@ -852,7 +852,7 @@ def check_kir(path, lean_dir, sources, timeout, threads=2):
     if errors:
         return dict(entry, status="invalid_kir", error="; ".join(errors[:10]))
     lean = lean_dir / f"{entry['variant']}.lean"
-    lean.write_text(emit_lean.emit(k, path.name))
+    emit_lean.write(k, path.name, lean)  # and its data files (lean/KV/Load.lean)
     start = time.time()
     try:
         r = subprocess.run(
@@ -899,7 +899,11 @@ def layer2(kirs, out, sources, jobs, timeout):
         )
     lean_dir = out / "lean"
     lean_dir.mkdir(parents=True, exist_ok=True)
-    for old in [*lean_dir.glob("*.lean"), *lean_dir.glob("*.out")]:
+    for old in [
+        *lean_dir.glob("*.lean"),
+        *lean_dir.glob("*.out"),
+        *lean_dir.glob("*.lkvd"),
+    ]:
         old.unlink()
     build = subprocess.run(
         [SKILL / "scripts/build_lean.sh"], capture_output=True, text=True

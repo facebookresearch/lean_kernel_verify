@@ -33,6 +33,7 @@ input, the report's included); now an input costs one evaluation.
 import Lean.Elab.Command
 import Lean.Compiler.Options
 import KV.Check
+import KV.Load
 
 namespace KV
 
@@ -189,6 +190,28 @@ def lkvCheck (kind : Nat) (kId iId : Syntax) (specIds : Array Syntax) : CommandE
       lines := lines.push s!"THEOREM {rep.input.name} {label} {if b then "PASS" else "FAIL"}"
     return lines
   logInfo m!"{"\n".intercalate lines.toList}"
+
+/-- `lkv_kernel% "F"` (`lkv_input% "F"`): the KIR data file `F` (KV/Load.lean; a path relative to
+the Lean file's directory, as `include_str`'s) as `KV.Load.kernel "<its text>"`
+(`KV.Load.input`), an error if it does not decode. -/
+syntax (name := lkvKernelData) "lkv_kernel% " str : term
+@[inherit_doc lkvKernelData] syntax (name := lkvInputData) "lkv_input% " str : term
+
+open Lean.Elab.Term in
+/-- The data file of `stx` (`lkv_kernel%` / `lkv_input%`), checked by `error` (why it does not
+decode, if it does not), as `f "<its text>"`. -/
+def elabLkvData (f : Name) (error : String → Option String) (stx : Syntax) : TermElabM Lean.Expr := do
+  let some path := stx[1].isStrLit? | throwUnsupportedSyntax
+  let dir := ((System.FilePath.mk (← readThe Core.Context).fileName).parent).getD "."
+  let text ← IO.FS.readFile (dir / path)
+  if let some e := error text then throwError "{path}: {e}"
+  return mkApp (mkConst f) (mkStrLit text)
+
+@[term_elab lkvKernelData] def elabLkvKernel : Term.TermElab := fun stx _ =>
+  elabLkvData ``Load.kernel (fun s => match Load.kernelE s with | .ok _ => none | .error e => some e) stx
+
+@[term_elab lkvInputData] def elabLkvInput : Term.TermElab := fun stx _ =>
+  elabLkvData ``Load.input (fun s => match Load.inputE s with | .ok _ => none | .error e => some e) stx
 
 syntax (name := lkvCheckCmd) "#lkv_check " ident ident ident* : command
 syntax (name := lkvCheckP1Cmd) "#lkv_check_p1 " ident ident ident* : command

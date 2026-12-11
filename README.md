@@ -63,7 +63,7 @@ decoded TMA descriptors)
   |  instruction it has no row for, or cannot translate exactly, stops the variant
   v
 KIR (JSON): roles, structured control flow, exact-width integer expressions, events
-  |  frontend/kir.py checks the contract; frontend/emit_lean.py writes Lean
+  |  frontend/kir.py checks the contract; frontend/emit_lean.py writes Lean and data files
   v
 lean/KV: every role of every CTA evaluated per input into event traces, then per spec
   |  the theorem KV.Holds .<spec> kernel input or its negation
@@ -175,7 +175,7 @@ SKILL.md       the same workflow as an Agent Skill, for coding agents
 frontend/      Layer 1: ptx/ (the PTX translator, one for every kernel language),
                ttgir/ (TLX/Triton) and cute/ (CuTe DSL): the host adapters and their KIR
                assembly, with the legacy IR translators; kir.py (the KIR contract),
-               emit_lean.py (KIR to Lean)
+               emit_lean.py and emit_data.py (KIR to Lean)
 lean/KV/       Layer 2: the KIR AST, the evaluator and the specs (Spec/)
 scripts/       lkv.py (run, check, export) and the Lean build and check scripts
 references/    the documentation below
