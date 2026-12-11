@@ -209,6 +209,12 @@ def store(tr, i, name: str, off) -> None:
     sync_event(tr, [off, v], lambda x, j: {
         "op": "event", "ev": "gsig", "tensor": name, "index": j(x[0]), "value": j(x[1]),
         **extra, "loc": loc}, release_only=True)  # fmt: skip
+    from . import gring  # (it imports mem.py, which imports this module)
+
+    if w == 32 and not data_lo:
+        gring.store(tr, i, name, off, v)  # a put of a handoff ring of the CTA's words
+    else:
+        gring.clobber(tr, i, name, off)
 
 
 def _packed_tag(tr, i, reg: str):
@@ -246,6 +252,9 @@ def atomic(tr, i, mn: str, name: str, off, ret: bool) -> None:
     st = tr.k.gsync
     st.need(name)
     w = width_of(tr, name)
+    from . import gring  # (it imports mem.py, which imports this module)
+
+    gring.clobber(tr, i, name, off)  # (a handoff ring's words: gring.py)
     site = st.by_line.get(i.line) or {}
     idiom = site.get("idiom") if site.get("kind") == "fetch" else None
     mods = i.opcode.split(".")

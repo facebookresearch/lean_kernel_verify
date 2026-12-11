@@ -166,6 +166,7 @@ from . import (  # noqa: E402
     bulk,
     cfg as C,
     cluster,
+    gring,
     gsev,
     gsync,
     interp,
@@ -585,6 +586,7 @@ def _translate(
     k.protocols = {r.k: r for r in regions}
     k.data_pred_ok = frozenset(pol.get("data_pred_ok") or ())
     spins = None
+    k.gring_grids = [tuple(r["grid"]) for r in records if r.get("grid")]
     if pol.get("gsync") is True:
         k.gsync = gsev.State(fn, pol.get("_sync") or set())
         k.gsync.claims = pol.get("claims") == "representative"
@@ -614,7 +616,7 @@ def _translate(
         translators += got
     if first is not None:  # (TTGIR partitions: a CuTe role is a range of warps)
         part = pol["roles"] == "partition"
-        channels = _channels(k, extern) if part else {}
+        channels = {**_channels(k, extern), **gring.channels(k)} if part else {}
         if not channels or (handoffs is not None and set(channels) <= set(handoffs)):
             raise first
         raise _Handoffs(first, {**(handoffs or {}), **channels})

@@ -461,6 +461,24 @@ and for the signed ones, x >= 0 taken when x's bounds do not show it (the bounds
 not exact: the accesses assume the ring). A constant entry gives a
 variable entry + step x t over the trips.
 
+*Rings in the CTA's own words of a sync tensor* (frontend/ptx/gring.py): a scheduler role
+may hand its claimed work item to the others through a few words of global memory only its
+CTA uses (the claim cursor `WorkCtr[0]` makes the tensor a sync tensor, whose reads outside a
+spin wait are refused, "Global synchronization"), e.g. `WorkCtr[1 + 2 pid + k % 2]` stored
+between a pair of mbarriers. A ring's words have the element offset `A + B pid + x`, x in
+[0, W) by its bounds, W <= B, pid the CTA's index on x (every launch's grid one row of
+CTAs), the extension of a 32-bit sum taken term by term only where no term or sum wraps; no
+two CTAs then share a word. A 32-bit store of one value the same in every storing thread,
+by threads known at translation time and at least one, is a candidate put of its words
+besides its `gsig` (which keeps the store's bounds checked); a 32-bit load of such words by
+every thread of a role after a wait of its own a candidate get, which without its channel
+raises a DataRoot (the later roles are translated for their puts, then the variant again).
+With the channel (one putter role, another role reads, no other candidate in the tensor),
+the put is a `handoff_put` and the get a `handoff_get` of the element x, the channel named
+`%g:<tensor>+<A>`; any other write of the tensor (a store, an atomic) that may reach the
+rings' words (at or above A) is refused. A get that finds a value reads a word a put of
+the same window in the same CTA stored, so its bounds are those of that put.
+
 A variant the translations with channels refuse too keeps the first refusal, with the last
 one's reason. Whether the value was handed off is decided per input in Lean (kir.md changes 17, 32):
 the get reads the putter's value at the arrive its most recent recorded wait pairs with, and

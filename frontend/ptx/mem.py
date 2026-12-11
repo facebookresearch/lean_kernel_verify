@@ -548,6 +548,10 @@ class Memory:
                     tr.env[r[1]] = Data(f"{i.opcode} at {tr.loc(i)}")
             return
         if any(self._gsync(tr, g[0]) for _c, g in arms):
+            from . import gring  # (it imports this module)
+
+            if gring.load(tr, i, arms, regs):  # a handoff ring's get
+                return
             tr.fail(i, f"a read of the sync tensor {arms[0][1][0]} outside a spin wait")
         vals = [self._under(tr, c, lambda g=g: self._load_values(tr, i, regs, bits, g, len(arms) == 1))
                 for c, g in arms]  # fmt: skip

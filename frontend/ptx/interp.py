@@ -251,6 +251,11 @@ class Kernel:
     handoffs: dict | None = None
     handoff_rings: set = field(default_factory=set)
     handoff_ring_loads: dict = field(default_factory=dict)
+    # handoff rings in the CTA's own words of a sync tensor (gring.py): (tensor, A, B, W) ->
+    # the roles that store them / load them after a wait; every launch record's grid
+    gring_cands: dict = field(default_factory=dict)
+    gring_loads: dict = field(default_factory=dict)
+    gring_grids: list = field(default_factory=list)
     # id of a regions.Loop -> {register: the loop's instructions that write it}
     # (Translator._syntactic_step)
     loop_defs: dict = field(default_factory=dict)
@@ -1746,12 +1751,13 @@ class Translator:
         assumptions it refuted (a ring's bounds from a refuted induction variable)."""
         k = self.k
         if saved is not None:
-            k.handoff_cands, k.handoff_rings, k.handoff_loads, k.handoff_ring_loads = (
-                saved
-            )
+            (k.handoff_cands, k.handoff_rings, k.handoff_loads, k.handoff_ring_loads,
+             k.gring_cands, k.gring_loads) = saved  # fmt: skip
         return ({r: set(v) for r, v in k.handoff_cands.items()}, set(k.handoff_rings),
                 {r: set(v) for r, v in k.handoff_loads.items()},
-                {r: set(v) for r, v in k.handoff_ring_loads.items()})  # fmt: skip
+                {r: set(v) for r, v in k.handoff_ring_loads.items()},
+                {r: set(v) for r, v in k.gring_cands.items()},
+                {r: set(v) for r, v in k.gring_loads.items()})  # fmt: skip
 
     def _syntactic_step(self, node, reg: str) -> int | None:
         """c if the only instruction of the loop that writes `reg` is an unguarded

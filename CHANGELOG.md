@@ -706,3 +706,10 @@ First public release.
   putter's recording arrive, and the putter's next put of the element follows a wait whose
   phase cannot complete before the read. A read neither shows is a limit of the model, as
   before (`KV/Spec/Handoff.lean`, `Run.handoffsShown`; `tests/lean/handoff` `multi`, `later`).
+- PTX translation: handoff rings in the CTA's own words of a sync tensor (`gring.py`). A
+  scheduler that hands its claimed work item to the other roles through global words only its
+  CTA uses (`A + B pid + x`, x in [0, W), W <= B, a one-row grid) between a pair of mbarriers
+  had its readers refused (a read of a sync tensor outside a spin wait); such a store is now
+  also a `handoff_put` and the read a `handoff_get` of the element x (KIR changes 17, 22),
+  any other write that may reach the words refused (`tests/ptx/test_handoffs.py`
+  `GlobalRings`).

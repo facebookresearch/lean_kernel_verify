@@ -43,7 +43,14 @@ of its increment writes (exact: no assume); a wrong magic number leaves the read
 unshown (an assume), a pointer stepped out of proportion gives no ring, a ring of 4
 records put through LLVM's truncated signed division by 4 (an assume); the unsigned
 magic numbers that are a division by d for every 32-bit value, and the bounds and their
-exactness on expressions.
+exactness on expressions. Rings in the CTA's own words of a sync tensor (gring.py): lane 0
+of partition1 stores into w[1 + 2 pid + i % 2], partition0 reads w[1 + 2 pid + j % 2]
+after its wait (`index` on both events, the store still a gsig); words two CTAs may share
+(a stride of 1 for a ring of 2, no pid term, a 32-bit 2^31 pid that may wrap, a grid of
+two rows), a store by threads known only at run time or of a value that differs between
+threads, a read by part of the role, or another role's candidate put into the words give no
+channel (the read's refusal stands); a write that is no put into the words refuses the
+translation with the channel, one below every ring's words does not.
 """
 
 import json
@@ -867,6 +874,186 @@ class Remainders(unittest.TestCase):
         # entries that do not cancel (p's is not 16 times c's): no bounds
         bad = {**affine, "p": (E.bin("shl", n, E.const(3, 32)), 16, 32, 7, 100)}
         self.assertIsNone(interp.affine_bounds(bad, e))
+
+
+# Handoff rings in the CTA's own words of a sync tensor (gring.py): partition1's lane 0
+# stores n, n + 1, then -1 into w[1 + 2 pid + i % 2] (a ring of 2 words per CTA of a sync
+# tensor), partition0 reads w[1 + 2 pid + j % 2] with a volatile load after its j-th wait.
+G_PUT = """    mov.u32 %r80, %ctaid.x;
+    shl.b32 %r81, %r80, {stride};
+    and.b32 %r82, %r50, 1;
+    add.s32 %r83, %r81, %r82;
+    add.s32 %r84, %r83, 1;
+    mul.wide.u32 %rd40, %r84, 4;
+    add.s64 %rd41, %rd2, %rd40;
+    mov.u32 %r85, %laneid;
+    setp.eq.u32 %p30, %r85, 0;
+    @%p30 st.global.b32 [%rd41], {value};
+"""
+G_GET = """    mov.u32 %r86, %ctaid.x;
+    shl.b32 %r87, %r86, {stride};
+    and.b32 %r88, %r60, 1;
+    add.s32 %r89, %r87, %r88;
+    add.s32 %r90, %r89, 1;
+    mul.wide.u32 %rd42, %r90, 4;
+    add.s64 %rd43, %rd2, %rd42;
+    ld.volatile.global.b32 %r62, [%rd43];
+"""
+G_PUTTER = """    mov.u32 %r50, 0;
+$PL:
+    add.s32 %r51, %r20, %r50;
+{put}    mbarrier.arrive.shared::cta.b64 %rd30, [global_smem+72];
+    and.b32 %r52, %r50, 1;
+$PW:
+    mbarrier.try_wait.parity.shared::cta.b64 %p20, [global_smem+80], %r52;
+    @!%p20 bra $PW;
+    add.s32 %r50, %r50, 1;
+    setp.lt.u32 %p21, %r50, 2;
+    @%p21 bra $PL;
+    mov.u32 %r51, -1;
+{put}    mbarrier.arrive.shared::cta.b64 %rd31, [global_smem+72];
+    bra.uni $RET;
+"""
+
+
+def run_g(put: str = "", get: str = G_GET, default: str = "", grid=(2, 1, 1),
+          stride: str = "1", value: str = "%r51") -> "T.Facts":  # fmt: skip
+    """translate() of BODY with the words of the sync tensor w (gring.py) for the channel:
+    `put` partition1's store (default G_PUT with `stride` the shift of pid and `value` the
+    stored register), `get` partition0's load, `default` the default role's code, `grid`
+    every launch record's grid."""
+    put = put or G_PUT.replace("{stride}", stride).replace("{value}", value)
+    get = get.replace("{stride}", stride)
+    body = BODY.replace(
+        "    ld.param.b32 %r20, [k_param_1];\n",
+        "    ld.param.b32 %r20, [k_param_1];\n    ld.param.u64 %rd2, [k_param_2];\n",
+    )
+    assert G_PUTTER in body
+    body = body.format(default=default, put=put, get=get)
+    text = f"""
+.version 9.3
+.target sm_100a
+.address_size 64
+.extern .shared .align 1024 .b8 global_smem[];
+.visible .entry k(.param .u64 .ptr .global .align 1 k_param_0, .param .b32 k_param_1,
+                  .param .u64 .ptr .global .align 1 k_param_2)
+.reqntid 256
+{{
+    .reg .pred %p<32>;
+    .reg .b32 %r<100>;
+    .reg .b64 %rd<64>;
+    .loc 1 1 0
+{body}
+}}
+    .file 1 "{SRC}/k.py"
+"""
+    params = [{"i": 0, "ptx": "k_param_0", "name": "x", "kind": "ptr", "size": 8, "value": 0x20000},
+              {"i": 1, "ptx": "k_param_1", "name": "n", "kind": "scalar", "size": 4, "value": 3},
+              {"i": 2, "ptx": "k_param_2", "name": "w", "kind": "ptr", "size": 8, "value": 0x40000}]  # fmt: skip
+    recs = [
+        {
+            "block": [256, 1, 1],
+            "cluster": [1, 1, 1],
+            "grid": list(grid),
+            "params": params,
+        }
+    ]
+    table = T.param_table(recs, "ttgir", None, [])
+    pol = T.policy("ttgir", src_root=SRC, params=table, gsync=True, sync_tensors=["w"],
+                   tensors={"x": {"elem_bytes": 4}, "w": {"elem_bytes": 4}})  # fmt: skip
+    return T.translate(text, "k", recs, pol)
+
+
+class GlobalRings(unittest.TestCase):
+    """Handoff rings in the CTA's own words of a sync tensor (gring.py)."""
+
+    def no_channel(self, f: "T.Facts") -> None:
+        """The read's refusal stands, no channel tried."""
+        self.assertIn(": a read of the sync tensor w outside a spin wait", refusal(f))
+        self.assertNotIn("translated again", refusal(f))
+
+    def test_ring_of_the_ctas_words(self) -> None:
+        f = run_g()
+        self.assertEqual(f.refusals, [])
+        puts, gets = events(f, "handoff_put"), events(f, "handoff_get")
+        self.assertEqual(len(puts["partition1"]), 2)  # in the loop, and after it
+        self.assertEqual(len(gets["partition0"]), 1)
+        self.assertEqual({e["chan"] for e in puts["partition1"] + gets["partition0"]},
+                         {"%g:w+1"})  # fmt: skip
+        self.assertTrue(
+            all("index" in e for e in puts["partition1"] + gets["partition0"])
+        )
+        # the store stays a gsig of its word (its bounds checked), by its one thread
+        self.assertEqual(len(events(f, "gsig")["partition1"]), 2)
+        (store,) = events(f, "gstore")["partition0"]
+        self.assertIn(gets["partition0"][0]["var"], str(store["offsets"]))
+        k = kir_of(f)
+        w = {**k["tensors"][0], "name": "w", "sync": {"width": 32}}
+        k["tensors"].append(w)
+        k["case"]["inputs"][0]["params"] = {n: 0 for n in f.params}
+        self.assertEqual(kir.validate(k), [])
+
+    def test_not_the_ctas_own_words(self) -> None:
+        # CTAs overlap (a stride of 1 word for a ring of 2), or the 32-bit pid term may
+        # wrap (2^31 pid)
+        for stride in ("0", "31"):
+            with self.subTest(stride=stride):
+                self.no_channel(run_g(stride=stride))
+        # no pid term
+        self.no_channel(
+            run_g(
+                put=G_PUT.replace("{value}", "%r51").replace(
+                    "    shl.b32 %r81, %r80, {stride};\n", "    mov.u32 %r81, 0;\n"
+                ),
+                get=G_GET.replace(
+                    "    shl.b32 %r87, %r86, {stride};\n", "    mov.u32 %r87, 0;\n"
+                ),
+            )
+        )
+
+    def test_threads_that_store_and_read(self) -> None:
+        # a store by threads only known at run time (lane == n) is no put; a read by part
+        # of the role no get
+        put = (
+            G_PUT.replace("{stride}", "1")
+            .replace("{value}", "%r51")
+            .replace("setp.eq.u32 %p30, %r85, 0;", "setp.eq.u32 %p30, %r85, %r20;")
+        )
+        self.no_channel(run_g(put=put))
+        get = G_GET.replace(
+            "    ld.volatile", "    setp.lt.u32 %p31, %r1, 200;\n    @%p31 ld.volatile"
+        )
+        self.no_channel(run_g(get=get))
+
+    def test_grid_of_several_rows(self) -> None:
+        self.no_channel(run_g(grid=(2, 2, 1)))
+
+    def test_value_that_differs_between_threads(self) -> None:
+        put = (
+            G_PUT.replace("{stride}", "1")
+            .replace("{value}", "%r91")
+            .replace(
+                "    @%p30 st.global", "    add.s32 %r91, %r51, %r85;\n    st.global"
+            )
+        )
+        self.no_channel(run_g(put=put))
+
+    def test_another_write_of_a_window(self) -> None:
+        clob = ("    mov.u32 %r92, %ctaid.x;\n    shl.b32 %r93, %r92, 1;\n"
+                "    mul.wide.u32 %rd44, %r93, 4;\n    add.s64 %rd45, %rd2, %rd44;\n"
+                "    setp.eq.u32 %p31, %r1, 0;\n"
+                "    @%p31 st.global.b32 [%rd45+4], %r20;\n")  # fmt: skip
+        # another role's candidate put into the words: no channel
+        self.no_channel(run_g(default=clob))
+        # a write that is no candidate (a value that differs between threads) refuses
+        f = run_g(default=clob.replace("    @%p31 st.global.b32 [%rd45+4], %r20;",
+                                       "    st.global.b32 [%rd45+4], %r1;"))  # fmt: skip
+        self.assertIn(
+            "a write of w that may overwrite the handoff ring %g:w+1", refusal(f)
+        )
+        # a word below every ring's (a claim cursor's) stays fine
+        low = "    setp.eq.u32 %p31, %r1, 0;\n    @%p31 st.global.b32 [%rd2], %r20;\n"
+        self.assertEqual(run_g(default=low).refusals, [])
 
 
 if __name__ == "__main__":

@@ -165,7 +165,9 @@ follow items 1 to 3, 6 and 8.
     the constructor `assume`. A device `assert` (a certain error where false: every
     spec FAILs) is unchanged.
 17. **Handoffs through shared memory.** Two events pass a 32-bit value one role
-    stores in shared memory to another role that reads it after an mbarrier wait
+    stores in shared memory (or in words of global memory only its CTA uses: the PTX
+    translation's rings of a sync tensor, frontend_ptx.md "Handoffs"; the events and
+    their meaning are the same) to another role that reads it after an mbarrier wait
     (frontend_ptx.md, "Handoffs"): `handoff_put` {`chan`, `value`}, the putter's new
     value of channel `chan`, and `handoff_get` {`chan`, `var`}, which binds `var`
     (w=32, like a `let`) to the value the channel had at the putter's k-th `arrive`
