@@ -41,7 +41,8 @@ condition is a mask: both branches are translated in place, events carry the mas
 registers merge by select, and partial operations and metadata loads under the mask have
 their operand replaced where it is false. A predicated instruction is a one-instruction
 mask region. A Loop is a KIR `for` if it is an exact signed-i32 counted loop with
-constant bounds (_counted), else a `while` on an exit flag with the policy's max_iters:
+constant bounds (_counted), else a `while` on an exit flag with the policy's max_iters
+(a loop some of whose edges some of its threads take: a divergent loop, run_loop):
 the registers it writes that are live at its header or exit are carried in slots (kinds
 widened, and the trailing zeros of a slot narrowed, to a fixed point;
 assigned in parallel at every back edge and exit edge), and an exit edge clears the
@@ -151,6 +152,58 @@ class SplitWarps(Exception):
 
 class _Widen(Exception):
     """A loop-carried slot needs a wider kind: translate the loop again."""
+
+
+class _Divergent(Exception):
+    """A loop's edge is taken by some of the threads that run it: translate it again with
+    per-thread activity (run_loop, divergent loops)."""
+
+
+# The events a divergent loop's body may not hold: their semantics need every thread of the
+# role, or a protocol the masked iterations do not model (run_loop); a `work` event is the
+# role's work item, which a loop that runs while any thread does would repeat.
+_SYNC_EVENTS = frozenset(
+    {
+        "wait",
+        "arrive",
+        "bar_init",
+        "inval",
+        "expect_tx",
+        "complete_tx",
+        "commit_arrive",
+        "tma_load",
+        "tma_store",
+        "tma_reduce",
+        "named_bar",
+        "nb_open",
+        "nb_rep",
+        "tmem",
+        "tmem_wait",
+        "bulk_store",
+        "bulk_commit",
+        "bulk_wait",
+        "smem_write",
+        "smem_read",
+        "proxy_fence",
+        "tmap_write",
+        "warp_sync",
+        "handoff_put",
+        "handoff_get",
+        "gsig",
+        "gwait",
+        "gclaim",
+        "rput",
+        "rget",
+        "gtake",
+        "gdirty",
+        "unknown",
+        "try_cancel",
+        "work",
+        "ctr_init",  # the counter words of KIR change 35
+        "ctr_add",
+        "ctr_wait",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -417,6 +470,12 @@ class _Loop:
     steps: list | None = None
     budget: int = 0
     loose: list | None = None
+    # The mask the loop was entered under: an edge under it is taken by every thread that
+    # runs the loop. A divergent loop's (run_loop) per-thread `act` (the thread runs this
+    # iteration) and `cont` (it took a back edge in this iteration) families.
+    entry_mask: object = None
+    act: tuple | None = None
+    cont: tuple | None = None
 
 
 class Translator:
@@ -1597,8 +1656,14 @@ class Translator:
     # ------------------------------------------------------------- loops
     def run_loop(self, node: R.Loop) -> None:
         """A loop as KIR `for` when it is an exact signed-i32 counted loop (_counted),
-        else as `while` on an exit flag with the policy's max_iters."""
-        if not E.is_const(self.mask, 1):
+        else as `while` on an exit flag with the policy's max_iters. Under a thread-varying
+        mask (a masked If's arm) it runs for the threads of the mask, its events under the
+        mask; an edge taken by some of those threads only (a thread-varying exit or back
+        edge: a grid-stride or per-thread strided loop) makes it a divergent loop, translated
+        again as the threads run it: a `while` that runs while some thread does, each
+        thread's iterations under its own activity (_loop_once), refused if its body holds
+        a synchronization event (_SYNC_EVENTS)."""
+        if _has_elect(self.mask):
             self.fail(
                 self.cur, "a loop under a thread-varying condition (divergent loop)"
             )
@@ -1606,40 +1671,60 @@ class Translator:
         live = self.tree.live_in.get(node.header, frozenset()) | self.tree.live_in.get(
             node.exit, frozenset()
         )
-        carried = sorted(r for r in self.tree.defs[node.header] if r in live)
-        counted = self._counted(node, carried)
-        if counted is not None:
-            carried = [r for r in carried if r != counted[0]]
-        else:  # a `while` whose latch test bounds its trips (iv_range)
-            got = self._latch_count(node, carried)
-            if got is not None:
-                self.loop_trips[id(node)] = -(-(got[2] - got[1]) // got[3])
-        kinds = [None] * len(carried)
-        caps = [None] * len(carried)  # trailing zeros assumed for offset slots
-        seeds = [None] * len(carried)  # entry values of registers read after it only
-        ivs = [True] * len(carried)  # induction variable candidates (slot_iv)
-        steps = [self._syntactic_step(node, r) for r in carried]  # (iv_steps)
-        loose = [self._loose_step(node, r) for r in carried]  # (iv_affine)
-        budget = (
-            self.k.max_iters
-            if counted is None
-            else -(-(counted[2] - counted[1]) // counted[3])
-        )
+        everything = sorted(r for r in self.tree.defs[node.header] if r in live)
+        divergent = False
         while True:
-            snap, cands = self.snapshot(), self._handoff_candidates()
+            carried = everything
+            counted = None if divergent else self._counted(node, carried)
+            if counted is not None:
+                carried = [r for r in carried if r != counted[0]]
+            elif (
+                not divergent
+            ):  # a `while` whose latch test bounds its trips (iv_range)
+                got = self._latch_count(node, carried)
+                if got is not None:
+                    self.loop_trips[id(node)] = -(-(got[2] - got[1]) // got[3])
+            # a divergent loop carries every register in a per-thread family
+            kinds = [("thread" if divergent else None)] * len(carried)
+            caps = [None] * len(carried)  # trailing zeros assumed for offset slots
+            seeds = [None] * len(
+                carried
+            )  # entry values of registers read after it only
+            ivs = [not divergent] * len(
+                carried
+            )  # induction variable candidates (slot_iv)
+            steps = [None if divergent else self._syntactic_step(node, r)
+                     for r in carried]  # (iv_steps)  # fmt: skip
+            loose = [None if divergent else self._loose_step(node, r)
+                     for r in carried]  # (iv_affine)  # fmt: skip
+            budget = (
+                self.k.max_iters
+                if counted is None
+                else -(-(counted[2] - counted[1]) // counted[3])
+            )
             try:
-                body, slots, go, exits = self._loop_once(
+                body, slots, go, exits, snap = self._loop_tries(
                     node, carried, kinds, caps, seeds, counted,
-                    (ivs, steps, budget, loose),
+                    (ivs, steps, budget, loose), divergent,
                 )  # fmt: skip
                 break
-            except _Widen:
-                self.restore(snap)
-                self._handoff_candidates(cands)
+            except _Divergent:
+                divergent = True
+                self.loop_trips.pop(id(node), None)  # (a thread's own trips)
+        if divergent:
+            evs = _event_kinds(body) & _SYNC_EVENTS
+            if evs:
+                self.fail(
+                    head,
+                    "a loop exits or continues under a thread-varying condition "
+                    f"(divergent loop) and its body has {sorted(evs)} events, which need "
+                    "every thread of the role",
+                )
         if self.xs is not None:
             self.xs.after_loop()
         # After the loop its induction variables' slots hold an exit value, at most one
         # step past a trip's: no longer related to each other (a variable of its own)
+        snap, _cands = snap
         self.iv_steps = {
             n: (v[0], v[1], v[2], ("exit", n), v[4] + 1) if v[3] == id(node) else v
             for n, v in self.iv_steps.items()
@@ -1671,6 +1756,23 @@ class Translator:
             if (isinstance(v, tuple) and not E.unsafe(v)
                     and E.free_vars(v).isdisjoint(inside)):  # fmt: skip
                 self.env[r] = v
+
+    def _loop_tries(self, node, carried, kinds, caps, seeds, counted, steps, divergent):
+        """_loop_once until no slot needs a wider kind (_Widen); a divergent edge in a loop
+        not translated as divergent raises _Divergent, the state restored. Returns its
+        result and the snapshot before the loop (and handoff candidates)."""
+        while True:
+            snap, cands = self.snapshot(), self._handoff_candidates()
+            try:
+                return (*self._loop_once(node, carried, kinds, caps, seeds, counted, steps,
+                                         divergent), (snap, cands))  # fmt: skip
+            except _Widen:
+                self.restore(snap)
+                self._handoff_candidates(cands)
+            except _Divergent:
+                self.restore(snap)
+                self._handoff_candidates(cands)
+                raise
 
     def _counted(self, node: R.Loop, carried: list):
         """(register, lb, ub, step, latch If, for variable) if the loop is the rotated
@@ -1741,7 +1843,9 @@ class Translator:
             return None
         return iv, lb, ub, step, latch, test
 
-    def _loop_once(self, node, carried, kinds, caps, seeds, counted, steps):
+    def _loop_once(
+        self, node, carried, kinds, caps, seeds, counted, steps, divergent=False
+    ):
         ivs, iv_steps, budget, loose = steps
         slots, env = [], dict(self.env)
         before = set(self.created)  # the names the loop cannot change (_let)
@@ -1821,7 +1925,20 @@ class Translator:
             env[r] = self.read(s)
         go = None
         exits: dict = {}  # P1: the value of each carried register at every edge, or None
-        if counted is None:
+        entry, act, cont = self.mask, None, None
+        zero, one = E.const(0, 32), E.const(1, 32)
+        if divergent:
+            # Each thread's activity: it runs the loop where the mask holds; it runs an
+            # iteration while `act`, and `cont` keeps the threads that took a back edge in
+            # this one (their rest of it is masked off), active again at its end. The loop
+            # runs while some thread is active.
+            act = self.new_slot(one, "thread", "act")
+            self.stmts += self.assign(act, E.select(entry, one, zero))
+            cont = self.new_slot(zero, "thread", "cont")
+            self.stmts += self.assign(cont, zero)
+            go = self.new_slot(one, "u", "go")
+            self.stmts += self.assign(go, self._any(act))
+        elif counted is None:
             go = self.new_slot(E.const(1, 32), "u", "go")
             self.stmts += self.assign(go, E.const(1, 32))
         # a `for` runs at least once too (_counted: lb < ub)
@@ -1831,14 +1948,22 @@ class Translator:
         mark = self.push_scope()
         self.loops.append(_Loop(carried, slots, kinds, caps, seeds, live, go,
                                 counted[4] if counted else None, exits, ivs, iv_steps,
-                                budget, loose))  # fmt: skip
+                                budget, loose, entry, act, cont))  # fmt: skip
         if self.xs is not None:
             self.xs.enter_body()
+        if divergent:
+            self.mask = E.and1(entry, E.cmp("ne", self.read(act), zero))
         try:
             self.run(node.body, inherit=False, fields=self._loop_work(node))
             if self.xs is not None:
                 self._leave_body()
+            if divergent:
+                self.flush()
+                self.stmts += self.assign(act, self.read(cont))
+                self.stmts += self.assign(cont, zero)
+                self.stmts += self.assign(go, self._any(act))
         finally:
+            self.mask = entry
             self.loops.pop()
             self.hoist.pop()
             self.pop_scope(mark)
@@ -1865,6 +1990,15 @@ class Translator:
             self.xs.leave_body()
         except xchg.Race as e:
             self.fail(self.cur, e.why())
+
+    def _any(self, fam):
+        """1 if an entry of the per-thread family `fam` (0 or 1 each) is 1, else 0: a
+        balanced `or` of its variables."""
+        xs = [E.var(n, fam[2]) for n in fam[1]]
+        while len(xs) > 1:
+            xs = [E.bin("or", xs[i], xs[i + 1]) if i + 1 < len(xs) else xs[i]
+                  for i in range(0, len(xs), 2)]  # fmt: skip
+        return xs[0]
 
     def _loop_work(self, node) -> dict:
         """The work fields a loop body starts with: those the enclosing region defined
@@ -1896,15 +2030,21 @@ class Translator:
         take the registers' values, in parallel; an exit also clears the loop's flag. A
         slot (an offset from a base, or an index LSR steps by 8) keeps the trailing
         zeros assumed for it (a known-bits fixed point), else
-        the loop is translated again with fewer. Under a thread-varying mask (a masked If's arm, however deeply nested
-        in uniform ones) the edge is taken by some threads only: refused."""
-        if not E.is_const(self.mask, 1):
-            self.fail(
-                self.cur,
-                "a loop exits or continues under a thread-varying condition "
-                "(divergent loop)",
-            )
+        the loop is translated again with fewer. Under a mask other than the loop's entry
+        mask (a masked If's arm, however deeply nested in uniform ones) the edge is taken by
+        some threads only: the loop is translated again as a divergent loop (run_loop),
+        where the edge's threads take it alone: its slots take the values on those threads,
+        which stop running the iteration (and, at an exit, the loop)."""
         lp = self.loops[-1]
+        entry = E.TRUE if lp.entry_mask is None else lp.entry_mask  # (nbar.py's rounds)
+        if lp.act is None and self.mask != entry:
+            if _has_elect(self.mask) or lp.entry_mask is None:
+                self.fail(
+                    self.cur,
+                    "a loop exits or continues under a thread-varying condition "
+                    "(divergent loop)",
+                )
+            raise _Divergent()
         carried, live, kinds, exits = lp.carried, lp.live, lp.kinds, lp.exits
         values = [self.env.get(r) for r in carried]
         _exit_values(exits, carried, live, values)  # the P1 pass reads them (run_loop)
@@ -1956,6 +2096,19 @@ class Translator:
                 widened |= s[1] in self.iv_used
         if widened:
             raise _Widen()
+        if lp.act is not None:  # a divergent loop: the edge's threads alone
+            zero, one = E.const(0, 32), E.const(1, 32)
+            # the edge's threads, fixed before any variable the mask reads changes
+            took = self.new_slot(one, "thread", "took")
+            self.stmts += self.assign(took, E.select(self.mask, one, zero))
+            m = E.cmp("ne", self.read(took), zero)
+            values = [v if s is None else E.select(m, v, self.read(s))
+                      for s, v in zip(lp.slots, values)]  # fmt: skip
+            self.stmts += self._parallel_assign(lp.slots, values)
+            if not brk:
+                self.stmts += self.assign(lp.cont, E.select(m, one, self.read(lp.cont)))
+            self.stmts += self.assign(lp.act, E.select(m, zero, self.read(lp.act)))
+            return
         self.stmts += self._parallel_assign(lp.slots, values)
         if brk and lp.go is not None:
             self.stmts += self.assign(lp.go, E.const(0, 32))
@@ -5306,6 +5459,17 @@ def _transformed(e) -> bool:
             r = True
         _TRANSFORMED[e] = r
     return r
+
+
+def _event_kinds(stmts: list) -> set:
+    """The `ev` of every event among KIR statements (nested ones too)."""
+    out: set = set()
+    for st in stmts:
+        if st.get("op") == "event":
+            out.add(st.get("ev"))
+        for k in ("then", "else", "body"):
+            out |= _event_kinds(st.get(k) or [])
+    return out
 
 
 def _exit_values(exits: dict, carried: list, live, values: list) -> None:

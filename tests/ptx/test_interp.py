@@ -36,6 +36,7 @@ none across loops or past the signed range) against brute force; mem.Memory.step
 import itertools
 import json
 import random
+import re
 import sys
 import unittest
 from pathlib import Path
@@ -585,8 +586,11 @@ SKIP:
                                             "    shfl.sync.idx.b32 %r20, %r13, 0, 31, -1;\n    @%p2 bra SPIN;"),
         }.items():  # fmt: skip
             with self.subTest(what):
+                # not a spin: a divergent loop (run_loop), refused for its exit test on
+                # data or its warp collective
                 f = run(PRE + body + self.STORE, family="cute")
-                self.assertIn("divergent loop", f.refusals[0]["msg"])
+                self.assertRegex(f.refusals[0]["msg"], "data value from setp of data|"
+                                 "shfl.sync with only part of warp")  # fmt: skip
         # an exit the loads do not decide: a loop as before (here under no thread condition)
         body = self.SPIN.replace("    @%p1 bra SKIP;\n", "").replace(
             "setp.le.s32 %p2, %r13, %r2",
@@ -658,6 +662,29 @@ NEXT:
 DONE:
     ret;
 """
+
+    def test_counter_add_in_a_divergent_loop(self):
+        # rank 0's warp 0 adds in a loop whose trips differ per thread (a divergent loop):
+        # its counter events would need every thread of the role, so the counter pass
+        # refuses and the spin stays translated as nothing (interp._SYNC_EVENTS)
+        body = self.BODY.replace(
+            "    setp.ne.s32 %p1, %r1, 0;\n    @%p1 bra NEXT;\n    setp.ne.s32 %p6, %r30, 0;\n"
+            "    @%p6 bra SPIN;\n",
+            "    setp.ne.s32 %p6, %r30, 0;\n    @%p6 bra RANK1;\n    setp.ge.u32 %p8, %r1, 32;\n"
+            "    @%p8 bra NEXT;\n",
+        ).replace(
+            "    red.release.cluster.shared::cluster.add.u32 [%r10], 1;\n    bra.uni NEXT;\nSPIN:\n",
+            "    mov.u32 %r14, %r1;\nADDS:\n    setp.ge.s32 %p9, %r14, 8;\n    @%p9 bra NEXT;\n"
+            "    red.release.cluster.shared::cluster.add.u32 [%r10], 1;\n    add.s32 %r14, %r14, 32;\n"
+            "    bra.uni ADDS;\nRANK1:\n    setp.ne.s32 %p1, %r1, 0;\n    @%p1 bra NEXT;\nSPIN:\n",
+        )  # fmt: skip
+        self.assertIn("ADDS:", body)
+        for family in ("cute", "ttgir"):
+            with self.subTest(family=family):
+                f = run(body, family=family, cluster=(2, 1, 1))
+                self.assertEqual((f.refusals, kir_errors(f)), ([], []))
+                self.assertEqual(self.ctr(f), [])
+                self.assertEqual(len(f.spins), 1)
 
     def ctr(self, f) -> list:
         return [(r["name"], s["ev"], {k: v for k, v in s.items() if k in ("ctr", "cmp", "n", "cta")})
@@ -1399,6 +1426,243 @@ class MaskConjuncts(unittest.TestCase):
             self.assertEqual(interp._conjuncts(m), [m])
 
 
+class DivergentLoops(unittest.TestCase):
+    """Loops whose edges some of the threads that run them take (run_loop): each thread
+    runs its own iterations under its activity; a loop whose control is uniform under a
+    thread-varying guard stays a uniform loop under the guard's mask."""
+
+    STRIDED = (
+        PRE
+        + """
+    setp.ge.s32 %p1, %r1, %r2;
+    @%p1 bra DONE;
+    mov.u32 %r3, %r1;
+LOOP:
+    mul.wide.s32 %rd2, %r3, 4;
+    add.s64 %rd3, %rd1, %rd2;
+    st.global.b32 [%rd3], %r2;
+    add.s32 %r3, %r3, 32;
+    setp.lt.s32 %p2, %r3, %r2;
+    @%p2 bra LOOP;
+DONE:
+    ret;
+"""
+    )
+
+    @staticmethod
+    def stores(f, n):
+        return sorted(
+            o for t in evaluate(f, {"n": n}) if t[0] == "gstore" for o in t[2]
+        )
+
+    def test_per_thread_strided_loop(self):
+        # `for (i = tid; i < n; i += 32) x[i] = ...`: every element once
+        for family in ("ttgir", "cute"):
+            f = run(self.STRIDED, family, threads=32)
+            self.assertEqual((f.refusals, kir_errors(f)), ([], []), family)
+            for n in (70, 10, 0):
+                self.assertEqual(self.stores(f, n), list(range(n)), (family, n))
+
+    def test_trip_counts_after_the_loop(self):
+        # each thread leaves the loop with its own trip count, read after it
+        f = run(
+            PRE
+            + """
+    mov.u32 %r4, 0;
+    setp.ge.s32 %p1, %r1, %r2;
+    @%p1 bra DONE;
+    mov.u32 %r3, %r1;
+LOOP:
+    add.s32 %r4, %r4, 1;
+    add.s32 %r3, %r3, 32;
+    setp.lt.s32 %p2, %r3, %r2;
+    @%p2 bra LOOP;
+DONE:
+    mul.wide.s32 %rd2, %r4, 4;
+    add.s64 %rd3, %rd1, %rd2;
+    st.global.b32 [%rd3], %r2;
+    ret;
+""",
+            threads=32,
+        )
+        self.assertEqual((f.refusals, kir_errors(f)), ([], []))
+        for n in (70, 10):
+            want = sorted(-(-(n - t) // 32) if t < n else 0 for t in range(32))
+            self.assertEqual(self.stores(f, n), want, n)
+
+    def test_back_edge_in_the_middle_of_the_body(self):
+        # a thread that takes the first back edge skips the rest of the iteration
+        f = run(
+            PRE
+            + """
+    setp.ge.s32 %p1, %r1, %r2;
+    @%p1 bra DONE;
+    mov.u32 %r3, %r1;
+LOOP:
+    add.s32 %r3, %r3, 32;
+    and.b32 %r6, %r3, 64;
+    setp.ne.s32 %p3, %r6, 0;
+    setp.lt.s32 %p4, %r3, %r2;
+    and.pred %p5, %p3, %p4;
+    @%p5 bra LOOP;
+    mul.wide.s32 %rd2, %r3, 4;
+    add.s64 %rd3, %rd1, %rd2;
+    st.global.b32 [%rd3], %r2;
+    setp.lt.s32 %p2, %r3, %r2;
+    @%p2 bra LOOP;
+DONE:
+    ret;
+""",
+            threads=32,
+        )
+        self.assertEqual((f.refusals, kir_errors(f)), ([], []))
+
+        def simulate(n):
+            out = []
+            for t in range(32):
+                if t >= n:
+                    continue
+                i = t
+                while True:
+                    i += 32
+                    if i & 64 and i < n:
+                        continue
+                    out.append(i)
+                    if not i < n:
+                        break
+            return sorted(out)
+
+        for n in (300, 70, 5):
+            self.assertEqual(self.stores(f, n), simulate(n), n)
+
+    def test_exit_inside_an_if_before_an_event(self):
+        # a thread that leaves at an exit inside an `if` runs neither the event after the
+        # `if`'s join nor any later trip: the exit edge ends its activity (act = 0), as each
+        # thread's own run of the loop does
+        f = run(
+            PRE
+            + """
+    setp.ge.s32 %p1, %r1, %r2;
+    @%p1 bra DONE;
+    mov.u32 %r3, %r1;
+LOOP:
+    add.s32 %r3, %r3, 32;
+    and.b32 %r6, %r3, 96;
+    setp.eq.s32 %p3, %r6, 0;
+    @%p3 bra JOIN;
+    and.b32 %r7, %r3, 32;
+    setp.ne.s32 %p4, %r7, 0;
+    @%p4 bra DONE;
+JOIN:
+    mul.wide.s32 %rd2, %r3, 4;
+    add.s64 %rd3, %rd1, %rd2;
+    st.global.b32 [%rd3], %r2;
+    setp.lt.s32 %p2, %r3, %r2;
+    @%p2 bra LOOP;
+DONE:
+    ret;
+""",
+            threads=32,
+        )
+        self.assertEqual((f.refusals, kir_errors(f)), ([], []))
+
+        def simulate(n):
+            out = []
+            for t in range(min(n, 32)):
+                i = t
+                while True:
+                    i += 32
+                    if i & 96 and i & 32:
+                        break
+                    out.append(i)
+                    if not i < n:
+                        break
+            return sorted(out)
+
+        for n in (300, 100, 40, 5):
+            self.assertEqual(self.stores(f, n), simulate(n), n)
+        # every edge, the exit too, ends the activity of the threads that took it (the
+        # regions also put what follows an exit under its negated condition)
+        (loop,) = [s for s in f.roles[0]["body"] if s["op"] == "while"]
+        lets = [s for s in statements(loop["body"]) if s["op"] == "let"]
+        tooks = sorted(
+            {s["var"].split("_")[0] for s in lets if s["var"].startswith("took")}
+        )
+        ended = {
+            t
+            for t in tooks
+            for s in lets
+            if re.fullmatch(r"act\d+_\d+", s["var"]) and s["expr"].get("e") == "select"
+            and t + "_" in json.dumps(s["expr"]["c"])
+        }  # fmt: skip
+        self.assertGreater(len(tooks), 1)
+        self.assertEqual(ended, set(tooks))
+
+    def test_edge_threads_fixed_before_the_edge_assigns(self):
+        # the threads that take an edge (`took`) are recorded before the edge assigns the
+        # loop's registers, which the edge's condition may read: in the latch, the `took`
+        # let comes before every carried register's assignment
+        f = run(self.STRIDED, threads=32)
+        (loop,) = [s for s in f.roles[0]["body"] if s["op"] == "while"]
+        lets = [s for s in statements(loop["body"]) if s["op"] == "let"]
+        took = next(i for i, s in enumerate(lets) if s["var"].startswith("took"))
+        # the counter's per-thread slots (c1_<lane>), which the edges assign
+        counter = [i for i, s in enumerate(lets) if re.fullmatch(r"c\d+_\d+", s["var"])]
+        self.assertTrue(counter)
+        self.assertLess(took, min(counter))
+
+    def test_uniform_loop_under_a_thread_varying_guard(self):
+        # the loop's trips do not depend on the thread: a uniform loop under the guard
+        f = run(
+            PRE
+            + """
+    setp.ge.s32 %p1, %r1, %r2;
+    @%p1 bra DONE;
+    mov.u32 %r3, 0;
+LOOP:
+    mad.lo.s32 %r5, %r1, 4, %r3;
+    mul.wide.s32 %rd2, %r5, 4;
+    add.s64 %rd3, %rd1, %rd2;
+    st.global.b32 [%rd3], %r2;
+    add.s32 %r3, %r3, 1;
+    setp.lt.s32 %p2, %r3, 4;
+    @%p2 bra LOOP;
+DONE:
+    ret;
+""",
+            threads=32,
+        )
+        self.assertEqual((f.refusals, kir_errors(f)), ([], []))
+        lets = {s["var"] for s in statements(f.roles[0]["body"]) if s["op"] == "let"}
+        self.assertFalse([v for v in lets if v.startswith("act")])  # not divergent
+        self.assertEqual(self.stores(f, 5), list(range(20)))
+
+    def test_synchronization_in_a_divergent_loop_is_refused(self):
+        # a barrier its threads take apart: refused (bar.sync by its own rule; an
+        # mbarrier arrival by the divergent loop's)
+        bar = self.STRIDED.replace(
+            "    st.global.b32 [%rd3], %r2;\n",
+            "    st.global.b32 [%rd3], %r2;\n    bar.sync 0;\n",
+        )
+        f = run(bar, threads=32)
+        self.assertIn("differs between the lanes of a warp", f.refusals[0]["msg"])
+        arrive = self.STRIDED.replace(
+            "    setp.ge.s32 %p1, %r1, %r2;\n",
+            "    mov.u32 %r10, smem;\n    setp.eq.s32 %p12, %r1, 0;\n"
+            "    @%p12 mbarrier.init.shared::cta.b64 [%r10], 32;\n"
+            "    setp.ge.s32 %p1, %r1, %r2;\n",
+        ).replace("    st.global.b32 [%rd3], %r2;\n",
+                  "    st.global.b32 [%rd3], %r2;\n"
+                  "    mbarrier.arrive.shared::cta.b64 _, [%r10];\n")  # fmt: skip
+        f = run(arrive, threads=32)
+        self.assertRegex(
+            f.refusals[0]["msg"], r"divergent loop\) and its body has \['arrive'\]"
+        )
+        # so are the counter words' events (KIR change 35), whose spins and adds pair across
+        # the role's threads
+        self.assertLessEqual({"ctr_init", "ctr_add", "ctr_wait"}, interp._SYNC_EVENTS)
+
+
 class Review(unittest.TestCase):
     """Regressions found by adversarial reviews (values checked with evaluate())."""
 
@@ -1494,7 +1758,15 @@ OUT:
 """,
             threads=32,
         )
-        self.assertIn("thread-varying condition (divergent loop)", f.refusals[0]["msg"])
+        # A divergent loop (run_loop): each lane runs its own iterations, the lanes of
+        # the uniform arm exit at its own test; each stores at its own trip count.
+        self.assertEqual(f.refusals, [])
+        self.assertEqual(kir_errors(f), [])
+        for n, want in ((6, [10] * 16 + [0] * 16), (9, [0] * 32), (0, [10] * 32)):
+            stores = [
+                o for t in evaluate(f, {"n": n}) if t[0] == "gstore" for o in t[2]
+            ]
+            self.assertEqual(sorted(stores), sorted(want), n)
 
     def test_uniform_if_slot_is_declared_without_branch_names(self):
         # r3, live after the join, is a loop's carried slot inside the taken arm.

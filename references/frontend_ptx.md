@@ -176,6 +176,19 @@ later is emitted on each path. `interp.py` translates it:
   evaluation error (ERROR), never a pass. The registers a loop carries are variables
   assigned in parallel on every back and exit edge, their kinds widened to a fixed point.
   The specs read traces, not loop shapes: a `for` is only cheaper to evaluate.
+* A loop under a thread-varying condition (inside a masked if's arm) runs for the threads
+  of the mask: its events carry the mask, and its registers merge at the if's join as
+  any. A loop one of whose back or exit edges is taken by some of the threads that run it
+  (a grid-stride or per-thread strided loop, `for i in range(tid, n, threads)`; an exit
+  on a thread's own data) is a divergent loop: a `while` that runs while some thread does,
+  with a per-thread family `act` (the thread runs this iteration), each register in a
+  per-thread family, the body's events under `act`. An edge commits its registers on the
+  threads that take it alone (`select`), and those threads stop running the iteration (at
+  a back edge, until the next one; at an exit edge, the loop), as the threads of a warp
+  run apart on the GPU; after the loop each thread's registers are the values at its own
+  exit. Its body may not hold a synchronization event (an mbarrier operation, a barrier,
+  TMA, tensor memory, a handoff, a global synchronization): refused, as such an event
+  needs every thread of the role or a protocol the per-thread iterations do not model.
 * After a loop, a register that every back and exit edge leaves at one loop-invariant
   value is that value (LLVM rematerializes `mov r, 0` or `mov r, %tid.x` in a loop body
   and reads it after the loop).
@@ -1573,7 +1586,7 @@ parser cannot read, an internal error): ERROR. Common reasons:
 | `data value from ... reaches ... (slice soundness)` | a dropped value (float, shared or tensor memory contents, a data load) decides an event, a branch, an address or a predicate; the origin names the instruction and line that produced it |
 | `... (translated again with shared-memory exchanges: ...)`, `a shared write of byte B of R may race a read ...`, `... shared write may touch byte B of R, which role ... reads through an exchange`, `barrier B (count C) that orders its threads is also used ...` | the exchanges did not carry the value ("Exchanges"): no barrier of the role between the store and the load, two values stored, a race, another role's or an asynchronous write over the bytes, or a barrier whose id is used elsewhere with an arrive, another kind or count, or by another role |
 | `irreducible control flow beyond the node splitting budget`, `the loop at ... exit edges`, `N ret/exit`, `guarded ret`, `trap at line N is not reached by one conditional branch` | a control-flow shape outside the supported ones |
-| `a loop under a thread-varying condition (divergent loop)`, `a loop exits or continues under a thread-varying condition (divergent loop)`, `a spin on shared memory whose exit test differs between the threads that run it (divergent loop)` | a loop that some threads of a role run and others do not, or leave on other trips; a spin on shared memory ("Control flow") is translated where its threads share one exit test |
+| `a loop exits or continues under a thread-varying condition (divergent loop) and its body has [...] events, which need every thread of the role`, `a spin on shared memory whose exit test differs between the threads that run it (divergent loop)` | a divergent loop ("Control flow") whose body synchronizes, or a spin on shared memory ("Control flow") whose threads do not share one exit test; also `a loop under a thread-varying condition (divergent loop)` for a loop under elect.sync's lane |
 | `warp-specialize dispatch (<item>): ...` | a TLX dispatch that does not match the protocol (a Triton change of its lowering) |
 | `a generic write of shared memory in a warp-specialized kernel`, `atom.shared... in a warp-specialized kernel` | a TLX kernel with a switch-loop dispatch (state bytes) that writes shared memory through `cvta.shared` or a shared atomic (a direct dispatch refuses neither) |
 | `mbarrier.inval of a slot that is not a constant offset, or under a condition ...` | an inval at a dynamic slot, or under a runtime condition (any other is an `inval` event, kir.md change 26) |
