@@ -1,0 +1,33 @@
+# Expected verdicts of every (fixture, input) of tests/lean/p0_2 (P0 KIR, written by
+# make_fixtures.py): fixture, input, then the verdicts of P0-1 P0-2 P0-3 P0-4 P0-5 (run_all.sh
+# compares them with the VERDICT lines KV.runCase prints and with the native_decide theorems).
+#
+# Role groups that take the phases of one slot in turn (a fused attention kernel's S
+# accumulator: two LayerNorm groups release s_free for heads 0 and 1 of each tile, two compute
+# groups for head 2; proj waits for each release before the next Q, from which the compute
+# groups' q_ready lets mma issue the next S). chained: every release follows the completion of
+# the phase before it (proj's wait, through Q and S): the contents are phase-ordered (PASS);
+# p_ready_order: mma issues the next S after p_ready only, whose arrivals follow the s_free
+# releases in program order (the plain slot's arrivals show the phase complete, PASS);
+# commit_groups: chained with commit releases by the compute groups (the waits alone, PASS);
+# unchained: mma waits for nothing, so a LayerNorm group may release two heads before the other
+# one (FAIL); commit_order: commit releases with the p_ready order only, so a commit may land
+# after the next head's releases (FAIL).
+# fixture              input            P0-1 P0-2 P0-3 P0-4 P0-5
+phase_groups           chained          PASS PASS PASS PASS PASS
+phase_groups           p_ready_order    PASS PASS PASS PASS PASS
+phase_groups           unchained        PASS FAIL PASS PASS PASS
+phase_groups           commit_groups    PASS PASS PASS PASS PASS
+phase_groups           commit_order     PASS FAIL PASS PASS PASS
+# Role a releases phase 1 of x, then hands over to b through h, which releases phase 2. With a
+# plain arrive a's arrival lands before b's (PASS); with a commit only a's event precedes b's
+# arrive, so b's arrival may complete phase 1 (FAIL: neither sequential nor phase-ordered).
+commit_handoff         plain            PASS PASS PASS PASS PASS
+commit_handoff         commit           PASS FAIL PASS PASS PASS
+# Slot x of each CTA of a pair: phase 1 from two roles, phase 2 from a relay that waits for the
+# waiter's signal after phase 1, phase 3 from the two roles again after the relay's signal on h.
+# local: the relay's arrivals land at its events, so the arrivals before the roles' second
+# releases show phase 2 complete (phase-ordered, PASS). remote: the relay serves the other CTA's
+# x and h, and a remote arrival travels, so its event shows nothing about when it lands (FAIL).
+remote_phases          local            PASS PASS PASS PASS PASS
+remote_phases          remote           PASS FAIL PASS PASS PASS

@@ -23,6 +23,9 @@
 #    * the report contains every line of report_checks.txt for the fixture, and none of its
 #      `!`-prefixed ones (texts that must be absent, and lines other than counterexamples
 #      and notes, e.g. summaries and NOTES counts).
+#    The same for every tests/lean/p0_2 fixture (P0-2 phase contents; written by
+#    p0_2/make_fixtures.py into $LKV_TEST_OUT/gen/p0_2) against p0_2/expected.txt (P0-1..P0-5)
+#    and p0_2/expected_messages.txt.
 # 3. The same for every tests/lean/p1 fixture (P1 KIR, P1-1 TMEM reuse ordered;
 #    written by p1/make_fixtures.py into $LKV_TEST_OUT/gen/p1; its P1-1 lines, the KIR may
 #    name P1-2 too) against p1/expected.txt (one P1-1 column),
@@ -221,10 +224,12 @@ check_fixtures() {
   done
 }
 
-for sub in p1 p1_2 p1_3 nb gsync handoff counters; do
+for sub in p0_2 p1 p1_2 p1_3 nb gsync handoff counters; do
   python3 -I "$T/$sub/make_fixtures.py" "$OUT/gen/$sub" || bad "$sub/make_fixtures.py"
 done
 check_fixtures "" "$T" P0-1 P0-2 P0-3 P0-4 P0-5
+# P0-2 fixtures generated at test time: the five P0 verdicts per input against p0_2/expected.txt.
+check_fixtures p0_2 "$OUT/gen/p0_2" P0-1 P0-2 P0-3 P0-4 P0-5
 # P1 fixtures: one P1-1 verdict per input (KV.runP1, theorem KV.Holds .tmemReuse); every
 # self-check compares TmemReuse.pairs with its reference search.
 check_fixtures p1 "$OUT/gen/p1" P1-1

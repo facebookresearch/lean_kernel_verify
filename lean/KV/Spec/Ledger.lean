@@ -212,6 +212,26 @@ ring slot that one consumer releases for some fills and another for the rest, ea
 ordered after the previous one through the producer's wait and the next fill (TLX epilogue
 rings whose output store role recycles the slots of one pass).
 
+Phase-ordered contents (P0-2, `SlotLedger.phasedWith`). Nor need the arrive events of one
+phase be ordered: role groups that take the phases of a slot in turn have certain contents when
+each group's arrivals come only after the phase before theirs completed. Put each arrive event e
+in phase f(e) + 1, f(e) the highest phase of the slot that surely completed before e is issued
+(sound happens-before with the precise needs, as above: a wait on the slot for that phase or a
+later one surely returned before e or, on a plain slot without remote arrivals, that many
+phases' arrivals surely precede e; `completedIn`). If for every waited complete phase k the
+events put in phase k bring exactly count arrivals, every run gives phase k exactly those
+arrivals. By induction over k: an event put in a later phase is issued after phase k completed,
+and its arrivals land no earlier than its issue (a commit's when its MMAs complete, a remote
+arrival after it travels). So when the slot's arrivals reach k x count, all of them come from
+the events put in phases up to k, which bring exactly k x count: every one of those arrivals has
+landed, and those of phases up to k - 1 had landed by phase k - 1. Neither the order of the
+events within a phase nor when an arrival lands after its event matters, so commit and remote
+arrivals qualify too (only the arrivals route to f needs plain arrivals of the slot's own CTA,
+which land at their events). E.g. two warp groups that release a slot for the S of the first
+two heads of each tile and two others for the third: the projection warp waits for each release
+before its next Q overwrites the S, and the next S, which the next readers wait for, is issued
+only after that Q.
+
 Bytes carry order (the landers' floors only: `returnCuts` with `bytes`). A phase completes
 only when its transaction count is back to 0, so when phase k of a slot completes, the bytes
 landed on it equal the expect_tx bytes issued on it, every one of which applies to the phase
@@ -449,6 +469,10 @@ structure SlotLedger where
   and every waited phase ends at the end of one (module doc, "Sequential contents";
   `SlotLedger.sequentialWith`): the contents of each waited phase are those of that order. -/
   sequential : Bool := false
+  /-- No lockstep contents and not `sequential`, but each waited phase gets exactly the arrive
+  events that surely follow the completion of the phase before it and not its own (module doc,
+  "Phase-ordered contents"; `SlotLedger.phasedWith`). -/
+  phased : Bool := false
   deriving Inhabited, BEq
 
 def SlotLedger.completions (L : SlotLedger) : Int := L.arrivals / L.count
@@ -1346,6 +1370,20 @@ def SlotLedger.sequentialWith (L : SlotLedger) (hb : Nat → Nat → Array Nat) 
     ends := ends.push acc
   return (List.range L.lockstep.toNat).all fun k => ends.contains (((k : Int) + 1) * L.count)
 
+/-- Each waited phase gets exactly the arrive events put in it (module doc, "Phase-ordered
+contents"): with `floor role pos` the highest phase of the slot that surely completed before
+the arrive event at `pos` of `role`, the events of floor `k - 1` bring exactly `count`
+arrivals, for every waited complete phase `k`. -/
+def SlotLedger.phasedWith (L : SlotLedger) (floor : Nat → Nat → Int) : Bool := Id.run do
+  let mut sums : Array Int := Array.replicate L.lockstep.toNat 0
+  for rs in L.roles do
+    let mut prev : Int := 0
+    for (p, tot) in rs.arrivals do
+      let k := (floor rs.role p).toNat
+      if k < sums.size then sums := sums.modify k (· + (tot - prev))
+      prev := tot
+  return sums.all (· == L.count)
+
 /-- Candidate phases for the landings on the slot `L`, attributed and not decided
 (`txUndecided`; module doc, "Landers across rounds"): per entry of `roles`, per transaction
 event, its phase (0 for a role that is not a lander). The waited phases are filled in order
@@ -1442,6 +1480,16 @@ def deadlocks (L : Array SlotLedger) (bounds : Array (Array WaitPos)) (sizes : A
   let c := cuts next
   return (Array.range n).filterMap fun r =>
     bounds[r]![next[r]!]?.map fun (p, s, k) => (r, p, L[s]!.arrivedBefore c, k * L[s]!.count)
+
+/-- The highest phase of slot `L` (ledger slot `i`) that surely completed before the event at
+`pos` of `role`, `hb role pos` the trace prefixes surely before it (module doc, "Phase-ordered
+contents"; `completedIn`): a wait for that phase or a later one in them or, on a plain slot
+without remote arrivals, that many phases' arrivals. -/
+def SlotLedger.floorIn (L : SlotLedger) (bounds : Array (Array WaitPos)) (i : Nat)
+    (hb : Nat → Nat → Array Nat) (role pos : Nat) : Int :=
+  let done := hb role pos
+  let byArrivals := L.plain && 0 < L.count && !L.roles.any (fun rs => rs.remote && 0 < rs.total)
+  max (completedUpTo bounds done i) (if byArrivals then L.arrivedBefore done / L.count else 0)
 
 /-! ## The ledger -/
 
@@ -1602,8 +1650,7 @@ def ledger (h : Host) (c : ClusterTrace) (precise : Bool := false) (ref : Bool :
   let landings := fin.foldl (init := Array.replicate n #[]) fun acc l =>
     l.roles.foldl (init := acc) fun acc rs => if rs.lander then acc.modify rs.role (· ++ rs.tx.map (·.pos)) else acc
   let landings := landings.map fun ps => ps.qsort (· < ·)
-  -- Sequential contents (module doc): the slots without lockstep contents whose arrive events
-  -- happens-before orders totally
+  -- Sequential and phase-ordered contents (module doc) of the slots without lockstep contents
   let unsplit := fin.zipIdx.filter fun (l, _) => l.used && 0 < l.lockstep && l.contents.isNone
   let mayS := if unsplit.isEmpty && landings.all (·.isEmpty) then #[] else
     mayBeforeReturn fin bounds sizes (bytes := true) (ref := ref)
@@ -1614,7 +1661,9 @@ def ledger (h : Host) (c : ClusterTrace) (precise : Bool := false) (ref : Bool :
     let hbA := parMap (fun r =>
       if arrives[r]!.isEmpty then #[] else surelyBeforeAll fin bounds false r arrives[r]! mayS) (Array.range n)
     let hbAt (r p : Nat) : Array Nat := ((hbA[r]?.bind (·[searchFirst arrives[r]! (· ≥ p)]?)).map (·.1)).getD #[]
-    return unsplit.foldl (init := fin) fun f (l, i) => f.set! i { l with sequential := l.sequentialWith hbAt }
+    return unsplit.foldl (init := fin) fun f (l, i) =>
+      let sequential := l.sequentialWith hbAt
+      f.set! i { l with sequential, phased := !sequential && l.phasedWith (l.floorIn bounds i hbAt) }
   let mayF := if landings.all (·.isEmpty) then #[] else mayS
   let hb := parMap (fun r => if landings[r]!.isEmpty then #[] else surelyBeforeAll fin bounds false r landings[r]! mayF)
     (Array.range n)

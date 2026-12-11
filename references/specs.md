@@ -190,7 +190,26 @@ waiting role's last wait, with presumed skips counted at the phase they skip to
    and the next fill: `tests/lean/alternating_release` `ordered`, PASS; a release
    that waits for nothing: `unordered`, FAIL). Only for plain arrivals of the slot's
    own CTA: a commit lands after its event and a remote arrival travels, so their
-   events do not order their arrivals (`commit_release`, FAIL);
+   events do not order their arrivals (`tests/lean/p0_2/commit_handoff` `commit`,
+   FAIL).
+   Or unless the contents are phase-ordered (`SlotLedger.phased`, `Ledger.lean`
+   "Phase-ordered contents"): with each arrive event put in the phase after the
+   highest phase that surely completed before it is issued (sound happens-before
+   with the precise needs: a wait for that phase or a later one surely returned
+   before it, or, on a plain slot without remote arrivals, that many phases'
+   arrivals surely precede it), the events put in each waited phase bring exactly
+   the count. Every run then gives each waited phase exactly those arrivals,
+   whatever their order within the phase: an event put in a later phase is issued
+   after the phase completed, and its arrivals, commits and remote arrivals
+   included, land no earlier. E.g. role groups that take the phases of a slot in
+   turn, each group's arrivals issued only after the phase before them was observed
+   complete (`tests/lean/p0_2/phase_groups` `chained`, `p_ready_order` and
+   `commit_groups`, PASS; a group that can release two phases before the other
+   releases one: `unchained`, FAIL; a commit release that only an event order, not
+   a phase completion, puts before the next releases: `commit_order`, FAIL), or a
+   ring slot one of whose releases is a commit (`alternating_release`
+   `commit_release`, PASS). A remote arrival travels, so its event shows no phase
+   complete (`tests/lean/p0_2/remote_phases`: `local`, PASS; `remote`, FAIL);
 4. a missing wait on a data-ready slot: a static waiter with no wait, arrival or
    transaction event on a slot that completes and receives TMA bytes, and that no role
    waits on (the bytes land unobserved; P0-4 reports them too).
@@ -1723,7 +1742,9 @@ with at least one note, whatever their outcome (a PASS can have notes).
   selected only for huge inputs (i64 indexing) or by non-default environment
   switches are checked only where a case selects them. Ping-pong consumers that
   split one slot's phases fail P0-2 unless a uniform share assignment also fits
-  (lockstep ledger). CuTe supports sm_100 with DSL 4.4.2 and 4.6.1.
+  (lockstep ledger) or happens-before puts their arrivals in the phases (sequential
+  or phase-ordered contents, P0-2 rule 3); an order that only named barriers give
+  is not seen. CuTe supports sm_100 with DSL 4.4.2 and 4.6.1.
 
 ### Spec model
 
@@ -1756,7 +1777,9 @@ with at least one note, whatever their outcome (a PASS can have notes).
   stale FAIL, never a false hang. Roles that split the phases of one slot
   between them (ping-pong consumers) are outside the model: they fail P0-2 (no
   lockstep contents) unless some uniform assignment also fits, in which case
-  their phases are judged under it. Early completion by a role that runs ahead
+  their phases are judged under it, or happens-before puts their arrivals in the
+  phases (sequential or phase-ordered contents, P0-2 rule 3), which rests on
+  happens-before alone, not on the contents assumption. Early completion by a role that runs ahead
   of another inside a phase is not detected. P1-1 has every warp of a role issue
   its mbarrier events (the P1 pass splits roles so, in either family) and credits a role's
   arrivals per warp (partial credit), but does not detect a warp of a role

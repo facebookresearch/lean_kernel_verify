@@ -936,3 +936,17 @@ First public release.
   for P1-1 (`tests/lean/p1/sync_cycle`, `tests/ptx/test_sync.py`
   `test_p1_pass_keeps_the_cycle`); P1-2 and P1-3 take the inval's 8 bytes as written outside
   their events (`tests/ptx/test_bulk.py` `test_inval_object`).
+- P0-2: a slot whose phases role groups take in turn no longer fails when happens-before
+  shows each group's arrivals issued only after the phase before them completed: each arrive
+  event goes in the phase after the highest one that surely completed before it, and if the
+  events of every waited phase bring exactly the count, every run gives each phase exactly
+  those arrivals, whatever their order within the phase (`SlotLedger.phased`, `Ledger.lean`
+  "Phase-ordered contents"). E.g. a fused attention kernel whose LayerNorm warp groups read
+  the S of the first two heads of each tile from one accumulator and its compute warp groups
+  that of the third, the projection warp waiting for each release before the next Q
+  overwrites it (`tests/lean/p0_2/phase_groups`). Commit and remote arrivals qualify, since
+  their arrivals land no earlier than their events: a ring slot one of whose releases is a
+  commit, ordered through the producer's waits, passes (`tests/lean/alternating_release`
+  `commit_release`, before: FAIL); a commit that only an event order puts before the next
+  release still fails (`tests/lean/p0_2/commit_handoff`). Arrivals show a phase complete only
+  on a plain slot without remote arrivals (`tests/lean/p0_2/remote_phases`).

@@ -332,11 +332,13 @@ cluster_peer_rounds       half_rounds      PASS PASS PASS FAIL PASS
 # every third one, which the consumer hands over through another barrier. No role has one
 # share per phase, but happens-before orders every release after the previous one (through
 # the producer's wait and the next fill): the contents are sequential (PASS). A recycler that
-# waits for nothing may release any phase early (FAIL); one that releases with a commit, which
-# lands after its event, is not ordered by its events (FAIL, as before).
+# waits for nothing may release any phase early (FAIL). One that releases with a commit, which
+# lands after its event, is not ordered by its events, but each release follows the producer's
+# wait for the phase before it, so its commit can only land in its own phase: the contents are
+# phase-ordered (PASS; before: FAIL).
 alternating_release       ordered          PASS PASS PASS PASS PASS
 alternating_release       unordered        PASS FAIL PASS PASS PASS
-alternating_release       commit_release   PASS FAIL PASS PASS PASS
+alternating_release       commit_release   PASS PASS PASS PASS PASS
 # A cta_group::2 pair whose first phase also carries a prologue load (a CuTe DSL backward): the
 # peer's bytes per phase are 192, 64, 64, ..., matched per iteration by its waits on its empty
 # slot, which the leader's MMA releases after each phase (before, no uniform share fit 3 or more
