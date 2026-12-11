@@ -728,3 +728,6 @@ First public release.
   the warp; footprints of shared writes in a translation with channels use the induction
   variables' bounds and the swizzle-exact addresses (`tests/ptx/test_handoffs.py`
   `CuteRoles`).
+- PTX translation: a shared address `(sym + off) & M`, M keeping every bit the symbol's
+  alignment does not fix (an and with `~0xF` of a 1024-aligned buffer's address), is
+  `sym + (off & M)`: exact, rather than data (`tests/ptx/test_sync.py` `AlignedMasks`).

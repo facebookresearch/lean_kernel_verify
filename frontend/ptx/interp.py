@@ -18,7 +18,8 @@ Registers are mutable slots, not SSA values: `env` maps each register to
     LANE/WARP/elect symbols, addresses over the reserved bases of mem.py;
   * Data(origin): a value the model drops (floats, shared-memory contents, data loads,
     an address transformed by more than adds and selects, e.g. a tcgen05 smem
-    descriptor: its value depends on where the buffer is).
+    descriptor: its value depends on where the buffer is; but not a mask that keeps the
+    bits the symbol's alignment does not fix, cluster.masked).
     Data reaching a root (an event operand, a branch condition, an address, a predicate,
     a barrier field, a work anchor) is the slice soundness error, named by its origin.
     WarpData is Data known to be the same in all lanes of each warp (a vote.sync of
@@ -3571,12 +3572,13 @@ class Translator:
         if not isinstance(v, Data) and E.reserved(v) and _transformed(v):
             # Bit operations on an address (a tcgen05 smem descriptor): the value depends
             # on where the buffer is, which the model does not know; but the peer-bit
-            # mask of a CTA pair's barrier names the pair's even CTA (cluster.py), and in
-            # a P1-2 pass, or a translation with handoff channels (the footprints of the
-            # shared writes, _handoff_clobber), a swizzle below the symbol's alignment
-            # keeps the address exact (bulk.unswizzle).
+            # mask of a CTA pair's barrier names the pair's even CTA (cluster.py), a mask
+            # that keeps every bit the symbol's alignment does not fix only clears offset
+            # bits (cluster.masked), and in a P1-2 pass, or a translation with handoff
+            # channels (the footprints of the shared writes, _handoff_clobber), a swizzle
+            # below the symbol's alignment keeps the address exact (bulk.unswizzle).
             from . import bulk  # (they import this module)
-            from .cluster import peer
+            from .cluster import masked, peer
 
             op = self.cur.opcode if self.cur else "?"
             origin = f"an address transformed by {op} at {self.loc()}"
@@ -3585,6 +3587,7 @@ class Translator:
             )
             v = (
                 peer(self, v)
+                or masked(self, v)
                 or (bulk.unswizzle(self, v) if exact else None)
                 or (AddrBits(origin, v) if exact else Data(origin))
             )

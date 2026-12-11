@@ -175,6 +175,24 @@ def peer(tr: Translator, v):
     return Peer(f"the pair leader's address (peer bit cleared) at {tr.loc()}", v[3])
 
 
+def masked(tr: Translator, v):
+    """sym + (off & M) for v = (sym + off) & M, a shared address whose symbol is aligned to
+    2^k and a constant mask M whose bits k and above are all one, else None. Exact: sym is
+    a multiple of 2^k, so sym + off and off have the same bits below k, and the mask keeps
+    every bit from k up (LLVM folds an offset into the address before an alignment mask,
+    e.g. (sym + 184995) & -352). Bits of v that the mask clears at k or above are left to
+    peer (the peer bit) or refused."""
+    if v[0] != "bin" or v[2] != "and" or E.width(v) != 32 or not E.is_const(v[4]):
+        return None
+    p = _shared(v[3])
+    if p is None:
+        return None
+    m = v[4][2] & _MASK32
+    if m | ((1 << _align_bits(tr, p[0][2][3:])) - 1) != _MASK32:
+        return None
+    return E.bin("add", p[0], E.bin("and", p[1], E.const(m, 32)))
+
+
 def own_cta(tr: Translator, i, k: int, what: str) -> None:
     """Refuse memory operand k of i if it is a Remote of a CTA other than the issuing one."""
     v = _address(tr, i.operands[k])

@@ -362,7 +362,11 @@ variant must have the same block and cluster.
 PTX is not SSA: registers are mutable slots, a `mov` on a loop latch is the loop-carried
 copy. A register holds an exact integer expression or Data: a value the model drops
 (floating point, shared- and tensor-memory contents, data loads, an address transformed
-by bit operations). Nothing is emitted for a value until a root needs it: an event
+by bit operations). A shared address under a constant mask that keeps every bit its
+symbol's declared alignment 2^k does not fix, (sym + off) & M with M's bits k and up all
+one, is exact: sym + (off & M) (`cluster.masked`; LLVM folds an offset into the address
+before an alignment mask, e.g. (sym + 184995) & -352 with sym aligned to 1024 is sym +
+184992). Nothing is emitted for a value until a root needs it: an event
 operand, a branch condition, an address, a predicate, a barrier field, a work anchor (a
 loop slot's `let`s are bound at every back and exit edge; those nothing reads are dropped
 once the role is translated, translate.py `_drop_dead_lets`).
@@ -958,8 +962,8 @@ one m may set, no bound where M holds the sign bit (e.g. ~x); no bound where a v
 may wrap its width, as in `expr.interval`; P0 keeps `expr.interval`).
 A shared-memory address swizzled as the CuTe DSL's layouts are, (base + off) ^
 g(base + off) with g reading and setting only bits below the symbol's alignment, is
-base + (off ^ g(off)) (`bulk.unswizzle`, P1-2 passes only: elsewhere such an address is
-data). A TMA through a packed sub-byte descriptor covers its shared image: 16U4_ALIGN16B
+base + (off ^ g(off)) (`bulk.unswizzle`, P1-2 passes and translations with handoff
+channels only: elsewhere such an address is data). A TMA through a packed sub-byte descriptor covers its shared image: 16U4_ALIGN16B
 and 16U6_ALIGN16B put each 8 / 12 packed bytes at the start of 16 shared bytes,
 16U4_ALIGN8B packs them (measured: `tests/ptx/test_gpu_tma_subbyte.py`). A
 `smem_write` that cannot meet any store source of its symbol is dropped, and so are the

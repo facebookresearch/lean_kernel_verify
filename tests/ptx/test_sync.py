@@ -1315,5 +1315,36 @@ LOOP:
         self.assertIn("an address transformed", refusal(f))
 
 
+class AlignedMasks(unittest.TestCase):
+    ALIGNED = ".extern .shared .align 1024 .b8 smem2[];"
+    # (smem2 + 184995) & -352: LLVM's offset folded into the address before an alignment
+    # mask of the barrier storage (CuTe's det kernel)
+    BODY = """
+    mov.u32 %r70, smem2;
+    add.s32 %r71, %r70, 184995;
+    and.b32 %r72, %r71, -352;
+    @%p12 mbarrier.init.shared::cta.b64 [%r72+8], 1;
+    @%p12 mbarrier.arrive.shared::cta.b64 _, [%r72+8];
+"""
+
+    def test_mask_that_keeps_the_bits_the_alignment_does_not_fix(self):
+        # smem2 is a multiple of 1024 and -352 keeps every bit from 10 up: the address is
+        # smem2 + (184995 & -352) = smem2 + 184992
+        f = sync(self.BODY, extra=self.ALIGNED)
+        self.assertEqual(f.refusals, [])
+        self.assertEqual([b["place"]["off"] for b in f.barriers], [185000])
+        self.assertEqual(kir_errors(f), [])
+        arrives = [t[1:3] for t in evaluate(f, {"n": 1}) if t[0] == "arrive"]
+        self.assertEqual(arrives, [(f.barriers[0]["name"], 0)])
+
+    def test_mask_that_clears_a_bit_of_the_symbol_stays_data(self):
+        # -1376 also clears bit 10, which the alignment does not fix; smem is aligned to 16
+        for body, extra in ((self.BODY.replace("-352", "-1376"), self.ALIGNED),
+                            (self.BODY.replace("smem2", "smem"), "")):  # fmt: skip
+            with self.subTest(extra):
+                f = sync(body, extra=extra)
+                self.assertIn("an address transformed by and.b32", refusal(f))
+
+
 if __name__ == "__main__":
     unittest.main()
