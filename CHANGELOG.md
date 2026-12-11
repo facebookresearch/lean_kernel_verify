@@ -809,3 +809,11 @@ First public release.
   read-back of the `tcgen05.alloc` slot) made the loop a class loop, whose `nb_rep`
   regions the parts of a role split by warps key apart, leaving their shared barrier
   undecided (`tests/ptx/test_nbar.py` `CarriedSymbolTest`).
+- P0-7, the representative claim order: a CTA's claims on a word are quiet when every role of
+  the CTA that claims on it makes no event after its first claim on it that another role or
+  CTA may synchronize on (an arrive, transaction bytes, a claim or atomic, a tagged store, a
+  store to a taken word, a named barrier event another role may need, any event kind not known
+  to be harmless), its trace is complete and the CTA is in no `sync_groups` group; such claims can be
+  delayed past any other CTA's, so the turn check (`claimTurnProblems`) no longer requires them
+  to come first. The CTAs of a cluster reach each other, so a ticket word claimed by several
+  CTAs of one cluster was always a limit of the model (`tests/lean/gsync` `cluster_tickets`).

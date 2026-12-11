@@ -1329,7 +1329,18 @@ claiming CTAs claim in turn. The passes end at a fixed point (at most 256). Then
 the turns agree with the order the run imposes between CTAs, conservatively: where CTA s
 reaches CTA t (t takes a tag s stores, through any chain; the CTAs of a cluster or of an
 input's `sync_groups`, e.g. a protocol region's teams, reach each other), s claims on the word
-once, in an earlier turn; and `claimStoreProblems` that every store to a claimed word (`gsig`,
+once, in an earlier turn, unless s's claims on the word are quiet (`claimQuiet`: every role of
+s that claims on it makes, after its first claim on it, no event another role or CTA may
+synchronize on: no arrive, transaction bytes, barrier init or inval, claim or atomic, tagged
+store, store to a word some role takes, named barrier event another role may need (one of an
+id another role of the CTA uses, unless every instance of that barrier is one `bar.sync` of
+each role using it, with thread counts that sum to its count, and no other role has more
+events on it than the claiming role had before the claim), nor any other event kind but waits,
+takes, plain global accesses and bookkeeping; its trace
+complete; s in no `sync_groups` group, whose synchronization the trace does not show): then
+nothing of another CTA follows those claims in every execution, so they can be delayed past
+t's and their turn is free (e.g. the last-arriver tickets of the CTAs of a cluster, taken
+after its last synchronization); and `claimStoreProblems` that every store to a claimed word (`gsig`,
 e.g. the last arriver resetting its ticket word for the next launch) follows the word's last
 claim, the one reading the highest value, in the role that makes it, so that no claim reads
 it; else the input is a limit of the model. Every spec of a KIR with

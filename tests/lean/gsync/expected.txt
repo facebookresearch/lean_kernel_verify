@@ -43,3 +43,19 @@ relay                     unwritten        UNDECIDED UNDECIDED UNDECIDED UNDECID
 pingpong                  long             PASS PASS PASS PASS PASS PASS
 # A take of a store that carries data unbinds its variable: its use is a limit of the model.
 stale                     data             UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED
+# Tickets of the CTAs of a cluster (which reach each other), each taken after the cluster's last
+# synchronization: the claims are quiet, their turns free (quiet; a named barrier of its own,
+# private; a lockstep barrier's instance no other role reaches, lockstep_after); a cluster
+# barrier round, a claim on another word, a named barrier another role shares, a tagged store
+# or a lockstep barrier's instance another role syncs on after the claim may order the claims:
+# a limit (barrier_after, claim_after, shared_bar_after, tag_after, lockstep_needed), as a
+# sync group (grouped).
+cluster_tickets           quiet            PASS PASS PASS PASS PASS PASS
+cluster_tickets           barrier_after    UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED
+cluster_tickets           claim_after      UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED
+cluster_tickets           shared_bar_after UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED
+cluster_tickets           tag_after        UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED
+cluster_tickets           private          PASS PASS PASS PASS PASS PASS
+cluster_tickets           lockstep_after   PASS PASS PASS PASS PASS PASS
+cluster_tickets           lockstep_needed  UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED
+cluster_tickets           grouped          UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED

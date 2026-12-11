@@ -7,7 +7,7 @@
 words (a take of a stored tag, of a tag no CTA stores, of tag 0), co-residency, a take that a
 named barrier keeps its store from (a hang), claims (feasible, a CTA that stops early, CTAs
 that synchronize), last-arriver tickets, claim turns the tagged words may contradict, relay slots (written,
-unwritten), a long take chain and a take of data.
+unwritten), a long take chain, a take of data and tickets of the CTAs of a cluster (quiet claims).
 
     python3 -I tests/lean/gsync/make_fixtures.py OUT_DIR    (writes OUT_DIR/<fixture>.kir.json)
 
@@ -234,6 +234,66 @@ FIX["stale"] = kernel(
                      take("mail", c(0), 2, "st.py:22", "x"), gstore("out", var("x"), "st.py:23")])])],
     [inp("data", intended_writes={"out": "unchecked"}, capacity={"ctas": 2})],
 )  # fmt: skip
+
+
+# Tickets in a cluster (claimQuiet): 4 CTAs in clusters of 2 synchronize on the cluster barrier,
+# then each takes one ticket of cnt (the CTAs of a cluster reach each other), the last stores
+# out[0] and resets the word. Nothing after the claim may release another role or CTA (quiet,
+# MODE 0; private: a named barrier no other role uses; lockstep_after: a second instance of a
+# barrier of every thread of the CTA, whose one instance role o, which then exits, made before):
+# the turns are free, PASS. After the claim, a cluster barrier round (MODE 1), a claim on
+# another word (MODE 2), a named barrier role o shares (MODE 3), a tagged store (MODE 4) or the
+# second instance of a lockstep barrier role o syncs on twice (lockstep_needed) may order the
+# claims: a limit of the model, as for CTAs in a sync group (grouped).
+def mode_is(m):
+    return cmp("eq", var("MODE"), c(m))
+
+
+def cbar(parity, loc):
+    cta = {"cta": c(0)}
+    return [ev("arrive", loc, bar="cluster_barrier", idx=c(0), n=32, **cta),
+            ev("wait", loc, bar="cluster_barrier", idx=c(0), parity=c(parity), **cta)]  # fmt: skip
+
+
+NB1 = ev("named_bar", "cq.py:30", id=c(1), count=c(64), sync=True)
+NB2 = ev("named_bar", "cq.py:31", id=c(2), count=c(32), sync=True)
+NB3 = ev("named_bar", "cq.py:32", id=c(3), count=c(64), sync=True)
+
+
+def lockstep():
+    return b("or", mode_is(6), mode_is(7), 1)
+
+
+FIX["cluster_tickets"] = kernel(
+    "cluster_tickets", 4, ["MODE"],
+    [tensor("cnt", 1, sync=32), tensor("cnt2", 1, sync=32), tensor("mail", 4, sync=64),
+     tensor("out", 1, role="output")],
+    [role("w", 1, [*cbar(0, "cq.py:9"), iff(lockstep(), [dict(NB3, loc="cq.py:8")]),
+                   claim("cnt", "k", "cq.py:10"),
+                   iff(cmp("eq", var("k"), c(3)),
+                       [gstore("out", c(0), "cq.py:11"),
+                        ev("gsig", "cq.py:12", tensor="cnt", index=c(0), value=c(0))]),
+                   iff(mode_is(1), cbar(1, "cq.py:20")),
+                   iff(mode_is(2), [claim("cnt2", "k2", "cq.py:21")]),
+                   iff(mode_is(3), [NB1]),
+                   iff(mode_is(4), [store("mail", pid(), 1 << 32, "cq.py:22")]),
+                   iff(mode_is(5), [NB2]),
+                   iff(lockstep(), [NB3])]),
+     role("o", 1, [iff(mode_is(3), [dict(NB1, loc="cq.py:40")]),
+                   iff(lockstep(), [dict(NB3, loc="cq.py:41")]),
+                   iff(mode_is(7), [dict(NB3, loc="cq.py:42")])])],
+    [inp(name, {"MODE": m}, intended_writes={"out": "all"}, capacity={"ctas": 4})
+     for name, m in (("quiet", 0), ("barrier_after", 1), ("claim_after", 2),
+                     ("shared_bar_after", 3), ("tag_after", 4), ("private", 5),
+                     ("lockstep_after", 6), ("lockstep_needed", 7))]
+    + [inp("grouped", {"MODE": 0}, intended_writes={"out": "all"}, capacity={"ctas": 4},
+           sync_groups=[[0, 1]])],
+)  # fmt: skip
+FIX["cluster_tickets"]["representative"] = ["claims"]
+FIX["cluster_tickets"]["cluster"] = [2, 1, 1]
+FIX["cluster_tickets"]["barriers"] = [
+    {"name": "cluster_barrier", "count": c(64), "num": c(1)}
+]
 
 
 def fixtures():

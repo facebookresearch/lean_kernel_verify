@@ -2234,10 +2234,83 @@ def reaches (r : Run) : Array (Array Bool) := Id.run do
     out := out.push seen
   return out
 
+/-- Whether event `e` of a role may let another role or CTA synchronize with what the role did
+before it (`claimQuiet`), conservatively: every event but a wait, a take, a global load or plain
+store, a TMA store or reduction, a handoff record or read, the P1 and P0-6 bookkeeping, a named
+barrier event no other role can need (`freeBar`) and a store to a 32-bit sync word no role
+takes (`taken`: no take can read it; a claim that reads it is `claimStoreProblems`' concern).
+An arrive, transaction bytes, a barrier init or inval, a claim or atomic, a tagged store and
+every event kind not listed here (e.g. a later one) may. -/
+def mayRelease (freeBar : Int → Bool) (taken : Word → Bool) (wide : Word → Bool) : Ev → Bool
+  | .wait .. | .gload .. | .gstore .. | .tmaStore .. | .tmaReduce .. | .work .. | .overflow ..
+  | .metaOob .. | .tmem .. | .tmemWait .. | .nbOpen .. | .nbRep .. | .bulkStore .. | .bulkCommit
+  | .bulkWait .. | .smemWrite .. | .smemRead .. | .proxyFence .. | .tmapWrite .. | .warpSync
+  | .handoffPut .. | .handoff .. | .syncOob .. | .gwait .. | .gtake .. | .gdirty .. => false
+  | .namedBar id _ _ _ _ => !freeBar id
+  | .gsig w _ => wide w || taken w
+  | _ => true
+
+/-- Whether role `a`'s named barrier events on `id` after its first `pre` ones are needed by
+no other role of CTA trace `c`: no other role uses `id`; or the barrier is a lockstep one, each
+of its instances one `bar.sync` of every role that uses it (every event a sync with the same
+`count`, each role's with the same thread count, those summing to `count`: a role blocked in
+an instance arrives once per instance, so the k-th instance completes on every role's k-th
+event), and no other role has more than `pre` events on it (none waits for an instance past
+role `a`'s first `pre`). -/
+def barFree (c : CtaTrace) (a : Nat) (id : Int) (pre : Nat) : Bool := Id.run do
+  let mut evs : Array (Nat × Int × Bool × Int) := #[]  -- (role, count, sync, threads)
+  for t in c.roles do
+    for e in t.events do
+      if let .namedBar id' cnt sync _ th := e.ev then
+        if id' == id then evs := evs.push (t.role, cnt, sync, th)
+  if evs.all (·.1 == a) then return true
+  let some (_, cnt, _, _) := evs[0]? | return true
+  let roles := evs.foldl (fun (rs : List Nat) x => if rs.contains x.1 then rs else x.1 :: rs) []
+  let thOf := fun r => (evs.find? (·.1 == r)).map (·.2.2.2) |>.getD 0
+  let lockstep := evs.all (fun (r, n, sy, th) => n == cnt && sy && th == thOf r) &&
+    roles.foldl (fun acc r => acc + thOf r) 0 == cnt
+  return lockstep && roles.all fun r => r == a || (evs.filter (·.1 == r)).size ≤ pre
+
+/-- The sync words some role of run `r` takes (`gwait`, `gtake`). -/
+def takenWords (r : Run) : Std.HashSet Word := Id.run do
+  let mut takes : Std.HashSet Word := {}
+  for c in r.ctas do
+    for t in c.roles do
+      for e in t.events do
+        match e.ev with
+        | .gwait w _ | .gtake w _ => takes := takes.insert w
+        | _ => pure ()
+  return takes
+
+/-- CTA `ci`'s claims on word `w` are quiet: every role of the CTA that claims on `w` makes no
+event after its first claim on `w` that may let another role or CTA synchronize with it
+(`mayRelease`; `taken`: `takenWords`), its trace did not stop early, and the CTA is in no
+`Input.syncGroups` group (whose synchronization the trace does not show). Then no event of
+another role or CTA follows such a claim in every execution: the claim can be delayed past any
+other CTA's claim, so its turn is free. -/
+def claimQuiet (r : Run) (taken : Std.HashSet Word) (ci : Nat) (w : Word) : Bool := Id.run do
+  if r.host.input.syncGroups.any (fun g => g.length > 1 && g.contains ci) then return false
+  let some c := r.ctas[ci]? | return false
+  let wide := fun (w' : Word) => r.host.syncWidth w'.t == 64
+  for t in c.roles do
+    let some i := t.events.findIdx? (fun e => match e.ev with
+      | .gclaim w' _ _ => w' == w
+      | _ => false) | continue
+    let pre := fun id => ((t.events.toList.take i).filter fun e => match e.ev with
+      | .namedBar id' .. => id' == id
+      | _ => false).length
+    let free := fun id => barFree c t.role id (pre id)
+    if t.stopped || (t.events.toList.drop (i + 1)).any (fun e => mayRelease free taken.contains wide e.ev) then
+      return false
+  return true
+
 /-- Per claimed word, why the representative claim order (`Event.gclaim`: in each round the
 claiming CTAs claim in linear turn order) may contradict the order the run's synchronization
 imposes between CTAs, conservatively: where CTA s reaches CTA t (`reaches`), every claim of s on
-a word must come before every claim of t on it, i.e. s claims on it once, in an earlier turn. -/
+a word must come before every claim of t on it, i.e. s claims on it once, in an earlier turn;
+unless s's claims on the word are quiet (`claimQuiet`): nothing of t then follows them, in any
+execution, so they need not come first (e.g. last-arriver tickets of the CTAs of a cluster,
+which reach each other, taken after their last synchronization). -/
 def claimTurnProblems (r : Run) : Array (Word × String) := Id.run do
   if r.host.claimOrder.isEmpty then return #[]
   let mut count : Std.HashMap (Word × Nat) Nat := {}
@@ -2246,12 +2319,16 @@ def claimTurnProblems (r : Run) : Array (Word × String) := Id.run do
       for (w, _, _) in t.claimed do
         count := count.insert (w, ci) (count.getD (w, ci) 0 + 1)
   let reach := reaches r
+  let taken := takenWords r
   let mut out := #[]
   for (w, (turn, _)) in r.host.claimOrder.toList do
     let name := s!"{(r.host.tensors[w.t]?.map (·.decl.name)).getD "?"}[{w.e}]"
+    -- the claiming CTAs whose claims on w are quiet (computed once per word)
+    let quiet : Std.HashSet Nat := turn.toList.foldl (init := {}) fun q (s, _) =>
+      if claimQuiet r taken s w then q.insert s else q
     let bad := turn.toList.findSome? fun (s, ts) => turn.toList.findSome? fun (t, tt) =>
       let ks := count.getD (w, s) 0
-      if s != t && (reach[s]?.bind (·[t]?)).getD false && (ks > 1 || ts ≥ tt) then
+      if s != t && (reach[s]?.bind (·[t]?)).getD false && (ks > 1 || ts ≥ tt) && !quiet.contains s then
         some s!"CTA {s} reaches CTA {t} (tagged words, cluster or protocol region), but claims on {name} {ks} time(s) in turn {ts} against turn {tt}: the turns may contradict that order"
       else none
     if let some why := bad then out := out.push (w, why)
