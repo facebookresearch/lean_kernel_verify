@@ -38,7 +38,12 @@ run    dump with the case's frontend (a buck2 binary: CuTe DSL if the case has a
        (logs/dump.log, logs/to_kir.log); to_kir runs the passes of the variants (P0, P0-6,
        P1) in up to --jobs processes.
 check  the Layer-2 half of `run` on existing KIR files (e.g. tests/lean fixtures).
-       Both run --jobs Lean files at a time (default min(8, CPUs)); each Lean process
+       Both write one Lean file per case input of a KIR of at least 64 KiB
+       (`<variant>.in<i>.lean`) and one `<variant>.lean` for a smaller KIR or a KIR with one
+       input (--lean-files input|kir: per input or per KIR for all), all reading the KIR's
+       data files, and run --jobs Lean files at a time (default min(8, CPUs)), over the
+       inputs of every KIR; a variant's Lean seconds are its files' sum, and a Lean error or
+       timeout of one of its files is the variant's. Each Lean process
        evaluates independent parts of an input (CTAs, cluster ledgers) in parallel tasks on
        LKV_LEAN_THREADS threads, default max(2, CPUs // jobs): the CPUs shared among the
        files, and at least two, as lean's elaboration uses a second thread.
@@ -147,6 +152,7 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
 import traceback
 from collections import Counter, defaultdict
@@ -823,9 +829,84 @@ def variant_name(path):
     return path.name.removesuffix(".json").removesuffix(".kir")
 
 
-def check_kir(path, lean_dir, sources, timeout, threads=2):
-    """Validate, emit and check one KIR file (lean with `threads` threads); returns its
-    report entry."""
+# `--lean-files auto` gives a KIR of at least this many bytes one Lean file per case input. A
+# Lean process costs about 0.4 s to start (import KV, load libKV), more than all the inputs of
+# a small KIR take to check (the fixtures of tests/lean are under 16 KiB); the KIR of a real
+# kernel is hundreds of KiB, and its inputs take seconds to hours each.
+SPLIT_BYTES = 64 * 1024
+
+
+def lean_groups(n, mode, size):
+    """The case inputs each Lean file checks, of a KIR with `n` inputs and `size` bytes: one
+    input per file with `mode` "input", or "auto" and at least SPLIT_BYTES; else (`mode` "kir",
+    or "auto" and a smaller KIR) all in one file. A KIR with one input has one file either way."""
+    split = mode == "input" or (mode == "auto" and size >= SPLIT_BYTES)
+    return [[i] for i in range(n)] if split and n > 1 else [list(range(n))]
+
+
+def run_lean(k, src, lean_dir, stem, group, split, timeout, threads, slots):
+    """Write and check the Lean file of KIR `k`'s inputs `group` (`<stem>.lean`, with `split`
+    `<stem>.in<i>.lean`; the data files `<stem>.*.lkvd` are written already), lean with `threads`
+    threads once one of `slots` is free. Returns its inputs' results (`parse_lean`) or the
+    error, its output, its seconds and its Lean file."""
+    lean = lean_dir / (f"{stem}.in{group[0]}.lean" if split else f"{stem}.lean")
+    lean.write_text(emit_lean.emit(k, src, data=stem, inputs=group))
+    sub = {
+        **k,
+        "case": {**k["case"], "inputs": [k["case"]["inputs"][i] for i in group]},
+    }
+    with slots:
+        start = time.time()
+        try:
+            r = subprocess.run(
+                [SKILL / "scripts/run_lean_check.sh", lean],
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                env=dict(os.environ, LKV_LEAN_THREADS=str(threads)),
+            )
+        except subprocess.TimeoutExpired:
+            return {"error": f"Lean timed out after {timeout} s", "lean": lean}
+        seconds = time.time() - start
+    out = lean.with_suffix(".out")
+    out.write_text(r.stdout + r.stderr)
+    res = {"lean": lean, "out": out, "seconds": seconds, "stdout": r.stdout}
+    try:
+        res["inputs"] = parse_lean(r.stdout + r.stderr, sub, r.returncode)
+    except RuntimeError as e:
+        res["error"] = f"{e}; see {out}"
+    return res
+
+
+def run_inputs(k, path, lean_dir, lean_files, timeout, threads, slots):
+    """Write the data files of KIR `k` (from `path`) and check its inputs in one Lean file or one
+    per input (`lean_groups` with mode `lean_files`, `run_lean`), each lean with `threads`
+    threads once one of `slots` (a semaphore bounding the run's Lean processes) is free; the
+    runs of its Lean files, in case order."""
+    stem = variant_name(path)
+    # the kernel's and the inputs' data files (lean/KV/Load.lean), which every Lean file reads
+    emit_lean.write_data(k, lean_dir, stem)
+    groups = lean_groups(len(k["case"]["inputs"]), lean_files, path.stat().st_size)
+    slots = slots or threading.Semaphore(len(groups))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(groups)) as pool:
+        return list(pool.map(lambda g: run_lean(k, path.name, lean_dir, stem, g, len(groups) > 1,
+                                                timeout, threads, slots), groups))  # fmt: skip
+
+
+def resolve_locs(inputs, sources):
+    """Each counterexample's and note's source file and line text, from its loc."""
+    for inp in inputs:
+        for s in inp["specs"].values():
+            for f in s["counterexamples"] + s["notes"]:
+                f["source"], f["line_text"] = sources.resolve(f["loc"])
+
+
+def check_kir(
+    path, lean_dir, sources, timeout, threads=2, lean_files="auto", slots=None
+):
+    """Validate, emit and check one KIR file (`run_inputs`). Returns its report entry: the
+    inputs' results in case order, the sum of its Lean files' seconds; a Lean error or timeout
+    of one of its files is the variant's (`lean_error`), as it was of its one file."""
     entry = {"variant": variant_name(path), "kir": str(path)}
     k = json.loads(path.read_text())
     entry.update(
@@ -851,45 +932,28 @@ def check_kir(path, lean_dir, sources, timeout, threads=2):
     errors = kir.validate(k)
     if errors:
         return dict(entry, status="invalid_kir", error="; ".join(errors[:10]))
-    lean = lean_dir / f"{entry['variant']}.lean"
-    emit_lean.write(k, path.name, lean)  # and its data files (lean/KV/Load.lean)
-    start = time.time()
-    try:
-        r = subprocess.run(
-            [SKILL / "scripts/run_lean_check.sh", lean],
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            env=dict(os.environ, LKV_LEAN_THREADS=str(threads)),
-        )
-    except subprocess.TimeoutExpired:
-        return dict(
-            entry, status="lean_error", error=f"Lean timed out after {timeout} s"
-        )
-    out = lean.with_suffix(".out")
-    out.write_text(r.stdout + r.stderr)
-    entry.update(
-        lean=str(lean), lean_output=str(out), seconds=round(time.time() - start, 1)
-    )
-    try:
-        inputs = parse_lean(r.stdout + r.stderr, k, r.returncode)
-    except RuntimeError as e:
-        return dict(entry, status="lean_error", error=f"{e}; see {out}")
-    for inp in inputs:
-        for s in inp["specs"].values():
-            for f in s["counterexamples"] + s["notes"]:
-                f["source"], f["line_text"] = sources.resolve(f["loc"])
+    runs = run_inputs(k, path, lean_dir, lean_files, timeout, threads, slots)
+    if ran := [x for x in runs if "out" in x]:
+        entry.update(lean=str(ran[0]["lean"]), lean_output=str(ran[0]["out"]),
+                     seconds=round(sum(x["seconds"] for x in ran), 1))  # fmt: skip
+    if len(runs) > 1:
+        entry.update(lean_files=[str(x["lean"]) for x in runs])
+    if failed := next((x for x in runs if "error" in x), None):
+        return dict(entry, status="lean_error", error=failed["error"])
+    inputs = [inp for x in runs for inp in x["inputs"]]
+    resolve_locs(inputs, sources)
     if entry[
         "nb"
     ]:  # P0-6 verdicts that rest on the warp-ahead reading (specs.md "P0-6")
         held = re.findall(
-            r"(\d+) arrival\(s\) held under the warp-ahead reading", r.stdout
+            r"(\d+) arrival\(s\) held under the warp-ahead reading",
+            "".join(x["stdout"] for x in runs),
         )
         entry["nb_held"] = max((int(x) for x in held), default=0)
     return dict(entry, status="checked", inputs=inputs)
 
 
-def layer2(kirs, out, sources, jobs, timeout):
+def layer2(kirs, out, sources, jobs, timeout, lean_files="auto"):
     # Each variant gets out/lean/<variant>.lean: two KIR files with one name would overwrite
     # each other's Lean file and verdicts.
     dup = sorted(n for n, c in Counter(map(variant_name, kirs)).items() if c > 1)
@@ -912,10 +976,16 @@ def layer2(kirs, out, sources, jobs, timeout):
         raise RuntimeError(f"scripts/build_lean.sh failed:\n{build.stderr[-2000:]}")
     results = []
     threads = lean_threads(jobs)
-    log(f"lean: {jobs} file(s) at a time, {threads} thread(s) each")
+    per = {"auto": f"per input of a KIR of at least {SPLIT_BYTES // 1024} KiB, else per KIR",
+           "input": "per input", "kir": "per KIR"}[lean_files]  # fmt: skip
+    log(f"lean: {jobs} file(s) at a time, {threads} thread(s) each, one file {per}")
+    # Lean processes at a time, over the inputs of every KIR
+    slots = threading.Semaphore(jobs)
     with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
         futures = {
-            pool.submit(check_kir, p, lean_dir, sources, timeout, threads): p
+            pool.submit(
+                check_kir, p, lean_dir, sources, timeout, threads, lean_files, slots
+            ): p
             for p in kirs
         }
         for n, f in enumerate(concurrent.futures.as_completed(futures), 1):
@@ -2093,7 +2163,12 @@ def cmd_run(args):
         }
         fe = out / "frontend" if frontend_of(case) == "rawptx" else None
         report["variants"] = layer2(
-            kirs, out, Sources(root, generated, fe), args.jobs, args.timeout
+            kirs,
+            out,
+            Sources(root, generated, fe),
+            args.jobs,
+            args.timeout,
+            args.lean_files,
         )
     except RuntimeError as e:
         log(str(e))
@@ -2125,7 +2200,9 @@ def cmd_check(args):
     }
     try:
         kirs = [Path(p).resolve() for p in args.kir]
-        report["variants"] = layer2(kirs, out, Sources(root), args.jobs, args.timeout)
+        report["variants"] = layer2(
+            kirs, out, Sources(root), args.jobs, args.timeout, args.lean_files
+        )
     except RuntimeError as e:
         log(str(e))
         report["error"] = str(e)
@@ -2178,6 +2255,14 @@ def main():
         )
         p.add_argument(
             "--timeout", type=int, default=3600, help="seconds per Lean file"
+        )
+        p.add_argument(
+            "--lean-files",
+            choices=("auto", "input", "kir"),
+            default="auto",
+            help="one Lean file per case input of a KIR, run in parallel (input), one per KIR "
+            "(kir), or per input for a KIR of at least 64 KiB and per KIR for a smaller one "
+            "(auto, the default)",
         )
         p.add_argument(
             "--p1-strict",

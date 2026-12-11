@@ -1359,6 +1359,18 @@ class Unit(unittest.TestCase):
             mark.write_text('{"rev": "bbbbbbbbbbbb", "paths": []}')
             self.assertEqual(lkv_py.source_rev(case, root, d), "bbbbbbbbbbbb")
 
+    def test_lean_files_per_input_for_large_kirs(self):
+        # --lean-files auto (the default): one Lean file per input from SPLIT_BYTES on
+        split = lkv_py.SPLIT_BYTES
+        self.assertEqual(lkv_py.lean_groups(3, "auto", split - 1), [[0, 1, 2]])
+        self.assertEqual(lkv_py.lean_groups(3, "auto", split), [[0], [1], [2]])
+        self.assertEqual(lkv_py.lean_groups(1, "auto", 10**9), [[0]])
+        self.assertEqual(lkv_py.lean_groups(0, "auto", 10**9), [[]])
+        self.assertEqual(lkv_py.lean_groups(3, "input", 1), [[0], [1], [2]])
+        self.assertEqual(lkv_py.lean_groups(3, "kir", 10**9), [[0, 1, 2]])
+        fixtures = sorted((SKILL / "tests/lean").glob("*.kir.json"))
+        self.assertLess(max(f.stat().st_size for f in fixtures), split)
+
     def test_check_refuses_two_kir_files_with_one_name(self):
         # Both would be checked as out/lean/k.lean: one file's verdicts for both.
         with tempfile.TemporaryDirectory() as d:
@@ -1523,6 +1535,25 @@ class EndToEnd(unittest.TestCase):
                 )
             else:
                 self.assertTrue(any(text in c for c in kinds["fails"]), (fixture, text))
+
+    def test_lean_files_per_input_and_per_kir_agree(self):
+        """One Lean file per case input (--lean-files input) and one per KIR (the default for
+        these small fixtures) give the same results, input by input, and with --lean-files
+        input a KIR with several inputs gets one Lean file per input."""
+        fixtures = [
+            str(SKILL / "tests/lean" / f"{n}.kir.json")
+            for n in ("handoff", "eval_errors", "pipeline_ok")
+        ]
+        a = lkv("check", "lean_files_input", *fixtures, "--name", "lean_files",
+                "--lean-files", "input")  # fmt: skip
+        b = lkv("check", "lean_files_auto", *fixtures, "--name", "lean_files")
+        self.assertEqual(runs(a), runs(b))
+        self.assertEqual({v["variant"]: v["inputs"] for v in a["variants"]},
+                         {v["variant"]: v["inputs"] for v in b["variants"]})  # fmt: skip
+        for v in a["variants"]:
+            self.assertEqual([Path(f).name for f in v["lean_files"]],
+                             [f"{v['variant']}.in{i}.lean" for i in range(len(v["input_names"]))])  # fmt: skip
+        self.assertTrue(all("lean_files" not in v for v in b["variants"]))
 
     def assert_outcomes(self, report, undecided):
         """Every evaluation error has the kind EVAL_ERROR_KINDS pins, and every spec of its

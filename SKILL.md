@@ -118,7 +118,9 @@ python3 -I $S/scripts/lkv.py check K.kir.json... --out DIR   # Layer 2 alone on 
   TLX/Triton (`frontend/ttgir/`, report.json `frontend` "ttgir"). `run` options: `--inputs a,b`, `--target sm_103`
   (TLX/Triton only), `--jobs N` (Lean files at a time and each frontend's to_kir
   processes, one per P0, P0-6 or P1 KIR; default min(8, CPUs); each Lean file gets
-  `LKV_LEAN_THREADS` threads, default max(2, CPUs // N)),
+  `LKV_LEAN_THREADS` threads, default max(2, CPUs // N)), `--lean-files auto|input|kir` (one
+  Lean file per case input of a KIR of at least 64 KiB and one per smaller KIR, the default;
+  per input; per KIR),
   `--timeout S` (per Lean file, default 3600), `--src DIR` (default: the case's
   `src_root` / `source.src`), `--frontend ptx|legacy` (the Layer-1 translation: `ptx`
   translates the kernel's PTX with one core shared by both frontends, `frontend_ptx.md`;

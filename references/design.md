@@ -214,6 +214,11 @@ UNDECIDED; an instruction without a row of the PTX op table is an error, ERROR).
   subterm is decoded once and shared (`emit_lean.py --text` writes the Lean terms instead,
   with an Expr or TExpr whose text is longer than 256 characters once as a definition
   `sx<n>`; `tests/lean/load_roundtrip.py` checks that both give the same values).
+  `lkv.py` writes one Lean file per case input of a KIR of at least 64 KiB
+  (`<variant>.in<i>.lean`, all reading the KIR's data files; `--lean-files input|kir`: per
+  input or per KIR for all), so the inputs of a large KIR are checked in parallel processes,
+  each holding one input's evaluation, under `--jobs` processes in all; a smaller KIR keeps one
+  file, as a Lean process costs about 0.4 s to start.
 - Verdicts are theorems for each concrete input in the case file (T1: trusts the Lean
   compiler). `#lkv_check` (lean/KV/Command.lean) evaluates the kernel on the input once,
   compiled as `native_decide` compiles its decision, adds the axiom that the evaluation's

@@ -257,6 +257,12 @@ First public release.
   line; completions are looked up per role and slot (`completedInIx`); the waits, slots and
   closures of a round run in parallel tasks. The self-check compares every cluster's P0 and P1
   ledgers with the ledger of the reference helpers (`ledger` with `ref`).
+- `lkv.py` writes one Lean file per case input of a KIR of at least 64 KiB
+  (`<variant>.in<i>.lean`, reading the KIR's data files), run in parallel within `--jobs` Lean
+  processes in all; a smaller KIR, or one with one input, keeps `<variant>.lean` (a Lean
+  process costs about 0.4 s to start). `--lean-files input|kir` writes one file per input or
+  per KIR for all. Results are the same; a variant's Lean seconds are its files' sum, and a
+  Lean error or timeout of one of its files is the variant's.
 - Lean: P0-1's decision computes a tensor's span and the work item's segment once per
   access instead of once per lane (`Bounds.eventOkB_eq`); P0-3's decision reads only the
   offsets a store writes (`Coverage.writeOkB_iff`, `Coverage.okB_eq`), and its targets and
