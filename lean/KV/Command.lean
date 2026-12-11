@@ -49,25 +49,41 @@ def checkAll (ss : List SpecId) (kind : Nat) (k : Kernel) (i : Input) : Report �
   | .error e => (report kind ss k i (.error e), ss.map fun _ => false)
   | .ok r =>
     let sh := Shared.of r
-    (report.reportRun kind ss k i r sh, ss.map (·.holdsWith r sh))
+    match r.handoffError sh.ledgers with
+    | some e => (report.failed ss k i e, ss.map fun _ => false)
+    | none => (report.reportRun kind ss k i r sh, ss.map (·.holdsWith r sh))
 
 theorem decide_runHolds (s : SpecId) (x : Except EvalError Run) :
-    decide (RunHolds s x) = (match x with | .ok r => s.holdsB r | .error _ => false) := by
+    decide (RunHolds s x) = (match x with
+      | .ok r => r.handoffsShown (Thunk.mk fun _ => r.ledgers) && s.holdsB r
+      | .error _ => false) := by
   cases x with
   | error _ => rfl
-  | ok r => exact decide_holds s r
+  | ok r =>
+    show decide (r.handoffsShown _ = true ∧ s.Holds r) = (r.handoffsShown _ && s.holdsB r)
+    rw [← decide_holds s r]
+    cases r.handoffsShown (Thunk.mk fun _ => r.ledgers) <;> simp
 
 /-- The decisions `checkAll` computes from the shared analyses are the specs' decisions
-(`holdsWith_of`). -/
+(`holdsWith_of`; the open handoff reads from the same ledgers, `Run.ledgersPar_eq`). -/
 theorem checkAll_snd (ss : List SpecId) (kind : Nat) (k : Kernel) (i : Input) :
     (checkAll ss kind k i).2 = verdicts ss k i := by
   have e : verdicts ss k i = ss.map fun s => match eval k i with
-      | .ok r => s.holdsB r | .error _ => false := by
+      | .ok r => r.handoffsShown (Thunk.mk fun _ => r.ledgers) && s.holdsB r
+      | .error _ => false := by
     unfold verdicts; exact List.map_congr_left fun s _ => decide_runHolds s (eval k i)
   rw [e]; unfold checkAll
   cases eval k i with
   | error _ => rfl
-  | ok r => exact List.map_congr_left fun s _ => holdsWith_of s r
+  | ok r =>
+    have hl : (Shared.of r).ledgers.get = (Thunk.mk fun _ => r.ledgers : Thunk Ledgers).get :=
+      Run.ledgersPar_eq r
+    simp only [Run.handoffError_congr r hl]
+    cases h : r.handoffError (Thunk.mk fun _ => r.ledgers) with
+    | some _ => simp [Run.handoffsShown, h]
+    | none =>
+      simp only [Run.handoffsShown, h, Option.isNone_none, Bool.true_and]
+      exact List.map_congr_left fun s _ => holdsWith_of s r
 
 theorem holds_of_verdicts {ss : List SpecId} {k : Kernel} {i : Input} {bs : List Bool}
     (h : verdicts ss k i = bs) (j : Nat) (s : SpecId) (hs : ss[j]? = some s)

@@ -1,3 +1,5 @@
 # fixture, then a line its report must contain (run_all.sh, section 6).
 own handoff C: a role reads its own value after its next put of the channel (ow.py:14)
 cycle roles [1, 2] read handoff channels each other puts (a cycle: no role runs first; KIR change 28)
+multi handoff C: a putter's next put of the channel (mu.py:11) follows no wait that pairs with an arrive of the reading role after this read, nor do the barrier ledgers show it: the putter's next put of the channel (mu.py:11) follows no wait whose phase cannot complete before the read (KIR changes 17, 32)
+later handoff A: a putter's next put of the channel (la.py:11) follows no wait that pairs with an arrive of the reading role after this read, nor do the barrier ledgers show it: the putter's next put of the channel (la.py:11) follows no wait whose phase cannot complete before the read (KIR changes 17, 32)

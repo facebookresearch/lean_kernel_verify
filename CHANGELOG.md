@@ -698,3 +698,11 @@ First public release.
   finds new channels (a role that read one puts another), at most 4 times. Before, a putter's
   read was invalid KIR (`tests/lean/handoff` `chain`, `own`, `cycle`;
   `tests/ptx/test_handoffs.py` `Chains`).
+- Handoffs, KIR change 32: a `handoff_get` reads the record of the getter's most recent wait
+  whose slot holds one for the element (a header read after a later wait on another barrier),
+  and a read the pairing check does not show (several role groups arriving on a slot, other
+  arrivals or transaction bytes, waits out of parity order) is shown from the barrier ledger's
+  happens-before: the phase the getter's wait synchronizes with cannot complete before the
+  putter's recording arrive, and the putter's next put of the element follows a wait whose
+  phase cannot complete before the read. A read neither shows is a limit of the model, as
+  before (`KV/Spec/Handoff.lean`, `Run.handoffsShown`; `tests/lean/handoff` `multi`, `later`).

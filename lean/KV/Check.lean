@@ -58,6 +58,7 @@ import KV.Spec.NamedBarriers
 import KV.Spec.StoreReuse
 import KV.Spec.ProxyFence
 import KV.Spec.Global
+import KV.Spec.Handoff
 
 namespace KV
 
@@ -91,12 +92,15 @@ def SpecId.holdsB (s : SpecId) (r : Run) : Bool :=
 instance (s : SpecId) (r : Run) : Decidable (s.Holds r) :=
   decidable_of_iff (s.holdsB r = true) (by cases s <;> simp [SpecId.holdsB, SpecId.Holds])
 
+/-- Spec `s` holds on the evaluation `x`: a run whose open handoff reads its barrier ledgers
+show (`Run.handoffsShown`, KIR change 32; a read they do not show is a limit of the model, as
+an evaluation error) and on which `s` holds. -/
 def RunHolds (s : SpecId) : Except EvalError Run → Prop
-  | .ok r => s.Holds r
+  | .ok r => r.handoffsShown (Thunk.mk fun _ => r.ledgers) = true ∧ s.Holds r
   | .error _ => False
 
 instance (s : SpecId) : (x : Except EvalError Run) → Decidable (RunHolds s x)
-  | .ok r => inferInstanceAs (Decidable (s.Holds r))
+  | .ok r => inferInstanceAs (Decidable (r.handoffsShown (Thunk.mk fun _ => r.ledgers) = true ∧ s.Holds r))
   | .error _ => isFalse id
 
 /-- Spec `s` holds for kernel `k` on input `i`. -/
@@ -353,12 +357,19 @@ CTAs and the roles, then
   reached, the arrivals the warp-ahead reading holds. -/
 def report (kind : Nat) (ss : List SpecId) (k : Kernel) (i : Input) (x : Except EvalError Run) : Report :=
   match x with
-  | .error e =>
+  | .error e => failed ss k i e
+  | .ok r =>
+    let sh := Shared.of r
+    match r.handoffError sh.ledgers with
+    | some e => failed ss k i e
+    | none => reportRun kind ss k i r sh
+where
+  /-- The report of an evaluation error (or an open handoff read the ledgers do not show,
+  `Run.handoffError`): no spec holds. -/
+  failed (ss : List SpecId) (k : Kernel) (i : Input) (e : EvalError) : Report :=
     { kernel := k.kernel, input := i, error := some e, summary := "",
       results := ss.map fun s =>
         { spec := s, holds := false, issues := #[], notes := #[], certain := e.kind == .kernel } }
-  | .ok r => reportRun kind ss k i r (Shared.of r)
-where
   /-- The report of a run from the shared analyses `sh` (`Shared.of r`). -/
   reportRun (kind : Nat) (specs : List SpecId) (k : Kernel) (i : Input) (r : Run) (sh : Shared) : Report :=
     let stops := r.stops

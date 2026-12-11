@@ -169,7 +169,8 @@ follow items 1 to 3, 6 and 8.
     (frontend_ptx.md, "Handoffs"): `handoff_put` {`chan`, `value`}, the putter's new
     value of channel `chan`, and `handoff_get` {`chan`, `var`}, which binds `var`
     (w=32, like a `let`) to the value the channel had at the putter's k-th `arrive`
-    on slot s, s the slot of the getter's last `wait` and that wait its k-th on s
+    on slot s, s the slot of the getter's last `wait` (change 32: its most recent wait
+    whose slot holds a record) and that wait its k-th on s
     (counting from 0). Lean runs the putters of a CTA before its other roles; the
     roles that put a channel are one role or parts of one, and a role that puts a
     channel reads none (another part of its role may; change 28 lifts this). An
@@ -352,6 +353,21 @@ follow items 1 to 3, 6 and 8.
     read; the PTX translation finds such channels in further translations (frontend_ptx.md,
     "Handoffs").
 
+32. **Handoff reads at the most recent recorded wait, shown by the barrier ledgers.** A
+    `handoff_get` (change 17) reads the value recorded at the putters' k-th `arrive` on s for
+    the getter's most recent wait (its k-th on s) whose slot s holds a record of the element,
+    not only its last wait (a header read after a later wait on another barrier). A read
+    whose waits change 17's pairing does not show (arrivals of several role groups, other
+    arrivals or transaction bytes, waits out of parity order) is shown from the barrier
+    ledger of its cluster instead (`KV/Spec/Handoff.lean`, with the ledger's sound
+    happens-before, `arrivalsMayPrecede`): the phase the getter's wait synchronizes with
+    (its lower bound `minPhase` ≥ 1) cannot complete from the arrivals that may precede
+    the putter's recording `arrive`, and the putter's next put of the element follows a wait
+    of the putter whose phase cannot complete from the arrivals that may precede the read.
+    A read neither shows is a limit of the model (no spec holds: `Run.handoffsShown` in
+    `Check.lean`), as is one whose cluster has a stopped role trace or whose ledger did not
+    converge; a read of the getter's own value (change 28) is ordered in its trace only.
+    No KIR field changes.
 ## Top level
 
 ```json

@@ -1,4 +1,4 @@
-# Handoff fixtures (kir.md changes 17, 22, 28; written by make_fixtures.py): fixture, input,
+# Handoff fixtures (kir.md changes 17, 22, 28, 32; written by make_fixtures.py): fixture, input,
 # then the verdicts of P0-1 P0-2 P0-3 P0-4 P0-5 (run_all.sh, section 6). UNDECIDED: a refuted
 # theorem without a certain counterexample (Lean prints `UNDECIDED <input> <spec>` besides the
 # spec's VERDICT line).
@@ -15,3 +15,14 @@ own                       own              PASS PASS PASS PASS PASS
 own                       own_after_put    UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED
 # cycle (change 28): two roles read each other's channels: no role can run first, a limit.
 cycle                     cycle            UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED
+# multi (change 32): three role groups release empty, so no wait on it pairs; the barrier
+# ledger shows each read before sched's next put, since every phase of empty needs r1's and
+# r2's arrives after their reads (ordered); r1 releasing before its read lets sched's next put
+# precede it: a limit (early).
+multi                     ordered          PASS PASS PASS PASS PASS
+multi                     early            UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED
+# later (change 32): the reader reads after a later wait on another barrier: the record of its
+# most recent wait that has one (later); prod's next put unordered with the read: a limit
+# (unordered).
+later                     later            PASS PASS PASS PASS PASS
+later                     unordered        UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED

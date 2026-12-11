@@ -462,11 +462,12 @@ not exact: the accesses assume the ring). A constant entry gives a
 variable entry + step x t over the trips.
 
 A variant the translations with channels refuse too keeps the first refusal, with the last
-one's reason. Whether the value was handed off is decided per input in Lean (kir.md change 17):
-the get reads the putter's value at the arrive its last wait pairs with, and a run where
-that pairing, or the putter's next put following the get, is not shown is a limit of the
-model. In the P1 pass a partition split by warps names its parts' group (KIR `group`),
-whose arrivals Lean takes in lockstep, as the P0 ledger takes the threads of one role.
+one's reason. Whether the value was handed off is decided per input in Lean (kir.md changes 17, 32):
+the get reads the putter's value at the arrive its most recent recorded wait pairs with, and
+a run where neither that pairing nor the barrier ledger shows the get after that arrive and
+before the putter's next put is a limit of the model. In the P1 pass a partition split by
+warps names its parts' group (KIR `group`), whose arrivals Lean takes in lockstep, as the P0
+ledger takes the threads of one role.
 
 ## Family conventions
 

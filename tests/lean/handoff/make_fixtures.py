@@ -3,10 +3,12 @@
 # This source code is licensed under the MIT license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Writes the handoff fixtures of tests/lean/handoff (kir.md changes 17, 22, 28): chained
+"""Writes the handoff fixtures of tests/lean/handoff (kir.md changes 17, 22, 28, 32): chained
 handoffs (a role reads a channel and puts another; its putters run first whatever the role
-order), a role that reads its own channel (after its arrive, before its next put), and roles
-that read each other's channels (a cycle: a limit).
+order), a role that reads its own channel (after its arrive, before its next put), roles
+that read each other's channels (a cycle: a limit), reads the barrier ledgers show where
+the pairing does not (a barrier several role groups arrive on), and a read after a later wait
+on another barrier (the record of the most recent wait that has one).
 
     python3 -I tests/lean/handoff/make_fixtures.py OUT_DIR    (writes OUT_DIR/<fixture>.kir.json)
 
@@ -120,6 +122,56 @@ FIX["own"] = kernel(
              "ow.py:21"),
          arrive("empty", "ow.py:23")], "ow.py:19")])],
     [inp("own", N=4, MODE=0), inp("own_after_put", N=4, MODE=1)],
+)  # fmt: skip
+
+# Reads the pairing does not show, shown by the barrier ledgers (KIR change 32): sched puts C
+# and reads it back like r1 and r2, and all three release empty (count 3: three role groups
+# arrive on it, so no wait on it pairs), which sched waits on before its next put; each phase
+# of empty needs r1's and r2's arrives after their reads (ordered). early: r1 releases empty
+# before its read, so sched's next put may overwrite C first: a limit.
+FIX["multi"] = kernel(
+    "multi", ["N", "MODE"], [("full", 1), ("empty", 3)],
+    [role("default", 1, [init("full", 1, "mu.py:1"), init("empty", 3, "mu.py:2")]),
+     role("sched", 1, [for_("t", c(0), var("N"), [
+         wait("empty", b("xor", odd("t"), c(1)), "mu.py:10"),
+         put("C", b("add", var("t"), c(1)), "mu.py:11"),
+         arrive("full", "mu.py:12"),
+         wait("full", odd("t"), "mu.py:13"),
+         get("C", "s", "mu.py:14"),
+         arrive("empty", "mu.py:15")], "mu.py:9")]),
+     role("r1", 1, [for_("t", c(0), var("N"), [
+         wait("full", odd("t"), "mu.py:20"),
+         if_(mode(1), [arrive("empty", "mu.py:21")], [], "mu.py:21"),
+         get("C", "v", "mu.py:22"),
+         gstore("x", var("v"), "mu.py:23"),
+         if_(mode(0), [arrive("empty", "mu.py:24")], [], "mu.py:24")], "mu.py:19")]),
+     role("r2", 1, [for_("t", c(0), var("N"), [
+         wait("full", odd("t"), "mu.py:30"),
+         get("C", "w", "mu.py:31"),
+         arrive("empty", "mu.py:32")], "mu.py:29")])],
+    [inp("ordered", N=4, MODE=0), inp("early", N=4, MODE=1)],
+)  # fmt: skip
+
+# A read after a later wait on another barrier (KIR change 32): the reader waits on full, then
+# on tick's barrier `other`, then reads A: the read takes the record of its most recent wait
+# that has one (full's), not its last wait's (later). unordered: prod puts again without
+# waiting for the reader's release: a limit.
+FIX["later"] = kernel(
+    "later", ["N", "MODE"], [("full", 1), ("empty", 1), ("other", 1)],
+    [role("default", 1, [init("full", 1, "la.py:1"), init("empty", 1, "la.py:2"),
+                         init("other", 1, "la.py:3")]),
+     role("prod", 1, [for_("t", c(0), var("N"), [
+         put("A", b("add", var("t"), c(1)), "la.py:11"),
+         arrive("full", "la.py:12"),
+         if_(mode(0), [wait("empty", odd("t"), "la.py:13")], [], "la.py:13")], "la.py:10")]),
+     role("tick", 1, [for_("t", c(0), var("N"), [arrive("other", "la.py:20")], "la.py:19")]),
+     role("reader", 1, [for_("t", c(0), var("N"), [
+         wait("full", odd("t"), "la.py:30"),
+         wait("other", odd("t"), "la.py:31"),
+         get("A", "v", "la.py:32"),
+         gstore("x", var("v"), "la.py:33"),
+         arrive("empty", "la.py:34")], "la.py:29")])],
+    [inp("later", N=4, MODE=0), inp("unordered", N=4, MODE=1)],
 )  # fmt: skip
 
 # r1 puts A and reads B, r2 puts B and reads A: neither can run first (a limit).

@@ -130,10 +130,12 @@ def run (k : Kernel) (i : Input) (log : String) (maxCtas : Nat := 0) (kind : Nat
       return
   let (c, t) ← timed fun _ => checkRun k r putters
   say s!"PHASE checks {ms t}"
-  if let .error e := c then
-    say s!"ERROR checks {e.msg}"
-    say s!"PHASE total {ms ((← IO.monoNanosNow) - tAll)}"
-    return
+  let r ← match c with
+    | .ok r => pure r
+    | .error e => do
+      say s!"ERROR checks {e.msg}"
+      say s!"PHASE total {ms ((← IO.monoNanosNow) - tAll)}"
+      return
   -- the rest of `checkAll`, phase by phase, from shared analyses computed here first
   let sh0 := Shared.of r
   let sh ← if kind = 1 then do
@@ -152,6 +154,9 @@ def run (k : Kernel) (i : Input) (log : String) (maxCtas : Nat := 0) (kind : Nat
       let (o, t) ← timed fun _ => Global.analyze r Ls
       say s!"PHASE global {ms t} ok={o.ok} issues={o.issues.size}"
       pure { sh with global := Thunk.pure o }
+  if !r.opens.isEmpty then
+    let (e, t) ← timed fun _ => r.handoffError sh.ledgers
+    say s!"PHASE handoffs {ms t} ({r.opens.size} open read(s)): {(e.map (·.msg)).getD "shown"}"
   for s in ss do
     let (res, t) ← timed fun _ => s.resultWith r sh
     say s!"PHASE result.{s.label} {ms t} holds={res.holds} issues={res.issues.size} notes={res.notes.size}"

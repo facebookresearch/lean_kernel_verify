@@ -609,9 +609,29 @@ structure CtaTrace where
 /-- Every role of the CTA ran to its end. -/
 def CtaTrace.complete (c : CtaTrace) : Bool := c.roles.all (!·.stopped)
 
+/-- A handoff read that `checkHandoffs`'s pairing does not show (KIR change 17): the read
+(`Ev.handoff`) at trace position `pos` of role `role` of CTA `cta` (its index in
+`Run.ctas`), of channel element `chan`, at its wait `k` on `slot` (the putters' arrive `k`
+on `slot` recorded the value it reads), the channel's putter roles and why the pairing does
+not show it. KV/Spec/Handoff.lean decides it from the barrier ledgers (KIR change 32). -/
+structure OpenRead where
+  cta : Nat
+  role : Nat
+  pos : Nat
+  chan : String × Int
+  slot : Slot
+  k : Nat
+  putters : List Nat
+  loc : Loc
+  why : String
+  deriving Inhabited
+
 structure Run where
   host : Host
   ctas : Array CtaTrace
+  /-- The handoff reads the pairing does not show (`checkHandoffs`): no spec holds unless the
+  barrier ledgers show them (`Run.handoffsShown`, KIR change 32). -/
+  opens : Array OpenRead := #[]
 
 /-- Every role of every CTA ran to its end (no trace stopped: an out-of-bounds metadata
 load, an assumption that does not hold). -/
@@ -696,6 +716,8 @@ structure St where
   arrived : Std.HashMap (Nat × Nat × Nat) Nat := {}
   waited : Std.HashMap (Nat × Nat × Nat) Nat := {}
   lastWait : Option Slot := none
+  /-- KIR change 32: the slots the role waited on, the most recently waited first. -/
+  waitOrder : List Slot := []
   records : Handoffs := {}
   /-- KIR change 18: claims made so far per word (the role instance's claim number), the
   role's claims, tagged stores and claimed words (`RoleTrace`), and the CTA's relay slots
@@ -1242,7 +1264,8 @@ def execEvent : Event → M Unit
     let s ← slotOf loc bar idx (← ctaOf loc "wait" cta)
     emit loc (.wait s (← evalInt loc parity))
     modify fun st => { st with waited := st.waited.insert s.key (st.waited.getD s.key 0 + 1),
-                               lastWait := some s }
+                               lastWait := some s,
+                               waitOrder := s :: st.waitOrder.filter (·.key != s.key) }
   | .tma_load desc coords bar idx mask leader loc => do
     let (t, info, cs) ← tmaAccess loc desc coords
     let bytes := numel info.decl.box * info.decl.elem_bytes
@@ -1328,10 +1351,14 @@ def execEvent : Event → M Unit
     let some s := st.lastWait
       | throwK loc .limit s!"handoff {elemName (chan, i)}: a read before any wait of the role (KIR change 17)"
     let k := st.waited.getD s.key 0 - 1
-    match st.records[((chan, i), s.key, k)]? with
-    | some v =>
+    -- the role's most recent wait whose slot holds a record of the element (KIR change 32)
+    let got := st.waitOrder.findSome? fun s' =>
+      let k' := st.waited.getD s'.key 0 - 1
+      (st.records[((chan, i), s'.key, k')]?).map fun v => (s', k', v)
+    match got with
+    | some (s', k', v) =>
       set { st with env := st.env.insert var ⟨32, BitVec.ofInt 32 v⟩ }
-      emit loc (.handoff chan i s k)
+      emit loc (.handoff chan i s' k')
     | none =>
       let bar := (((← read).host.barriers[s.bar]?).map (·.decl.name)).getD "?"
       throwK loc .limit s!"handoff {elemName (chan, i)}: its putter role recorded no value at its arrive {k + 1} on {bar}[{s.idx}], which this role's wait {k + 1} on that slot pairs with (KIR change 17)"
@@ -1797,12 +1824,14 @@ so those arrives happened before the read; (2) is not overwritten before it happ
 putter's next put of the channel after that arrive follows a wait of the putter that pairs
 with an arrive of the reading role after the read (`pairing` on that wait's slot, the reading
 role's group arriving on it). A read of the reading role's own value (KIR change 28) comes
-after that arrive and before its next put of the channel in its trace instead. A read either
-is not shown for is a model limit (an evaluation error). The pairing of each (role, slot) and the puts of each putter are computed once per
+after that arrive and before its next put of the channel in its trace instead. The reads
+either does not show are the run's open reads (`Run.opens`), which KV/Spec/Handoff.lean
+decides from the barrier ledgers (KIR change 32). The pairing of each (role, slot) and the puts of each putter are computed once per
 CTA. -/
 def checkHandoffs (k : Kernel) (r : Run) (putters : Std.HashMap String (List Nat)) :
-    Except EvalError Unit := do
-  for c in r.ctas do
+    Array OpenRead := Id.run do
+  let mut out : Array OpenRead := #[]
+  for (c, ci) in r.ctas.zipIdx do
     let reads := c.roles.flatMap fun t => t.events.zipIdx.filterMap fun (e, p) => match e.ev with
       | .handoff ch i s j => some (t, p, (ch, i), s, j)
       | _ => none
@@ -1816,10 +1845,10 @@ def checkHandoffs (k : Kernel) (r : Run) (putters : Std.HashMap String (List Nat
           puts := puts.insert (t.role, ch, j) ((puts.getD (t.role, ch, j) #[]).push i)
     let mut memo : Std.HashMap (Nat × (Nat × Nat × Nat)) (Option (String × Array (Nat × Array (Nat × Nat)))) := {}
     for (t, p, ch, s, j) in reads do
-      let fail (why : String) : Except EvalError Unit :=
-        .error { msg := s!"handoff {elemName ch}: {why} (KIR change 17)", loc := (t.events[p]?.map (·.loc)).getD "",
-                 context := s!"cta {pidStr c.pid}", kind := .limit }
       let ps := putters.getD ch.1 []
+      let opened (why : String) : OpenRead :=
+        { cta := ci, role := t.role, pos := p, chan := ch, slot := s, k := j, putters := ps,
+          loc := (t.events[p]?.map (·.loc)).getD "", why }
       let pr ← match memo[(t.role, s.key)]? with
         | some x => pure x
         | none => do
@@ -1827,20 +1856,25 @@ def checkHandoffs (k : Kernel) (r : Run) (putters : Std.HashMap String (List Nat
           memo := memo.insert (t.role, s.key) x
           pure x
       let some (g, pairs) := pr
-        | fail "the waits of the reading role on the slot of its last wait do not pair with the arrives on it (another arrival, transaction bytes, counts that do not sum to the slot's, or waits out of parity order)"
+        | out := out.push (opened "the waits of the reading role on the slot of its wait do not pair with the arrives on it (another arrival, transaction bytes, counts that do not sum to the slot's, or waits out of parity order)")
       let some (_, arrs) := pairs[j]?
-        | fail "its wait has no arrive of every role of the arriving group to pair with"
+        | out := out.push (opened "its wait has no arrive of every role of the arriving group to pair with")
       unless ps.all (k.groupOf · == g) && ps.all (fun q => arrs.any (·.1 == q)) do
-        fail "the arrives its wait pairs with are not those of every putter role"
+        out := out.push (opened "the arrives its wait pairs with are not those of every putter role")
+        continue
+      let mut why : Option String := none
       for q in ps do
-        let some P := c.roles.find? (·.role == q) | fail "no trace of a putter role"
+        let some P := c.roles.find? (·.role == q)
+          | why := some "no trace of a putter role"; break
         let a := ((arrs.find? (·.1 == q)).map (·.2)).getD 0
         if q == t.role then
           -- its own value (KIR change 28): read after that arrive, before its next put
-          unless a < p do fail "a role reads its own value before the arrive it recorded it at"
+          unless a < p do
+            why := some "a role reads its own value before the arrive it recorded it at"; break
           if let some n := (puts.getD (q, ch.1, ch.2) #[]).find? (· > a) then
             unless p < n do
-              fail s!"a role reads its own value after its next put of the channel ({(P.events[n]?.map (·.loc)).getD ""})"
+              why := some s!"a role reads its own value after its next put of the channel ({(P.events[n]?.map (·.loc)).getD ""})"
+              break
           continue
         let some n := (puts.getD (q, ch.1, ch.2) #[]).find? (· > a) | continue
         let mut ordered := false
@@ -1858,7 +1892,10 @@ def checkHandoffs (k : Kernel) (r : Run) (putters : Std.HashMap String (List Nat
                 ordered := true
                 break
         unless ordered do
-          fail s!"a putter's next put of the channel ({(P.events[n]?.map (·.loc)).getD ""}) follows no wait that pairs with an arrive of the reading role after this read"
+          why := some s!"a putter's next put of the channel ({(P.events[n]?.map (·.loc)).getD ""}) follows no wait that pairs with an arrive of the reading role after this read"
+          break
+      if let some w := why then out := out.push (opened w)
+  return out
 
 /-! ## Relay slots, tagged words and claims (KIR change 18)
 
@@ -2165,8 +2202,8 @@ def claimStoreProblems (r : Run) : Array (Word × String) := Id.run do
 
 /-- The checks of a whole run `r` (`eval`): its handoffs (`checkHandoffs`; `putters` from
 `handoffPlan`) and its claims (`claimsFeasible`, `claimTurnsFeasible`, `claimStoreProblems`). -/
-def checkRun (k : Kernel) (r : Run) (putters : Std.HashMap String (List Nat)) : Except EvalError Unit := do
-  unless putters.isEmpty do checkHandoffs k r putters
+def checkRun (k : Kernel) (r : Run) (putters : Std.HashMap String (List Nat)) : Except EvalError Run := do
+  let r := if putters.isEmpty then r else { r with opens := checkHandoffs k r putters }
   if let some why := claimsFeasible r then
     throw { msg := s!"the claim assignment is not an outcome of the fetch-adds: {why}",
             loc := "", context := "run", kind := .limit }
@@ -2174,6 +2211,7 @@ def checkRun (k : Kernel) (r : Run) (putters : Std.HashMap String (List Nat)) : 
     throw { msg := s!"the representative claim order: {why}", loc := "", context := "run", kind := .limit }
   if let some why := (claimStoreProblems r)[0]?.map (·.2) then
     throw { msg := s!"the representative claim order: {why}", loc := "", context := "run", kind := .limit }
+  pure r
 
 /-- The claimed words of a run that some role also stores to (a store the representative
 schedule's turns do not account for). -/
@@ -2220,12 +2258,10 @@ def evalWith (all : Host → List Nat → Except EvalError (Array CtaTrace)) (k 
   let order ← roleOrder k putters order
   if k.witness then
     let r ← evalWitness all h order
-    unless putters.isEmpty do checkHandoffs k r putters
-    return r
+    return if putters.isEmpty then r else { r with opens := checkHandoffs k r putters }
   let r : Run ← if h.hasSync then (·.1) <$> evalSyncPassesWith (all · order) h
     else pure { host := h, ctas := ← all h order }
   checkRun k r putters
-  pure r
 
 /-- Evaluate every role of every CTA of `k` on `inp` (`evalAll`; a kernel with sync tensors in
 passes, `evalSyncPasses`). -/
