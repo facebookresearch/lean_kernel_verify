@@ -950,3 +950,11 @@ First public release.
   `commit_release`, before: FAIL); a commit that only an event order puts before the next
   release still fails (`tests/lean/p0_2/commit_handoff`). Arrivals show a phase complete only
   on a plain slot without remote arrivals (`tests/lean/p0_2/remote_phases`).
+- P0-2: phase-ordered contents also take the order that landings carry: a slot left without
+  contents is checked again with happens-before in which a wait for phase k of a slot whose
+  landings' phases the landers' attribution proved returned only after every landing put in a
+  phase up to k was issued (`saturate` with `lands`, as for landers across rounds). E.g. a
+  cta_group::2 pipeline whose peer CTA's empty slot the leader's MMA releases with a multicast
+  commit after its wait on the leader's full slot, which needs the peer's TMA landing, issued
+  after the peer's wait for the phase before (`tests/lean/p0_2/pair_release`). Landings whose
+  phases are only lower bounds order nothing (`tests/lean/p0_2/unproven_landing`).

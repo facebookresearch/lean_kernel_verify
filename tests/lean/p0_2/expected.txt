@@ -31,3 +31,18 @@ commit_handoff         commit           PASS FAIL PASS PASS PASS
 # x and h, and a remote arrival travels, so its event shows nothing about when it lands (FAIL).
 remote_phases          local            PASS PASS PASS PASS PASS
 remote_phases          remote           PASS FAIL PASS PASS PASS
+# A cta_group::2 pipeline: the peer CTA's empty slot is released by the leader's MMA (a
+# multicast commit after its wait on the leader's full slot) or by the peer's bias role (after
+# mmad). wait_then_load: the peer loads onto the leader's full slot after its wait on its empty
+# slot, so the MMA's wait there shows the peer's phase complete through the landing, whose phase
+# the landers' attribution proved (PASS); load_then_wait: the peer loads before that wait, so the
+# MMA's commit may land in the peer's slot before the peer's bias releases the unit before
+# (FAIL), and the landings' phases are not decided (P0-4).
+pair_release           wait_then_load   PASS PASS PASS PASS PASS
+pair_release           load_then_wait   PASS FAIL PASS UNDECIDED PASS
+# Slot e released by r, then by w after its wait on f, whose phase needs the landing of l2, who
+# loads after its wait for phase 1 of e: one_lander, PASS (through the proved landing); with a
+# second lander that loads without waiting, f receives twice its bytes (P0-4 FAIL) and may
+# complete without l2's, so w's release may complete phase 1 of e (two_landers, FAIL).
+unproven_landing       one_lander       PASS PASS PASS PASS PASS
+unproven_landing       two_landers      PASS FAIL PASS FAIL PASS

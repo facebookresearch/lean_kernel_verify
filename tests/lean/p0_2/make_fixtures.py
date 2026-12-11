@@ -21,10 +21,13 @@ sys.path.insert(0, str(HERE.parent))
 from kirgen import b, c, cmp, ev, for_, if_, mode_is, role, var, write  # noqa: E402
 
 
-def kernel(name, roles, barriers, inputs, params=("MODE",), grid=1, cluster=None):
+def kernel(
+    name, roles, barriers, inputs, params=("MODE",), grid=1, cluster=None, tensors=()
+):
     k = {"kir_version": 1, "kernel": name, "source": f"tests/lean/p0_2/{name}", "ir": "ptx",
          "grid": [c(grid), c(1), c(1)], "params": [{"name": p, "type": "i32"} for p in params],
-         "tensors": [], "barriers": [{"name": n, "count": c(k), "num": c(m)} for n, k, m in barriers],
+         "tensors": list(tensors),
+         "barriers": [{"name": n, "count": c(k), "num": c(m)} for n, k, m in barriers],
          "roles": roles, "case": {"name": name, "inputs": inputs}}  # fmt: skip
     if cluster:
         k["cluster"] = [cluster, 1, 1]
@@ -143,9 +146,80 @@ REMOTE_PHASES = kernel(
     cluster=2,
 )  # fmt: skip
 
+# pair_release: a cta_group::2 pipeline, one stage, four units. Each CTA's producer waits its
+# empty slot, then loads half of the unit's operands onto the pair leader's full slot (the
+# leader's producer arms it with the bytes of both halves); the leader's MMA waits full and
+# releases both CTAs' empty slots with a multicast commit (even units) or commits mmad, after
+# which each CTA's bias role releases its own empty slot (odd units). The peer CTA's empty
+# phases are shown complete only through the peer's landings on the leader's full slot: the MMA's
+# wait there returned after them. MODE 0 wait_then_load: PASS; MODE 1 load_then_wait: the
+# peer loads a unit before waiting for its stage, so the MMA's commit may land in the peer's
+# empty slot before the peer's bias releases the unit before (FAIL; the landings' phases are
+# not decided, P0-4 UNDECIDED).
+UNIT = var("u")
+PEER_FIRST = b("and", cmp("eq", RANK, c(1)), mode_is(1), 1)
+A = {"name": "a", "kind": "desc", "elem_bytes": 2, "shape": [c(128)], "strides": [c(1)],
+     "segments": None, "role": "input", "metadata": False, "box": [64]}  # fmt: skip
+LOAD = ev("tma_load", "pair.py:12", desc="a", coords=[b("mul", RANK, c(64))], bar="full", idx=c(0),
+          leader=True)  # fmt: skip
+PAIR_RELEASE = kernel(
+    "pair_release",
+    [role("producer", 1, [for_("u", c(0), c(4), [
+        if_(PEER_FIRST, [LOAD], [], "pair.py:9"),
+        wait("empty", b("xor", bit(UNIT), c(1)), "pair.py:10"),
+        if_(cmp("eq", RANK, c(0)), [ev("expect_tx", "pair.py:11", bar="full", idx=c(0), bytes=c(256)),
+                                    arrive("full", "pair.py:11")], [], "pair.py:11"),
+        if_(PEER_FIRST, [], [LOAD], "pair.py:12"),
+     ], "pair.py:8")]),
+     role("mma", 1, [if_(cmp("eq", RANK, c(0)), [for_("u", c(0), c(4), [
+        wait("full", bit(UNIT), "pair.py:20"),
+        if_(cmp("eq", bit(UNIT), c(0)),
+            [ev("commit_arrive", "pair.py:21", bar="empty", idx=c(0), cta_mask=c(3))],
+            [ev("commit_arrive", "pair.py:22", bar="mmad", idx=c(0), cta_mask=c(3))], "pair.py:21"),
+     ], "pair.py:19")], [], "pair.py:19")]),
+     role("bias", 1, [for_("k", c(0), c(2), [
+        wait("mmad", bit(var("k")), "pair.py:30"),
+        arrive("empty", "pair.py:31"),
+     ], "pair.py:29")])],
+    [("full", 1, 1), ("empty", 1, 1), ("mmad", 1, 1)],
+    [inp("wait_then_load", MODE=0), inp("load_then_wait", MODE=1)],
+    grid=2,
+    cluster=2,
+    tensors=[A],
+)  # fmt: skip
+
+
+# unproven_landing: slot e (count 1) released first by r, then by w after its wait on f, whose
+# one phase w arms for one load of 128 bytes. The lander l2 loads onto f after its wait for
+# phase 1 of e. MODE 0 one_lander: f's phase needs l2's landing, so w's release follows phase 1
+# of e (PASS); MODE 1 two_landers: l1 also loads onto f, without waiting, so f receives twice
+# the bytes w expects (P0-4 FAIL), no landing's phase is proved, and f may complete with l1's
+# bytes alone: w's release may then complete phase 1 of e before r's (FAIL).
+LANDING = ev("tma_load", "landing.py:20", desc="a", coords=[c(0)], bar="f", idx=c(0))
+UNPROVEN_LANDING = kernel(
+    "unproven_landing",
+    [role("w", 1, [ev("expect_tx", "landing.py:5", bar="f", idx=c(0), bytes=c(128)),
+                   arrive("f", "landing.py:5"), wait("f", c(0), "landing.py:6"),
+                   arrive("e", "landing.py:7")]),
+     role("r", 1, [arrive("e", "landing.py:10")]),
+     role("l1", 1, [if_(mode_is(1), [LANDING], [], "landing.py:15")]),
+     role("l2", 1, [wait("e", c(0), "landing.py:19"), LANDING]),
+     role("x", 1, [wait("e", c(0), "landing.py:25"), wait("e", c(1), "landing.py:26")])],
+    [("f", 1, 1), ("e", 1, 1)],
+    [inp("one_lander", MODE=0), inp("two_landers", MODE=1)],
+    tensors=[A],
+)  # fmt: skip
+
 
 def fixtures():
-    return {k["kernel"]: k for k in (PHASE_GROUPS, COMMIT_HANDOFF, REMOTE_PHASES)}
+    fixtures = (
+        PHASE_GROUPS,
+        COMMIT_HANDOFF,
+        REMOTE_PHASES,
+        PAIR_RELEASE,
+        UNPROVEN_LANDING,
+    )
+    return {k["kernel"]: k for k in fixtures}
 
 
 def main():

@@ -209,7 +209,16 @@ waiting role's last wait, with presumed skips counted at the phase they skip to
    a phase completion, puts before the next releases: `commit_order`, FAIL), or a
    ring slot one of whose releases is a commit (`alternating_release`
    `commit_release`, PASS). A remote arrival travels, so its event shows no phase
-   complete (`tests/lean/p0_2/remote_phases`: `local`, PASS; `remote`, FAIL);
+   complete (`tests/lean/p0_2/remote_phases`: `local`, PASS; `remote`, FAIL). The
+   order landings carry counts too: a wait for phase k of a slot whose landings'
+   phases the landers' attribution proved (P0-4, `Ledger.lean` "Landers") returned
+   only after every landing put in a phase up to k was issued, so a slot left without
+   contents is checked again with that order (e.g. a cta_group::2 peer whose empty
+   slot the leader's MMA releases after its wait on the full slot the peer's load
+   lands on: `tests/lean/p0_2/pair_release` `wait_then_load`, PASS; a peer that
+   loads before its wait: `load_then_wait`, FAIL). Only proved landings count: a
+   landing put in a phase as a lower bound may complete a later one
+   (`tests/lean/p0_2/unproven_landing`: `one_lander`, PASS; `two_landers`, FAIL);
 4. a missing wait on a data-ready slot: a static waiter with no wait, arrival or
    transaction event on a slot that completes and receives TMA bytes, and that no role
    waits on (the bytes land unobserved; P0-4 reports them too).

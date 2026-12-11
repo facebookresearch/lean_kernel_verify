@@ -231,6 +231,14 @@ which land at their events). E.g. two warp groups that release a slot for the S 
 two heads of each tile and two others for the third: the projection warp waits for each release
 before its next Q overwrites the S, and the next S, which the next readers wait for, is issued
 only after that Q.
+The landers' attribution adds order (`ledger`, after it): a slot left without contents is
+checked again with happens-before that also holds that a wait for phase k of a slot whose
+landings' phases are proved (`TxOk` under the floors or the candidate phases, "Landers" and
+"Landers across rounds") returned only after every landing put in a phase up to k was issued
+(`saturate` with `lands`). E.g. a cta_group::2 pipeline whose peer CTA's empty slot the
+leader's MMA releases with a multicast commit: the commit follows the leader's wait on its full
+slot, which needs the peer's TMA landing there, issued after the peer's wait for the phase
+before.
 
 Bytes carry order (the landers' floors only: `returnCuts` with `bytes`). A phase completes
 only when its transaction count is back to 0, so when phase k of a slot completes, the bytes
@@ -1675,8 +1683,27 @@ def ledger (h : Host) (c : ClusterTrace) (precise : Bool := false) (ref : Bool :
                                   initDeclared := inited[l.slot.bar]!, converged,
                                   roles := l.roles.map fun rs => if !rs.lander then rs else
                                     { rs with tx := rs.tx.map fun x => { x with floor := fl rs.role x.pos } } }
+  -- Phase-ordered contents through landings (module doc): the slots still without contents,
+  -- with the order of the landings whose phases the landers' attribution in `out` proved (P0-2
+  -- only: the P1 specs do not read `phased`)
+  let throughLandings (out : Array SlotLedger) : Array SlotLedger := Id.run do
+    let open_ (l : SlotLedger) : Bool := 0 < l.lockstep && l.contents.isNone && !l.sequential && !l.phased
+    if precise || !out.any open_ then return out
+    let mut lands : Array (Array (Array (Int × Nat))) := fin.map fun _ => #[]
+    for (a, i) in out.zip used do
+      if a.roles.any (·.lander) && decide a.TxOk then
+        lands := lands.set! i (a.roles.map fun rs => if !rs.lander then #[] else
+          (rs.tx.filter (·.bytes > 0)).map fun x => (min (x.floor + 1) (a.completions + 1), x.pos))
+    if lands.all (·.all (·.isEmpty)) then return out
+    let arrives := out.foldl (init := Array.replicate n #[]) fun acc l => if !open_ l then acc else
+      l.roles.foldl (init := acc) fun acc rs => acc.modify rs.role (· ++ rs.arrivals.map (·.1))
+    let arrives := arrives.map fun ps => (ps.qsort (· < ·)).toList.eraseDups.toArray
+    let hbL := (Array.range n).map fun r =>
+      if arrives[r]!.isEmpty then #[] else surelyBeforeAll fin bounds false r arrives[r]! mayS (lands := lands)
+    let hbAt (r p : Nat) : Array Nat := ((hbL[r]?.bind (·[searchFirst arrives[r]! (· ≥ p)]?)).map (·.1)).getD #[]
+    return (out.zip used).map fun (l, i) => if !open_ l then l else { l with phased := l.phasedWith (l.floorIn bounds i hbAt) }
   let first := used.map fun i => attributed i (floor i)
-  if !first.any (·.txUndecided) then return first
+  if !first.any (·.txUndecided) then return throughLandings first
   -- Landers across rounds (module doc): candidate phases for the slots not decided, the
   -- happens-before they induce with the phases of the slots whose attribution holds, and
   -- the check that every landing's floor under it reaches the phase before its own
@@ -1716,7 +1743,7 @@ def ledger (h : Host) (c : ClusterTrace) (precise : Bool := false) (ref : Bool :
       out := used.zipIdx.map fun (i, j) => ((second.find? (·.1 == i)).map (·.2)).getD first[j]!
       break
     cand := cand.filter fun i => !bad.any (·.1 == i)
-  return out
+  return throughLandings out
 
 /-- The clusters of the run whose roles all ran to their end (a trace cut short, at an
 out-of-bounds metadata load or an assumption that does not hold, has no meaningful ledger),
