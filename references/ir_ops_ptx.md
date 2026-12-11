@@ -296,7 +296,7 @@ source reads and the async-proxy landings, the generic writes, the warp syncs), 
 | `fence.proxy.async::generic.{release,acquire}.sync_restrict::...` | refused (uni-directional, not modeled) |
 | `fence.proxy.async.global`, `fence.proxy.alias`, `fence.proxy.tensormap::generic.*`, `fence.{sc,acq_rel}`, `fence.mbarrier_init` | no event (no async-proxy access of shared memory) |
 | an `mbarrier.arrive` every thread of the role issues, or one lane of each warp right after a role-wide `bar.warp.sync -1`/`elect.sync` | `every` on its `arrive` |
-| `mbarrier.*` objects, `tensormap.replace.*.shared` staging, `tcgen05.alloc`'s slot, and reads and writes under a data predicate | no event: their bytes must miss every async-proxy access with static bounds (refused) and are runs of the `misses` of those without (kir.md change 24: undecided, U5, where they meet) |
+| `mbarrier.*` objects, `tensormap.replace.*.shared` staging, `tcgen05.alloc`'s slot, and reads and writes under a data predicate | no event: their bytes must miss every async-proxy access with static bounds (refused) and are runs of the `misses` of those without (kir.md change 24: undecided, U5, where they meet); the objects' bytes (static bounds) are also runs of the `misses` of a landing with static bounds they meet, checked per input instead of refused |
 | `tcgen05.mma`, `tcgen05.cp`, `wgmma` shared-memory operands | no event (async proxy, not covered: `specs.md` "P1-3") |
 
 ## Thread barriers and clusters

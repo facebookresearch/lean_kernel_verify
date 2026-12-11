@@ -304,20 +304,40 @@ class Events(unittest.TestCase):
         f = p13(LOAD + DATA + "    @%p20 ld.shared.u32 %r30, [%r6+8192];\n")
         self.assertEqual((f.refusals, events(f, "smem_read")), ([], []))
 
-    def test_mbarrier_object_in_a_landing(self) -> None:
+    def test_objects_in_a_bounded_landing(self) -> None:
+        # a landing with static bounds [0, 8192) that meets the mbarrier object at +4096 and
+        # tcgen05.alloc's slot at +5000: their runs go to its `misses`, checked per input (U5
+        # where the landing's bytes meet one), instead of a refusal; the landing stays though
+        # no generic access may meet it; an object without static bounds stays refused
         body = LOAD.replace("[%r10], [%rd1], 2048", "[%r10], [%rd1], 8192").replace(
             "expect_tx.shared::cta.b64 _, [%r10+4096], 2048",
             "expect_tx.shared::cta.b64 _, [%r10+4096], 8192",
         )
-        f = p13(body + READ)
-        self.assertIn(
-            "P1-3: an mbarrier object may overlap an async-proxy access", refusal(f)
+        alloc = "    @%p11 tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%r10+5000], 32;\n"
+        f = p13(body + alloc)
+        self.assertEqual(f.refusals, [])
+        (x,) = [w for w in events(f, "smem_write") if w.get("proxy")]
+        self.assertEqual(
+            [(m["lo"], m["hi"]) for m in x["misses"]], [(4096, 4104), (5000, 5004)]
         )
+        self.assertIn("an mbarrier object", x["misses"][0]["what"])
+        self.assertIn("tcgen05.alloc's address slot", x["misses"][1]["what"])
+        self.assertEqual(kir_errors(f), [])
+        # a landing that misses them keeps no `misses`
+        f = p13(LOAD + READ + alloc.replace("+5000", "+6000"))
+        self.assertEqual(f.refusals, [])
+        self.assertFalse(any("misses" in w for w in events(f, "smem_write")))
+        unbounded = alloc.replace("[%r10+5000]", "[%r42]").replace(
+            "    @%p11",
+            "    ld.param.b32 %r40, [k_param_1];\n    add.s32 %r42, %r10, %r40;\n    @%p11",
+        )
+        self.assertIn("P1-3: tcgen05.alloc's address slot may overlap an async-proxy access",
+                      refusal(p13(body + unbounded)))  # fmt: skip
 
     def test_unbounded_landing_misses(self) -> None:
         # a landing at smem + 16 n (no static bounds) may meet the mbarrier object at +4096 and
         # a read under a data predicate: their runs go to its `misses` (kir.md change 24),
-        # checked per input; a bounded landing they may meet refuses (above)
+        # checked per input (as a bounded landing's they meet, above)
         unbounded = LOAD.replace(
             "    @%p3 cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [%r10], ",
             "    ld.param.b32 %r40, [k_param_1];\n    shl.b32 %r41, %r40, 4;\n    add.s32 %r42, %r10, %r41;\n"

@@ -101,8 +101,12 @@ bulk copy's naming its complete_tx's slot in the destination CTA. In a P1-3 pass
 written outside the events and the reads and writes under a data predicate must miss every
 async-proxy access, a landing or a store source: refused where they may meet one with static
 bounds, else runs of the `misses` of the landings and store sources without (U5 on an input
-where one meets a run; `_check_fixed`, `_maybe`); a write stays if it may meet an
-async-proxy access, a landing if it may meet a generic access (`_keeps`).
+where one meets a run; `_check_fixed`, `_maybe`); the bytes written outside the events
+(objects with static bounds: an mbarrier, tcgen05.alloc's slot) are runs of the `misses` of
+a landing with static bounds they meet too, instead of refused (`met_landings`: such a
+landing's interval over a loop spans the buffers of every stage); a write stays if it may
+meet an async-proxy access, a landing if it may meet a generic access or carries `misses`
+(`_keeps`).
 
 Pruning: a `smem_write` whose bytes are statically disjoint from every store source of its
 symbol is dropped (no pair can involve it); the static intervals are computed over the
@@ -931,17 +935,18 @@ def _check_fixed(
         st.fixed.append((sym, (off, off + 8), "an mbarrier object", loc, True))
     for sym, iv, what, loc, p13 in st.fixed:
         xs, ls = found.stores.get(sym, []), found.landings.get(sym, [])
-        xi, li = found.stores_iv.get(sym, []), found.landings_iv.get(sym, [])
+        xi = found.stores_iv.get(sym, [])
         p13 = st.p13 and p13
         if st.p12 and _meets(iv, xi):
             raise interp.Unsupported("shared memory", loc, f"P1-2: {what} may overlap a bulk "
                                      "store's shared-memory source (not modeled)")  # fmt: skip
-        if p13 and _meets(iv, xi + li):
+        # (a landing with static bounds that meets them checks them per input: met_landings)
+        if p13 and (_meets(iv, xi) or (iv is None and ls)):
             raise interp.Unsupported("shared memory", loc, f"P1-3: {what} may overlap an "
                                      "async-proxy access of shared memory (not modeled)")  # fmt: skip
         if (st.p12 or p13) and None in xs:
             misses.setdefault(sym, []).append((*iv, what))
-        if p13 and None in ls:
+        if p13 and ls and (None in ls or _meets(iv, ls)):
             lmisses.setdefault(sym, []).append((*iv, what))
 
 
@@ -968,17 +973,18 @@ def finish(st: State, translators: list) -> tuple:
     if st.p12:
         _check_tmap_writes(translators, found.bases)
     misses: dict = {}  # symbol -> [(lo, hi, what)]: bytes its unbounded sources must miss
-    lmisses: dict = {}  # P1-3: the same for its unbounded landings
+    lmisses: dict = {}  # P1-3: the same for its unbounded landings and those they meet
     _check_fixed(st, translators, found, misses, lmisses)
     for sym, iv, what, loc in st.lane_maybes:
         xs, ls = found.stores.get(sym, []), found.landings.get(sym, [])
         _maybe(st, loc, (sym, iv, what), (xs, ls), (misses, lmisses), True)
-    keep = _keeps(st, found, misses, lmisses)
+    checked = found.unbounded_landings + found.met_landings(lmisses)
+    keep = _keeps(st, found, misses, lmisses, frozenset(id(s) for s in checked))
     for tr in translators:
         tr.stmts[:] = _lone_warp_syncs_dropped(_prune(tr.stmts, keep))
     # (after every role's pruning: every role's writes)
     _misses(found.unbounded, misses)
-    _misses(found.unbounded_landings, lmisses)
+    _misses(checked, lmisses)
     for tr in translators:
         _unbound_slots(tr.stmts, set(tr.k.mem.used_params))
         while _drop_dead_lets(tr.stmts):  # and then the loops and ifs left empty
@@ -998,6 +1004,7 @@ class _Accesses:
         self.generic: dict = {}
         self.unbounded: list = []
         self.unbounded_landings: list = []
+        self.bounded_landings: list = []  # (symbol, interval, event)
         self.bases: set = set()
         # the stores' and landings' intervals with the induction variables' bounds
         # (_range_iv), for _check_fixed
@@ -1020,8 +1027,18 @@ class _Accesses:
                 self.landings_iv.setdefault(sym, []).append(s.get("_p1_2x", iv))
             if proxy_ and iv is None:  # (P1-3: checked per input, _misses)
                 self.unbounded_landings.append(s)
+            elif proxy_:
+                self.bounded_landings.append((sym, iv, s))
         elif s["ev"] == "smem_read" and not s["_p1_3"][2]:
             self.generic.setdefault(s["_p1_3"][0], []).append(s["_p1_3"][1])
+
+    def met_landings(self, spans: dict) -> list:
+        """The landings with static bounds that meet a byte span of `spans` (by symbol,
+        (lo, hi, what)): checked per input against them as the unbounded ones are (their
+        `misses`), not refused (a landing's static interval over a loop may span the
+        buffers of every stage)."""
+        return [s for sym, iv, s in self.bounded_landings
+                if any(_overlap(iv, (lo, hi)) for lo, hi, _w in spans.get(sym, []))]  # fmt: skip
 
 
 def _check_groups(r) -> None:
@@ -1048,14 +1065,17 @@ def _check_tmap_writes(translators: list, bases: set) -> None:
                 raise interp.Unsupported(s["ev"], s["loc"], why)
 
 
-def _keeps(st: State, found, misses: dict, lmisses: dict):
+def _keeps(
+    st: State, found, misses: dict, lmisses: dict, checked: frozenset = frozenset()
+):
     """finish's pruning predicate (module doc, "Pruning"; proxy.py): a store, a group or a
     fence stays; an smem_read stays if it may meet an async-proxy landing (a read conflicts
     only with a write); a write if it may meet a store source (P1-2) or, in a P1-3 pass, a
-    generic write an async-proxy access, a landing a generic access. A read or write under a
-    data predicate is no event: refused where it may meet such an access with static bounds
-    (`_meets`), else added to the `misses` (`lmisses`) of the unbounded ones it may meet
-    (_maybe). The landings get their slots (_slot_of)."""
+    generic write an async-proxy access, a landing a generic access, and a landing whose
+    `misses` are checked (`checked`, ids). A read or write under a data predicate is no
+    event: refused where it may meet such an access with static bounds (`_meets`), else
+    added to the `misses` (`lmisses`) of the unbounded ones it may meet (_maybe). The
+    landings get their slots (_slot_of)."""
 
     def keep(s) -> bool:
         s.pop("_p1_2x", None)
@@ -1078,6 +1098,8 @@ def _keeps(st: State, found, misses: dict, lmisses: dict):
             return _maybe(
                 st, s["loc"], (sym, iv, what), (xs, ls), (misses, lmisses), True
             )
+        if id(s) in checked:  # (its misses: checked per input)
+            return True
         ys = found.generic.get(sym, []) if proxy_ else xs + ls
         return (st.p12 and any(_overlap(iv, x) for x in xs)) or (
             st.p13 and any(_overlap(iv, y) for y in ys)
