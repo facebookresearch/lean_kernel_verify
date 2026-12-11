@@ -1597,6 +1597,9 @@ class Translator:
         if counted is not None:
             env[counted[0]] = E.var(counted[5], 32)
             before.discard(counted[5])
+            # the `for` variable holds lb + step x t on trip t < trips: a basic induction
+            # variable too (iv_bounds)
+            self.iv_steps[counted[5]] = (counted[1], counted[3], 32, id(node), budget)
         live = self.tree.live_in.get(node.header, frozenset())
         for k, (r, kind, cap, seed) in enumerate(zip(carried, kinds, caps, seeds)):
             v = self.env.get(r)

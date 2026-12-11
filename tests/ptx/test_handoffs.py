@@ -1134,6 +1134,25 @@ CUTE_SWIZZLED = """    shl.b32 %r50, %r4, 4;
     st.shared.v4.b32 [%r55], {%r31, %r31, %r31, %r31};
 """
 
+# warp 0's staging writes swizzled by a counter computed apart from the address: c of an
+# inner loop of 4 trips, the address (c << 5) ^ (smem2 + 1024 + 16 lane) and the next one
+# ((c << 5) | 16) ^ that (CuTe's `(p ^ ((c % 8) * 16))` as LLVM strength-reduces it)
+CUTE_COUNTER_SWIZZLE = """    shl.b32 %r50, %r4, 4;
+    add.s32 %r51, %r10, %r50;
+    add.s32 %r52, %r51, 1024;
+    mov.u32 %r56, 0;
+$INNER:
+    shl.b32 %r53, %r56, 5;
+    xor.b32 %r54, %r53, %r52;
+    st.shared.v4.b32 [%r54], {%r31, %r31, %r31, %r31};
+    or.b32 %r57, %r53, 16;
+    xor.b32 %r55, %r57, %r52;
+    st.shared.v4.b32 [%r55], {%r31, %r31, %r31, %r31};
+    add.s32 %r56, %r56, 1;
+    setp.lt.s32 %p8, %r56, 4;
+    @%p8 bra $INNER;
+"""
+
 # warp 0's write at smem2 + 1024 + ((2 i + 1) srem 4) * 512, i its loop counter, the
 # remainder as LLVM writes it with the sign bias taken from 2 i
 CUTE_SREM = """    shl.b32 %r61, %r60, 1;
@@ -1194,6 +1213,15 @@ class CuteRoles(unittest.TestCase):
         # buffer at 1024 misses the channel, one at 0 may overwrite it
         self.check(run_sched(CUTE_SWIZZLED.replace("BASE", "1024")))
         f = run_sched(CUTE_SWIZZLED.replace("BASE", "0"))
+        self.assertIn("may overwrite the handoff channel %extern+16", refusal(f))
+
+    def test_swizzle_by_a_counter_below_the_alignment(self) -> None:
+        # c in [0, 3]: c << 5 and (c << 5) | 16 have no bit at 10 or above (smem2 is
+        # aligned to 1024), so the xor keeps the addresses exact; with a lane shift that
+        # reaches bit 10 (c << 9: up to 1536) the addresses stay data and may hit the channel
+        self.check(run_sched(CUTE_COUNTER_SWIZZLE))
+        f = run_sched(CUTE_COUNTER_SWIZZLE.replace("shl.b32 %r53, %r56, 5;",
+                                                   "shl.b32 %r53, %r56, 9;"))  # fmt: skip
         self.assertIn("may overwrite the handoff channel %extern+16", refusal(f))
 
     def test_footprints_use_the_induction_variables(self) -> None:

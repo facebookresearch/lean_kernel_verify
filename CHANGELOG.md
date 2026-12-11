@@ -731,3 +731,8 @@ First public release.
 - PTX translation: a shared address `(sym + off) & M`, M keeping every bit the symbol's
   alignment does not fix (an and with `~0xF` of a 1024-aligned buffer's address), is
   `sym + (off & M)`: exact, rather than data (`tests/ptx/test_sync.py` `AlignedMasks`).
+- PTX translation: a swizzle term computed apart from the address (a loop counter's bits
+  `c << 5` XORed into a staging buffer's address) is undone like CuTe's address-derived
+  swizzles when its bits stay below the symbol's alignment, each induction variable masked to
+  its bounds; a counted loop's `for` variable is a basic induction variable too
+  (`tests/ptx/test_handoffs.py` `test_swizzle_by_a_counter_below_the_alignment`).

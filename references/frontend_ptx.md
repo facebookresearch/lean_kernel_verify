@@ -469,10 +469,11 @@ second translation a record put of exactly a ring channel's bytes by its putter 
 `handoff_get` per word, after a KIR `assume` that its words are elements of the ring
 unless the offset's static bounds show it.
 
-**Basic induction variables** (`Translator.iv_steps`): a loop-carried register that one
+**Basic induction variables** (`Translator.iv_steps`): the variable of a loop translated
+as a KIR `for` (lb + step x t on trip t < trips), and a loop-carried register that one
 unguarded `add r, r, c` of the loop writes (c an immediate) and that enters the loop with a
-constant value (an integer, or an offset from a slot's base) holds entry + c x t at the
-start of trip t; every back edge must show exactly that step, else it is no induction
+constant value (an integer, or an offset from a slot's base), which holds entry + c x t at
+the start of trip t; every back edge must show exactly that step, else it is no induction
 variable (and the loop is translated again if a bound rested on it, dropping the handoff
 candidates its aborted attempt recorded). Within the trip budget
 (a `while`'s max_iters, past which Lean errs, a `for`'s trips) its bounds are those of
@@ -962,8 +963,11 @@ one m may set, no bound where M holds the sign bit (e.g. ~x); no bound where a v
 may wrap its width, as in `expr.interval`; P0 keeps `expr.interval`).
 A shared-memory address swizzled as the CuTe DSL's layouts are, (base + off) ^
 g(base + off) with g reading and setting only bits below the symbol's alignment, is
-base + (off ^ g(off)) (`bulk.unswizzle`, P1-2 passes and translations with handoff
-channels only: elsewhere such an address is data). A TMA through a packed sub-byte descriptor covers its shared image: 16U4_ALIGN16B
+base + (off ^ g(off)), and so is (base + off) ^ g for a g that holds no address and has
+no bit at or above the alignment (a swizzle term computed apart, e.g. a loop counter's
+`c << 5`; its bits from `expr._ones`, each induction variable masked to its bounds:
+`bulk._below`) (`bulk.unswizzle`, P1-2 passes and translations with handoff channels
+only: elsewhere such an address is data). A TMA through a packed sub-byte descriptor covers its shared image: 16U4_ALIGN16B
 and 16U6_ALIGN16B put each 8 / 12 packed bytes at the start of 16 shared bytes,
 16U4_ALIGN8B packs them (measured: `tests/ptx/test_gpu_tma_subbyte.py`). A
 `smem_write` that cannot meet any store source of its symbol is dropped, and so are the

@@ -310,19 +310,44 @@ def unswizzle(tr, v):
     (window, %s:) whose symbol is aligned to 2^k and g a function of the address's bits
     below k whose value has no bit at k or above, through shifts by constants, and / or /
     xor and constants (CuTe's swizzled shared-memory layouts, Swizzle<B, M, S>: the address
-    x ^ ((x >> S) & mask)), else None. Exact: base is a multiple of 2^k, so base + off and
-    off have the same bits below k, and the xor changes only those (Translator.write, P1-2
-    passes; elsewhere such an address is data)."""
+    x ^ ((x >> S) & mask)), or g a value without an address and without a bit at k or
+    above (_below: a swizzle term computed apart, e.g. from a loop counter), else None.
+    Exact: base is a multiple of 2^k, so base + off and off have the same bits below k,
+    and the xor changes only those (Translator.write, P1-2 passes and translations with
+    handoff channels; elsewhere such an address is data)."""
     if v[0] != "bin" or v[2] != "xor":
         return None
     for a, g in ((v[3], v[4]), (v[4], v[3])):
         p = _peel(a)
         if p is None or p[0][2][:3] != "%s:":
             continue
-        low = _low(g, a, p[1], (1 << cluster._align_bits(tr, p[0][2][3:])) - 1)
+        k = cluster._align_bits(tr, p[0][2][3:])
+        low = _low(g, a, p[1], (1 << k) - 1)
+        if low is None and _below(tr, g, k):
+            low = g
         if low is not None:
             return E.bin("add", p[0], E.bin("xor", p[1], low))
     return None
+
+
+def _below(tr, g, k: int) -> bool:
+    """g holds no address and no bit at k or above (unswizzle: a swizzle term computed apart
+    from the address, e.g. a loop counter's bits `c << 5`): its bits that may be one
+    (expr._ones), each basic induction variable of the role's loops (Translator.iv_steps)
+    masked to the bits its bounds leave (iv_bounds, which records the use)."""
+    if E.reserved(g):  # (an address base or another value the frontend resolves)
+        return False
+    mapping = {}
+    for n in E.free_vars(g):
+        if n in tr.iv_steps:
+            w = tr.iv_steps[n][2]
+            b = tr.iv_bounds(E.var(n, w))
+            if b is None or b[0] < 0:
+                return False
+            mapping[n] = E.bin(
+                "and", E.var(n, w), E.const((1 << b[1].bit_length()) - 1, w)
+            )
+    return E._ones(E.subst(g, mapping) if mapping else g) >> k == 0
 
 
 def _low(g, a, off, mask: int):
