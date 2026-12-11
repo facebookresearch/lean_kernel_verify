@@ -1157,6 +1157,45 @@ class ToKirRulesTest(unittest.TestCase):
             "error", self.provenance([], [{**read, "sources": [[2, 1]]}], {"x"})
         )  # y is not written
 
+    def test_p0_6_kir_after_a_stale_host_read_is_refused(self):
+        # A host read (after launch 0 wrote what it reads) before launch 1, of kernel B:
+        # _stale_reads gives B's digest that reason, and _nb_recheck refuses B's P0-6 KIR
+        # with it (as the P0 KIR is refused) and removes its files, whatever the case gives
+        # as metadata_contents (they serve only the kernel's metadata loads).
+        read = {
+            "op": "TensorBase.item",
+            "loc": "k.py:7",
+            "after": 1,
+            "sources": [[1, 1]],
+        }
+        dump = {"compiles": [{"index": 0, "digest": "A"}, {"index": 1, "digest": "B"}],
+                "inputs": [{"name": "i", "host_reads": [read], "launches": [
+                    {"compile": 0, "args": []}, {"compile": 1, "args": []}]}]}  # fmt: skip
+        writes = [{1: "m.A"}, {}]
+        want = ("input i: before launch 1 the host reads data (TensorBase.item at k.py:7) that "
+                "launch 0 (m.A) may write")  # fmt: skip
+        stale = to_kir._stale_reads(dump, writes)
+        self.assertEqual(list(stale), ["B"])
+        self.assertIn(want, stale["B"])
+        late = {
+            **dump,
+            "inputs": [{**dump["inputs"][0], "host_reads": [{**read, "after": 2}]}],
+        }
+        self.assertEqual(to_kir._stale_reads(late, writes), {})  # read after launch 1
+        self.assertEqual(to_kir._stale_reads(dump, [{}, {}]), {})  # nothing written
+        out = Path(tempfile.mkdtemp(prefix="lkv_cute_test_nb_"))
+        kir, wit = out / "B.nb.json", out / "B.nbw.json"
+        for f in (kir, wit):
+            f.write_text("{}")
+        entry = {"nb": {"status": "checked", "kir": str(kir), "witness": str(wit)}}
+        case = {"inputs": [{"name": "i"}], "metadata_contents": {"cu": [1, 2]}}
+        to_kir._nb_recheck(entry, case, dump, None, writes, stale["B"])
+        self.assertEqual(entry["nb"], {"status": "refused", "error": stale["B"]})
+        self.assertEqual((kir.exists(), wit.exists()), (False, False))
+        # and _check_provenance's refusal of the P0 KIR, with metadata_contents given
+        self.assertIn(want, self.provenance([], [read], {"x"}, case={"inputs": [{"name": "i"}],
+                                                                     "metadata_contents": {"cu": [5]}})["error"])  # fmt: skip
+
     def test_kir_is_written_only_when_valid(self):
         k, roles = translate(_kernel_stage(_TID + _STORE.replace("COND", _INT_COND)))
         good, bad = as_kir(k, roles), as_kir(k, roles)

@@ -87,7 +87,9 @@ and, for every launched variant, `"nb"`:
 barrier pass, invalid P0-6 KIR: ERROR) with the message; a P0-6 KIR whose exact metadata
 loads read a tensor holding, at some launch, data an earlier launch may write (the write
 sets of "Checked, not assumed") is translated again with that tensor's loads as data,
-unless the case gives its contents).
+unless the case gives its contents; one of a variant whose host read such data before one
+of its launches is refused with that reason and removed, as its P0 KIR is, whatever
+contents the case gives).
 `to_kir --no-p1` (and `lkv_cute run/to_kir --no-p1`) skips the P1 pass. `lkv_cute to_kir
 --jobs N` translates the passes of the variants (P0, P0-6, P1) in up to N forked
 processes, into the same files (`run` translates them one after another). One case per

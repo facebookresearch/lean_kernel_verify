@@ -2095,8 +2095,10 @@ def run(case_path: Path, out: Path, p1: bool = True, jobs: int = 1) -> list:
             report.append({"kernel": "(host)", "digest": "-", "inputs": [inp["name"]], "dsl": dump["dsl"]["version"],
                            "error": f"the host rejected input {inp['name']}: {inp['host_error']}"})  # fmt: skip
     writes = _check_provenance(dump, by_digest, results, writers, case)
-    for entry, _d, v in nb_todo:
-        _nb_recheck(entry, case, dump, v, writes)
+    stale_reads = _stale_reads(dump, writes)
+    for entry, d, v in nb_todo:
+        # (a kernel of a multi-kernel launch: its compile digest's launches, _split_kernels)
+        _nb_recheck(entry, case, dump, v, writes, stale_reads.get(d.split("_k")[0]))
     written = []
     for digest, (_variant, kir, entry) in results.items():
         path = kir_dir / f"{entry['kernel']}__{digest}.json"
@@ -2112,14 +2114,23 @@ def run(case_path: Path, out: Path, p1: bool = True, jobs: int = 1) -> list:
     return written + [str(kir_dir / "report.json")]
 
 
-def _nb_recheck(entry: dict, case: dict, dump: dict, v: tuple, writes: list) -> None:
+def _nb_recheck(entry: dict, case: dict, dump: dict, v: tuple, writes: list,
+                stale_read: str | None = None) -> None:  # fmt: skip
     """A P0-6 KIR whose metadata tensors (exact loads, translate_nb) hold, at some launch,
     data an earlier launch of the run may write (`writes`, _check_provenance's; the CPU run
     skipped that launch, so the recorded contents are not what the kernel reads), unless the
     case gives their contents: translated again without them (their loads are data), its
-    report entry replaced."""
+    report entry replaced. One of a variant the host may have launched differently
+    (`stale_read`, _stale_reads: it read such data before a launch; given contents do not
+    change that) is refused with that reason, as its P0 KIR is, and removed."""
     nb = entry.get("nb") or {}
     if nb.get("status") != "checked":
+        return
+    if stale_read is not None:
+        for key in ("kir", "witness"):
+            if key in nb:
+                Path(nb[key]).unlink(missing_ok=True)
+        entry["nb"] = {"status": "refused", "error": stale_read}
         return
     recs, launches, las = v
     kir = json.loads(Path(nb["kir"]).read_text())
@@ -2467,14 +2478,39 @@ def _provenance_launch(
                 "(directly or through host computation), but the CPU host skipped that launch"
             )
             entry["kind"] = "gap"  # skipped launches: a known limit
+    why = _stale_read(inp, reads, writes, i)
+    if why is not None:
+        entry["error"], entry["kind"] = why, "gap"
+
+
+def _stale_read(inp: dict, reads: list, writes: list, i: int) -> str | None:
+    """Why the host may have made the run's i-th launch (of input `inp`) differently: it read
+    data an earlier, skipped launch may write before it (`reads`, the host reads of the run so
+    far; the last one found), or None."""
+    why = None
     for r in reads:
         if r["after"] <= i and (w := _writer(r["sources"], writes)):
-            entry["error"] = (
+            why = (
                 f"input {inp['name']}: before launch {i} the host reads data ({r['op']} at "
                 f"{r['loc']}) that {w} may write; the CPU host skipped that launch, so it may "
                 "branch or size the launch differently"
             )
-            entry["kind"] = "gap"
+    return why
+
+
+def _stale_reads(dump: dict, writes: list) -> dict:
+    """Compile digest -> _stale_read's reason at one of its launches (the run's last such),
+    for its P0-6 KIRs (_nb_recheck), as _check_provenance refuses its P0 and P1 KIRs."""
+    digest_of = {c["index"]: c["digest"] for c in dump["compiles"]}
+    out, reads, i = {}, [], 0
+    for inp in dump["inputs"]:
+        reads = reads + inp["host_reads"]
+        for la in inp["launches"]:
+            why = _stale_read(inp, reads, writes, i)
+            if why is not None:
+                out[digest_of[la["compile"]]] = why
+            i += 1
+    return out
 
 
 def _writer(sources: list, writes: list):
