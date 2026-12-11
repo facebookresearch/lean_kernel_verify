@@ -78,6 +78,15 @@ _MBAR_DEFAULT = {
     "expect_tx": "relaxed.cta",
     "complete_tx": "relaxed.cta",
 }
+# Stronger qualifiers the model reads as the default: an arrive's release and a wait's
+# acquire at cluster scope (CUTLASS's ClusterBarrier::arrive(cta_id) on a peer CTA's
+# mbarrier, its cluster-scope wait loop) order at least what the default ones do, and the
+# model takes every arrive as a release and every completed wait as an acquire.
+_MBAR_AS_DEFAULT = {
+    "arrive": ("release.cluster",),
+    "test_wait": ("acquire.cluster",),
+    "try_wait": ("acquire.cluster",),
+}
 _UNI = ("bra", "brx", "call", "ret")  # .uni: the same transfer, asserted non-divergent
 # Ops whose class depends on the type: integer is exact value, float is Data.
 FLOAT_OPS = (
@@ -115,9 +124,10 @@ def _mnemonic(opcode):
     if base in ("bar", "barrier") and out[1:2] == ["cta"]:
         del out[1]
     if base == "mbarrier" and len(out) > 1 and out[1] in _MBAR_DEFAULT:
-        default = _MBAR_DEFAULT[out[1]].split(".")
+        defaults = (_MBAR_DEFAULT[out[1]],) + _MBAR_AS_DEFAULT.get(out[1], ())
+        pairs = [d.split(".") for d in defaults]
         for i in range(2, len(out) - 1):
-            if out[i : i + 2] == default:
+            if out[i : i + 2] in pairs:
                 del out[i : i + 2]
                 break
     if base in ("ld", "st", "atom", "red"):

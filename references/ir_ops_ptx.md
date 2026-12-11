@@ -39,7 +39,10 @@ drop memory ordering and scope (`.weak .relaxed .acquire .release .acq_rel .vola
 or `.cv` load's value is Data, "Global memory"), cache operators (`.ca .cg .cs .lu .cv
 .nc .wb .wt`: hints) and `.noftz`, and put the state space first. So
 `mbarrier.arrive.release.cta.shared::cta.b64`, `mbarrier.arrive.shared.b64` and
-`mbarrier.arrive.shared::cta.b64` are all `mbarrier.arrive.shared`, and
+`mbarrier.arrive.shared::cta.b64` are all `mbarrier.arrive.shared` (an arrive's
+`.release.cluster` and a wait's `.acquire.cluster`, at least the defaults' ordering, too:
+the model takes every arrive as a release and every completed wait as an acquire;
+`.relaxed` stays apart and is refused), and
 `red.relaxed.gpu.global.add.s32` and `red.global.gpu.relaxed.add.s32` are
 `red.global.add`.
 

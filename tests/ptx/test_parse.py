@@ -372,6 +372,23 @@ class OpsTest(unittest.TestCase):
             ),
             ("bra.uni", "bra"),
             ("add.rn.f32x2", "add.f32", "add.rm.ftz.f32"),
+            (  # an arrive's release at cluster scope reads as the default release.cta
+                "mbarrier.arrive.shared::cluster.b64",
+                "mbarrier.arrive.release.cta.shared::cluster.b64",
+                "mbarrier.arrive.release.cluster.shared::cluster.b64",
+            ),
+            (
+                "mbarrier.arrive.expect_tx.shared.b64",
+                "mbarrier.arrive.expect_tx.release.cluster.shared::cta.b64",
+            ),
+            (  # a wait's acquire at cluster scope reads as the default acquire.cta
+                "mbarrier.try_wait.parity.shared::cta.b64",
+                "mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64",
+            ),
+            (
+                "mbarrier.test_wait.parity.shared.b64",
+                "mbarrier.test_wait.parity.acquire.cluster.shared::cta.b64",
+            ),
         ]
         for group in same:
             with self.subTest(group=group[0]):
@@ -379,6 +396,10 @@ class OpsTest(unittest.TestCase):
         self.assertNotEqual(
             ops.mnemonic("mbarrier.arrive.relaxed.cluster.shared::cta.b64"),
             ops.mnemonic("mbarrier.arrive.shared.b64"),
+        )
+        self.assertNotEqual(  # cluster scope stays on the qualifiers that are no default's
+            ops.mnemonic("mbarrier.expect_tx.relaxed.cluster.shared::cta.b64"),
+            ops.mnemonic("mbarrier.expect_tx.shared::cta.b64"),
         )
         self.assertNotEqual(ops.mnemonic("add.s32"), ops.mnemonic("add.f32"))
 

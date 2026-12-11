@@ -247,6 +247,39 @@ class RemoteArrive(unittest.TestCase):
         self.assertEqual((role["threads_per_issue"], a64["n"]), (1, 64))
         self.assertEqual(kir_errors(f), [])
 
+    def test_release_at_cluster_scope(self):
+        # CUTLASS's ClusterBarrier::arrive(cta_id): the same events as the default release
+        plain = run(PRE + """
+    mapa.shared::cluster.u32 %r11, %r2, %r5;
+    mbarrier.arrive.shared::cluster.b64 _, [%r11+8];
+    mbarrier.arrive.expect_tx.shared::cluster.b64 _, [%r11], 16;
+""")  # fmt: skip
+        cluster_scope = run(PRE + """
+    mapa.shared::cluster.u32 %r11, %r2, %r5;
+    mbarrier.arrive.release.cluster.shared::cluster.b64 _, [%r11+8];
+    mbarrier.arrive.expect_tx.release.cluster.shared::cluster.b64 _, [%r11], 16;
+""")  # fmt: skip
+        self.assertEqual(cluster_scope.refusals, [])
+        self.assertEqual(events(cluster_scope), events(plain))
+        self.assertEqual(len(events(cluster_scope, "arrive")), 2)
+        self.assertEqual(kir_errors(cluster_scope), [])
+        # and its cluster-scope wait loop: the blocking wait of the default acquire
+        wait = """
+    mbarrier.arrive.shared::cta.b64 _, [%r2+8];
+{{
+    .reg .pred P1;
+WAIT:
+    mbarrier.try_wait.parity{sem}.shared::cta.b64 P1, [%r2+8], 0;
+    @!P1 bra.uni WAIT;
+}}
+"""
+        plain, cluster_scope = (
+            run(PRE + wait.format(sem=sem)) for sem in ("", ".acquire.cluster")
+        )
+        self.assertEqual(cluster_scope.refusals, [])
+        self.assertEqual(events(cluster_scope), events(plain))
+        self.assertEqual(len(events(cluster_scope, "wait")), 1)
+
     def test_a_rank_per_warp_splits_the_role(self):
         f = run(PRE + """
     mapa.shared::cluster.u32 %r11, %r2, %r30;
