@@ -49,6 +49,10 @@ class ExprError(Exception):
     """An operation with no exact KIR meaning (e.g. a constant division by zero)."""
 
 
+class Undefined(ExprError):
+    """A value of an undefined register (undef) where KIR needs a value."""
+
+
 class _Node(tuple):
     __hash__ = object.__hash__
 
@@ -98,6 +102,20 @@ def nprog(axis: int):
 
 LANE = var("%lane", 32)
 WARP = var("%warp", 32)
+# A register's value on the threads that never set it (a predicated write's lanes where
+# its predicate is false, in a translation with shared-memory exchanges, interp.py
+# Translator._select): any value; it never reaches KIR (to_json raises Undefined).
+UNDEF = "%undef"
+
+
+def undef(w: int):
+    return var(UNDEF, w)
+
+
+def has_undef(e) -> bool:
+    return UNDEF in free_vars(e)
+
+
 ELECT = var("%elect", 1)
 THREAD_VARS = frozenset({"%lane", "%warp", "%elect"})
 
@@ -727,7 +745,8 @@ def thread_varying(e) -> bool:
 def reserved(e) -> bool:
     """e uses a reserved variable other than the thread variables (a `%` name the frontend
     resolves before KIR, e.g. a fast divmod auxiliary value)."""
-    return any(v.startswith("%") and not is_thread_var(v) for v in free_vars(e))
+    return any(v.startswith("%") and not is_thread_var(v) and v != UNDEF
+               for v in free_vars(e))  # fmt: skip
 
 
 def subst(e, mapping: dict, cache: dict | None = None):
@@ -909,7 +928,9 @@ def lower_narrow(e):  # noqa: C901 (one case per expression kind)
                 r = _mask(trunc(a, 32) if width(a) == 64 else a, w)
             else:
                 r = trunc(a, w)
-        elif k in ("pid", "nprog", "load", "table"):
+        elif k == "table":  # (its entries carried as i32 too)
+            r = table(go(x[2]), tuple(go(v) for v in x[3]))
+        elif k in ("pid", "nprog", "load"):
             if _is_narrow(w):
                 raise ExprError(f"{k} of width {w}")
             r = x
@@ -973,6 +994,10 @@ def to_json(e, names: dict | None = None, defining: str | None = None) -> dict:
         elif k == "var":
             if is_thread_var(x[2]):
                 raise ExprError(f"thread variable {x[2]} where KIR needs a value")
+            if x[2] == UNDEF:
+                raise Undefined(
+                    "a value of an undefined register where KIR needs a value"
+                )
             if x[2].startswith("%"):
                 raise ExprError(f"reserved value {x[2]} where KIR needs a value")
             r = {"e": "var", "w": x[1], "name": x[2]}

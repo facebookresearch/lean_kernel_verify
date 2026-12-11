@@ -1,0 +1,981 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+#
+# This source code is licensed under the MIT license found in the
+# LICENSE file in the root directory of this source tree.
+
+"""Shared-memory exchanges within a role (frontend_ptx.md, "Exchanges").
+
+TLX and Triton move integer values between the threads of one role through shared
+memory: a layout conversion stores each thread's registers and loads them back in other
+threads after a barrier, a reduction or a scan across warps stores each warp's partial
+result, and a scalar that one thread computed (an atomic's result) is broadcast. Without
+a model of those bytes such a value is data, and a variant whose addresses, branches or
+predicates read it is refused. In the translation of such a variant (translate.py: a
+variant refused because a data value reaches a root is translated again with
+`Kernel.exchanges`), the shared-memory stores and loads of each role are followed thread
+by thread (State, one per role translation):
+
+* a `st.shared` of b/u/s 8- to 64-bit elements, scalar or vector, records for every
+  thread of the role that surely runs it (its mask a constant there) at an address that
+  is a constant offset of a shared symbol there, each element's value in that thread (an
+  expression without thread variables) and the thread. Two threads that store one
+  element since the last barrier of the role must store the same value (the same
+  operands of one chain of add, mul, and, or, xor, min or max, in any order and
+  grouping, through the role's `let`s: a shuffle reduction's lanes), else the element is
+  unknown. A thread that may run it, a data value, and every other write of shared
+  memory by the role (stmatrix, atomics, a generic store, the asynchronous and remote
+  writes, a store under a data predicate) make the bytes they may touch unknown: exactly
+  those of each thread where its offset is a constant per thread (a stmatrix's rows: its
+  first 8, 16 or 32 lanes' addresses, written by its warp), else every byte its offsets'
+  bounds allow, which a synchronous write is assumed (a KIR assume) to keep off the
+  bytes read since the last barrier;
+* a `bar.sync` / `barrier.sync` (with a reduction too) with a constant id that every
+  thread of the role runs, without a thread count or with the role's (before a split by
+  warps) or the CTA's thread count, is a barrier of the role: it orders every write of
+  the role before it before every access after it (PTX ISA, the memory consistency
+  model: bar.sync synchronizes the threads that take part), provided (check) that its id
+  is used nowhere in the kernel with an arrive, as a reduction where it is a sync (or the
+  reverse), with another count or with an id that is no constant, and, with the role's
+  count, by no other role: else an instance could complete without all of the role's
+  threads (P0-6's convergence does not give which threads take part);
+* a weak `ld.shared` of b/u/s 8- to 64-bit elements at a constant offset per thread reads, in
+  every thread that may run it, the elements recorded over each of its elements' bytes
+  (one of its width, a part of a wider one or narrower ones in a row, little-endian),
+  written by that thread or before a barrier of the role: then its destination holds
+  the recorded value in each thread (one expression if all threads read the same, else a
+  table over the lanes or threads, as a shuffle's result), else it is data as before;
+* a write of an element that another thread read since the last barrier (a
+  write-after-read race: the read may see the new value) refuses the variant;
+* a uniform `if` (and a warp-specialize worker's gated region) runs each arm on its own
+  copy and keeps what both arms agree on, the other elements unknown; a loop body
+  starts with every element unknown, its writes before its first barrier must not race
+  the accesses after its last barrier (the previous trip's), else the variant is
+  refused, and after the loop every element is unknown and the bytes the body wrote are
+  unordered until a barrier. A value naming a binding whose scope ends is unknown after
+  it.
+
+After all roles (check): the bytes a role read through an exchange must miss every
+shared write of every other role (no barrier of the reader orders those) but one that a
+fork barrier of the warp-specialize dispatch orders before the role's latest store of
+those bytes (the one the read sees, which overwrites it) or after the read
+(Translator.forks: each one an instance of every thread of the CTA, the same count in
+every role, cfg.py), the role's own asynchronous and remote writes, and the mbarrier
+arrays; else the variant is refused.
+Where only such writes whose offsets are no constant per thread may meet them (their
+bounds or "dyn" footprint does: a TMA ring's landings, an offset strength-reduced through
+a loop or from a parameter), the kernel is translated again once with each of those
+writes under a KIR assume (per thread) that it misses the bytes (Kernel.xchg_protect,
+Protect); a write at constant offsets meets them or not, and is refused where it does. The barriers order the role's own threads only if they
+are convergent, which P0-6 decides.
+"""
+
+import re
+from dataclasses import dataclass, field
+
+from . import expr as E, ops, regions as R
+from .interp import (
+    _has_elect,
+    _reg_width,
+    access_bytes,
+    Data,
+    shared_write,
+    Unsupported,
+)
+from .mem import peel
+
+_TYPE = re.compile(r"([bsu])(8|16|32|64)")
+_STORED = re.compile(r"([bsuf])(8|16|32|64)")  # st.shared: floats are data elements
+_BARRIERS = ("bar.sync", "barrier.sync", "barrier.sync.aligned")
+_ARRIVES = ("bar.arrive", "barrier.arrive", "barrier.arrive.aligned")
+_REDUCING = ("bar.red.", "barrier.red.")
+# The operators whose operands an equality of two stored values may reorder (_chain).
+_AC = frozenset(("add", "mul", "and", "or", "xor", "smin", "smax", "umin", "umax"))
+FENCED = frozenset()  # Entry.writers of an element written before the last barrier
+
+
+@dataclass(frozen=True)
+class Entry:
+    """An element of shared memory: its width, its value (None: unknown) and the threads
+    (Translator.threads() indices) that wrote it since the role's last barrier (FENCED:
+    none; None: not known)."""
+
+    bits: int
+    value: tuple | None
+    writers: frozenset | None
+
+
+class Race(Exception):
+    """A write of a byte another thread of the role read, or wrote, since the role's last
+    barrier: refused where it matters (store, clobber, Translator.run_loop)."""
+
+    def __init__(self, region: str, byte: int, what: str):
+        super().__init__(region, byte, what)
+        self.region, self.byte, self.what = region, byte, what
+
+    def why(self) -> str:
+        return (f"a shared write of byte {self.byte} of {self.region} may race {self.what} "
+                "by another thread of the role (exchanges)")  # fmt: skip
+
+
+def _overlaps(k: int, bits: int, lo, hi) -> bool:
+    return lo is None or (k < hi and k + bits // 8 > lo)
+
+
+@dataclass
+class State:
+    """What a role's translation knows of its shared memory (module doc)."""
+
+    # region -> {byte: Entry}: the element starting at that byte
+    elems: dict = field(default_factory=dict)
+    # {(region or None (every region), lo, hi)}: bytes an unknown write may have touched
+    # since the last barrier (lo, hi None: the whole region)
+    taints: set = field(default_factory=set)
+    # region -> {byte: (bits, threads)}: the elements read since the last barrier
+    reads: dict = field(default_factory=dict)
+    # name -> {(region, byte)}: the elements whose value names that variable
+    named: dict = field(default_factory=dict)
+    # per open loop body: [{(region, lo, hi): threads (None: not known)} of its writes
+    # before its first barrier, whether no barrier passed yet], its writes
+    # {(region, lo, hi)} and its reads {(region, byte, bits)}
+    heads: list = field(default_factory=list)
+    bodies: list = field(default_factory=list)
+    body_reads: list = field(default_factory=list)
+    last_body: tuple = ((), ())  # (writes, reads) of the loop body translated last
+    # (region, byte, nbytes, store epoch, read epoch) of every element read with a known
+    # value (check); epochs: the role's fork barriers (Translator.forks) before the
+    # latest store of its bytes (stored), before the read
+    used: set[tuple] = field(default_factory=set)
+    # {(footprint, asynchronous or remote, runs a KIR assume keeps it off, the
+    # instruction, whether a KIR assume can keep it off bytes)} of the role's shared
+    # writes (check); footprints as Translator._footprint's
+    writes: set[tuple] = field(default_factory=set)
+    # {(id or None, thread count or None (the CTA's), kind, ow0, onw)} of every CTA barrier
+    # the role uses (kind: sync, red or arrive; ow0, onw: the role before a split)
+    uses: set[tuple] = field(default_factory=set)
+    # {(id, count, kind)} of the barriers that ordered its threads (State.barrier)
+    fences: set[tuple] = field(default_factory=set)
+    # (first warp, warps) of the role's translation (a part of a role split by warps too)
+    who: tuple = ()
+    # (region, byte) -> the fork barriers before the role's latest st.shared of it (after
+    # an If: the least of its arms')
+    stored: dict = field(default_factory=dict)
+
+    def copy(self) -> "State":
+        return State(
+            {r: dict(d) for r, d in self.elems.items()},
+            set(self.taints),
+            {r: dict(d) for r, d in self.reads.items()},
+            {n: set(k) for n, k in self.named.items()},
+            [[dict(h), o] for h, o in self.heads],
+            [set(b) for b in self.bodies],
+            [set(b) for b in self.body_reads],
+            self.last_body,
+            set(self.used),
+            set(self.writes),
+            set(self.uses),
+            set(self.fences),
+            self.who,
+            dict(self.stored),
+        )
+
+    # ------------------------------------------------------------- writes
+    def write(self, region: str, b: int, bits: int, t: int, v, same) -> None:
+        """Thread t writes the element [b, b + bits / 8) of region with value v (None:
+        not known); `same(x, y)`: two stored values are equal (_same)."""
+        nb = bits // 8
+        me = frozenset((t,))
+        self._war(region, b, b + nb, me)
+        self._track(region, b, b + nb, me)
+        els = self.elems.setdefault(region, {})
+        old = els.get(b)
+        racing = self._tainted(region, b, b + nb)
+        for k in [k for k in range(b - 7, b + nb) if k != b and k in els
+                  and k + els[k].bits // 8 > b]:  # fmt: skip
+            e = els.pop(k)  # an element of another shape: overwritten, or raced
+            racing = racing or e.writers is None or bool(e.writers - me)
+        if old is not None and old.bits != bits:
+            racing = racing or old.writers is None or bool(old.writers - me)
+            old = None
+        if racing:
+            els[b] = Entry(bits, None, None)
+        elif old is None or old.writers == FENCED or old.writers == me:
+            self._set(region, b, Entry(bits, v, me))
+        elif old.writers is None or v is None or old.value is None:
+            els[b] = Entry(
+                bits, None, None if old.writers is None else old.writers | me
+            )
+        elif same(old.value, v):
+            els[b] = Entry(bits, old.value, old.writers | me)
+        else:
+            els[b] = Entry(bits, None, old.writers | me)
+
+    def read_runs(self, fp) -> list:
+        """[lo, hi) runs of the bytes read since the last barrier that footprint fp (a
+        region's bounds or "dyn") may touch."""
+        region, lo, hi = (fp[1], None, None) if fp[0] == "dyn" else fp
+        got = sorted((k, k + bits // 8) for k, (bits, _r) in self.reads.get(region, {}).items()
+                     if _overlaps(k, bits, lo, hi))  # fmt: skip
+        runs: list = []
+        for a, b in got:
+            if runs and a <= runs[-1][1]:
+                runs[-1][1] = max(runs[-1][1], b)
+            else:
+                runs.append([a, b])
+        return runs
+
+    def taint(self, fp, war: bool = True) -> None:
+        """An unknown write of the bytes of footprint fp (Translator._footprint: None any
+        byte, ("dyn", region, ...) any of its region, () none, (region, lo, hi)); `war`:
+        a read of them since the last barrier is a race (else the caller assumed the write
+        misses those)."""
+        if fp == ():
+            return
+        if fp is None or fp[0] == "dyn":
+            region, lo, hi = (None if fp is None else fp[1]), None, None
+        else:
+            region, lo, hi = fp
+        for r in list(self.reads) if region is None else [region]:
+            for k, (bits, _readers) in self.reads.get(r, {}).items():
+                if war and _overlaps(k, bits, lo, hi):
+                    raise Race(r, k, "a read")
+        self._track(region, lo, hi, None)
+        for r in list(self.elems) if region is None else [region]:
+            els = self.elems.get(r, {})
+            for k in [k for k, e in els.items() if _overlaps(k, e.bits, lo, hi)]:
+                del els[k]
+        self.taints.add((region, lo, hi))
+
+    def taint_bytes(self, region: str, lo: int, hi: int, writers: frozenset) -> None:
+        """An unknown write of bytes [lo, hi) of region by `writers`, ordered before their
+        own later accesses and after their own earlier ones."""
+        self._war(region, lo, hi, writers)
+        self._track(region, lo, hi, writers)
+        els = self.elems.get(region, {})
+        for k in [k for k, e in els.items() if _overlaps(k, e.bits, lo, hi)]:
+            del els[k]
+        self.taints.add((region, lo, hi))
+
+    def _set(self, region: str, b: int, e: Entry) -> None:
+        self.elems.setdefault(region, {})[b] = e
+        for n in E.free_vars(e.value) if e.value is not None else ():
+            if not n.startswith("%"):
+                self.named.setdefault(n, set()).add((region, b))
+
+    def _tainted(self, region: str, lo: int, hi: int) -> bool:
+        return any((r is None or r == region) and (a is None or (a < hi and lo < z))
+                   for r, a, z in self.taints)  # fmt: skip
+
+    def _war(self, region: str, lo: int, hi: int, writers: frozenset) -> None:
+        for k, (bits, readers) in self.reads.get(region, {}).items():
+            if _overlaps(k, bits, lo, hi) and readers - writers:
+                raise Race(region, k, "a read")
+
+    def _track(self, region, lo, hi, threads) -> None:
+        """A write for the open loop bodies (heads: until their first barrier)."""
+        for h, open_ in self.heads:
+            if open_:
+                key = (region, lo, hi)
+                old = h.get(key, FENCED)
+                h[key] = None if threads is None or old is None else old | threads
+        for body in self.bodies:
+            body.add((region, lo, hi))
+
+    # ------------------------------------------------------------- order
+    def barrier(self) -> None:
+        """A barrier of the role: every write before it is ordered before what follows."""
+        for els in self.elems.values():
+            for k, e in els.items():
+                if e.writers != FENCED:
+                    els[k] = Entry(e.bits, e.value, FENCED)
+        self.taints.clear()
+        self.reads.clear()
+        for h in self.heads:
+            h[1] = False
+
+    def unknown(self) -> None:
+        """Every element unknown and unordered (after a loop, a spin region)."""
+        for els in self.elems.values():
+            for k, e in els.items():
+                els[k] = Entry(e.bits, None, None)
+        self.named.clear()
+
+    def havoc(self, forks: range) -> None:
+        """A write of any byte the exchanges did not follow (an _inert trial's), made while
+        the role's fork barrier count (Translator.forks) is one of `forks`: for check, one
+        write at each (a fork barrier orders it with another role's exchange only if it
+        does so at every count it may have been made at)."""
+        self.unknown()
+        self.taints.add((None, None, None))
+        for fork in forks:
+            self.writes.add(
+                (None, False, (), "a write in a branch on data", False, fork)
+            )
+
+    def forget(self, names) -> None:
+        """The bindings `names` go out of scope: the values naming them are unknown."""
+        for n in names:
+            for region, b in self.named.pop(n, ()):
+                e = self.elems.get(region, {}).get(b)
+                if e is not None and e.value is not None and n in E.free_vars(e.value):
+                    self.elems[region][b] = Entry(e.bits, None, e.writers)
+
+    def read(self, region: str, b: int, bits: int, t: int):
+        """The value thread t reads from the element at b, or None; the read recorded."""
+        reads = self.reads.setdefault(region, {})
+        rb, readers = reads.get(b, (bits, FENCED))
+        reads[b] = (max(rb, bits), readers | {t})
+        for body in self.body_reads:
+            body.add((region, b, bits))
+        els = self.elems.get(region, {})
+        e = els.get(b)
+        if e is not None and e.bits == bits:
+            return _seen(e, t)
+        for k in range(b - 7, b + 1):  # the read inside one wider element
+            e = els.get(k)
+            if e is not None and k + e.bits // 8 >= b + bits // 8:
+                v = _seen(e, t)
+                if v is None or (k, e.bits) == (b, bits):
+                    return v
+                return E.trunc(E.bin("lshr", v, E.const(8 * (b - k), e.bits)), bits)
+        out, off = None, b  # the read over narrower elements (little-endian)
+        while off < b + bits // 8:
+            e = els.get(off)
+            v = None if e is None or off + e.bits // 8 > b + bits // 8 else _seen(e, t)
+            if v is None:
+                return None
+            part = E.bin("shl", E.ext(v, bits, False), E.const(8 * (off - b), bits))
+            out = part if out is None else E.bin("or", out, part)
+            off += e.bits // 8
+        return out
+
+    # ------------------------------------------------------------- regions
+    @staticmethod
+    def merged(a: "State", b: "State") -> "State":
+        """The state after an If whose arms left a and b (each from a copy of the state
+        before it): an element both agree on stays, any other is unknown, with the writers
+        of both."""
+        self = State()  # (sorted: the first race found, its message, is one)
+        for r in sorted(set(a.elems) | set(b.elems)):
+            ea, eb = a.elems.get(r, {}), b.elems.get(r, {})
+            out = self.elems[r] = {}
+            for k in sorted(set(ea) | set(eb)):
+                x, y = ea.get(k), eb.get(k)
+                if x == y:
+                    out[k] = x
+                    continue
+                wx = FENCED if x is None else x.writers
+                wy = FENCED if y is None else y.writers
+                w = None if wx is None or wy is None else wx | wy
+                out[k] = Entry((x or y).bits, None, w)
+        self.taints = a.taints | b.taints
+        self.reads = {}
+        for r in sorted(set(a.reads) | set(b.reads)):
+            ra, rb = a.reads.get(r, {}), b.reads.get(r, {})
+            out = self.reads[r] = {}
+            for k in sorted(set(ra) | set(rb)):
+                ba, ta = ra.get(k, (0, FENCED))
+                bb, tb = rb.get(k, (0, FENCED))
+                out[k] = (max(ba, bb), ta | tb)
+        self.named = {}
+        for r, els in self.elems.items():
+            for k, e in els.items():
+                if e.value is not None:
+                    self._set(r, k, e)
+        self.heads = [_merge_heads(x, y) for x, y in zip(a.heads, b.heads)]
+        self.bodies = [x | y for x, y in zip(a.bodies, b.bodies)]
+        self.body_reads = [x | y for x, y in zip(a.body_reads, b.body_reads)]
+        self.used = a.used | b.used
+        self.writes = a.writes | b.writes
+        self.uses = a.uses | b.uses
+        self.fences = a.fences | b.fences
+        self.who = a.who
+        self.stored = {k: min(a.stored.get(k, v), v) for k, v in b.stored.items()}
+        self.stored.update((k, v) for k, v in a.stored.items() if k not in b.stored)
+        self.last_body = a.last_body
+        return self
+
+    def enter_body(self) -> None:
+        """A loop body starts: values from before it or from the previous trip are not
+        known (the body may overwrite them on a later trip)."""
+        for els in self.elems.values():
+            for k, e in els.items():
+                els[k] = Entry(e.bits, None, e.writers)
+        self.named.clear()
+        self.heads.append([{}, True])
+        self.bodies.append(set())
+        self.body_reads.append(set())
+
+    def leave_body(self) -> None:
+        """The end of one translation of a loop body: its writes before its first barrier
+        (the next trip's) must not race the reads and writes after its last barrier (Race
+        otherwise)."""
+        (head, _), body, reads = (
+            self.heads.pop(),
+            self.bodies.pop(),
+            self.body_reads.pop(),
+        )
+        for outer in self.bodies:  # the enclosing bodies write what this one does
+            outer |= body
+        for outer in self.body_reads:
+            outer |= reads
+        self.last_body = (tuple(sorted(body, key=repr)), tuple(sorted(reads)))
+        for (region, lo, hi), threads in head.items():
+            for r in list(self.reads) if region is None else [region]:
+                for k, (bits, readers) in self.reads.get(r, {}).items():
+                    if _overlaps(k, bits, lo, hi) and (
+                        threads is None or readers - threads
+                    ):
+                        raise Race(r, k, "a read of the previous trip")
+            for r in list(self.elems) if region is None else [region]:
+                for k, e in self.elems.get(r, {}).items():
+                    if e.writers == FENCED or not _overlaps(k, e.bits, lo, hi):
+                        continue
+                    if threads is None or e.writers is None or e.writers - threads:
+                        raise Race(r, k, "a write of the previous trip")
+
+    def after_loop(self) -> None:
+        """After a loop: every element unknown and, where the body wrote, unordered (its
+        last trip's writes, or an exit's, may follow no barrier); the body's reads may
+        follow none either."""
+        self.unknown()
+        body, reads = self.last_body
+        self.taints |= set(body)
+        for region, b, bits in reads:
+            rs = self.reads.setdefault(region, {})
+            rb, readers = rs.get(b, (bits, FENCED))
+            rs[b] = (max(rb, bits), readers | _ANY)
+
+
+_ANY = frozenset((-1,))  # a reader no set of writers covers (the threads are not known)
+
+
+def _seen(e: Entry, t: int):
+    """The value thread t reads from element e: known, and written by t or before the
+    last barrier; else None."""
+    if e.value is None or e.writers is None or (e.writers and t not in e.writers):
+        return None
+    return e.value
+
+
+def _merge_heads(x, y) -> list:
+    out = dict(x[0])
+    for k, t in y[0].items():
+        old = out.get(k, FENCED)
+        out[k] = None if t is None or old is None else old | t
+    return [out, x[1] or y[1]]
+
+
+def _same(a, b, rev: dict, memo: dict | None = None) -> bool:
+    """a and b, values two threads stored, are equal: the same operands of one chain of a
+    commutative and associative operator in any order and grouping (a shuffle reduction's
+    lanes add one set of terms in different orders), the role's bindings (`rev`: name ->
+    expression) expanded in the chain; operands compare by identity (`memo`: the chains
+    seen, for the same `rev`)."""
+    if a is b:
+        return True
+    memo = {} if memo is None else memo
+    return _chain(a, rev, memo)[0] == _chain(b, rev, memo)[0]
+
+
+def _chain(e, rev: dict, memo: dict):
+    """((operator, width, sorted operand ids) of e's top chain of one AC operator through
+    bindings, or ("leaf", id) of e itself; the nodes, kept alive so their ids stay
+    theirs)."""
+    r = memo.get(e)
+    if r is not None:
+        return r
+    x = e
+    while x[0] == "var" and x[2] in rev:
+        x = rev[x[2]]
+    if x[0] != "bin" or x[2] not in _AC:
+        r = memo[e] = (("leaf", id(x)), x)
+        return r
+    op, w = x[2], x[1]
+    leaves, stack = [], [x]
+    while stack:
+        y = stack.pop()
+        while y[0] == "var" and y[2] in rev:
+            y = rev[y[2]]
+        if y[0] == "bin" and y[2] == op and y[1] == w:
+            stack += [y[3], y[4]]
+        else:
+            leaves.append(y)
+    r = memo[e] = ((op, w, tuple(sorted(map(id, leaves)))), tuple(leaves))
+    return r
+
+
+# ------------------------------------------------------------------ the hooks
+def _runs(tr) -> list:
+    """Per thread of the role (threads() order): 1 if it surely runs the instruction, 0
+    if surely not, None if that depends on runtime values or on the elected lane."""
+    uni, var = tr.split_mask()
+    n = 32 * tr.nw
+    if E.is_const(uni, 0):
+        return [0] * n
+    base = 1 if E.is_const(uni, 1) else None
+    if E.is_const(var, 1):
+        return [base] * n
+    if _has_elect(var):
+        return [None] * n
+    return [(base if x[2] else 0) if E.is_const(x) else None for x in tr.instances(var)]
+
+
+def _place(tr, op):
+    """(region, [byte offset per thread, or None where it is no constant]) of a shared
+    address operand; None if it is no shared symbol plus an offset."""
+    try:
+        a = tr.k.mem.address(tr, op)
+    except Unsupported:
+        return None
+    if isinstance(a, Data) or not isinstance(a, tuple):
+        return None
+    p = peel(a)
+    if p is None or not p[0][2].startswith("%s:"):
+        return None
+    off = E.resize(p[1], 32, False)
+    if _has_elect(off):
+        return None
+    offs = [x[2] if E.is_const(x) else None for x in tr.instances(off)]
+    return tr._region(p[0][2][3:]), offs
+
+
+def _values(tr, op, bits: int):
+    """Per thread, the value of a stored element (None: data)."""
+    v = tr.operand_value(op, bits)
+    if isinstance(v, Data) or v is None or _has_elect(v):
+        return None
+    if E.width(v) != bits:
+        v = E.resize(v, bits, False)
+    vs = [v] * (32 * tr.nw) if not E.thread_varying(v) else tr.instances(v)
+    return [None if E.has_undef(x) else x for x in vs]
+
+
+def store(tr, i, maybe: bool) -> None:
+    """A st.shared (Translator._shared_drop); `maybe`: under a data predicate."""
+    mem = next((x for x in i.operands if x[0] == "mem"), None)
+    m = _STORED.fullmatch(i.opcode.rsplit(".", 1)[-1])
+    place = _place(tr, mem) if mem is not None else None
+    runs = _runs(tr)
+    if maybe:
+        runs = [None if r else r for r in runs]
+    if m is None or place is None or any(r != 0 and o is None
+                                         for r, o in zip(runs, place[1])):  # fmt: skip
+        return clobber(tr, i, _address(tr, mem), access_bytes(i.opcode))
+    region, offs = place
+    bits = int(m[2])
+    nb = bits // 8
+    src = i.operands[1]
+    elems = src[1] if src[0] == "vec" else (src,)
+    vals = [_values(tr, op, bits) if m[1] != "f" else None for op in elems]
+    rev: dict = {}
+    memo: dict = {}  # (one store: the role's bindings do not change in it)
+
+    def same(x, y) -> bool:
+        if x is y:
+            return True
+        if not rev:
+            rev.update((n, e) for e, n in tr.names.items())
+        return _same(x, y, rev, memo)
+
+    spans = []
+    try:
+        for t, (r, o) in enumerate(zip(runs, offs)):
+            if r == 0:
+                continue
+            spans.append((o, o + nb * len(elems)))
+            for x in range(o, o + nb * len(elems)):
+                tr.xs.stored[(region, x)] = tr.forks
+            for k, vs in enumerate(vals):
+                v = vs[t] if vs is not None and r == 1 else None  # (None: not known)
+                tr.xs.write(region, o + k * nb, bits, t, v, same)
+    except Race as e:
+        tr.fail(i, e.why())
+    _exact_writes(tr, i, region, spans)
+
+
+def _exact_writes(tr, i, region: str, spans: list) -> None:
+    """The runs of bytes [lo, hi) of `spans` that a write touches, for check."""
+    runs: list = []
+    for lo, hi in sorted(spans):
+        if runs and lo <= runs[-1][1]:
+            runs[-1][1] = max(runs[-1][1], hi)
+        else:
+            runs.append([lo, hi])
+    for lo, hi in runs:
+        tr.xs.writes.add(((region, lo, hi), False, (), _site(i), False, tr.forks))
+
+
+def _site(i) -> str:
+    return f"{i.opcode} at PTX line {i.line}"
+
+
+def _address(tr, op):
+    try:
+        return tr.k.mem.address(tr, op) if op is not None else None
+    except Unsupported:
+        return None
+
+
+def clobber_site(tr, i, site) -> None:
+    """clobber of a write at Translator._write_site's `site` (address, bytes per thread,
+    asynchronous, remote), or one it cannot place (None: any byte)."""
+    if site is None:
+        clobber(tr, i, None, None)
+        return
+    a, nbytes, asynchronous, remote = site
+    clobber(tr, i, a, nbytes, asynchronous=bool(asynchronous), remote=bool(remote))
+
+
+def clobber(tr, i, a, nbytes, asynchronous: bool = False, remote: bool = False) -> None:
+    """A shared write the exchanges do not follow, of nbytes per executing thread at
+    address a (None: any byte): the bytes it may touch are unknown (and, asynchronous or
+    remote, they stay out of every exchange: check). A synchronous one at a constant
+    offset per thread makes exactly its bytes unknown (_exact); a remote one's bytes are
+    those its address in the target CTA bounds (_local)."""
+    exact = None if asynchronous or remote or not nbytes else _exact(tr, i, a, nbytes)
+    if exact is not None:
+        region, runs = exact
+        try:
+            for lo, writers in runs:
+                tr.xs.taint_bytes(region, lo, lo + nbytes, writers)
+        except Race as e:
+            tr.fail(i, e.why())
+        _exact_writes(tr, i, region, [(lo, lo + nbytes) for lo, _w in runs])
+        return
+    fp, at = None, _local(a) if remote else a
+    if at is not None and not isinstance(at, Data):
+        try:
+            fp = tr._footprint(at, nbytes)
+        except Unsupported:
+            fp = None
+    unordered = asynchronous or remote  # (a race whatever its bytes: refused)
+    assumable = bool(nbytes) and fp not in (None, ()) and _varies(tr, at)
+    tr.xs.writes.add((fp, unordered, _protect(tr, i, at, nbytes, fp, unordered),
+                      _site(i), assumable, tr.forks))  # fmt: skip
+    runs = tr.xs.read_runs(fp) if fp not in (None, ()) and not unordered else []
+    if runs:  # an offset without constant per-thread values: assumed to miss the reads
+        _assume_misses(tr, i, a, nbytes, runs, "the bytes [{lo}, {hi}) the role read "
+                       "through an exchange since its last barrier")  # fmt: skip
+    try:
+        tr.xs.taint(fp, war=not runs)
+    except Race as e:
+        tr.fail(i, e.why())
+
+
+def _protect(tr, i, a, nbytes, fp, unordered: bool) -> tuple:
+    """The runs [lo, hi) of exchanged bytes (Kernel.xchg_protect: another role's, or any
+    role's for an asynchronous write) that a write whose offsets are no constant per
+    thread is assumed to miss (_assume_misses) where its footprint (its offsets' bounds,
+    or "dyn") meets them, in the translation again that check asks for. For a remote
+    write, a is its address in the target CTA (_local): each CTA's assume on its own
+    copies covers the copies every CTA receives, since the exchanged bytes sit at the
+    same offsets in every CTA."""
+    if not tr.k.xchg_protect or not nbytes or fp in (None, ()) or not _varies(tr, a):
+        return ()
+    runs = tuple(sorted({(lo, hi) for reader, region, lo, hi in tr.k.xchg_protect
+                         if region == fp[1 if fp[0] == "dyn" else 0]
+                         and (unordered or reader != tr.xs.who)
+                         and (fp[0] == "dyn" or (fp[1] < hi and lo < fp[2]))}))  # fmt: skip
+    if runs:
+        _assume_misses(tr, i, a, nbytes, runs, "the exchanged bytes [{lo}, {hi})")
+    return runs
+
+
+def _local(a):
+    """The bytes of this CTA that remote writes like one at a (a mapa Remote or a Peer:
+    its shared window address in the target CTA) may touch: that address, since every CTA
+    of the cluster runs the same code, so the copies other CTAs make land at the offsets
+    its footprint bounds (over every CTA's values) here; None if a is no such address."""
+    from . import cluster  # (it imports interp)
+
+    if isinstance(a, (cluster.Remote, cluster.Peer)) and isinstance(a.addr, tuple):
+        return a.addr if peel(a.addr) is not None else None
+    return None
+
+
+def remote_address(a) -> bool:
+    """a is no shared window address of this CTA (a mapa Remote or Peer)."""
+    return not isinstance(a, tuple) or peel(a) is None
+
+
+def _varies(tr, a) -> bool:
+    """a is a shared window address of this CTA whose offset is no constant in some
+    thread (its bytes depend on values the translation does not fix: a KIR assume can
+    keep them off others; a constant one meets them or not)."""
+    if remote_address(a):
+        return False
+    off = peel(a)[1]
+    return not E.is_const(off) and not all(map(E.is_const, tr.instances(off)))
+
+
+def _assume_misses(tr, i, a, nbytes: int, runs, what: str) -> None:
+    """KIR assumes (change 16; per executing thread) that a write of nbytes at address a
+    misses each run [lo, hi) of bytes (`what`, formatted with lo and hi): a thread of the
+    role read them since its last barrier, or another role reads them through an exchange
+    (_protect); were the write to meet one, the read could see it (a race), so where the
+    assumption does not hold on an input the role stops there (undecided). A stmatrix's
+    rows are those its first 8, 16 or 32 lanes address."""
+    p = peel(a)
+    off = E.ext(E.resize(p[1], 32, False), 64, True)
+    m = (
+        re.search(r"\.x([124])\.", i.opcode)
+        if i.opcode.startswith("stmatrix")
+        else None
+    )
+    for lo, hi in runs:
+        below = E.cmp("sle", E.bin("add", off, E.const(nbytes, 64)), E.const(lo, 64))
+        cond = E.bin("or", below, E.cmp("sge", off, E.const(hi, 64)))
+        if m is not None:
+            cond = E.bin("or", cond, E.cmp("uge", E.LANE, E.const(8 * int(m[1]), 32)))
+        tr.assume(cond, "a shared write misses " + what.format(lo=lo, hi=hi))
+
+
+def _exact(tr, i, a, nbytes: int):
+    """(region, [(byte offset, writers)]) of a synchronous write of nbytes per executing
+    thread at address a whose offset is a constant in every thread that may execute it, or
+    None. A stmatrix writes the 16-byte rows its first 8, 16 or 32 lanes address, with
+    data of every lane of the warp (writers: the warp, which .sync orders); any other
+    write, its thread's bytes."""
+    if a is None or isinstance(a, Data) or not isinstance(a, tuple):
+        return None
+    p = peel(a)
+    if p is None or not p[0][2].startswith("%s:"):
+        return None
+    off = E.resize(p[1], 32, False)
+    if _has_elect(off):
+        return None
+    offs = [x[2] if E.is_const(x) else None for x in tr.instances(off)]
+    runs = _runs(tr)
+    m = (
+        re.search(r"\.x([124])\.", i.opcode)
+        if i.opcode.startswith("stmatrix")
+        else None
+    )
+    out = []
+    for t, (r, o) in enumerate(zip(runs, offs)):
+        if r == 0 or (m is not None and t % 32 >= 8 * int(m[1])):
+            continue
+        if o is None:
+            return None
+        w = frozenset(range(t - t % 32, t - t % 32 + 32)) if m else frozenset((t,))
+        out.append((o, w))
+    return tr._region(p[0][2][3:]), out
+
+
+def load(tr, i) -> bool:
+    """A ld.shared (Translator.execute): its destinations hold the values the exchanges
+    give, the others data. False (nothing set) if they give none."""
+    st = tr.xs
+    m = _TYPE.fullmatch(i.opcode.rsplit(".", 1)[-1])
+    mem = next((x for x in i.operands if x[0] == "mem"), None)
+    if tr.xs_trial or m is None or mem is None or ops.strong(i.opcode):
+        return False  # (a strong load's value is data, as every one: LKV's convention)
+    place = _place(tr, mem)
+    runs = _runs(tr)
+    if place is None or any(r != 0 and o is None for r, o in zip(runs, place[1])):
+        return False
+    region, offs = place
+    signed, bits = m[1] == "s", int(m[2])
+    nb = bits // 8
+    dst = i.operands[0]
+    regs = [
+        x[1] if x[0] == "reg" else None for x in (dst[1] if dst[0] == "vec" else (dst,))
+    ]
+    masks, got = None, []
+    for k, reg in enumerate(regs):
+        vals = []
+        for t, (r, o) in enumerate(zip(runs, offs)):
+            v = None if r == 0 else st.read(region, o + k * nb, bits, t)
+            if r != 0 and v is None:
+                break
+            if r is None and E.unsafe(v):  # (a thread that may not run it: no load)
+                masks = masks or tr.instances(tr.mask)
+                v = E.select(masks[t], v, E.const(0, bits))
+            vals.append(E.const(0, bits) if r == 0 else v)
+        else:
+            if reg is not None:
+                got.append((reg, vals))
+            at = [o + k * nb for r, o in zip(runs, offs) if r != 0]
+            first = min((st.stored.get((region, x + j), 0) for x in at for j in range(nb)),
+                        default=0)  # fmt: skip
+            st.used.update((region, x, nb, first, tr.forks) for x in at)
+    if not got:
+        return False
+    for reg in regs:
+        if reg is not None:
+            tr.env[reg] = Data(f"{i.opcode} at {tr.loc(i)}")
+    for reg, vals in got:
+        v = _table(tr, vals)
+        rw = _reg_width(tr.k.fn.regs.get(reg, "b32"))
+        tr.write(reg, E.ext(v, rw, signed) if rw > bits else v)
+    return True
+
+
+def _table(tr, vals: list):
+    """One value per thread: the value itself if all agree, else a lane or thread table."""
+    if all(v is vals[0] for v in vals):
+        return vals[0]
+    if all(v is vals[t % 32] for t, v in enumerate(vals)):
+        return tr.lane_table(vals[:32], "x")
+    return tr.lane_table(vals, "x")
+
+
+def event(tr, i, mn: str) -> None:
+    """An event instruction (Translator.execute): a CTA barrier (recorded; it may order
+    the role's threads), or a shared write the exchanges do not follow
+    (Translator._write_site)."""
+    if mn in _BARRIERS or mn in _ARRIVES or mn.startswith(_REDUCING):
+        return _barrier(tr, i, mn)
+    if shared_write(mn) is None:
+        return None
+    site = tr._write_site(i, mn)
+    if site is not None:
+        clobber(tr, i, *site)
+    return None
+
+
+def _barrier(tr, i, mn: str) -> None:
+    """A CTA barrier: its use recorded (check); one with a constant id that every thread
+    of the role runs, without a thread count or with the CTA's or the role's (before a
+    split by warps), and no arrive, orders the role's threads (State.barrier)."""
+    kind = "red" if mn.startswith(_REDUCING) else "arrive" if mn in _ARRIVES else "sync"
+    first = 1 if kind == "red" else 0  # (bar.red's first operand is its result)
+    bid = _constant(tr, i, first)
+    cnt = (
+        _constant(tr, i, first + 1)
+        if len(i.operands) > first + 1 + (kind == "red")
+        else None
+    )
+    if len(i.operands) > first + 1 + (kind == "red") and cnt is None:
+        cnt = "?"  # (a count that is no constant)
+    if cnt == tr.k.block[0] * tr.k.block[1] * tr.k.block[2]:
+        cnt = None  # (every thread of the CTA)
+    tr.xs.uses.add((bid, cnt, kind, tr.ow0, tr.onw))
+    uni, var = tr.split_mask()
+    if kind == "arrive" or bid is None or cnt not in (None, 32 * tr.onw):
+        return
+    if E.is_const(uni, 1) and E.is_const(var, 1):
+        tr.xs.fences.add((bid, cnt, kind))
+        tr.xs.barrier()
+
+
+def _constant(tr, i, k: int) -> int | None:
+    """Operand k of i, if a constant the same in every thread."""
+    if k >= len(i.operands):
+        return None
+    v = tr.operand(i, k, 32)
+    u = None if isinstance(v, Data) else tr.uniform(v)
+    return u[2] if u is not None and E.is_const(u) else None
+
+
+def writes_shared(seq) -> bool:
+    """A region sequence (an _inert trial's arm) holds a write of shared memory."""
+    for n in seq:
+        if isinstance(n, R.If):
+            if writes_shared(n.then) or writes_shared(n.else_):
+                return True
+        elif isinstance(n, R.Block):
+            if any(shared_write(ops.mnemonic(x.opcode)) for x in n.instrs):
+                return True
+    return False
+
+
+class Protect(Exception):
+    """check: translate the kernel again with Kernel.xchg_protect = `runs`."""
+
+    def __init__(self, runs: tuple):
+        super().__init__(runs)
+        self.runs = runs
+
+
+def check(k, states: list[tuple[str, "State"]], arrays: list) -> None:
+    """After every role (translate.py): the bytes a role read through an exchange miss
+    every other role's shared writes, its own asynchronous and remote ones and the
+    mbarrier arrays (mem.Memory.arrays), and the barriers that ordered its threads are
+    used nowhere else with an arrive, a reduction or another count (nor, with the role's
+    count, by another role: its warps could complete an instance), else the variant is
+    refused. Where only writes whose offsets are no constant per thread may meet them (a
+    footprint of bounds or "dyn", at a shared address of this CTA), Protect (once):
+    translated again with those writes assumed to miss the bytes (_protect). `states`:
+    (role name, State) of every role."""
+    from .interp import _region
+
+    protect = set()
+    for name, st in states:
+        if not st.used:
+            continue
+        why = _barrier_shared(st, states)
+        if why is not None:
+            raise Unsupported("exchanges", name, why)
+        for region, b, nb, first, last in sorted(st.used):
+            for other, ost in states:
+                for fp, unordered, assumed, site, assumable, fork in sorted(
+                    ost.writes, key=repr
+                ):
+                    if (ost is st and not unordered) or not _meets(fp, region, b, nb):
+                        continue
+                    if ost is not st and not unordered and not first <= fork <= last:
+                        continue  # (a fork barrier orders it before the stores, or after)
+                    if any(lo <= b and b + nb <= hi for lo, hi in assumed):
+                        continue
+                    if assumable and not k.xchg_protect:
+                        protect.add((st.who, region, b, b + nb))
+                        continue
+                    whose = (
+                        f"role {other}'s"
+                        if ost is not st
+                        else "an asynchronous or remote"
+                    )
+                    raise Unsupported("exchanges", name, f"{whose} shared write ({site}) may "
+                                      f"touch byte {b} of {region}, which role {name} reads "
+                                      "through an exchange")  # fmt: skip
+            for s, a, n, *_rest in arrays:
+                if _region(k, s) == region and a < b + nb and b < a + 8 * n:
+                    raise Unsupported("exchanges", name, f"byte {b} of {region}, which role "
+                                      f"{name} reads through an exchange, lies in an "
+                                      f"mbarrier array ({s} + {a}, {n} entries)")  # fmt: skip
+    if protect:
+        raise Protect(_runs_of(protect))
+
+
+def _runs_of(protect: set) -> tuple:
+    """(reader, region, lo, hi) runs of the (reader, region, b, b + nb) of `protect`
+    (reader: State.who)."""
+    out: list = []
+    for who, region, lo, hi in sorted(protect):
+        if out and out[-1][:2] == [who, region] and lo <= out[-1][3]:
+            out[-1][3] = max(out[-1][3], hi)
+        else:
+            out.append([who, region, lo, hi])
+    return tuple(map(tuple, out))
+
+
+def _barrier_shared(st: "State", states: list[tuple[str, "State"]]) -> str | None:
+    """Why a barrier that ordered st's threads may complete without all of them (another
+    use of its id: an arrive, a reduction or a sync of another kind or count, an id that is
+    no constant; with the role's count, a use by another role), or None."""
+    for bid, cnt, kind in sorted(st.fences, key=repr):
+        mine = next(
+            (w0, nw) for b, c, kd, w0, nw in st.uses if (b, c, kd) == (bid, cnt, kind)
+        )
+        for other, ost in states:
+            for uid, ucnt, ukind, w0, nw in sorted(ost.uses, key=repr):
+                if uid is not None and uid != bid:
+                    continue
+                if (ukind, ucnt) != (kind, cnt):
+                    return (f"barrier {bid} (count {cnt}) that orders its threads is also "
+                            f"used as {ukind} {uid} with count {ucnt}")  # fmt: skip
+                if cnt is not None and (w0, nw) != mine:
+                    return (f"barrier {bid} (count {cnt}) that orders its threads is also "
+                            f"used by role {other}")  # fmt: skip
+    return None
+
+
+def _meets(fp, region: str, b: int, nb: int) -> bool:
+    if fp is None:
+        return True
+    if fp == ():
+        return False
+    if fp[0] == "dyn":
+        return fp[1] == region
+    return fp[0] == region and fp[1] < b + nb and b < fp[2]

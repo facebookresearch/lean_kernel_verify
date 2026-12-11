@@ -702,6 +702,24 @@ S2C = """
     @%p4 cp.async.bulk.shared::cluster.shared::cta.mbarrier::complete_tx::bytes [%r11], [%r6], 512, [{bar}];
 """
 
+# the role exchanges smem + 2048 + 4t (frontend_ptx.md "Exchanges"): thread t stores t
+# and reads thread t + 1's, which decides a branch
+XCHG = """
+    shl.b32 %r20, %r1, 2;
+    add.s32 %r21, %r2, %r20;
+    st.shared.b32 [%r21+2048], %r1;
+    bar.sync 0;
+    add.s32 %r22, %r1, 1;
+    and.b32 %r23, %r22, 63;
+    shl.b32 %r24, %r23, 2;
+    add.s32 %r25, %r2, %r24;
+    ld.shared.b32 %r26, [%r25+2048];
+    setp.eq.u32 %p9, %r26, 5;
+    @%p9 bra $SKIP;
+    st.shared.b32 [%r2+4096], %r1;
+$SKIP:
+"""
+
 
 class BulkS2Cluster(unittest.TestCase):
     def test_complete_tx_on_the_destination(self):
@@ -740,6 +758,41 @@ class BulkS2Cluster(unittest.TestCase):
         (t,) = events(f, "tma_load")
         self.assertEqual((w["bar"], w["idx"]), (t["bar"], t["idx"]))
         self.assertIn("cta", w)
+
+    def test_exchange_beside_a_remote_copy(self):
+        # the role exchanges smem + 2048 + 4t (frontend_ptx.md "Exchanges"; the value read
+        # decides a branch) beside the copy into the peer's smem + 1024: the copies other
+        # CTAs make land at those offsets here too, [1024, 1536), missing the exchanged
+        # bytes; into smem + 2048 they meet them (refused: a race with the reads)
+        xchg = XCHG
+        f = run(PRE + xchg + S2C.format(bar_rank="%r5", bar="%r12"))
+        self.assertEqual((f.refusals, kir_errors(f)), ([], []))
+        near = S2C.replace("add.s32 %r6, %r2, 1024;", "add.s32 %r6, %r2, 2048;")
+        msg = refusal(run(PRE + xchg + near.format(bar_rank="%r5", bar="%r12")))
+        self.assertIn("cp.async.bulk.shared::cluster.shared::cta.mbarrier::complete_tx::"
+                      "bytes at unknown (PTX line 44): a shared write of byte 2052 of smem "
+                      "may race a read by another thread of the role", msg)  # fmt: skip
+
+    def test_exchange_beside_a_remote_copy_at_a_parameter_offset(self):
+        # the copy's offset in the peer, 4 (n & 1023), may meet the exchanged bytes [2048,
+        # 2304): translated again with the copy under a KIR assume that it misses them
+        # (each CTA's on its own copies: the exchanged bytes sit at the same offsets in
+        # every CTA)
+        copy = S2C.replace("    add.s32 %r6, %r2, 1024;\n",
+                           "    ld.param.b32 %r50, [k_param_0];\n    and.b32 %r51, %r50, 1023;\n"
+                           "    shl.b32 %r52, %r51, 2;\n    add.s32 %r6, %r2, %r52;\n")  # fmt: skip
+        body = (
+            PRE + copy.format(bar_rank="%r5", bar="%r12") + "    bar.sync 0;\n" + XCHG
+        )
+        f = run(body)
+        self.assertEqual((f.refusals, kir_errors(f)), ([], []))
+        msgs = [
+            s["msg"]
+            for r in f.roles
+            for s in statements(r["body"])
+            if s["op"] == "assume"
+        ]
+        self.assertIn("a shared write misses the exchanged bytes [2048, 2304)", msgs)
 
     def test_reduce(self):
         # cp.reduce.async.bulk .shared::cluster: complete-tx of the size, as the copy

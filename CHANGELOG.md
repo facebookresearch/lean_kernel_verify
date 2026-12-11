@@ -993,3 +993,18 @@ First public release.
   is an address `mem.peel` takes apart, not a transformed one. Before, it was data and the
   access refused ("data value from an address transformed by ...")
   (`tests/ptx/test_interp.py` `test_address_from_a_scanned_offset`).
+- PTX translation: integer values that the threads of one role exchange through shared
+  memory (a layout conversion, a cross-warp reduction or scan, one thread's scalar broadcast)
+  are followed thread by thread in a variant refused for data (`frontend/ptx/xchg.py`,
+  `references/frontend_ptx.md` "Exchanges"): a `ld.shared` gets, in each thread, the value a
+  `st.shared` of the role wrote there before a barrier of the role (or by that thread), and
+  a register a predicated write set on some threads only stays undefined on the others
+  rather than data. A race, two values stored in one element, a write of the bytes by
+  another role or an asynchronous copy (one without static bounds is assumed, in a KIR
+  assume, to miss them), or a barrier whose id is also used with an arrive, another count
+  or by another role leaves the variant refused. Before, every such load was data, and a
+  value it reached in an address, a branch or a predicate was refused
+  (`tests/ptx/test_xchg.py`, `tests/ptx/test_exchange.py`). A branch on data the translation
+  tries as one path writes, for those checks, every byte at the fork barrier counts of the
+  branch (`State.havoc`), so a fork barrier orders it with another role's exchange only if
+  it does so at each of them (`tests/ptx/test_exchange.py` `test_write_in_a_branch_on_data`).

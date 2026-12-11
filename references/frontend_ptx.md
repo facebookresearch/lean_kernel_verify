@@ -421,7 +421,8 @@ nothing reads are dropped once the role is translated, translate.py `_drop_dead_
 Then each thread-uniform subexpression is bound by a `let` at its instruction's location.
 Data that reaches a root refuses the variant (`data value from <origin> reaches <use>
 (slice soundness)`): the frontend never guesses a dropped value (a value handed off
-through shared memory: "Handoffs"). A node that can stop
+through shared memory: "Handoffs"; one exchanged between the threads of a role:
+"Exchanges"). A node that can stop
 the evaluation (a metadata load, a division) is never bound ahead of the `select` arm
 that guards it.
 
@@ -578,6 +579,79 @@ a run where neither that pairing nor the barrier ledger shows the get after that
 before the putter's next put is a limit of the model. In the P1 pass a partition split by
 warps names its parts' group (KIR `group`), whose arrivals Lean takes in lockstep, as the P0
 ledger takes the threads of one role.
+
+## Exchanges
+
+TLX and Triton move integer values between the threads of one role through shared memory:
+a layout conversion stores each thread's registers and loads them back in other threads
+after a barrier, a reduction or scan across warps (`tl.sum`, `tl.max`, `tl.cumsum`) stores
+each warp's partial result, and one thread broadcasts a scalar (an atomic's result). A
+variant refused because a data value reaches a root (or a warp-specialize decision depends
+on data) whose entry has an integer `ld.shared` is translated again with the exchanges
+(translate.py; after the retry with claims, and with them if both apply: the first
+refusal stays, with why each retry did not carry it). They follow each role's shared
+memory thread by thread (`xchg.py`):
+
+* a `st.shared` of b/u/s 8- to 64-bit elements (scalar or vector) records, in each thread
+  that surely runs it (its mask a constant there) at a constant offset of a shared symbol,
+  each element's value in that thread and the thread. Two threads that store one element
+  since the role's last barrier must store the same value (the same operands of one chain
+  of add, mul, and, or, xor, min or max, in any order and grouping, through the role's
+  `let`s: the lanes of a shuffle reduction), else the element is unknown. A thread that
+  may run it, a float or data value, a store under a data predicate and every other
+  shared write of the role (stmatrix, atomics, a generic store, `cp.async`, bulk and TMA
+  copies, remote writes, CLC responses) make the bytes they may touch unknown: those of
+  each thread where the offset is a constant per thread (a stmatrix: the rows its first
+  8, 16 or 32 lanes address, written by its warp), else every byte the offsets' bounds
+  allow, and such a synchronous write gets a KIR assume (per thread) that it misses the
+  bytes the role read since its last barrier (else the read could see it: the role stops
+  there, undecided). A remote write (to a `mapa` address) may touch the bytes its address
+  in the target CTA bounds: every CTA of the cluster runs the same code, so the copies
+  the others make land at those offsets here (and the KIR assume below, on each CTA's
+  own copies, covers the copies every CTA receives);
+* a `bar.sync` / `barrier.sync` (with a reduction too) with a constant id that every
+  thread of the role runs, without a thread count or with the role's (before a split by
+  warps) or the CTA's, is a barrier of the role: it orders every write before it before
+  every access after it. After all roles, its id must be used nowhere with an arrive, as a
+  reduction where it is a sync (or the reverse), with another count or with an id that is
+  no constant, nor, with the role's count, by another role (an instance could complete
+  without all of the role's threads; P0-6's convergence does not say which threads take
+  part), else the variant is refused;
+* a weak `ld.shared` of b/u/s 8- to 64-bit elements at a constant offset per thread gives, in
+  each thread that may run it, what the elements recorded over its bytes hold (one of its
+  width, part of a wider one, or narrower ones in a row: little-endian), written by that
+  thread or before a barrier of the role: one expression if every thread reads the same,
+  else a table over the lanes or threads (a shuffle's form). Else its destination is
+  data, as before;
+* a write of an element another thread read since the last barrier (a write-after-read
+  race) refuses the variant;
+* a uniform `if` and a warp-specialize worker's gated region keep what both paths agree
+  on; a loop body starts with every value unknown, its writes before its first barrier
+  must not race the reads and writes after its last one (the previous trip's: refused
+  otherwise), and after the loop every element is unknown and the bytes it wrote are
+  unordered until a barrier. A value naming a `let` whose scope ends is unknown after it.
+
+A predicated write of a register no instruction set before (the partial results of a
+cross-warp reduction, loaded by the lanes that hold one) leaves the register undefined
+on the other threads (`E.UNDEF`, any value), as does a loop header for a register
+undefined on entry, instead of making it data: a shuffle or a store of the threads that set
+it keeps their values, and an undefined value that reaches KIR refuses the variant (`a
+register value that a predicated write left unset on some threads reaches a root`).
+
+After all roles, the bytes some role read through an exchange must miss every shared
+write of every other role (but one that a fork barrier of the warp-specialize dispatch,
+of every thread of the CTA, orders before the role's latest store of those bytes, the
+one the read sees, or after the read: a worker's region and the default's code after the
+round), the role's own asynchronous and remote writes (they may land after a later
+store) and the mbarrier arrays; else the variant is refused (naming the write and its
+PTX line). Where only such writes whose offsets are no constant per thread may meet them
+(their bounds or `dyn` footprint does: a TMA ring's landings, an offset strength-reduced
+through a loop or computed from a parameter), the kernel is translated again once with
+each of those writes under a KIR assume (per thread) that it misses the bytes (`a shared
+write misses the exchanged bytes [lo, hi)`: where it does not hold on an input, the
+writer's role stops there, undecided); a write at constant offsets per thread touches
+exactly its bytes. The barriers order the role's threads only where they are convergent,
+which P0-6 decides.
 
 ## Family conventions
 
@@ -1483,6 +1557,7 @@ parser cannot read, an internal error): ERROR. Common reasons:
 | Message | Meaning |
 |---|---|
 | `data value from ... reaches ... (slice soundness)` | a dropped value (float, shared or tensor memory contents, a data load) decides an event, a branch, an address or a predicate; the origin names the instruction and line that produced it |
+| `... (translated again with shared-memory exchanges: ...)`, `a shared write of byte B of R may race a read ...`, `... shared write may touch byte B of R, which role ... reads through an exchange`, `barrier B (count C) that orders its threads is also used ...` | the exchanges did not carry the value ("Exchanges"): no barrier of the role between the store and the load, two values stored, a race, another role's or an asynchronous write over the bytes, or a barrier whose id is used elsewhere with an arrive, another kind or count, or by another role |
 | `irreducible control flow beyond the node splitting budget`, `the loop at ... exit edges`, `N ret/exit`, `guarded ret`, `trap at line N is not reached by one conditional branch` | a control-flow shape outside the supported ones |
 | `a loop under a thread-varying condition (divergent loop)`, `a loop exits or continues under a thread-varying condition (divergent loop)`, `a spin on shared memory whose exit test differs between the threads that run it (divergent loop)` | a loop that some threads of a role run and others do not, or leave on other trips; a spin on shared memory ("Control flow") is translated where its threads share one exit test |
 | `warp-specialize dispatch (<item>): ...` | a TLX dispatch that does not match the protocol (a Triton change of its lowering) |

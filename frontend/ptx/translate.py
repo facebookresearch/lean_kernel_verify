@@ -179,6 +179,7 @@ from . import (  # noqa: E402
     sync,
     tma,
     tmem,
+    xchg,
 )
 
 DEFAULTS = {
@@ -268,25 +269,54 @@ def translate(ptx_text: str, entry: str, launch_records: list, pol: dict,
     variant (either family) refused because a data value reaches a root, without the policy
     gsync (and not opted out of it, `gsync` False), whose entry has a fetch-add the census
     reads as a work claim or a last-arriver ticket, is translated again with gsync and its
-    claims under the representative schedule (`auto_claims`): it keeps that translation if
-    it has no refusal, else the first refusal with why the claims did not carry it."""
+    claims under the representative schedule (`auto_claims`); one refused for data (a root,
+    or a warp-specialize decision) whose entry has an integer ld.shared, again with the
+    shared-memory exchanges (xchg.py; policy `exchanges`, absent: tried), with the claims
+    too if both apply. It keeps the first translation without a refusal, else the first
+    refusal with why each retry did not carry it."""
     facts = _translate_once(ptx_text, entry, launch_records, pol, module)
-    if (facts.refusals and pol.get("family") in ("ttgir", "cute") and "gsync" not in pol
+    if not (facts.refusals and _DATA_REFUSAL.search(facts.refusals[0]["msg"])):
+        return facts
+    claims = {"gsync": True, "claims": "representative"}
+    tries = []
+    if (pol.get("family") in ("ttgir", "cute") and "gsync" not in pol
             and _DATA_ROOT.search(facts.refusals[0]["msg"])
             and auto_claims(ptx_text, entry, pol, module)):  # fmt: skip
-        again = _translate_once(ptx_text, entry, launch_records,
-                                {**pol, "gsync": True, "claims": "representative"}, module)  # fmt: skip
+        tries.append(("the claims under the representative schedule", claims))
+    if "exchanges" not in pol and _exchanges(module or parse.parse(ptx_text), entry):
+        tries.append(("shared-memory exchanges", {"exchanges": True}))
+        if len(tries) == 2:
+            tries.append(("the claims and shared-memory exchanges",
+                          {**claims, "exchanges": True}))  # fmt: skip
+    notes = []
+    for what, extra in tries:
+        again = _translate_once(
+            ptx_text, entry, launch_records, {**pol, **extra}, module
+        )
         if not again.refusals:
             return again
-        if facts.refusals[0]["kind"] != "error":
-            facts.refusals = [dict(facts.refusals[0], msg=(
-                f"{facts.refusals[0]['msg']} (translated again with the claims under the "
-                f"representative schedule: {again.refusals[0]['msg']})"))]  # fmt: skip
+        notes.append(f"translated again with {what}: {again.refusals[0]['msg']}")
+    if notes and facts.refusals[0]["kind"] != "error":
+        facts.refusals = [dict(facts.refusals[0], msg=(
+            f"{facts.refusals[0]['msg']} ({'; '.join(notes)})"))]  # fmt: skip
     return facts
+
+
+def _exchanges(module, entry: str) -> bool:
+    """The entry has a ld.shared some exchange may give (xchg.py): an integer one."""
+    try:
+        fn = module.function(entry)
+    except KeyError:
+        return False
+    return any(re.fullmatch(r"ld\.shared(\.v[24])?\.[bsu](8|16|32|64)", i.opcode)
+               for i in fn.instructions())  # fmt: skip
 
 
 # A refusal of a data value at a root (interp.DataRoot's message, slice soundness).
 _DATA_ROOT = re.compile(r"\(slice soundness\)|becomes data")
+# ... or of a warp-specialize decision on data (interp.Translator.record_gate): the
+# refusals the exchanges may carry (xchg.py)
+_DATA_REFUSAL = re.compile(r"\(slice soundness\)|becomes data|depends on data")
 
 
 def auto_claims(ptx_text: str, entry: str, pol: dict, module=None) -> bool:
@@ -482,6 +512,8 @@ def guarded(facts, run) -> bool:
         raise
     except interp.Unsupported as e:
         facts.refusals.append({"kind": e.kind, "msg": str(e)})
+    except interp.E.Undefined as e:  # (exchanges: an undefined value reached KIR)
+        facts.refusals.append({"kind": "gap", "msg": str(e)})
     except (C.CfgError, R.RegionError) as e:
         facts.refusals.append({"kind": "gap", "msg": str(e)})
     except Exception as e:  # a PtxSyntaxError, bad inputs or a bug: refused, not raised
@@ -630,7 +662,8 @@ def _translate(
                  srclocs=srclocs, p1=p1, switches=switches,
                  captures={} if dispatch is not None else None,
                  gate_at=dispatch.gate if dispatch is not None else None,
-                 handoffs=handoffs)  # fmt: skip
+                 handoffs=handoffs, exchanges=bool(pol.get("exchanges")),
+                 xchg_protect=tuple(pol.get("xchg_protect") or ()))  # fmt: skip
     k.protocols = {r.k: r for r in regions}
     k.data_pred_ok = frozenset(pol.get("data_pred_ok") or ())
     k.counters = dict(pol.get("_counters") or {})
@@ -641,12 +674,13 @@ def _translate(
         k.gsync.claims = pol.get("claims") == "representative"
         k.gsync.channels = list(pol.get("relay_channels") or ())
         spins = k.gsync.spins if k.gsync.sync or k.gsync.spins else None
-    translators, first = [], None
+    translators, first, states = [], None, []
     for role in roles:
         try:
             warps = role_warps(role, facts.block[0] // 32)
             tree = R.build(cfg, role, spins, delays=True)
             got = _role(k, tree, role.name, warps[0], len(warps), pol, role.gate)
+            states += [(tr.name, tr.xs) for tr in got if tr.xs is not None]
         except interp.DataRoot as e:
             # the later roles' stores may put a handoff channel that carries the value; with
             # channels, a role that reads one may put another (KIR change 28)
@@ -671,6 +705,15 @@ def _translate(
         raise _Handoffs(first, {**(handoffs or {}), **channels})
     facts.barriers = mem.barriers(translators)
     interp.check_capture_barriers(k, mem.arrays)
+    if k.exchanges:
+        try:
+            xchg.check(k, states, mem.arrays)
+        except xchg.Protect as p:  # (raised once: with xchg_protect, check refuses)
+            again = Facts(entry)
+            _translate(again, ptx_text, entry, records,
+                       {**pol, "xchg_protect": p.runs}, handoffs, module)  # fmt: skip
+            facts.__dict__.update(again.__dict__)
+            return
     facts.clc = sync.finish(translators)
     facts.protocols = [
         (r, k.protocol_records[r.k]) for r in regions if r.k in k.protocol_records

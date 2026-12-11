@@ -26,12 +26,14 @@ offset keeps the capture under a KIR assume; one under elect.sync covers every l
 may be elected; a TMA landing through a packed sub-byte descriptor may touch any byte.
 Each arm of an if (on a uniform value or per warp) counts the default's fork barriers
 from the If. The op table's shared-memory writers are all covered: each has a kind of
-interp.SHARED_WRITERS and reaches a capture hook through the dispatch of its class and a
-P1-2 rule (bulk.py). A pointer captured as two 32-bit halves (AddressHalves: the high
-half an address's bits, interp.AddrBits) is the pointer again where the worker puts the
-halves together (expr.unsplit), a TMA descriptor's address the default wrote in its
-prologue too; halves that do not make the address stay data, and the high half is a
-capture like any other for the writes over it.
+interp.SHARED_WRITERS and reaches a capture hook and the shared-memory exchanges
+(xchg.py) through the dispatch of its class and a P1-2 rule (bulk.py). A pointer captured
+as two 32-bit halves (AddressHalves: the high half an address's bits, interp.AddrBits) is
+the pointer again where the worker puts the halves together (expr.unsplit), a TMA
+descriptor's address the default wrote in its prologue too; halves that do not make the
+address stay data, and the high half is a capture like any other for the writes over it.
+The default's exchange through shared memory is refused where partition1's TMA or bulk copy
+lands on its bytes.
 """
 
 import re
@@ -58,6 +60,7 @@ from ...frontend.ptx import (  # noqa: E402
     ops,
     tma as ptx_tma,
     translate as T,
+    xchg,
 )
 
 SRC = "/src"
@@ -195,10 +198,11 @@ def tma(at: int) -> str:
             f"[global_smem+{at}], [%rd6, {{%r20, %r20}}], [global_smem+64];\n")  # fmt: skip
 
 
-def reaches_a_hook(mn: str, cls: str) -> bool:
+def reaches_a_hook(mn: str, cls: str, exchanges: bool = False) -> bool:
     """mn, an op-table row of class cls, reaches _capture_store or _capture_clobber at a
     shared address through the dispatch Translator.execute takes for its class (event:
-    _capture_write, drop: _shared_drop)."""
+    _capture_write, drop: _shared_drop); with `exchanges`, xchg.store or xchg.clobber
+    instead (event: xchg.event, drop: _shared_drop)."""
     hits = []
     smem = E.var("%s:global_smem", 32)
     tma_ = SimpleNamespace(staging_store=lambda *a: None, close_staging=lambda *a: None)
@@ -208,18 +212,26 @@ def reaches_a_hook(mn: str, cls: str) -> bool:
                            _footprint=lambda *a: ("global_smem", 0, 16),
                            _capture_clobber=lambda *a, **kw: hits.append(mn),
                            _capture_store=lambda *a: hits.append(mn),
-                           _handoff_store=lambda *a: None, _tracked=lambda: True)  # fmt: skip
+                           _handoff_store=lambda *a: None, _tracked=lambda: True,
+                           xs=SimpleNamespace() if exchanges else None)  # fmt: skip
     tr = cast(interp.Translator, stub)  # only the attributes the two dispatchers read
     stub._capture_write = lambda i, mn, **kw: interp.Translator._capture_write(
         tr, i, mn, **kw
     )
+    stub._write_site = lambda i, mn: interp.Translator._write_site(tr, i, mn)
     i = SimpleNamespace(opcode=mn + ".b32", operands=(("mem", None),) * 3)
-    with mock.patch.object(cluster, "_address", lambda *a: smem):
+    logged = []
+    with mock.patch.object(cluster, "_address", lambda *a: smem), \
+            mock.patch.object(xchg, "store", lambda *a: logged.append(mn)), \
+            mock.patch.object(xchg, "clobber", lambda *a, **kw: logged.append(mn)):  # fmt: skip
         if cls == "event":
-            interp.Translator._capture_write(tr, i, mn)
+            if exchanges:
+                xchg.event(tr, i, mn)
+            else:
+                interp.Translator._capture_write(tr, i, mn)
         elif cls == "drop":
             interp.Translator._shared_drop(tr, i, mn)
-    return bool(hits)
+    return bool(logged if exchanges else hits)
 
 
 def reaches_p1_2(mn: str) -> bool:
@@ -634,6 +646,13 @@ class Captures(unittest.TestCase):
              and not reaches_a_hook(k, c)],
             [],
         )  # fmt: skip
+        # ... and the exchanges through the same dispatch (xchg.py; TMA tensor loads
+        # through capture_landing, mbarrier objects by their arrays in xchg.check)
+        self.assertEqual(
+            [k for k, c in rows if interp.shared_write(k) not in ("tma.load", "mbarrier")
+             and not reaches_a_hook(k, c, exchanges=True)],
+            [],
+        )  # fmt: skip
         self.assertEqual(
             [k for k, _c in rows
              if interp.shared_write(k) not in bulk.ELSEWHERE and not reaches_p1_2(k)],
@@ -826,6 +845,43 @@ class AddressHalves(unittest.TestCase):
                   E.bin("or", E.bin("shl", lo, E.const(32, 64)), hi),
                   E.bin("or", top, E.ext(E.trunc(a, 32), 64, True)), a):  # fmt: skip
             self.assertIsNone(E.unsplit(e))
+
+
+# the default's exchange through global_smem + 1024 + 4t across its own barrier 2
+# (xchg.py, frontend_ptx.md "Exchanges"): thread t stores t + n and reads thread t ^ 1's
+# value as the address of a store to x
+EXCHANGE = """
+    shl.b32 %r50, %r1, 2;
+    add.s32 %r51, %r30, %r50;
+    add.s32 %r52, %r1, %r20;
+    st.shared.b32 [%r51+1024], %r52;
+    barrier.sync 2, 128;
+    xor.b32 %r53, %r1, 1;
+    shl.b32 %r54, %r53, 2;
+    add.s32 %r55, %r30, %r54;
+    ld.shared.b32 %r56, [%r55+1024];
+    mul.wide.s32 %rd20, %r56, 4;
+    add.s64 %rd21, %rd1, %rd20;
+    st.global.b32 [%rd21], %r1;
+"""
+
+
+class Exchanges(unittest.TestCase):
+    def test_landings_of_another_role(self) -> None:
+        # partition1's TMA or bulk landing over the exchanged bytes [1024, 1536) may land
+        # at any time: the exchange is refused (the address data); elsewhere it stays
+        self.assertEqual(run(early=EXCHANGE).refusals, [])
+        bulk_ = ("    @{elect} cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes "
+                 "[global_smem+AT], [%rd1], 16, [global_smem+64];\n")  # fmt: skip
+        for late, hits in ((tma(1024), True), (tma(8192), False),
+                           (bulk_.replace("AT", "1520"), True),
+                           (bulk_.replace("AT", "1536"), False)):  # fmt: skip
+            with self.subTest(late=late, hits=hits):
+                f = run(early=EXCHANGE, late=late)
+                if hits:
+                    self.assertIn("data value from ld.shared", refusal(f))
+                else:
+                    self.assertEqual(f.refusals, [])
 
 
 if __name__ == "__main__":

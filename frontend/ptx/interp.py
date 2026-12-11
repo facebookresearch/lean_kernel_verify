@@ -289,6 +289,13 @@ class Kernel:
     # shared memory read (run_spin), the candidates of that translation
     counters: dict = field(default_factory=dict)
     counter_cands: set = field(default_factory=set)
+    # Shared-memory exchanges within a role (xchg.py, frontend_ptx.md "Exchanges"): the
+    # translation follows each role's st.shared / ld.shared thread by thread
+    exchanges: bool = False
+    # ... and, translated again (xchg.Protect), the bytes they read that writes without
+    # static bounds of other roles, or asynchronous ones, are assumed to miss: (reading
+    # role's (first warp, warps), region, lo, hi)
+    xchg_protect: tuple = ()
 
     @property
     def ncta(self) -> int:
@@ -499,6 +506,14 @@ class Translator:
         self.spins: dict = {}
         # the counter word's zeroing or add being run (_shared_drop)
         self._ctr_ok = None
+        # what the role's exchanges know of shared memory (xchg.State; Kernel.exchanges),
+        # else None; xs_trial: open _inert trials, which read no exchange
+        self.xs = None
+        self.xs_trial = 0
+        if k.exchanges:
+            from . import xchg  # (it imports this module)
+
+            self.xs = xchg.State(who=(w0, nw))
 
     # ---------------------------------------------------------------- basics
     def loc(self, i=None) -> str:
@@ -535,8 +550,15 @@ class Translator:
         """KIR JSON of a thread-uniform expression; its subexpressions computed by
         instructions (and those it uses twice) are bound by `let`s first."""
         e = _lowered(e)
+        if E.has_undef(e):
+            self.undefined()
         self._bind_deps([e])
         return E.to_json(e, self.names)
+
+    def undefined(self) -> NoReturn:
+        """A value of an undefined register reaches KIR (E.UNDEF, _select)."""
+        self.fail(self.cur, "a register value that a predicated write left unset on some "
+                            "threads reaches a root (exchanges)")  # fmt: skip
 
     def origins(self, x) -> dict:
         """The map of binding origins that holds x: the role's own (origin) if x reads a
@@ -579,6 +601,8 @@ class Translator:
             stmts, scope = self.hoist[-1][0], self.scopes[self.hoist[-1][2]]
         elif E.unsafe(x):  # it may stop the run: not ahead of a pending event
             self.flush()
+        if E.has_undef(x):
+            self.undefined()
         name = self.fresh("v")
         stmts.append(
             {
@@ -640,7 +664,10 @@ class Translator:
         """Forget the bindings of the innermost scope; the names made in it."""
         for x in self.scopes.pop():
             self.names.pop(x, None)
-        return set(self.created[mark:])
+        made = set(self.created[mark:])
+        if self.xs is not None:
+            self.xs.forget(made)
+        return made
 
     def require(self, cond, msg: str, op: str = "assert") -> None:
         """A condition the instruction's meaning depends on, checked by a KIR assert (per
@@ -803,6 +830,8 @@ class Translator:
         bound variable with the trailing zeros of its value (slot_facts: an address offset
         or mbarrier index read through the table stays exact)."""
         bound: dict = {}
+        # (a thread's value that reads an undefined register is undefined: E.UNDEF)
+        values = [E.undef(E.width(v)) if E.has_undef(v) else v for v in values]
         for v in values:
             if v not in bound:
                 b = bound[v] = self.bind(v, hint)
@@ -923,7 +952,8 @@ class Translator:
                 len(self.work_scopes), len(self.regions),
                 (self.nfresh, len(self.origin), dict(self.slot_iv), self.cur,
                  dict(self.iv_steps), dict(self.iv_affine)),
-                self.gs_bar, len(self.accessed), len(self.aligned_paths))  # fmt: skip
+                self.gs_bar, len(self.accessed), len(self.aligned_paths),
+                None if self.xs is None else self.xs.copy())  # fmt: skip
 
     def restore(self, snap, forget: bool = True) -> None:
         """Back to a snapshot (a loop translated again): the statement lists, bindings,
@@ -948,9 +978,12 @@ class Translator:
             bar,
             na,
             nal,
+            xs,
         ) = snap
         del self.accessed[na:]
         del self.aligned_paths[nal:]
+        if xs is not None:
+            self.xs = xs.copy()
         del self.work_scopes[nw:]
         del self.regions[nr:]
         self.stmts = stmts
@@ -1212,6 +1245,13 @@ class Translator:
     def _select(self, c, x, y, reg: str):
         if x is y:
             return x
+        if self.k.exchanges and (x is None) != (y is None):
+            # a register set on some threads only: undefined on the others (E.UNDEF), so
+            # that a shuffle or a store of the threads that set it keeps their values
+            v = x if y is None else y
+            if not isinstance(v, Data):
+                u = E.undef(E.width(v))
+                x, y = (v, u) if y is None else (u, v)
         if isinstance(x, Data) or isinstance(y, Data) or x is None or y is None:
             return Data(f"{reg} merged at {self.loc()} with a value outside the model")
         return E.select(c, x, y)
@@ -1314,6 +1354,7 @@ class Translator:
             return
         cj = None if E.is_const(g) else self.json(g)
         saved, self.stmts = self.stmts, []
+        xs0 = None if self.xs is None or cj is None else self.xs.copy()
         mark = self.push_scope()
         self.regions.append(("gate", 1))
         self.uconds.append(g)
@@ -1324,6 +1365,8 @@ class Translator:
         self.uconds.pop()
         self.regions.pop()
         self.pop_scope(mark)
+        if xs0 is not None and self.xs is not None:  # the region may not run
+            self.xs = xs0.merged(self.xs, xs0)
         body, self.stmts = self.stmts, saved
         if cj is None:
             self.stmts += body
@@ -1352,6 +1395,7 @@ class Translator:
         refusal to the branch condition (as before the trials)."""
         if not self._tried(node, c):
             return False
+        f0 = self.forks  # (the arms' writes are made at this fork count or a later one)
         snap = self.snapshot()
         base = (snap[0], snap[1], snap[8])  # statements, barrier uses, work events
 
@@ -1368,6 +1412,7 @@ class Translator:
         for seq, m in ((node.then, c), (node.else_, None if c is None else E.not1(c))):
             self.env = dict(env0)
             self.mask = saved if m is None else E.and1(saved, m)
+            self.xs_trial += 1
             try:
                 self.run(seq, stop=emitted)
                 self.flush()
@@ -1378,6 +1423,7 @@ class Translator:
                 arms.append(e)
             finally:
                 self.mask = saved
+                self.xs_trial -= 1
             made.update(self.created[snap[5] :])
             aligned += self.aligned_paths[snap[14] :]
             self.restore(snap, forget=False)  # a trial that succeeds keeps its values
@@ -1385,6 +1431,11 @@ class Translator:
         if all(isinstance(a, dict) for a in arms):
             self.aligned_paths += aligned
             self.env = dict(env0)
+            if self.xs is not None:  # (the trials' writes are not followed)
+                from . import xchg  # (it imports this module)
+
+                if xchg.writes_shared(node.then) or xchg.writes_shared(node.else_):
+                    self.xs.havoc(range(f0, self.forks + 1))
             for r in self._live(node):
                 x, y = arms[0].get(r), arms[1].get(r)
                 self.env[r] = (self._select(c, x, y, r) if c is not None else x if x is y
@@ -1434,18 +1485,22 @@ class Translator:
         cj = self.json(c)  # before the branches, which may reuse its lets
         self.region_cond[id(node)] = c
         env0, f0 = self.env, self.forks
+        xs0 = None if self.xs is None else self.xs.copy()
         self.uconds.append(c)
         try:
             then_s, env_t, loc_t = self._branch(node, 1, node.then, env0)
         finally:
             self.uconds.pop()
         f1, self.forks = self.forks, f0
+        xs_t, self.xs = self.xs, xs0
         self.uconds.append(E.not1(c))
         try:
             else_s, env_e, loc_e = self._branch(node, 0, node.else_, env0)
         finally:
             self.uconds.pop()
         self.forks = max(f1, self.forks)
+        if xs0 is not None and xs_t is not None and self.xs is not None:
+            self.xs = xs0.merged(xs_t, self.xs)
         self.env = dict(env0)
         self.cur = node.branch
         pre = []
@@ -1563,6 +1618,8 @@ class Translator:
             except _Widen:
                 self.restore(snap)
                 self._handoff_candidates(cands)
+        if self.xs is not None:
+            self.xs.after_loop()
         # After the loop its induction variables' slots hold an exit value, at most one
         # step past a trip's: no longer related to each other (a variable of its own)
         self.iv_steps = {
@@ -1685,6 +1742,15 @@ class Translator:
                 # learned from the body: the seed) will do.
                 w = _reg_width(self.k.fn.regs.get(r, "b32"))
                 v = seed if seed is not None else E.const(0, w)
+            undefined = v is None or (not isinstance(v, Data) and E.has_undef(v))
+            if undefined and self.k.exchanges and kind != "data":
+                # Undefined on entry (on some threads at least), set on some threads in
+                # the body (a predicated ld.shared of a cross-warp reduction): undefined at
+                # the header of every trip (E.UNDEF, any value), so the threads that set it
+                # before reading it keep their values (_select)
+                slots.append(None)
+                env[r] = E.undef(_reg_width(self.k.fn.regs.get(r, "b32")))
+                continue
             if kind is None and self.carried_symbol(node, r, v):
                 kinds[k] = kind = "sym"
             if isinstance(v, Data) or v is None or kind in ("data", "sym"):
@@ -1748,8 +1814,12 @@ class Translator:
         self.loops.append(_Loop(carried, slots, kinds, caps, seeds, live, go,
                                 counted[4] if counted else None, exits, ivs, iv_steps,
                                 budget, loose))  # fmt: skip
+        if self.xs is not None:
+            self.xs.enter_body()
         try:
             self.run(node.body, inherit=False, fields=self._loop_work(node))
+            if self.xs is not None:
+                self._leave_body()
         finally:
             self.loops.pop()
             self.hoist.pop()
@@ -1766,6 +1836,17 @@ class Translator:
         """The header value of a register a loop carries without a slot: data, or (kind
         "sym": carried_symbol) the P0-6 pass's symbol."""
         return Data(f"{r} carried by the loop at {self.loc()}")
+
+    def _leave_body(self) -> None:
+        """The exchanges at the end of a loop body (xchg.State.leave_body)."""
+        from . import xchg  # (it imports this module)
+
+        if self.xs is None:
+            return
+        try:
+            self.xs.leave_body()
+        except xchg.Race as e:
+            self.fail(self.cur, e.why())
 
     def _loop_work(self, node) -> dict:
         """The work fields a loop body starts with: those the enclosing region defined
@@ -2959,6 +3040,11 @@ class Translator:
                 return
             if self._handoff_load(i, mn):
                 return
+            if mn == "ld.shared" and self.xs is not None:
+                from . import xchg  # (it imports this module)
+
+                if xchg.load(self, i):
+                    return
             kind = (
                 WarpData if self._warp_load(i, mn) or self._warp_float(i, mn) else Data
             )
@@ -2969,6 +3055,10 @@ class Translator:
             self.k.mem.execute(self, i, mn)
             if mn.startswith(("bar.red.", "barrier.red.")):  # a bar.sync with a result
                 self._barrier_red(i, mn)
+            if cls == "event" and self.xs is not None:
+                from . import xchg  # (it imports this module)
+
+                xchg.event(self, i, mn)
             return
         base = mn.split(".")[0]
         if base in ("elect", "shfl", "vote", "redux"):
@@ -2999,6 +3089,13 @@ class Translator:
             and self._counter_add(i, mn, maybe)
         ):
             self._ctr_ok = i
+        if kind is not None and self.xs is not None:
+            from . import xchg  # (it imports this module)
+
+            if kind == "st.shared":
+                xchg.store(self, i, maybe)
+            else:  # stmatrix, atom/red.shared
+                xchg.clobber_site(self, i, self._write_site(i, mn))
         if kind in ("st.shared", "stmatrix"):
             self._handoff_store(i, maybe)
         if kind == "st.shared":
@@ -3426,38 +3523,49 @@ class Translator:
         CTAs (multicast), as one into a mapa address does."""
         from . import cluster  # (it imports this module)
 
+        remote = remote or isinstance(a, cluster.Remote)
+        if self.xs is not None:
+            from . import xchg
+
+            xchg.clobber(self, i, a, nbytes, asynchronous=True, remote=remote)
         if self._tracked():
-            remote = remote or isinstance(a, cluster.Remote)
             self._capture_clobber(i, a, nbytes, True, remote)
 
     def _capture_write(self, i, mn: str, checked: bool = False) -> None:
         """The shared bytes a write of shared memory (shared_write) but st.shared
-        (_capture_store) may touch, at its address operand, for the captures and the
-        handoff channels (_capture_clobber; `checked`: the caller checked the channels,
-        _handoff_store): a generic st/atom/red at a shared address; atom/red.shared;
+        (_capture_store) may touch (_write_site), for the captures and the handoff
+        channels (_capture_clobber; `checked`: the caller checked the channels,
+        _handoff_store). TMA tensor loads report theirs (tma.py); mbarrier objects are
+        checked by their arrays after every role (check_capture_barriers)."""
+        tracked = self.k.captures is not None or (self.k.handoffs and not checked)
+        tracked = tracked or bool(self.k.counters)
+        if not tracked:
+            return None
+        site = self._write_site(i, mn)
+        if site is None:
+            return None
+        a, nbytes, asynchronous, remote = site
+        return self._capture_clobber(i, a, nbytes, asynchronous=asynchronous,
+                                     remote=remote, checked=checked)  # fmt: skip
+
+    def _write_site(self, i, mn: str):
+        """(address, bytes per executing thread, asynchronous, remote) of a write of
+        shared memory (shared_write) but st.shared, TMA tensor loads and mbarrier objects,
+        at its address operand: a generic st/atom/red at a shared address; atom/red.shared;
         stmatrix (each address-giving lane: a 16-byte row); cp.async and bulk copies and
         reduces into shared memory (asynchronous; multicast, or into another CTA: remote);
         st.async/red.async (remote); a CLC response (asynchronous; multicast: remote);
         tcgen05.alloc's address slot; tensormap.replace of a staging buffer;
-        mbarrier.inval. TMA tensor loads report theirs (tma.py); mbarrier objects are
-        checked by their arrays after every role (check_capture_barriers)."""
+        mbarrier.inval. None for the others and for a generic write of global memory."""
         from . import cluster  # (it imports this module)
 
         kind, ops_, mem = shared_write(mn), i.operands, self.k.mem
-        tracked = self.k.captures is not None or (self.k.handoffs and not checked)
-        tracked = tracked or bool(self.k.counters)
-        if kind is None or not tracked:
-            return None
         if kind in ("st.async", "red.cluster", "cp.async", "bulk.load", "bulk.cluster"):
             a = cluster._address(self, ops_[0])
             if kind in ("st.async", "red.cluster"):
-                return self._capture_clobber(
-                    i, a, access_bytes(i.opcode), asynchronous=True, remote=True
-                )
+                return a, access_bytes(i.opcode), True, True
             remote = "multicast" in mn or isinstance(a, cluster.Remote)
-            return self._capture_clobber(
-                i, a, self.copy_size(i), asynchronous=True, remote=remote
-            )
+            return a, self.copy_size(i), True, remote
         if kind in ("generic", "atom.shared"):
             a = mem.address(self, ops_[1 if mn.startswith("atom") else 0])
             # generic: a shared address only (a global one writes no shared memory); at
@@ -3465,13 +3573,17 @@ class Translator:
             if (kind == "generic" and not isinstance(a, Data)
                     and not any(v[:3] in ("%s:", "%S:") for v in E.free_vars(a))):  # fmt: skip
                 return None
-            return self._capture_clobber(i, a, access_bytes(i.opcode))
+            return a, access_bytes(i.opcode), False, False
         sizes = {"stmatrix": 16, "clc": 16, "tcgen05.alloc": 4,
                  "tensormap.replace": 128, "mbarrier.inval": 8}  # fmt: skip
         if kind in sizes:
-            a, clc = mem.address(self, ops_[0]), kind == "clc"
-            return self._capture_clobber(i, a, sizes[kind], asynchronous=clc,
-                                         remote=clc and "multicast" in mn, checked=checked)  # fmt: skip
+            clc = kind == "clc"
+            return (
+                mem.address(self, ops_[0]),
+                sizes[kind],
+                clc,
+                clc and "multicast" in mn,
+            )
         return None
 
     # ------------------------------------------- handoffs through shared memory

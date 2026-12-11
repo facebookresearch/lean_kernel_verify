@@ -1,0 +1,581 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+#
+# This source code is licensed under the MIT license found in the
+# LICENSE file in the root directory of this source tree.
+
+"""Tests of the shared-memory exchanges within a role (frontend/ptx/xchg.py, its hooks in
+interp.py, translate.py's retry; frontend_ptx.md "Exchanges"), through translate().
+
+    python3 -I tests/ptx/test_xchg.py      (or the buck target :test_xchg)
+
+Values (fixtures evaluate()): a layout conversion (each thread stores meta[tid], reads its
+neighbour's after a barrier: a thread table), a broadcast (thread 0 stores a byte of a
+uniform predicate, everyone branches on it: one value), a cross-warp reduction (each
+warp's lane 0 stores its warp's sum; two threads load the partials into a register no
+other thread set, a shuffle adds them, thread 0 stores the total: the undefined lanes
+never matter), two threads storing one value in two orders of an add (known), the same
+store in both arms of a uniform `if` (known), a store, a barrier and a load in each trip of
+a loop, vector stores read back through a wider vector load. Refusals (the first
+translation's refusal kept, with why the exchanges did not carry it): no barrier between
+another thread's store and the load, a barrier of fewer threads than the role or under a
+lane condition, a write-after-read race in one barrier interval and across a loop's back
+edge, two threads storing different values, different stores in the two arms of an `if`, a
+store before a loop read in it, a value set on some threads only that reaches an address, an
+asynchronous write (cp.async) or an mbarrier object over the exchanged bytes. The retry:
+translate() without the policy key translates such a variant again with exchanges; with
+`exchanges` False it keeps the refusal.
+"""
+
+import sys
+import unittest
+from pathlib import Path
+from types import ModuleType
+
+if __package__ in (None, ""):
+    sys.dont_write_bytecode = True
+    _root = ModuleType("lkv_root")
+    _root.__path__ = [str(Path(__file__).resolve().parents[2])]
+    sys.modules["lkv_root"] = _root
+    __package__ = "lkv_root.tests.ptx"  # noqa: A001
+
+from ...frontend.ptx import expr as E, xchg  # noqa: E402
+from .fixtures.kernels import evaluate, kir_errors, run  # noqa: E402
+
+PRE = """
+    mov.u32 %r1, %tid.x;
+    ld.param.u64 %rd1, [k_param_0];
+    ld.param.u64 %rd2, [k_param_1];
+    mov.u32 %r30, smem;
+"""
+# meta[tid] into %r2
+LOAD = """
+    mul.wide.u32 %rd3, %r1, 4;
+    add.s64 %rd4, %rd2, %rd3;
+    ld.global.b32 %r2, [%rd4];
+"""
+# x[%r9] = tid
+SCATTER = """
+    mul.wide.s32 %rd5, %r9, 4;
+    add.s64 %rd6, %rd1, %rd5;
+    st.global.b32 [%rd6], %r1;
+    ret;
+"""
+# smem[tid] = %r2; {barrier}; %r9 = smem[(tid + 1) % 64]
+CONVERT = """
+    shl.b32 %r3, %r1, 2;
+    add.s32 %r4, %r30, %r3;
+    st.shared.b32 [%r4], %r2;
+{barrier}
+    add.s32 %r5, %r1, 1;
+    and.b32 %r6, %r5, 63;
+    shl.b32 %r7, %r6, 2;
+    add.s32 %r8, %r30, %r7;
+    ld.shared.b32 %r9, [%r8];
+"""
+META = [(7 * n) % 64 for n in range(64)]
+NOT_CARRIED = "translated again with shared-memory exchanges"
+
+
+def go(body, threads=64, **pol):
+    return run(PRE + body, ptrs=("x", "meta"), threads=threads, **pol)
+
+
+def stores(f, meta=META, n=1):
+    """{thread order index: [offsets]} of the role's gstores, in trace order."""
+    return [
+        t[2] for t in evaluate(f, {"n": n}, metadata={"meta": meta}) if t[0] == "gstore"
+    ]
+
+
+def flat(offsets):
+    return [o for x in offsets for o in x]
+
+
+class Values(unittest.TestCase):
+    def check(self, f, want, **kw):
+        self.assertEqual(f.refusals, [])
+        self.assertEqual(kir_errors(f), [])
+        self.assertEqual(sorted(flat(stores(f, **kw))), sorted(want))
+
+    def test_layout_conversion(self):
+        f = go(LOAD + CONVERT.format(barrier="    bar.sync 0;") + SCATTER)
+        self.check(f, [META[(t + 1) % 64] for t in range(64)])
+        f = go(LOAD + CONVERT.format(barrier="    barrier.sync 2, 64;") + SCATTER)
+        self.check(f, [META[(t + 1) % 64] for t in range(64)])
+
+    def test_broadcast_of_a_byte(self):
+        body = (
+            """
+    ld.global.b32 %r2, [%rd2];
+    setp.eq.s32 %p1, %r2, 3;
+    selp.u16 %rs1, 1, 0, %p1;
+    setp.eq.s32 %p2, %r1, 0;
+    @%p2 st.shared.b8 [%r30+4], %rs1;
+    bar.sync 0;
+    ld.shared.u8 %rs2, [%r30+4];
+    setp.ne.s16 %p3, %rs2, 0;
+    @!%p3 bra $DONE;
+    mov.u32 %r9, 5;
+"""
+            + SCATTER.replace("    ret;\n", "")
+            + """
+$DONE:
+    ret;
+"""
+        )
+        f = go(body)
+        self.assertEqual(f.refusals, [])
+        self.assertEqual(kir_errors(f), [])
+        # one KIR `if` on the uniform flag (no per-thread value)
+        self.assertEqual(flat(stores(f, meta=[3])), [5] * 64)
+        self.assertEqual(stores(f, meta=[4]), [])
+
+    def test_cross_warp_reduction(self):
+        body = (
+            LOAD
+            + """
+    and.b32 %r10, %r1, 31;
+    shr.u32 %r11, %r1, 5;
+    redux.sync.add.s32 %r3, %r2, -1;
+    shl.b32 %r12, %r11, 2;
+    add.s32 %r13, %r30, %r12;
+    setp.eq.s32 %p1, %r10, 0;
+    @%p1 st.shared.b32 [%r13], %r3;
+    bar.sync 0;
+    setp.lt.u32 %p2, %r1, 2;
+    shl.b32 %r14, %r1, 2;
+    add.s32 %r15, %r30, %r14;
+    @%p2 ld.shared.b32 %r4, [%r15];
+    shfl.sync.bfly.b32 %r5, %r4, 1, 31, -1;
+    add.s32 %r6, %r5, %r4;
+    setp.eq.s32 %p3, %r1, 0;
+    @%p3 st.shared.b32 [%r30], %r6;
+    bar.sync 0;
+    ld.shared.b32 %r9, [%r30];
+"""
+            + SCATTER
+        )
+        f = go(body)
+        self.check(f, [sum(META)] * 64)
+
+    def test_reduction_in_one_warp(self):
+        # lanes 0 and 1 hold the partials (lane tables: a lane's value that reads the
+        # register's undefined lanes is undefined, never bound), thread 0 the total
+        body = (
+            LOAD
+            + """
+    and.b32 %r10, %r1, 31;
+    setp.lt.u32 %p2, %r10, 2;
+    shl.b32 %r14, %r10, 2;
+    add.s32 %r15, %r30, %r14;
+    @%p2 st.shared.b32 [%r15], %r2;
+    bar.sync 0;
+    @%p2 ld.shared.b32 %r4, [%r15];
+    shfl.sync.bfly.b32 %r5, %r4, 1, 31, -1;
+    add.s32 %r6, %r5, %r4;
+    setp.eq.s32 %p3, %r1, 0;
+    @%p3 st.shared.b32 [%r30+8], %r6;
+    bar.sync 0;
+    ld.shared.b32 %r9, [%r30+8];
+"""
+            + SCATTER
+        )
+        self.check(go(body, threads=32), [META[0] + META[1]] * 32)
+
+    def test_cross_warp_reduction_in_a_loop(self):
+        # the partials' register, set on two threads only, is carried by the loop
+        body = (
+            LOAD
+            + """
+    and.b32 %r10, %r1, 31;
+    shr.u32 %r11, %r1, 5;
+    shl.b32 %r12, %r11, 2;
+    add.s32 %r13, %r30, %r12;
+    setp.eq.s32 %p1, %r10, 0;
+    setp.lt.u32 %p2, %r1, 2;
+    shl.b32 %r14, %r1, 2;
+    add.s32 %r15, %r30, %r14;
+    setp.eq.s32 %p3, %r1, 0;
+    mov.u32 %r40, 0;
+$L:
+    add.s32 %r16, %r2, %r40;
+    redux.sync.add.s32 %r3, %r16, -1;
+    bar.sync 0;
+    @%p1 st.shared.b32 [%r13], %r3;
+    bar.sync 0;
+    @%p2 ld.shared.b32 %r4, [%r15];
+    shfl.sync.bfly.b32 %r5, %r4, 1, 31, -1;
+    add.s32 %r6, %r5, %r4;
+    bar.sync 0;
+    @%p3 st.shared.b32 [%r30], %r6;
+    bar.sync 0;
+    ld.shared.b32 %r9, [%r30];
+    mul.wide.s32 %rd5, %r9, 4;
+    add.s64 %rd6, %rd1, %rd5;
+    st.global.b32 [%rd6], %r1;
+    add.s32 %r40, %r40, 1;
+    setp.lt.s32 %p9, %r40, 2;
+    @%p9 bra $L;
+    ret;
+"""
+        )
+        f = go(body)
+        self.check(f, [sum(META)] * 64 + [sum(META) + 64] * 64)
+
+    def test_one_value_in_two_orders(self):
+        # threads 0 and 1 both store meta[0] + meta[1], as a + b and as b + a
+        body = (
+            """
+    ld.global.b32 %r2, [%rd2];
+    ld.global.b32 %r3, [%rd2+4];
+    setp.eq.s32 %p1, %r1, 0;
+    selp.b32 %r4, %r2, %r3, %p1;
+    selp.b32 %r5, %r3, %r2, %p1;
+    add.s32 %r6, %r4, %r5;
+    setp.lt.u32 %p2, %r1, 2;
+    @%p2 st.shared.b32 [%r30], %r6;
+    bar.sync 0;
+    ld.shared.b32 %r9, [%r30];
+"""
+            + SCATTER
+        )
+        self.check(go(body), [META[0] + META[1]] * 64)
+
+    def test_same_store_in_both_arms(self):
+        body = (
+            LOAD
+            + """
+    ld.param.b32 %r20, [k_param_2];
+    shl.b32 %r3, %r1, 2;
+    add.s32 %r4, %r30, %r3;
+    setp.gt.s32 %p1, %r20, 0;
+    @%p1 bra $T;
+    st.shared.b32 [%r4], %r2;
+    bra.uni $J;
+$T:
+    st.shared.b32 [%r4], %r2;
+$J:
+    bar.sync 0;
+"""
+            + CONVERT.split("{barrier}")[1]
+            + SCATTER
+        )
+        f = go(body, scalars=("n",))
+        self.check(f, [META[(t + 1) % 64] for t in range(64)])
+
+    def test_exchange_in_each_trip(self):
+        body = (
+            LOAD
+            + """
+    mov.u32 %r40, 0;
+$L:
+    add.s32 %r2, %r2, %r40;
+    bar.sync 0;
+"""
+            + CONVERT.format(barrier="    bar.sync 0;")
+            + """
+    mul.wide.s32 %rd5, %r9, 4;
+    add.s64 %rd6, %rd1, %rd5;
+    st.global.b32 [%rd6], %r1;
+    add.s32 %r40, %r40, 1;
+    setp.lt.s32 %p9, %r40, 2;
+    @%p9 bra $L;
+    ret;
+"""
+        )
+        f = go(body)
+        self.assertEqual(f.refusals, [])
+        self.assertEqual(kir_errors(f), [])
+        # trip 0 stores at meta[t + 1], trip 1 at meta[t + 1] + 0 + 1 (r2 += 0, then 1)
+        want = [META[(t + 1) % 64] for t in range(64)]
+        want += [META[(t + 1) % 64] + 1 for t in range(64)]
+        self.assertEqual(sorted(flat(stores(f))), sorted(want))
+
+    def test_vector_store_and_wider_load(self):
+        # each thread stores meta[tid] and 2 * meta[tid] as a v2; tid reads back the v4 of
+        # the 16 bytes starting at its own pair (an even thread: its pair and the next)
+        body = (
+            LOAD
+            + """
+    shl.b32 %r21, %r2, 1;
+    shl.b32 %r3, %r1, 3;
+    add.s32 %r4, %r30, %r3;
+    st.shared.v2.b32 [%r4], {%r2, %r21};
+    bar.sync 0;
+    and.b32 %r5, %r1, 62;
+    shl.b32 %r6, %r5, 3;
+    add.s32 %r7, %r30, %r6;
+    ld.shared.v4.b32 {%r22, %r23, %r24, %r9}, [%r7];
+"""
+            + SCATTER
+        )
+        self.check(go(body), [2 * META[(t & 62) + 1] for t in range(64)])
+
+    def test_elements_of_other_widths(self):
+        # halves stored as a v2.b16 read back as one b32; a b32 read back as its halves
+        body = (
+            LOAD
+            + """
+    cvt.u16.u32 %rs1, %r2;
+    shr.u32 %r16, %r2, 16;
+    cvt.u16.u32 %rs2, %r16;
+    shl.b32 %r3, %r1, 2;
+    add.s32 %r4, %r30, %r3;
+    st.shared.v2.b16 [%r4], {%rs1, %rs2};
+    bar.sync 0;
+    add.s32 %r5, %r1, 1;
+    and.b32 %r6, %r5, 63;
+    shl.b32 %r7, %r6, 2;
+    add.s32 %r8, %r30, %r7;
+    ld.shared.b32 %r9, [%r8];
+"""
+            + SCATTER
+        )
+        self.check(go(body), [META[(t + 1) % 64] for t in range(64)])
+        body = (
+            LOAD
+            + CONVERT.split("{barrier}")[0]
+            + """
+    bar.sync 0;
+    add.s32 %r5, %r1, 1;
+    and.b32 %r6, %r5, 63;
+    shl.b32 %r7, %r6, 2;
+    add.s32 %r8, %r30, %r7;
+    ld.shared.u16 %rs3, [%r8];
+    ld.shared.u16 %rs4, [%r8+2];
+    cvt.u32.u16 %r17, %rs3;
+    cvt.u32.u16 %r18, %rs4;
+    shl.b32 %r19, %r18, 16;
+    or.b32 %r9, %r17, %r19;
+"""
+            + SCATTER
+        )
+        self.check(go(body), [META[(t + 1) % 64] for t in range(64)])
+
+
+class Refusals(unittest.TestCase):
+    def refused(self, body, why=NOT_CARRIED, threads=64, **pol):
+        f = go(body, threads=threads, **pol)
+        self.assertEqual(len(f.refusals), 1, f.refusals)
+        msg = f.refusals[0]["msg"]
+        self.assertIn("(slice soundness)", msg)
+        self.assertIn(why, msg)
+        return msg
+
+    def test_no_barrier(self):
+        self.refused(LOAD + CONVERT.format(barrier="") + SCATTER)
+
+    def test_barrier_of_fewer_threads(self):
+        self.refused(LOAD + CONVERT.format(barrier="    bar.sync 1, 32;") + SCATTER)
+
+    def test_strong_load(self):
+        # a volatile load of the exchanged element is data (a weak one beside it makes the
+        # retry run)
+        convert = CONVERT.format(barrier="    bar.sync 0;").replace(
+            "ld.shared.b32 %r9, [%r8];",
+            "ld.shared.b32 %r10, [%r4];\n    ld.volatile.shared.b32 %r9, [%r8];",
+        )
+        self.refused(LOAD + convert + SCATTER)
+        weak = convert.replace("ld.volatile.shared.b32", "ld.shared.b32")
+        self.assertEqual(go(LOAD + weak + SCATTER).refusals, [])
+
+    def test_barrier_id_no_constant(self):
+        # (the id a parameter: which barrier it is, and who else uses it, is not known)
+        barrier = "    ld.param.b32 %r20, [k_param_2];\n    bar.sync %r20;"
+        self.refused(LOAD + CONVERT.format(barrier=barrier) + SCATTER)
+
+    def test_barrier_of_one_warp(self):
+        # (a condition uniform in each warp: bar.sync is .aligned)
+        barrier = """
+    setp.lt.u32 %p7, %r1, 32;
+    @!%p7 bra $C;
+    bar.sync 0;
+$C:"""
+        self.refused(LOAD + CONVERT.format(barrier=barrier) + SCATTER)
+
+    def test_write_after_read_race(self):
+        body = (LOAD + CONVERT.format(barrier="    bar.sync 0;")
+                + "    st.shared.b32 [%r4], %r9;\n" + SCATTER)  # fmt: skip
+        self.refused(body, "may race a read by another thread")
+
+    def test_stmatrix_rows(self):
+        # after the reads, one interval: a stmatrix writes the 16-byte rows its lanes 0-7
+        # address (the other lanes' addresses, inside the exchanged bytes, are ignored);
+        # rows over the exchanged bytes race the reads
+        def body(row):
+            return (LOAD + CONVERT.format(barrier="    bar.sync 0;") + f"""
+    and.b32 %r20, %r1, 31;
+    setp.lt.u32 %p6, %r20, 8;
+    shl.b32 %r21, %r20, 4;
+    add.s32 %r22, %r21, {row};
+    selp.b32 %r23, %r22, 0, %p6;
+    add.s32 %r24, %r30, %r23;
+    mov.b32 %r25, 0;
+    stmatrix.sync.aligned.m8n8.x1.shared.b16 [%r24], {{%r25}};
+""" + SCATTER)  # fmt: skip
+
+        f = go(body(1024))
+        self.assertEqual(f.refusals, [])
+        self.assertEqual(
+            sorted(flat(stores(f))), sorted(META[(t + 1) % 64] for t in range(64))
+        )
+        self.refused(body(0), "may race a read by another thread")
+
+    def test_race_with_the_previous_trip(self):
+        # no barrier between a trip's read and the next trip's store
+        body = (
+            LOAD
+            + """
+    mov.u32 %r40, 0;
+$L:
+"""
+            + CONVERT.format(barrier="    bar.sync 0;")
+            + """
+    mul.wide.s32 %rd5, %r9, 4;
+    add.s64 %rd6, %rd1, %rd5;
+    st.global.b32 [%rd6], %r1;
+    add.s32 %r40, %r40, 1;
+    setp.lt.s32 %p9, %r40, 2;
+    @%p9 bra $L;
+    ret;
+"""
+        )
+        self.refused(body, "a read of the previous trip")
+
+    def test_two_values_in_one_interval(self):
+        body = (
+            """
+    setp.lt.u32 %p2, %r1, 2;
+    @%p2 st.shared.b32 [%r30], %r1;
+    bar.sync 0;
+    ld.shared.b32 %r9, [%r30];
+"""
+            + SCATTER
+        )
+        self.refused(body)
+
+    def test_different_stores_in_the_arms(self):
+        body = (
+            LOAD
+            + """
+    ld.param.b32 %r20, [k_param_2];
+    shl.b32 %r3, %r1, 2;
+    add.s32 %r4, %r30, %r3;
+    setp.gt.s32 %p1, %r20, 0;
+    @%p1 bra $T;
+    st.shared.b32 [%r4], %r2;
+    bra.uni $J;
+$T:
+    st.shared.b32 [%r4], %r1;
+$J:
+    bar.sync 0;
+"""
+            + CONVERT.split("{barrier}")[1]
+            + SCATTER
+        )
+        self.refused(body)
+
+    def test_store_before_the_loop(self):
+        body = (
+            LOAD
+            + CONVERT.split("{barrier}")[0]
+            + """
+    bar.sync 0;
+    mov.u32 %r40, 0;
+$L:
+"""
+            + CONVERT.split("{barrier}")[1]
+            + """
+    mul.wide.s32 %rd5, %r9, 4;
+    add.s64 %rd6, %rd1, %rd5;
+    st.global.b32 [%rd6], %r1;
+    add.s32 %r40, %r40, 1;
+    setp.lt.s32 %p9, %r40, 2;
+    @%p9 bra $L;
+    ret;
+"""
+        )
+        self.refused(body)
+
+    def test_value_set_on_some_threads(self):
+        # threads 0 and 1 load the partials; every thread stores through the register
+        body = (
+            LOAD
+            + """
+    st.shared.b32 [%r30], %r2;
+    bar.sync 0;
+    setp.lt.u32 %p2, %r1, 2;
+    @%p2 ld.shared.b32 %r9, [%r30];
+"""
+            + SCATTER
+        )
+        msg = self.refused(body)
+        self.assertNotIn("Undefined", msg)
+
+    def test_asynchronous_write_of_the_bytes(self):
+        # issued before a barrier, it may still land after the store (check); in the
+        # stores' interval it makes the byte unknown; after the reads it races them
+        cp = "    cp.async.ca.shared.global [%r30+8], [%rd1], 4;\n"
+        convert = CONVERT.format(barrier="    bar.sync 0;")
+        self.refused(cp + "    bar.sync 0;\n" + LOAD + convert + SCATTER,
+                     "an asynchronous or remote shared write (cp.async.ca.shared.global at "
+                 "PTX line 23) may touch byte 8")  # fmt: skip
+        self.refused(cp + LOAD + convert + SCATTER)
+        self.refused(LOAD + convert + cp + SCATTER, "may race a read by another thread")
+
+    def test_mbarrier_array_over_the_bytes(self):
+        init = """
+    setp.eq.s32 %p8, %r1, 0;
+    @%p8 mbarrier.init.shared::cta.b64 [%r30+16], 1;
+    bar.sync 0;
+"""
+        self.refused(init + LOAD + CONVERT.format(barrier="    bar.sync 0;") + SCATTER,
+                     "lies in an mbarrier array")  # fmt: skip
+
+
+class Assumes(unittest.TestCase):
+    def test_write_without_static_bytes(self):
+        # after the reads, one interval: a store at smem + 4n (n a parameter) may meet the
+        # read bytes [0, 256): assumed to miss them (the role stops where it meets them)
+        body = (LOAD + CONVERT.format(barrier="    bar.sync 0;") + """
+    ld.param.b32 %r20, [k_param_2];
+    shl.b32 %r21, %r20, 2;
+    add.s32 %r22, %r30, %r21;
+    st.shared.b32 [%r22], %r1;
+""" + SCATTER)  # fmt: skip
+        f = go(body)
+        self.assertEqual(f.refusals, [])
+        self.assertEqual(kir_errors(f), [])
+        miss = (
+            "a shared write misses the bytes [0, 256) the role read through an exchange"
+        )
+        for n, met in ((64, False), (-1, False), (63, True), (0, True)):
+            trace = evaluate(f, {"n": n}, metadata={"meta": META})
+            self.assertEqual(any(t[0] == "assume" and t[1].startswith(miss) for t in trace),
+                             met, n)  # fmt: skip
+
+
+class Retry(unittest.TestCase):
+    def test_retry_only_without_the_key(self):
+        body = LOAD + CONVERT.format(barrier="    bar.sync 0;") + SCATTER
+        self.assertEqual(go(body).refusals, [])
+        (r,) = go(body, exchanges=False).refusals
+        self.assertIn("data value from ld.shared.b32", r["msg"])
+        self.assertNotIn(NOT_CARRIED, r["msg"])
+
+
+class Canon(unittest.TestCase):
+    def test_same_up_to_operand_order(self):
+        a, b, c = (E.var(n, 32) for n in "abc")
+        x = E.bin("add", E.bin("add", a, b), c)
+        y = E.bin("add", c, E.bin("add", b, a))
+        self.assertTrue(xchg._same(x, y, {}))
+        self.assertFalse(xchg._same(x, E.bin("add", a, E.bin("sub", b, c)), {}))
+        # a binding (`rev`: name -> its expression) is expanded first
+        self.assertTrue(
+            xchg._same(E.bin("add", E.var("v", 32), c), y, {"v": E.bin("add", b, a)})
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()
