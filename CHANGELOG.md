@@ -249,6 +249,14 @@ First public release.
   reports are unchanged. `emit_lean.py --text` writes the Lean-terms form;
   `tests/lean/load_roundtrip.py` (run_all.sh) checks on every fixture that both forms give
   the same values, and that malformed data is rejected.
+- The barrier ledger is faster, with the same ledgers: a wait's return cuts are computed from
+  tables of what does not depend on the cuts (the bytes each wait's phase needs, the cuts of
+  its own return), once per ledger instead of at every probe (`returnCutsWith`); the arrivals
+  that may precede a wait that repeats a parity come from least-fixpoint cuts grown position by
+  position per role (`mayPrecedeCuts`), the exact early-exit value only for a stale wait's
+  line; completions are looked up per role and slot (`completedInIx`); the waits, slots and
+  closures of a round run in parallel tasks. The self-check compares every cluster's P0 and P1
+  ledgers with the ledger of the reference helpers (`ledger` with `ref`).
 - Lean: P0-1's decision computes a tensor's span and the work item's segment once per
   access instead of once per lane (`Bounds.eventOkB_eq`); P0-3's decision reads only the
   offsets a store writes (`Coverage.writeOkB_iff`, `Coverage.okB_eq`), and its targets and

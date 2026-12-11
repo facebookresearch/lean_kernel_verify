@@ -53,7 +53,8 @@
 #    the pairs of a search that tries every pair, in the same order (TmemReuse.pairs, the window
 #    search, on every input of a p1 fixture, StoreReuse.pairs, the cursor search, on every input
 #    of a p1_2 fixture, ProxyFence.pairs on every input of a p1_3 fixture, and each wherever the
-#    KIR names its spec); one `SELFCHECK <input> OK`
+#    KIR names its spec), and on every input that evaluates, every cluster's barrier ledgers (P0's
+#    and P1's) are those of the ledger with the reference helpers; one `SELFCHECK <input> OK`
 #    line per input. The fixtures of NO_SELFCHECK below have none. emit_shared.py: the
 #    emitted Lean's shared terms (`sx<n>`, emit_lean.py --text) are defined before their uses
 #    and emits from several threads equal the serial ones.
@@ -92,19 +93,25 @@ check_theorems() {
 }
 
 # check_self NAME LEAN OUT [SEARCH]: one `SELFCHECK <input> OK` line in OUT per self-check of
-# LEAN (emit_lean.py --with-selfcheck), no DIFF line, and with SEARCH (TmemReuse, StoreReuse,
-# ProxyFence)
+# LEAN (emit_lean.py --with-selfcheck), no DIFF line, each that is not an evaluation error's
+# compared the barrier ledgers (lean/KV/SelfCheck.lean 4.), and with SEARCH (TmemReuse,
+# StoreReuse, ProxyFence)
 # every one of them compared SEARCH.pairs with its reference search (lean/KV/SelfCheck.lean 3.).
 nself=0
 npairs=0
+nledgers=0
 check_self() {
-  local want got n
+  local want got n evaluated
   want="$(grep -c '^#eval KV.SelfCheck.run' "$2")"
   got="$(grep -c '^SELFCHECK .* OK' "$3")"
   if (( want != got )) || grep -q '^SELFCHECK .* DIFF' "$3"; then
     bad "$1: self-check: $got of $want OK (output in $3)"
     grep '^SELFCHECK .* DIFF' "$3" | sed 's/^/    /'
   fi
+  evaluated="$(grep '^SELFCHECK .* OK' "$3" | grep -vc ' OK (evaluation error: ')"
+  n="$(grep -c '^SELFCHECK .* OK .*same barrier ledgers as the reference helpers in [0-9]* cluster' "$3")"
+  (( n == evaluated )) || bad "$1: barrier ledgers not compared with the reference helpers' on $((evaluated - n)) of $evaluated inputs (output in $3)"
+  nledgers=$((nledgers + $(grep -oE 'reference helpers in [0-9]+ cluster' "$3" | awk '{s += $4} END {print s + 0}')))
   if [[ -n "${4:-}" ]]; then
     n="$(grep -c "^SELFCHECK .* OK .*$4\.pairs (" "$3")"
     (( n == got )) || bad "$1: $4.pairs not compared with its reference search on $((got - n)) of $got inputs (output in $3)"
@@ -250,4 +257,4 @@ if (( failures )); then
   echo "run_all: $failures check(s) failed ($nfix fixtures, outputs in $OUT)"
   exit 1
 fi
-echo "run_all: OK: $nfix fixtures, $nverdicts (input, spec) verdicts as expected, theorems match, counterexample, note and report-check texts as expected; $nself self-checked inputs, the pair searches (TmemReuse.pairs, StoreReuse.pairs, ProxyFence.pairs) on $npairs"
+echo "run_all: OK: $nfix fixtures, $nverdicts (input, spec) verdicts as expected, theorems match, counterexample, note and report-check texts as expected; $nself self-checked inputs, the barrier ledgers of $nledgers clusters, the pair searches (TmemReuse.pairs, StoreReuse.pairs, ProxyFence.pairs) on $npairs"

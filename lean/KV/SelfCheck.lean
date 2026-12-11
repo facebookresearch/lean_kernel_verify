@@ -41,6 +41,11 @@ input:
    definition; `proxyPairsRef`: every (generic access, async access) pair, by
    `ProxyFence.pairs`' definition), in every cluster: the same pairs in the same order;
 
+4. every complete cluster's barrier ledger, P0's and the P1 specs' (`Run.ledgers`,
+   `Run.ledgersP1`), against the ledger computed with the reference helpers (`ledger` with
+   `ref`: `mayBeforeReturnRef`, one `returnCuts` per wait in sequence; `completedIn`, which scans
+   the waits; `arrivalsMayPrecede` with a copy of the cuts per wait checked), slot by slot;
+
 then prints `SELFCHECK <input> OK <counts>` (with 3., `same pairs as the reference searches:`
 and per search its clusters and pairs), or `SELFCHECK <input> DIFF <what>` at the first
 difference. tests/lean/fast_paths.lean checks the same lane loops on synthetic operands (every
@@ -263,6 +268,18 @@ def pairSearches (r : Run) (sh : Shared) (ss : List SpecId) : Except String (Arr
     out := out.push s!"ProxyFence.pairs ({cps.size} cluster(s), {n} pair(s))"
   return out
 
+/-- 4.: every complete cluster's barrier ledger, P0's and the P1 specs' (`precise`), against the
+ledger of the reference helpers (`ledger` with `ref`: `mayBeforeReturnRef`, `completedIn`,
+`arrivalsMayPrecede` with its reference arrivals); the number of clusters compared, or the first
+that differs. -/
+def sameLedgers (r : Run) : Except String Nat := do
+  let cs := r.clusters
+  for c in cs do
+    for precise in [false, true] do
+      if ledger r.host c precise != ledger r.host c precise (ref := true) then
+        throw s!"{if precise then "P1" else "P0"} barrier ledger of cluster {pidStr c.cid} differs from the reference helpers'"
+  return cs.size
+
 def run (k : Kernel) (i : Input) (ss : List SpecId := SpecId.all) : IO Unit := do
   let say (s : String) : IO Unit := IO.println s!"SELFCHECK {i.name} {s}"
   match eval k i, evalRef k i with
@@ -293,7 +310,10 @@ def run (k : Kernel) (i : Input) (ss : List SpecId := SpecId.all) : IO Unit := d
     match pairSearches r sh ss with
     | .error e => say s!"DIFF {e}"
     | .ok xs =>
-      let same := if xs.isEmpty then "" else s!"; same pairs as the reference searches: {", ".intercalate xs.toList}"
-      say s!"OK ({r.ctas.size} CTAs, {r.events} events, {lines} report lines{same})"
+      match sameLedgers r with
+      | .error e => say s!"DIFF {e}"
+      | .ok n =>
+        let same := if xs.isEmpty then "" else s!"; same pairs as the reference searches: {", ".intercalate xs.toList}"
+        say s!"OK ({r.ctas.size} CTAs, {r.events} events, {lines} report lines{same}; same barrier ledgers as the reference helpers in {n} cluster(s))"
 
 end KV.SelfCheck

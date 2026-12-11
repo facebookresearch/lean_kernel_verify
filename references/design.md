@@ -185,7 +185,13 @@ UNDECIDED; an instruction without a row of the PTX op table is an error, ERROR).
   and P0-3's per-CTA checks and lines and the per-CTA (P1-1) or per-cluster (P1-2, P1-3) pair
   searches in parallel Lean tasks (`parMap`, proved equal to `Array.map`;
   `scripts/run_lean_check.sh` gives lean `LKV_LEAN_THREADS` threads, which `lkv.py` sets to
-  its CPUs divided by `--jobs`, at least 2). `lean/KV/SelfCheck.lean` (`emit_lean.py
+  its CPUs divided by `--jobs`, at least 2). The barrier ledger (`Ledger.lean`) computes what
+  its rounds state with shortcuts the self-check compares with the plain computation: each
+  wait's return cuts from tables of what does not depend on the cuts (`returnCutsWith`), the
+  arrivals that may precede a wait that repeats a parity from least-fixpoint cuts grown
+  position by position (`mayPrecedeCuts`), completions looked up per role and slot
+  (`completedInIx`), and the waits, slots and closures of a round in parallel tasks.
+  `lean/KV/SelfCheck.lean` (`emit_lean.py
   --selfcheck`, `tests/lean/run_all.sh` step 6) compares, on every fixture input, the
   evaluation with the sequential one that uses the reference loops (the same role order,
   handoff records, relay slots, passes and checks), event by event,
@@ -194,7 +200,10 @@ UNDECIDED; an instruction without a row of the PTX op table is an error, ERROR).
   window search `TmemReuse.pairs`, P1-2's cursor search `StoreReuse.pairs`, P1-3's bucketed
   search `ProxyFence.pairs`) with those of the references that try every pair
   (`tmemPairsRef`, `storePairsRef`, `proxyPairsRef`) on every cluster:
-  the same pairs in the same order (`p1/s2t_drain_scale`, sized for the window search's
+  the same pairs in the same order, and every cluster's barrier ledgers, P0's and P1's, with
+  those of the ledger with the reference helpers (`ledger` with `ref`: one `returnCuts` per
+  wait, `arrivalsMayPrecede` per wait from the start, `completedIn` scanning the waits), slot
+  by slot (`p1/s2t_drain_scale`, sized for the window search's
   cost, runs without self-checks: the references are quadratic); `lean/KV/Profile.lean`
   (debug only, `emit_lean.py --profile LOG[:N]`) times the phases of one evaluation, or
   dumps every issue and note of every spec. Lean does not elaborate a KIR: the Lean file
