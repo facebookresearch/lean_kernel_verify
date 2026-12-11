@@ -980,3 +980,11 @@ First public release.
   TMA store through the joined address was refused ("data value from ld.shared.b32 ...
   reaches a TMA descriptor address"). Every other use of such bits is data, as before
   (`tests/ptx/test_captures.py` `AddressHalves`).
+- Raw-PTX frontend: the stale-data records take an earlier launch's write set from its P0
+  KIR once it is translated (`assemble.kir_writes`, `refine_stale`): its output tensors and
+  its scratch, instead of every argument and address hint where its PTX alone does not
+  bound the write set; a kernel whose records change is translated again, until nothing
+  changes. Before, a launch whose TMA store goes through a descriptor address read back
+  from the warp-specialize captures made every argument of every later launch stale, and
+  a later kernel's metadata was refused ("metadata tensor ... may hold data that launch
+  ... writes") (`tests/rawptx/test_writes.py`).

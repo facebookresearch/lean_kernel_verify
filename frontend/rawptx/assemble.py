@@ -609,6 +609,98 @@ def kernel_case(case: dict, entry: str) -> dict:
     return out
 
 
+# ------------------------------------------------------------- write sets
+
+
+# KIR events that only read the tensor or descriptor they name (every other event that names
+# one may write it: stores, atomics, reductions, claims, takes, signals, dirty marks)
+READ_EVENTS = ("gload", "gwait", "tma_load")
+
+
+def written_tensors(kir: dict) -> set:
+    """The tensors a P0 KIR may write: every tensor whose role is not "input" (outputs,
+    workspaces, sync tensors) and every one an event other than a read names (READ_EVENTS:
+    a claim, take or signal on a sync tensor, a store into a tensor the case calls input)."""
+    names = {t["name"] for t in kir["tensors"] if t.get("role") != "input"}
+    stack = [s for r in kir.get("roles", []) for s in r.get("body", [])]
+    while stack:
+        s = stack.pop()
+        if s.get("op") == "event" and s.get("ev") not in READ_EVENTS:
+            names.update(s[k] for k in ("tensor", "desc") if isinstance(s.get(k), str))
+        for k in ("then", "else", "body"):
+            stack.extend(s.get(k, []))
+    return names
+
+
+def kir_writes(root: Path, kdir: str, dump: dict, got: dict) -> dict:
+    """{run-wide launch index: start of each storage it may write} for the launches of one
+    kernel whose spec has a P0 KIR (`got`: translate_all's results): the tensors its KIR may
+    write (written_tensors; every global write of a translated kernel is a KIR event on a
+    named tensor, a TMA store a gstore of its base; anything else is refused) and its
+    scratch, which tensormap.cp_fenceproxy writes with no KIR event. Left out: a spec whose
+    KIR writes a descriptor (KIR desc tensors name no base) and a launch without one of
+    the tensors it writes."""
+    out = {}
+    for key in dump["specs"]:
+        r = got.get(("p0", key))
+        if r is None or r.kind != "kir":
+            continue
+        kir = json.loads((root / kdir / f"{key}{TK.KIR_SUFFIX['p0']}").read_text())
+        wrote = written_tensors(kir)
+        outs = [t for t in kir["tensors"] if t["name"] in wrote]
+        if any(t.get("kind") != "global" for t in outs):
+            continue
+        for _inp, la in unify_names(TK._launches(dump, key)):
+            args = la["args"]
+            if any(args.get(t["name"], {}).get("kind") != "tensor" for t in outs):
+                continue
+            scratch = [args.get(p["name"]) for p in la["launch"]["params"]
+                       if p.get("scratch") or p.get("profile_scratch")]  # fmt: skip
+            mine = [args[t["name"]] for t in outs] + [a for a in scratch if a]
+            out[la["index"]] = {
+                a["storage"][0] for a in mine if a.get("kind") == "tensor"
+            }
+    return out
+
+
+def refine_stale(root: Path, kernels: list, got: dict) -> set:
+    """The kernel dumps' stale entries (dump.py: per launch and argument, and per host
+    read, the earlier launches that may write its data) narrowed to what the translated
+    launches write (kir_writes; `got`: per kernel directory, translate_all's results).
+    dump.py takes an earlier launch's write set from its PTX (translate.writes), else every
+    argument and address hint of it, e.g. for a TMA store through a descriptor address the
+    kernel reads back from the warp-specialize captures; a translated launch writes the
+    storages kir_writes gives, so an entry for another argument or an address hint of it
+    goes. The dumps whose entries change are rewritten; returns their directories."""
+    dumps = {k["dir"]: json.loads((root / k["dir"] / "dump.json").read_text())
+             for k in kernels}  # fmt: skip
+    written: dict = {}
+    for kdir, dump in dumps.items():
+        written.update(kir_writes(root, kdir, dump, got.get(kdir, {})))
+    args = {la["index"]: la["args"]
+            for dump in dumps.values() for inp in dump["inputs"] for la in inp["launches"]}  # fmt: skip
+
+    def stands(e: dict) -> bool:
+        w = written.get(e["launch"])
+        a = args.get(e["launch"], {}).get(e["param"]) or {}
+        return w is None or (a.get("kind") == "tensor" and a["storage"][0] in w)
+
+    changed = set()
+    for kdir, dump in dumps.items():
+        old = json.dumps(dump, sort_keys=True)
+        for inp in dump["inputs"]:
+            for la in inp["launches"]:
+                la["stale"] = {n: kept for n, es in la["stale"].items()
+                               if (kept := [e for e in es if stands(e)])}  # fmt: skip
+            if "stale_reads" in inp:
+                inp["stale_reads"] = [{**r, "writers": kept} for r in inp["stale_reads"]
+                                      if (kept := [e for e in r["writers"] if stands(e)])]  # fmt: skip
+        if json.dumps(dump, sort_keys=True) != old:
+            (root / kdir / "dump.json").write_text(json.dumps(dump, indent=1))
+            changed.add(kdir)
+    return changed
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--dump-root", required=True, type=Path)
@@ -620,19 +712,34 @@ def main() -> None:
     case = json.loads(args.case.read_text())
     top = json.loads((args.dump_root / "dump.json").read_text())
     passes = TK.PASSES if os.environ.get("LKV_P1") != "0" else ("p0", "nb")
-    failed = False
     only = case.get("analyze")
-    for k in top["kernels"]:
-        if only and not any(k["entry"] == a or k["entry"].startswith(a) for a in only):
-            continue
+    todo = [k for k in top["kernels"]
+            if not only or any(k["entry"] == a or k["entry"].startswith(a) for a in only)]  # fmt: skip
+
+    def translate(k: dict, why: str = "") -> dict:
         dump_path = args.dump_root / k["dir"] / "dump.json"
-        kc = kernel_case(case, k["entry"])
-        print(f"[rawptx to_kir] {k['dir']} ({k['entry'][:80]}): {len(k['specs'])} spec(s)",
+        print(f"[rawptx to_kir] {k['dir']} ({k['entry'][:80]}): {len(k['specs'])} spec(s){why}",
               file=sys.stderr)  # fmt: skip
-        got = TK.translate_all(dump_path, kc, passes, args.jobs,
-                               lambda pas, name, r: print(TK._line(pas, name, r), file=sys.stderr),
-                               report=True)  # fmt: skip
-        failed |= any(p == "p0" and r.kind != "kir" for (p, _), r in got.items())
+        return TK.translate_all(dump_path, kernel_case(case, k["entry"]), passes, args.jobs,
+                                lambda pas, name, r: print(TK._line(pas, name, r), file=sys.stderr),
+                                report=True)  # fmt: skip
+
+    got = {k["dir"]: translate(k) for k in todo}
+    # Entries only drop, through the write sets of launches with a P0 KIR (the tensors
+    # their PTX writes, the same in every round): a round changes something only after the
+    # one before translated a kernel anew, so one round per kernel suffices (stopping
+    # earlier only keeps entries).
+    for _ in todo:
+        again = refine_stale(args.dump_root, top["kernels"], got)
+        if not again & set(got):
+            break
+        for k in todo:
+            if k["dir"] in again:
+                got[k["dir"]] = translate(k, ", again: fewer stale entries (the translated "
+                                             "launches' write sets)")  # fmt: skip
+    failed = any(
+        p == "p0" and r.kind != "kir" for g in got.values() for (p, _), r in g.items()
+    )
     sys.exit(1 if failed else 0)
 
 
@@ -641,7 +748,9 @@ __all__ = [
     "build_nb",
     "install",
     "kernel_case",
+    "kir_writes",
     "main",
+    "refine_stale",
     "param_table",
     "re",
     "kir_contract",

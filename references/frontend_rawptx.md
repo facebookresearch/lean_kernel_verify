@@ -169,7 +169,19 @@ bundled `ptxas` and `cuobjdump`). Around it:
   exact; an access outside its elements is outside the tensor.
 * **Write sets** (stale data): `translate.writes` of each launch's PTX with the plain
   tensors of `translate.plain_tensors` and the launch's floating-point tensors (a 64-bit
-  value loaded from one is no pointer); unknown (any argument written) otherwise.
+  value loaded from one is no pointer); unknown (any argument written) otherwise. After
+  the translation, a launch whose spec has a P0 KIR writes exactly that KIR's output tensors
+  and its scratch (`assemble.kir_writes`: every global write of a translated kernel is a
+  KIR event on a named tensor, a TMA store a gstore of its base; `tensormap.cp_fenceproxy`
+  writes the scratch with no event). The stale entries naming another argument or an
+  address hint of such a launch are dropped from every later launch and host read
+  (`assemble.refine_stale`), and each kernel whose entries changed is translated again,
+  until nothing changes (each round only drops entries), as the CuTe frontend takes an
+  earlier launch's write set from its KIR. A KIR that writes a descriptor (whose base it
+  does not name), or a launch without a tensor argument for one of the KIR's outputs, keeps
+  its entries. E.g. a launch whose TMA store goes through a descriptor address the kernel
+  reads back from the warp-specialize captures, which `translate.writes` cannot bound, no
+  longer makes every argument of a later launch stale.
 
 ## Limits
 
