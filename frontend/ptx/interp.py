@@ -248,11 +248,14 @@ class Kernel:
     # response address -> the ranks in the cluster of the CTAs whose try_cancel without
     # .multicast::cluster::all writes it there (sync.py: only those may query it)
     clc_local: dict = field(default_factory=dict)
-    # A dispatch that may run no round (cfg.py, item rounds): (G, F) of cfg.Dispatch.gate,
-    # and the condition under which the default takes F, a value of the launch the default
-    # records at G (Translator.record_gate) and each worker's region runs under (run_gated)
+    # A dispatch that may run no round (cfg.py, item rounds): ((G, F), ...) of
+    # cfg.Dispatch.gate (nested decisions in path order), and the condition under which
+    # the default takes the round's side of each, values of the launch the default records
+    # at each G (Translator.record_gate: gate_conds, by decision) and their conjunction,
+    # `gate`, which each worker's region runs under (run_gated)
     gate_at: tuple | None = None
     gate: tuple | None = None
+    gate_conds: dict = field(default_factory=dict)
     # Handoffs through shared memory (KIR change 17, frontend_ptx.md "Handoffs"): the
     # bytes (region, lo, hi) a store may put as a channel -> the roles storing them
     # (Translator._handoff_store, every translation), the bytes a load after a wait may
@@ -1285,16 +1288,21 @@ class Translator:
             self._uniform_if(node, cu)
 
     def record_gate(self, node: R.If) -> None:
-        """At the default's decision whether the workers run their round (cfg.py, item
-        rounds; Kernel.gate_at: its block and the first block of the side that runs it),
-        every pass that translates the default (the P0-6 pass too, nbar.py). The workers
-        learn it from the state bytes only, so it must be one value of the launch that
-        each worker evaluates alike (parameters, program id, metadata): recorded in
-        Kernel.gate, under which run_gated translates their regions; else the variant is
-        refused. The If itself is translated as any other: in the P0 translation the two
-        sides are a KIR `if`, each from the fork barriers before the decision."""
-        gate = self.k.gate_at
-        if gate is None or node.block != gate[0] or self.name != "default":
+        """At a decision of the default whether the workers run their round (cfg.py, item
+        rounds; Kernel.gate_at: its blocks and the first block of each one's side toward
+        the round), every pass that translates the default (the P0-6 pass too, nbar.py).
+        The workers learn it from the state bytes only, so it must be one value of the
+        launch that each worker evaluates alike (parameters, program id, metadata):
+        recorded in Kernel.gate_conds and, once every decision of the chain is, their
+        conjunction in Kernel.gate (a later one only where the earlier ones took the
+        round's side: a select, which evaluates only the side it takes), under which
+        run_gated translates their regions; else the variant is refused. The If itself is
+        translated as any other: in the P0 translation the two sides are a KIR `if`, each
+        from the fork barriers before the decision."""
+        chain = self.k.gate_at
+        at = (None if chain is None or self.name != "default" else
+              next((j for j, (b, _f) in enumerate(chain) if b == node.block), None))  # fmt: skip
+        if chain is None or at is None:
             return
         assert node.branch.guard is not None  # (cfg.py: G is a conditional branch)
         reg, _neg = node.branch.guard
@@ -1317,11 +1325,17 @@ class Translator:
         if not _launch_only(cu, self.k.mem.used_params, self.created):
             self.fail(node.branch, f"{why} is no value of the launch (parameters, program "
                                    "id, metadata): the workers cannot evaluate it")  # fmt: skip
-        full_then = self.k.mem.cfg.blocks[node.block].succs[0] == gate[1]
+        full_then = self.k.mem.cfg.blocks[node.block].succs[0] == chain[at][1]
         g = cu if full_then else E.not1(cu)
-        if self.k.gate is not None and self.k.gate != g:
+        if self.k.gate_conds.get(at, g) != g:
             self.fail(node.branch, f"{why} differs between the parts of the default")
-        self.k.gate = g
+        self.k.gate_conds[at] = g
+        if len(self.k.gate_conds) == len(chain):
+            conds = [self.k.gate_conds[j] for j in range(len(chain))]
+            gate = conds[-1]
+            for c in reversed(conds[:-1]):
+                gate = E.select(c, gate, E.FALSE)
+            self.k.gate = gate
 
     def _expand_lets(self, e, rounds: int = 64):
         """e with every variable this role bound by a `let` (Translator.names, in scope
@@ -3157,7 +3171,8 @@ class Translator:
             and not maybe
             and not self.loops
             # (a gate given by its expanded lets, record_gate, is compared expanded)
-            and [self._expand_lets(u) for u in self.uconds] in ([], [self.k.gate])
+            and [self._expand_lets(u) for u in self.uconds]
+            in ([], [self.k.gate_conds[j] for j in sorted(self.k.gate_conds)])
         ):
             uni, var = self.split_mask()
             act = self.active(var)

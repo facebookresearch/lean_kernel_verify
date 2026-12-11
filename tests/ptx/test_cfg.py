@@ -1209,7 +1209,7 @@ class WarpSpecialize(unittest.TestCase):
         g = build(WS_ZERO)
         rs, d = cfg.roles(g)
         gate = holding(g, "@%p3 bra $NONE")
-        self.assertEqual(d.gate, (gate, g.blocks[gate].succs[1]))
+        self.assertEqual(d.gate, ((gate, g.blocks[gate].succs[1]),))
         self.assertEqual(g.blocks[gate].succs[0], "$NONE")
         self.assertEqual(
             (d.warps, d.exit_state, d.padding), ({4: 1, 5: 1, 6: 0, 7: 2}, 3, (1, 2))
@@ -1245,7 +1245,7 @@ class WarpSpecialize(unittest.TestCase):
         g, rs, d = cfg.roles_split(fn, cfg.build(fn), "ttgir", cfg.build)
         gate = holding(g, "@%p3 bra $NONE")
         self.assertEqual(g.blocks[gate].succs[0], "$NONE__gt1")  # the copy
-        self.assertEqual(d.gate, (gate, g.blocks[gate].succs[1]))
+        self.assertEqual(d.gate, ((gate, g.blocks[gate].succs[1]),))
         self.assertEqual(
             (d.warps, d.exit_state, d.padding), ({4: 1, 5: 1, 6: 0, 7: 2}, 3, (1, 2))
         )
@@ -1254,6 +1254,59 @@ class WarpSpecialize(unittest.TestCase):
         fn = parse.parse(WS_ZERO).function("k")
         self.assertEqual(cfg.split_gate_tails(fn), 0)
         self.assertEqual(cfg.split_gate_tails(parse.parse(WS_FALL).function("k")), 0)
+
+    def test_nested_zero_rounds(self):
+        # `if n >= 1: if n - 8 <= 7: warp_specialize`: two decisions on every path to the
+        # round, each branching to the exit sequence LLVM merged with the round side's
+        # tail; split_gate_tails copies it for each, and the gate is their chain in path
+        # order (the round runs iff the default takes the round's side of both)
+        text = WS_FALL.replace(
+            "    st.shared.b32 [global_smem+24], 33554689;\n",
+            "    ld.param.b32 %r4, [k_param_1];\n    setp.lt.s32 %p3, %r4, 1;\n"
+            "    @%p3 bra $NONE;\n    add.s32 %r5, %r4, -8;\n    setp.gt.s32 %p4, %r5, 7;\n"
+            "    @%p4 bra $NONE;\n    st.shared.b32 [global_smem+24], 33554689;\n",
+        ).replace(
+            "    st.shared.b32 [global_smem+24], 50529027;\n    barrier.sync 1;\n$RET:\n",
+            "$NONE:\n    st.shared.b32 [global_smem+24], 50529027;\n    barrier.sync 1;\n"
+            "$RET:\n",
+        )
+        fn = parse.parse(text).function("k")
+        g, rs, d = cfg.roles_split(fn, cfg.build(fn), "ttgir", cfg.build)
+        g1, g2 = holding(g, "@%p3 bra $NONE"), holding(g, "@%p4 bra $NONE")
+        self.assertEqual(
+            d.gate, ((g1, g.blocks[g1].succs[1]), (g2, g.blocks[g2].succs[1]))
+        )
+        self.assertEqual(
+            [g.blocks[g1].succs[0], g.blocks[g2].succs[0]], ["$NONE__gt1", "$NONE__gt2"]
+        )
+        self.assertEqual(
+            (d.warps, d.exit_state, d.padding), ({4: 1, 5: 1, 6: 0, 7: 2}, 3, (1, 2))
+        )
+        self.assertEqual([r.gate for r in rs], [None, "$P0", "$PAD1", "$PAD2"])
+        # an exit sequence that does not write the exit state for every worker
+        bad = text.replace(
+            "    @%p4 bra $NONE;\n",
+            "    @%p4 bra $NONE2;\n",
+        ).replace(
+            "$PAD2:\n",
+            "$NONE2:\n    st.shared.b16 [global_smem+24], 771;\n    barrier.sync 1;\n"
+            "    bra.uni $RET;\n$PAD2:\n",
+        )
+        fn = parse.parse(bad).function("k")
+        with self.assertRaisesRegex(cfg.CfgError, r"\(rounds\): .*warps \[6, 7\]"):
+            cfg.roles_split(fn, cfg.build(fn), "ttgir", cfg.build)
+        # an exit in one arm of an earlier if (no decision on every path to the round's):
+        # no gate
+        side = text.replace(
+            "    @%p3 bra $NONE;\n    add.s32 %r5, %r4, -8;\n",
+            "    @%p3 bra $ALT;\n    add.s32 %r5, %r4, -8;\n    bra.uni $JOIN;\n$ALT:\n"
+            "    setp.gt.s32 %p6, %r4, -5;\n    @%p6 bra $NONE;\n$JOIN:\n",
+        )
+        fn = parse.parse(side).function("k")
+        with self.assertRaisesRegex(
+            cfg.CfgError, r"dispatch \(forks\): .*depend on the path"
+        ):
+            cfg.roles_split(fn, cfg.build(fn), "ttgir", cfg.build)
 
     def test_zero_round_refusals(self):
         none = "$NONE:\n    st.shared.b32 [global_smem+24], 50529027;\n    barrier.sync 1;\n"

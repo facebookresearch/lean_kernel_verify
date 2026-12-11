@@ -106,8 +106,12 @@ a matcher reading cmp would get it wrong.
            protocol above (4 fork barriers, the table before the first, the exit state
            after the second; "on every path" of F), on every path of the other (the
            zero-round side Z) it stores the exit state E to every worker before its one
-           fork barrier and returns. No other st.shared to smem + constant touches the
-           state bytes (none before G)
+           fork barrier and returns. Nested `if`s around the warp_specialize make a chain
+           of such decisions: before G, branches outside every loop that dominate G, each
+           with one successor entered from it alone that is such a zero-round side (and
+           does not reach G) and one that reaches G; G is then on every path of the
+           default but those sides, and no fork barrier runs before G elsewhere. No other
+           st.shared to smem + constant touches the state bytes (none before G)
 
 Each worker runs the switch loop exactly twice: once into its state, once into E. So
 state k's role is the pre-dispatch code, the worker-side code up to the header, one pass
@@ -118,10 +122,12 @@ puts in the header, the brx.idx block and the links (anything else there is refu
 define registers the regions read; their second pass, into E, only precedes `ret`. In a
 dispatch that may run no round (item rounds), a worker that reads E at its first pass
 returns at once: its role runs the region only if the default took F (Role.gate, the
-region's first block; Dispatch.gate: G and F). The translation (interp.py) takes the
-default's branch condition at G as the decision (a value of the launch that every
-role can evaluate, else refused) and translates each worker's region under it, and the
-captures the default stores on F before its first fork barrier hold under it.
+region's first block; Dispatch.gate: each decision G and its side toward the round, the
+last one's F). The translation (interp.py) takes the default's branch conditions at the
+decisions as the decision (values of the launch that every role can evaluate, else
+refused; with several, the round's side of each, a later one evaluated only where the
+earlier ones take theirs) and translates each worker's region under it, and the captures
+the default stores on F before its first fork barrier hold under it.
 A used state whose region only syncs (fork and cluster
 barriers, setmaxnreg, unconditional bra) is padding (Role.padding): its warps run the
 shared code and that region, and translate.py keeps its role only if that emits an event
@@ -246,8 +252,9 @@ class Dispatch:
     dispatch: str  # the block ending in the wid < D branch
     header: str  # the switch loop header: one pass of it in each worker role
     direct: bool = False  # the direct dispatch (no state bytes, module doc)
-    # A dispatch that may run no round (module doc, item rounds): (G, F), the default's
-    # decision block and the first block of its side that runs the round.
+    # A dispatch that may run no round (module doc, item rounds): ((G, F), ...), the
+    # default's decision blocks in path order (nested `if`s: the last one's F runs the
+    # round) and the first block of each one's side toward the round.
     gate: tuple | None = None
 
 
@@ -944,7 +951,7 @@ def _warp_specialized(cfg, h, ld, arms, nwarps):
         succs = _worker_flow(cfg, pre, db, worker, side, path, t, own, ret)
         out.append(Role(f"partition{k}", mine, cfg.entry, succs, pad,
                         t if gate is not None else None))  # fmt: skip
-    cut = (gate.g, gate.full) if gate is not None else None
+    cut = gate.chain if gate is not None else None
     return out, Dispatch(D, warps, E, tuple(padding), db, h, gate=cut)
 
 
@@ -1133,7 +1140,8 @@ def _parts(cfg, h, db, default, worker, ret):
         dflt = _forks(cfg, default, set(), "in the default")
     except CfgError as e:
         gate = _gate(cfg, default, ret, e)  # item rounds, else e
-        dflt = {**gate.top, **gate.zero_forks, **gate.full_forks}
+        dflt = {**gate.top, **{b: n for zf in gate.zeros.values() for b, n in zf.items()},
+                **gate.full_forks}  # fmt: skip
     parts = {
         "pre-dispatch": pre,
         "worker-side": side,
@@ -1188,7 +1196,11 @@ def _worker_flow(cfg, pre, db, worker, side, path, t, own, ret):
 class _Gate:
     """A default that decides at block g whether the workers run their round (module
     doc, item rounds): the first blocks of its round side and its zero-round side, and
-    {block: fork barriers before it} of the code before the decision and of each side."""
+    {block: fork barriers before it} of the code before the decision and of each side;
+    `outer`: the decisions before g on every path to it (nested `if`s around the
+    warp_specialize), each (its block, the first block of its side toward g, the first
+    block of its zero-round side, {block: fork barriers before it} of that side), in path
+    order."""
 
     g: str
     full: str
@@ -1196,6 +1208,20 @@ class _Gate:
     top: dict
     full_forks: dict
     zero_forks: dict
+    outer: tuple = ()
+
+    @property
+    def zeros(self) -> dict:
+        """{first block of a zero-round side: its {block: fork barriers before it}}."""
+        out = {z: zf for _b, _c, z, zf in self.outer}
+        out[self.zero] = self.zero_forks
+        return out
+
+    @property
+    def chain(self) -> tuple:
+        """((decision block, first block of its side toward the round), ...): the
+        default runs the round iff it takes each of those sides (Dispatch.gate)."""
+        return tuple((b, c) for b, c, _z, _zf in self.outer) + ((self.g, self.full),)
 
 
 def _gate(cfg, default, ret, err):
@@ -1210,26 +1236,61 @@ def _gate(cfg, default, ret, err):
             continue
         if any(blocks[x].preds != [g] for x in succs):
             continue  # a side entered otherwise
-        if g != default and ret in _reach(cfg, default, {g}):
-            continue  # g not on every path of the default
         try:
-            top = _forks(cfg, default, set(succs), "in the default")
             sides = [_forks(cfg, x, set(), "in the default") for x in succs]
         except CfgError:
             continue
-        if any(_nforks(cfg, b) for b in top) or sorted(
-            (x.get(ret) or 0 for x in sides)
-        ) != [1, 4]:
+        if sorted(x.get(ret) or 0 for x in sides) != [1, 4]:
             continue
-        if set(sides[0]) & set(sides[1]) != {ret} or set(top) & (
-            set(sides[0]) | set(sides[1])
-        ):
+        outer = _outer_gates(cfg, default, g, set(succs), ret, looped)
+        stop = set(succs) | {o[2] for o in outer}
+        if g != default and ret in _reach(cfg, default, stop - set(succs) | {g}):
+            continue  # g not on every path of the default but the earlier exits
+        try:
+            top = _forks(cfg, default, stop, "in the default")
+        except CfgError:
+            continue
+        if any(_nforks(cfg, b) for b in top):
+            continue
+        parts = [set(top), *map(set, sides), *(set(o[3]) for o in outer)]
+        if any((x & y) - {ret} for x, y in combinations(parts, 2)) or ret in top:
             continue
         z, f = (0, 1) if sides[0][ret] == 1 else (1, 0)
-        found.append(_Gate(g, succs[f], succs[z], top, sides[f], sides[z]))
+        found.append(
+            _Gate(g, succs[f], succs[z], top, sides[f], sides[z], tuple(outer))
+        )
     if len(found) != 1:
         raise err
     return found[0]
+
+
+def _outer_gates(cfg, default, g, stop, ret, looped) -> list:
+    """The decisions before g (_Gate.outer): blocks outside every loop that the default
+    reaches before g (without entering `stop`, g's sides) and that dominate g, ending in a
+    conditional branch one of whose successors z, entered from that block alone, returns
+    after one fork barrier without reaching g (an exit sequence: a zero-round side) while
+    the other reaches g; in path order."""
+    blocks, out = cfg.blocks, []
+    for b in _reach(cfg, default, stop):
+        succs = blocks[b].succs
+        if (b == g or b in looped or len(succs) != 2 or succs[0] == succs[1]
+                or not cfg.dominates(b, g)):  # fmt: skip
+            continue
+        for k, z in enumerate(succs):
+            if blocks[z].preds != [b]:
+                continue
+            try:
+                zf = _forks(cfg, z, set(), "in the default")
+            except CfgError:
+                continue
+            if (
+                zf.get(ret) == 1
+                and g not in zf
+                and g in _reach(cfg, succs[1 - k], set())
+            ):
+                out.append((b, succs[1 - k], z, zf))
+                break
+    return sorted(out, key=lambda o: sum(cfg.dominates(p[0], o[0]) for p in out))
 
 
 def _state_map(cfg, smem, K, D, nwarps, arms, default, dflt, ret, gate=None):
@@ -1237,16 +1298,18 @@ def _state_map(cfg, smem, K, D, nwarps, arms, default, dflt, ret, gate=None):
     with a gate, its zero-round side's stores of the exit state)."""
     lo, hi = K + D, K + nwarps
     table, exit_, zero = _state_stores(cfg, smem, lo, hi, default, dflt, ret, gate)
-    rounds = (("table", table), ("exit", exit_))
-    for item, got in rounds + ((("rounds", zero),) if gate is not None else ()):
+    rounds = [("table", table), ("exit", exit_)]
+    rounds += [("rounds", zero.get(z, {})) for z in (gate.zeros if gate else ())]
+    for item, got in rounds:
         missing = [a - K for a in range(lo, hi) if a not in got]
         if missing:
             raise _no(cfg, item, f"the state byte of warps {missing} is not written")
     E = exit_[lo]
-    if gate is not None and set(zero.values()) != {E}:
-        raise _no(cfg, "rounds", f"the zero-round side ({cfg.where(gate.zero)}) writes "
-                                 f"states {sorted(set(zero.values()))}, not the exit "
-                                 f"state {E}")  # fmt: skip
+    for z in gate.zeros if gate is not None else ():
+        if set(zero[z].values()) != {E}:
+            raise _no(cfg, "rounds", f"the zero-round side ({cfg.where(z)}) writes "
+                                     f"states {sorted(set(zero[z].values()))}, not the "
+                                     f"exit state {E}")  # fmt: skip
     if (
         set(exit_.values()) != {E}
         or E not in arms
@@ -1513,8 +1576,9 @@ def _state_base(cfg, h, ld, wid):
 
 def _state_stores(cfg, smem, lo, hi, default, dflt, ret, gate=None):
     """({byte: state} stored before the default's first fork barrier, {byte: state}
-    stored after its second and before its fourth, {byte: state} stored on a gate's
-    zero-round side), from the st.shared to smem + constant overlapping [lo, hi);
+    stored after its second and before its fourth, {first block of a gate's zero-round
+    side: {byte: state} stored on it}), from the st.shared to smem + constant overlapping
+    [lo, hi);
     CfgError for any other such store. With a gate, the first two are the round side's
     and "on every path" is of that side."""
     rounds = ({}, {}, {})
@@ -1542,7 +1606,8 @@ def _state_stores(cfg, smem, lo, hi, default, dflt, ret, gate=None):
             if why:
                 msg = f"`{i.text}` at line {i.line} writes the state bytes {why}"
                 raise _no(cfg, item, msg)
-            got = rounds[2] if start == getattr(gate, "zero", None) else rounds[n > 0]
+            got = (rounds[2].setdefault(start, {})
+                   if gate is not None and start in gate.zeros else rounds[n > 0])  # fmt: skip
             vals = _immediates(i.operands[1])  # not None: _store_fault
             k = size // len(vals)
             data = b"".join((v % (1 << 8 * k)).to_bytes(k, "little") for v in vals)
@@ -1557,9 +1622,10 @@ def _state_stores(cfg, smem, lo, hi, default, dflt, ret, gate=None):
 
 def _store_side(gate, b, default, dflt):
     """(the first block of the part of the default holding block b, its {block: fork
-    barriers before it}): the default's, or with a gate its zero-round or round side's."""
-    if gate is not None and b in gate.zero_forks:
-        return gate.zero, gate.zero_forks
+    barriers before it}): the default's, or with a gate a zero-round or its round side's."""
+    for z, zf in gate.zeros.items() if gate is not None else ():
+        if b in zf:
+            return z, zf
     if gate is not None and b in gate.full_forks:
         return gate.full, gate.full_forks
     return default, dflt
@@ -1568,7 +1634,7 @@ def _store_side(gate, b, default, dflt):
 def _store_item(gate, start, default, n, why):
     """(protocol item, fault or None) of a state store after n fork barriers of the part
     of the default starting at `start` (_store_side), whose fault so far is `why`."""
-    if gate is not None and start == gate.zero:
+    if gate is not None and start in gate.zeros:
         return "rounds", why
     if gate is not None and start == default and n is not None:
         return "table", "before the decision whether the workers run a round"

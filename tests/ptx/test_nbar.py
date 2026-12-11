@@ -78,7 +78,7 @@ if __package__ in (None, ""):
 
 from ...frontend import kir  # noqa: E402
 from ...frontend.ptx import nbar, translate as T  # noqa: E402
-from .fixtures.kernels import kernel, SRC  # noqa: E402
+from .fixtures.kernels import evaluate, kernel, kir_errors, run, SRC  # noqa: E402
 
 WS = """
 JT:
@@ -547,6 +547,41 @@ $END:
         self.assertIn(
             "run a round depends on data", g.refusals[0]["msg"] if g.refusals else ""
         )
+
+    def test_nested_decisions(self) -> None:
+        # `if n >= 1: if n <= 7: warp_specialize`, each decision with its own exit
+        # sequence: the workers run their region iff both hold, the second evaluated only
+        # where the first does (a select), in the P0 translation and in this pass
+        text = (
+            WS_ZERO.replace(
+                "    @%p3 bra $NONE;\n",
+                "    @%p3 bra $NONE;\n    setp.gt.s32 %p4, %r4, 7;\n    @%p4 bra $NONE2;\n",
+            )
+            .replace(
+                "$NONE:\n",
+                "$NONE2:\n    st.shared.b32 [smem+24], 50529027;\n    barrier.sync 1;\n"
+                "    bra.uni $RET;\n$NONE:\n",
+            )
+            .replace(
+                "    bar.sync 3, 32;\n",
+                "    bar.sync 3, 32;\n    ld.param.u64 %rd9, [k_param_0];\n"
+                "    st.global.b32 [%rd9+4], %r1;\n",
+                1,
+            )
+        )
+        f = run(text, threads=256)
+        self.assertEqual((f.refusals, kir_errors(f)), ([], []))
+        p0 = [r["name"] for r in f.roles].index("partition0")
+        for n, runs in ((0, False), (1, True), (7, True), (8, False)):
+            got = [t for t in evaluate(f, {"n": n}, role=p0) if t[0] == "gstore"]
+            self.assertEqual(bool(got), runs, n)
+        g = facts(text, threads=256)
+        self.ok(g)
+        body = {r["name"]: r["body"] for r in g.roles}
+        (gate,) = [s for s in body["partition0"] if s["op"] == "if"]
+        self.assertEqual(gate["cond"]["e"], "select")
+        self.assertEqual([x["id"]["v"] for x in _stmts(gate["then"]) if x.get("ev") == "named_bar"],
+                         [3, 4])  # fmt: skip
 
     def test_id_from_memory_is_not_certain(self) -> None:
         f = facts("""

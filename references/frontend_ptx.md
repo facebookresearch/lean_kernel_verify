@@ -308,11 +308,16 @@ variant must have the same block and cluster.
   branch outside every loop, on every path and before any fork barrier, whose two sides
   meet only at `ret`; one side runs the protocol above, the other stores the exit state
   for every worker before its one fork barrier and returns (a TLX kernel with an early
-  exit when no work is left). Its workers then pass the header
-  once, read the exit state and return. The default's branch condition is the decision:
-  it must be one value of the launch (parameters, program id, metadata: a weak integer
-  load of a tensor), else the variant is refused (data, or a value that differs between
-  the default's threads: the workers learn it from the state bytes only). Each worker's
+  exit when no work is left). Nested `if`s around the warp_specialize (`if expert < 8:`
+  then `if n_steps > 0:`) make a chain of such decisions, each before the next on every
+  path, each with its own zero-round side (LLVM's merged exit sequence is copied for
+  each branch to it). Its workers then pass the header
+  once, read the exit state and return. The default's branch condition is the decision
+  (with a chain, the round's side of each, a later one evaluated only where the earlier
+  ones take theirs: a KIR select): it must be one value of the launch (parameters,
+  program id, metadata: a weak integer load of a tensor), else the variant is refused
+  (data, or a value that differs between the default's threads: the workers learn it
+  from the state bytes only). Each worker's
   region is a KIR `if` on it (the code before, the header's first pass included, runs in
   either case), so on an input where the default takes the zero-round side no worker
   event runs; the P0-6 pass does the same (and refuses a decision that is data).

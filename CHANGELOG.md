@@ -1008,3 +1008,10 @@ First public release.
   tries as one path writes, for those checks, every byte at the fork barrier counts of the
   branch (`State.havoc`), so a fork barrier orders it with another role's exchange only if
   it does so at each of them (`tests/ptx/test_exchange.py` `test_write_in_a_branch_on_data`).
+- PTX translation: a warp-specialize dispatch under nested `if`s (`if a: if b:` around
+  `tlx.async_tasks()`, each with its own early exit) is a chain of decisions: the workers
+  run their region where the default takes the round's side of each (a later decision
+  evaluated only where the earlier ones hold), in the P0 and the P0-6 translations.
+  Before, its fork barrier count depended on the path and the kernel was refused
+  (`tests/ptx/test_cfg.py` `test_nested_zero_rounds`, `tests/ptx/test_nbar.py`
+  `test_nested_decisions`).
