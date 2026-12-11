@@ -665,3 +665,6 @@ First public release.
 - P1-3: a role released after a common `bar.sync` of an exact named barrier that every
   participant reached counts as released for the landing test
   (`ProxyFence.returnCutsLeast`; `tests/lean/p1_3` `named_release`).
+- PTX translation: a CLC try_cancel without `.multicast::cluster::all` in a cluster, issued by
+  one fixed CTA of each cluster and queried only there; a peer that waits for a response that
+  never lands fails P0-4 (`tests/ptx/test_sync.py`, `tests/lean/cluster_clc_local`).

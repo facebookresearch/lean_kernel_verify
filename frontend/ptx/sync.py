@@ -39,9 +39,12 @@ CLC (both families; the schedules with_clc, the tables clc_tensors):
     of one CTA; in a cluster of n > 1 CTAs (TLX multi_ctas: the cluster's rank-0 CTA asks
     for the next pending cluster, ISA clusterlaunchcontrol.try_cancel) the response lands
     at the same address of every CTA of the cluster, its bytes completing on each one's
-    mbarrier at the same offset: `cta_mask` (1 << n) - 1. A try_cancel without it in such
-    a cluster is refused: only the asking CTA learns the response, while the schedule
-    model hands it to every CTA of the cluster.
+    mbarrier at the same offset: `cta_mask` (1 << n) - 1. Without it only the asking CTA
+    receives the response (a `tma_load` without `cta_mask`): one fixed CTA of the cluster,
+    by its rank (_cta_ranks: the uniform conditions over it are functions of its
+    coordinates in the cluster), must ask, and only CTAs among the asking ones may query
+    (the schedule model hands an entry to every query); a CTA that waits for such a
+    response without asking never gets its bytes (P0-4).
   * ld.shared.b128 r, [a] -> r holds a CLC response token (ClcResponse, a Data: any use
     but the queries below is refused as data); so does mov.b128 r, {lo, hi} of the two
     halves of one ld.shared.v2.b64 {lo, hi}, [a] of a try_cancel's response address
@@ -112,7 +115,13 @@ import re
 from dataclasses import dataclass, field
 
 from . import bulk, cluster, expr as E, regions as R
-from .interp import Conditional, Data, Translator, Unsupported
+from .interp import (
+    _conjuncts as interp_conjuncts,
+    Conditional,
+    Data,
+    Translator,
+    Unsupported,
+)
 
 PREFIXES = (
     "tcgen05.", "clusterlaunchcontrol.", "ld.shared", "barrier.cluster",
@@ -319,9 +328,21 @@ def _clc(tr: Translator, i, mn: str) -> None:
         issued = len(tr.barriers)
         n = tr.k.ncta
         if n > 1 and ".multicast::cluster::all" not in mn:
-            tr.fail(i, f"{mn} in a cluster of {n} CTAs without .multicast::cluster::all: "
-                       "only the asking CTA receives the response (gap)")  # fmt: skip
-        fields = {"cta_mask": E.const((1 << n) - 1, 32)} if n > 1 else {}
+            # only the asking CTA receives the response: one CTA per cluster may ask (the
+            # schedule model's one claim per cluster and round), and only it may query
+            # (_query; quack's scheduler warp of rank 0, which relays the tile it decodes)
+            ranks = _cta_ranks(tr)
+            if ranks is None or len(ranks) != 1:
+                tr.fail(i, f"{mn} in a cluster of {n} CTAs without .multicast::cluster::all, "
+                           "issued by other than one fixed CTA of the cluster (by its rank): "
+                           "every asking CTA would claim a cluster of its own (gap)")  # fmt: skip
+            if resp is not None:
+                tr.k.clc_local[resp] = tr.k.clc_local.get(resp, frozenset()) | ranks
+        fields = (
+            {"cta_mask": E.const((1 << n) - 1, 32)}
+            if n > 1 and ".multicast::cluster::all" in mn
+            else {}
+        )
         tr.barrier_event(
             "tma_load",
             sym,
@@ -371,12 +392,49 @@ def _clc(tr: Translator, i, mn: str) -> None:
             tr.write(r[1], v)
 
 
+def _has_pid(e) -> bool:
+    return e[0] == "pid" or any(_has_pid(x) for x in E.children(e))
+
+
+def _cta_ranks(tr: Translator):
+    """The ranks in the cluster of the CTAs that run the current instruction, by the
+    conjuncts of the open uniform conditions and the uniform part of the mask that depend on
+    the CTA (a pid): each must be a function of the CTA's coordinates in its cluster alone
+    (`urem(pid.a, cluster[a])`, as `%cluster_ctarank` and `%cluster_ctaid` read), so that
+    the set is the same in every cluster; None otherwise."""
+    dims = tr.k.cluster
+    conds = [c for u in (*tr.uconds, tr.split_mask()[0]) for c in interp_conjuncts(u)
+             if _has_pid(c)]  # fmt: skip
+    out = set()
+    for r in range(tr.k.ncta):
+        xyz = (r % dims[0], r // dims[0] % dims[1], r // (dims[0] * dims[1]))
+        holds = True
+        for c in conds:
+            for a in range(3):
+                node = E.bin("urem", E.pid(a), E.const(dims[a], 32))
+                c = E.subst_node(c, node, E.const(xyz[a], 32))
+            if not E.is_const(c) or _has_pid(c):
+                return None
+            holds = holds and c[2] != 0
+        if holds:
+            out.add(r)
+    return frozenset(out)
+
+
 def _query(tr: Translator, i, reg: str, tok: ClcResponse) -> None:
     """is_canceled: the role's next entry of its CTA's schedule, read into a variable of
     its own before the counter advances (a later use must not see the new count). A
-    response already queried (packed again from its halves) gives the same entry."""
+    response already queried (packed again from its halves) gives the same entry. A
+    response that lands in the asking CTA only (no .multicast) is queried only there."""
     if not E.is_const(tr.mask, 1):
         tr.fail(i, "a CLC query under a condition (the role queries as a whole)")
+    local = tr.k.clc_local.get(tok.read[0]) if tok.read else None
+    if local is not None:
+        ranks = _cta_ranks(tr)
+        if ranks is None or not ranks <= local:
+            tr.fail(i, "a CLC query in a CTA of the cluster that a try_cancel without "
+                       ".multicast::cluster::all does not answer (only the asking CTA, "
+                       f"rank {sorted(local)}, receives the response)")  # fmt: skip
     dst = i.operands[0]
     if tok.query is not None:
         if dst[0] == "reg":

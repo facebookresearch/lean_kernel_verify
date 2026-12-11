@@ -353,6 +353,8 @@ cluster_clc_response      n1               PASS PASS PASS PASS PASS
 cluster_clc_response      n3               PASS PASS PASS PASS PASS
 cluster_clc_response      n5               PASS PASS PASS PASS PASS
 cluster_clc_response      unordered        PASS PASS PASS UNDECIDED PASS
+cluster_clc_local         local_n3         PASS PASS PASS PASS PASS
+cluster_clc_local         peer_waits       PASS PASS PASS FAIL PASS
 # A cta_group::2 pipeline whose empty slot counts the leader MMA's commit and the arrive of
 # a second role per CTA that waits for the MMA's commit on another slot (TLX 2-CTA GEMMs
 # with a bias-partial role): the peer's landings are ordered only through both releases,

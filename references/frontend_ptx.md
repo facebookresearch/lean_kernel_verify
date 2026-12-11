@@ -657,9 +657,12 @@ Coordinates, footprints, transaction bytes, issuing threads, sub-byte formats:
   `frontend_ttgir.md`, "Cluster Launch Control": every role becomes
   `let __clc_k = 0; if __clc_launched[pid.x] != 0 { ... }` and its k-th query reads
   `__clc_schedule[pid.x, k]`; each family's assembly declares the tables and makes one
-  input per schedule (the case's `clc_schedules`). With clusters a try_cancel must
-  multicast its response (`.multicast::cluster::all`: a `tma_load` with `cta_mask` over
-  the cluster) and the schedule steals whole clusters. The response may be read as one
+  input per schedule (the case's `clc_schedules`). With clusters the schedule steals whole
+  clusters, and a try_cancel either multicasts its response (`.multicast::cluster::all`: a
+  `tma_load` with `cta_mask` over the cluster) or is issued by one fixed CTA of each
+  cluster (by its rank, e.g. quack's scheduler warp of rank 0), whose response lands there
+  alone and which alone may query it (a query in another CTA is refused; a CTA that waits
+  for the response without asking never gets its bytes: P0-4). The response may be read as one
   `ld.shared.b128` (TLX) or as two 64-bit halves packed by `mov.b128` before a query
   (`ld.shared.v2.b64`, or two `ld.shared.u64` at the response and 8 bytes past it: the
   CuTe DSL kernels and their inline asm; a response packed again from queried halves is
@@ -1265,7 +1268,7 @@ parser cannot read, an internal error): ERROR. Common reasons:
 | `a global access whose address has no tensor provenance` | an address from a loaded pointer or an integer (through an unnamed pointer parameter, whose value is Data: the slice soundness message; through a parameter's own address: `a global access through the address of the parameter ... (only ld.param reads it)`; through a descriptor's or the scratch's: `a global access through ... (only TMA instructions)`) |
 | `... (sub-element access)`, `byte offset ... not provably a multiple ...` | an access that is not whole elements of its tensor |
 | `mbarrier address is not a shared-memory symbol plus an offset`, an unresolved array or index | a barrier the arrays cannot place |
-| `TMA load completing on an mbarrier of another CTA (a mapa result) ...`, `... in a cluster of N CTAs without .multicast::cluster::all` | a cluster idiom outside the supported ones (a load completing on neither the issuing CTA's nor its pair leader's barrier; a CLC response only the asking CTA receives) |
+| `TMA load completing on an mbarrier of another CTA (a mapa result) ...`, `... in a cluster of N CTAs without .multicast::cluster::all, issued by other than one fixed CTA ...`, `a CLC query in a CTA of the cluster that a try_cancel without .multicast::cluster::all does not answer ...` | a cluster idiom outside the supported ones (a load completing on neither the issuing CTA's nor its pair leader's barrier; a CLC response that only the asking CTA receives, asked by several CTAs of a cluster or queried by another) |
 | `... with only part of warp(s) [...] active (undefined in PTX)`, `... under a condition that differs between the lanes of a warp` | a full-mask collective under a partial warp; a `.aligned` instruction under a mask that differs between the lanes of a warp |
 | `brx.idx at line N over K targets: its index is not provably in [0, K) ...`, `brx.idx at line N: the names of its compare chain ... are taken` | a switch whose index the interpreter cannot bound, or whose compare chain's names the kernel already uses ("Control flow") |
 | `a shared write that may overwrite a warp-specialize capture another role read ...`, `the warp-specialize capture at byte ... lies in an mbarrier array ...` | a shared write that may touch a known capture after a worker read one; a capture a worker read inside an mbarrier array ("Threads and roles") |

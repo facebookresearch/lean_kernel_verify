@@ -344,6 +344,36 @@ class Clc(unittest.TestCase):
             "without .multicast::cluster::all", refusal(sync(plain, cluster=(2, 1, 1)))
         )
 
+    def test_response_of_the_asking_cta_only(self):
+        # without .multicast::cluster::all the response lands in the asking CTA alone: one
+        # fixed CTA of each cluster (by its rank) may ask, and only it may query (quack's
+        # scheduler warp of rank 0 asks and relays what it decodes); a peer that waits for
+        # such a response never gets its bytes, which P0-4 finds (tests/lean cluster_clc_local)
+        plain = CLC.replace(".multicast::cluster::all", "")
+        rank0 = (
+            plain.replace(
+                "    mov.b32 %r30, 0;\nLOOP:",
+                "    mov.u32 %r41, %cluster_ctaid.x;\n    setp.ne.u32 %p21, %r41, 0;\n"
+                "    @%p21 bra DONE;\n    mov.b32 %r30, 0;\nLOOP:",
+            )
+            + "DONE:\n"
+        )
+        self.assertNotEqual(rank0, plain + "DONE:\n")
+        f = sync(rank0, cluster=(2, 1, 1))
+        self.assertEqual(f.refusals, [])
+        (load,) = events(f, "tma_load")
+        self.assertNotIn("cta_mask", load)
+        self.assertEqual(kir_errors(f), [])
+        # every CTA of the cluster asks: each would claim a cluster of its own
+        every = plain.replace("and.pred pi, %p12, pf;", "mov.pred pi, %p12;")
+        self.assertNotEqual(every, plain)
+        self.assertIn(
+            "issued by other than one fixed CTA",
+            refusal(sync(every, cluster=(2, 1, 1))),
+        )
+        # a CTA that does not ask queries
+        self.assertIn("does not answer", refusal(sync(plain, cluster=(2, 1, 1))))
+
     def test_refusals(self):
         bad = CLC.replace(
             "ld.shared.b128 clc_result", "mov.b64 %rd9, 0;\n    ld.shared.b64 %rd9"

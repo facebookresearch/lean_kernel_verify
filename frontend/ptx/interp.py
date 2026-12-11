@@ -226,6 +226,9 @@ class Kernel:
     # (shared symbol, offset) of the response of every try_cancel translated so far
     # (sync.py): an ld.shared.v2.b64 there reads a CLC response's halves
     clc_responses: list = field(default_factory=list)
+    # response address -> the ranks in the cluster of the CTAs whose try_cancel without
+    # .multicast::cluster::all writes it there (sync.py: only those may query it)
+    clc_local: dict = field(default_factory=dict)
     # A dispatch that may run no round (cfg.py, item rounds): (G, F) of cfg.Dispatch.gate,
     # and the condition under which the default takes F, a value of the launch the default
     # records at G (Translator.record_gate) and each worker's region runs under (run_gated)

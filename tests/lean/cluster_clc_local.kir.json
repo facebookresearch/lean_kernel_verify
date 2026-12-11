@@ -1,0 +1,588 @@
+{
+ "kir_version": 1,
+ "kernel": "cluster_clc_local",
+ "source": "tests/lean/cluster_clc_local.kir.json",
+ "ir": "ptx",
+ "grid": [
+  {
+   "e": "const",
+   "v": 2,
+   "w": 32
+  },
+  {
+   "e": "const",
+   "v": 1,
+   "w": 32
+  },
+  {
+   "e": "const",
+   "v": 1,
+   "w": 32
+  }
+ ],
+ "cluster": [
+  2,
+  1,
+  1
+ ],
+ "params": [
+  {
+   "name": "N",
+   "type": "i32"
+  },
+  {
+   "name": "MODE",
+   "type": "i32"
+  }
+ ],
+ "tensors": [
+  {
+   "name": "resp",
+   "kind": "desc",
+   "elem_bytes": 1,
+   "shape": [
+    {
+     "e": "const",
+     "v": 16,
+     "w": 32
+    }
+   ],
+   "strides": [
+    {
+     "e": "const",
+     "v": 1,
+     "w": 32
+    }
+   ],
+   "segments": null,
+   "role": "input",
+   "metadata": false,
+   "box": [
+    16
+   ]
+  }
+ ],
+ "barriers": [
+  {
+   "name": "full",
+   "count": {
+    "e": "const",
+    "v": 1,
+    "w": 32
+   },
+   "num": {
+    "e": "const",
+    "v": 1,
+    "w": 32
+   }
+  },
+  {
+   "name": "empty",
+   "count": {
+    "e": "const",
+    "v": 4,
+    "w": 32
+   },
+   "num": {
+    "e": "const",
+    "v": 1,
+    "w": 32
+   }
+  }
+ ],
+ "roles": [
+  {
+   "name": "sched",
+   "warps": 1,
+   "threads_per_issue": 1,
+   "body": [
+    {
+     "op": "for",
+     "var": "k",
+     "lb": {
+      "e": "const",
+      "v": 0,
+      "w": 32
+     },
+     "ub": {
+      "e": "var",
+      "name": "N",
+      "w": 32
+     },
+     "step": {
+      "e": "const",
+      "v": 1,
+      "w": 32
+     },
+     "loc": "clc.py:2",
+     "body": [
+      {
+       "op": "if",
+       "cond": {
+        "e": "bin",
+        "o": "or",
+        "a": {
+         "e": "cmp",
+         "o": "eq",
+         "a": {
+          "e": "bin",
+          "o": "urem",
+          "a": {
+           "e": "pid",
+           "axis": 0,
+           "w": 32
+          },
+          "b": {
+           "e": "const",
+           "v": 2,
+           "w": 32
+          },
+          "w": 32
+         },
+         "b": {
+          "e": "const",
+          "v": 0,
+          "w": 32
+         },
+         "w": 1
+        },
+        "b": {
+         "e": "cmp",
+         "o": "ne",
+         "a": {
+          "e": "var",
+          "name": "MODE",
+          "w": 32
+         },
+         "b": {
+          "e": "const",
+          "v": 2,
+          "w": 32
+         },
+         "w": 1
+        },
+        "w": 1
+       },
+       "then": [
+        {
+         "op": "if",
+         "cond": {
+          "e": "cmp",
+          "o": "eq",
+          "a": {
+           "e": "bin",
+           "o": "urem",
+           "a": {
+            "e": "pid",
+            "axis": 0,
+            "w": 32
+           },
+           "b": {
+            "e": "const",
+            "v": 2,
+            "w": 32
+           },
+           "w": 32
+          },
+          "b": {
+           "e": "const",
+           "v": 0,
+           "w": 32
+          },
+          "w": 1
+         },
+         "then": [
+          {
+           "op": "event",
+           "ev": "wait",
+           "loc": "clc.py:10",
+           "bar": "empty",
+           "idx": {
+            "e": "const",
+            "v": 0,
+            "w": 32
+           },
+           "parity": {
+            "e": "bin",
+            "o": "xor",
+            "a": {
+             "e": "bin",
+             "o": "and",
+             "a": {
+              "e": "var",
+              "name": "k",
+              "w": 32
+             },
+             "b": {
+              "e": "const",
+              "v": 1,
+              "w": 32
+             },
+             "w": 32
+            },
+            "b": {
+             "e": "const",
+             "v": 1,
+             "w": 32
+            },
+            "w": 32
+           }
+          }
+         ],
+         "else": [],
+         "loc": "clc.py:1"
+        },
+        {
+         "op": "event",
+         "ev": "expect_tx",
+         "loc": "clc.py:11",
+         "bar": "full",
+         "idx": {
+          "e": "const",
+          "v": 0,
+          "w": 32
+         },
+         "bytes": {
+          "e": "const",
+          "v": 16,
+          "w": 32
+         }
+        },
+        {
+         "op": "event",
+         "ev": "arrive",
+         "loc": "clc.py:11",
+         "bar": "full",
+         "idx": {
+          "e": "const",
+          "v": 0,
+          "w": 32
+         }
+        },
+        {
+         "op": "if",
+         "cond": {
+          "e": "cmp",
+          "o": "eq",
+          "a": {
+           "e": "bin",
+           "o": "urem",
+           "a": {
+            "e": "pid",
+            "axis": 0,
+            "w": 32
+           },
+           "b": {
+            "e": "const",
+            "v": 2,
+            "w": 32
+           },
+           "w": 32
+          },
+          "b": {
+           "e": "const",
+           "v": 0,
+           "w": 32
+          },
+          "w": 1
+         },
+         "then": [
+          {
+           "op": "event",
+           "ev": "tma_load",
+           "loc": "clc.py:12",
+           "desc": "resp",
+           "coords": [
+            {
+             "e": "const",
+             "v": 0,
+             "w": 32
+            }
+           ],
+           "bar": "full",
+           "idx": {
+            "e": "const",
+            "v": 0,
+            "w": 32
+           }
+          }
+         ],
+         "else": [],
+         "loc": "clc.py:1"
+        },
+        {
+         "op": "event",
+         "ev": "wait",
+         "loc": "clc.py:13",
+         "bar": "full",
+         "idx": {
+          "e": "const",
+          "v": 0,
+          "w": 32
+         },
+         "parity": {
+          "e": "bin",
+          "o": "and",
+          "a": {
+           "e": "var",
+           "name": "k",
+           "w": 32
+          },
+          "b": {
+           "e": "const",
+           "v": 1,
+           "w": 32
+          },
+          "w": 32
+         }
+        },
+        {
+         "op": "if",
+         "cond": {
+          "e": "cmp",
+          "o": "eq",
+          "a": {
+           "e": "var",
+           "name": "MODE",
+           "w": 32
+          },
+          "b": {
+           "e": "const",
+           "v": 2,
+           "w": 32
+          },
+          "w": 1
+         },
+         "then": [
+          {
+           "op": "event",
+           "ev": "arrive",
+           "loc": "clc.py:14",
+           "bar": "empty",
+           "idx": {
+            "e": "const",
+            "v": 0,
+            "w": 32
+           },
+           "cta": {
+            "e": "const",
+            "v": 0,
+            "w": 32
+           },
+           "n": 2
+          }
+         ],
+         "else": [
+          {
+           "op": "event",
+           "ev": "arrive",
+           "loc": "clc.py:14",
+           "bar": "empty",
+           "idx": {
+            "e": "const",
+            "v": 0,
+            "w": 32
+           },
+           "cta": {
+            "e": "const",
+            "v": 0,
+            "w": 32
+           }
+          }
+         ],
+         "loc": "clc.py:14"
+        }
+       ],
+       "else": [],
+       "loc": "clc.py:3"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "name": "worker",
+   "warps": 1,
+   "threads_per_issue": 1,
+   "body": [
+    {
+     "op": "for",
+     "var": "k",
+     "lb": {
+      "e": "const",
+      "v": 0,
+      "w": 32
+     },
+     "ub": {
+      "e": "var",
+      "name": "N",
+      "w": 32
+     },
+     "step": {
+      "e": "const",
+      "v": 1,
+      "w": 32
+     },
+     "loc": "clc.py:2",
+     "body": [
+      {
+       "op": "if",
+       "cond": {
+        "e": "bin",
+        "o": "or",
+        "a": {
+         "e": "cmp",
+         "o": "eq",
+         "a": {
+          "e": "bin",
+          "o": "urem",
+          "a": {
+           "e": "pid",
+           "axis": 0,
+           "w": 32
+          },
+          "b": {
+           "e": "const",
+           "v": 2,
+           "w": 32
+          },
+          "w": 32
+         },
+         "b": {
+          "e": "const",
+          "v": 0,
+          "w": 32
+         },
+         "w": 1
+        },
+        "b": {
+         "e": "cmp",
+         "o": "ne",
+         "a": {
+          "e": "var",
+          "name": "MODE",
+          "w": 32
+         },
+         "b": {
+          "e": "const",
+          "v": 2,
+          "w": 32
+         },
+         "w": 1
+        },
+        "w": 1
+       },
+       "then": [
+        {
+         "op": "event",
+         "ev": "wait",
+         "loc": "clc.py:20",
+         "bar": "full",
+         "idx": {
+          "e": "const",
+          "v": 0,
+          "w": 32
+         },
+         "parity": {
+          "e": "bin",
+          "o": "and",
+          "a": {
+           "e": "var",
+           "name": "k",
+           "w": 32
+          },
+          "b": {
+           "e": "const",
+           "v": 1,
+           "w": 32
+          },
+          "w": 32
+         }
+        },
+        {
+         "op": "if",
+         "cond": {
+          "e": "cmp",
+          "o": "eq",
+          "a": {
+           "e": "var",
+           "name": "MODE",
+           "w": 32
+          },
+          "b": {
+           "e": "const",
+           "v": 2,
+           "w": 32
+          },
+          "w": 1
+         },
+         "then": [
+          {
+           "op": "event",
+           "ev": "arrive",
+           "loc": "clc.py:21",
+           "bar": "empty",
+           "idx": {
+            "e": "const",
+            "v": 0,
+            "w": 32
+           },
+           "cta": {
+            "e": "const",
+            "v": 0,
+            "w": 32
+           },
+           "n": 2
+          }
+         ],
+         "else": [
+          {
+           "op": "event",
+           "ev": "arrive",
+           "loc": "clc.py:21",
+           "bar": "empty",
+           "idx": {
+            "e": "const",
+            "v": 0,
+            "w": 32
+           },
+           "cta": {
+            "e": "const",
+            "v": 0,
+            "w": 32
+           }
+          }
+         ],
+         "loc": "clc.py:21"
+        }
+       ],
+       "else": [],
+       "loc": "clc.py:3"
+      }
+     ]
+    }
+   ]
+  }
+ ],
+ "case": {
+  "name": "cluster_clc_local",
+  "inputs": [
+   {
+    "name": "local_n3",
+    "params": {
+     "N": 3,
+     "MODE": 2
+    },
+    "intended_writes": {}
+   },
+   {
+    "name": "peer_waits",
+    "params": {
+     "N": 3,
+     "MODE": 3
+    },
+    "intended_writes": {}
+   }
+  ]
+ }
+}
