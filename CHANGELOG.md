@@ -958,3 +958,13 @@ First public release.
   commit after its wait on the leader's full slot, which needs the peer's TMA landing, issued
   after the peer's wait for the phase before (`tests/lean/p0_2/pair_release`). Landings whose
   phases are only lower bounds order nothing (`tests/lean/p0_2/unproven_landing`).
+- P0-2, P0-4: a remote arrival (a role of another CTA of the cluster on the slot) travels to
+  the slot's CTA, so its event shows nothing about when it lands, in every argument of the
+  ledger. Before, the phase classification and the lockstep contents took a slot's arrivals
+  to land at their events when the slot had no transaction bytes and no commit arrivals, also
+  remote ones: a repeated parity after a signal that followed remote arrivals was a skip,
+  and remote initialization arrivals formed phase 1 by themselves. Now arrivals show a phase
+  complete only on a slot without remote arrivals (`SlotLedger.byArrivals`, as phase-ordered
+  contents already required), and an initialization arrival must be the slot CTA's own. Such
+  waits are now stale (P0-4 FAIL) and such contents absent (P0-2 FAIL), as under traveling
+  arrivals they are (`tests/lean/p0_2/remote_skip`, `remote_init`).

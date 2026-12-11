@@ -211,6 +211,65 @@ UNPROVEN_LANDING = kernel(
 )  # fmt: skip
 
 
+# remote_skip: slot x (count 1) of each CTA of a pair. The waiter waits phase 1, then h (which
+# the producer arrives on after its second arrival on x), then x with the same parity again: a
+# skip to phase 3 if phase 2 surely completed before it, that is, if the producer's two arrivals
+# landed. MODE 0 local: the producer serves its own CTA, its arrivals land at their events (PASS);
+# MODE 1 remote: it serves the other CTA, and a remote arrival travels, so h's completion shows
+# nothing about its arrivals on x: the wait returns at once or waits for phase 3, depending on
+# timing (stale, P0-4 FAIL).
+OWN_OR_PEER = PEER  # the own CTA's rank in MODE 0, the other's in MODE 1
+REMOTE_SKIP = kernel(
+    "remote_skip",
+    [role("waiter", 1, [wait("x", c(0), "skip.py:5"), wait("h", c(0), "skip.py:6"),
+                        wait("x", c(0), "skip.py:7")]),
+     role("producer", 1, [arrive("x", "skip.py:10", cta=OWN_OR_PEER),
+                          arrive("x", "skip.py:11", cta=OWN_OR_PEER),
+                          arrive("h", "skip.py:12", cta=OWN_OR_PEER),
+                          arrive("x", "skip.py:13", cta=OWN_OR_PEER)])],
+    [("x", 1, 1), ("h", 1, 1)],
+    [inp("local", MODE=0), inp("remote", MODE=1)],
+    grid=2,
+    cluster=2,
+)  # fmt: skip
+
+# remote_init: slot x (count 2) of each CTA of a pair, waited for 3 phases. The init role makes
+# phase 1 (2 arrivals at once), then arrives on h; r1 and r2 wait h, then release phases 2 and 3,
+# one arrival each (an initialization arrival, then shares 1 + 1). MODE 0 local: the init role
+# serves its own CTA, so its arrivals land before r1's and r2's (PASS); MODE 1 remote: it serves
+# the other CTA, and a remote arrival travels, so r1 and r2 may complete phase 1 before it lands
+# (FAIL); MODE 2 remote_commits: as remote, r2 releasing with commits (the slot completes by more
+# than arrivals: only the init role's own arrivals can show phase 1 alone, and they travel: FAIL);
+# MODE 3 local_commits: local with r2's commits (PASS).
+INIT_CTA = {
+    "e": "select",
+    "c": mode_is(1, 2),
+    "a": b("sub", c(1), RANK),
+    "b": RANK,
+    "w": 32,
+}
+R2_RELEASE = if_(
+    mode_is(2, 3),
+    [commit("x", "init.py:31")],
+    [arrive("x", "init.py:31")],
+    "init.py:31",
+)
+REMOTE_INIT = kernel(
+    "remote_init",
+    [role("waiter", 1, [wait("x", c(0), "init.py:5"), wait("x", c(1), "init.py:6"),
+                        wait("x", c(0), "init.py:7")]),
+     role("init", 1, [arrive("x", "init.py:10", n=2, cta=INIT_CTA), arrive("h", "init.py:11", cta=INIT_CTA)]),
+     role("r1", 1, [wait("h", c(0), "init.py:20"),
+                    for_("k", c(0), c(2), [arrive("x", "init.py:21")], "init.py:21")]),
+     role("r2", 1, [wait("h", c(0), "init.py:30"), for_("k", c(0), c(2), [R2_RELEASE], "init.py:31")])],
+    [("x", 2, 1), ("h", 1, 1)],
+    [inp("local", MODE=0), inp("remote", MODE=1), inp("remote_commits", MODE=2),
+     inp("local_commits", MODE=3)],
+    grid=2,
+    cluster=2,
+)  # fmt: skip
+
+
 def fixtures():
     fixtures = (
         PHASE_GROUPS,
@@ -218,6 +277,8 @@ def fixtures():
         REMOTE_PHASES,
         PAIR_RELEASE,
         UNPROVEN_LANDING,
+        REMOTE_SKIP,
+        REMOTE_INIT,
     )
     return {k["kernel"]: k for k in fixtures}
 

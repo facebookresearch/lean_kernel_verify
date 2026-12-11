@@ -41,8 +41,11 @@ its start past each wait whose phase bound the arrivals so far can complete (a l
 fixpoint: roles that each wait for an arrival the other issues only after its wait, e.g.
 two consumers whose next release needs both, stop at those waits). Phase k surely completed
 before an event if a wait on the slot for phase k or later surely returned before it or,
-on a slot whose phases complete by arrivals alone (no transaction bytes, no commit
-arrivals), k x count arrivals surely precede it. Arrivals are necessary for a phase to
+on a slot whose phases complete by arrivals that land at their events (no transaction
+bytes, no commit arrivals, no remote arrivals: `SlotLedger.byArrivals`), k x count arrivals
+surely precede it. A remote arrival (a role of another CTA of the cluster on the slot)
+travels to the slot's CTA and lands some time after its event, so its event preceding e
+does not show that it landed before e. Arrivals are necessary for a phase to
 complete, not sufficient: the phase may still wait for bytes, and a commit arrives when its
 MMAs complete, some time after the event that issues it. An event surely precedes another
 if it precedes it in its role, or precedes an arrival that a wait which surely returned
@@ -77,9 +80,10 @@ an initialization arrival forms phase 1 by itself and the shares cover the phase
 last waited phase. An initialization arrival is the first count arrivals of one role,
 reached at one of its arrive events, such that nothing else can land in phase 1: every
 other role's first arrival on the slot surely follows phase 1's completion, or the
-initialization arrivals are plain (no commit among them) and surely precede every other
-role's first arrive event (a commit lands after its event, so it is later still; a wait
-before them just blocks until they land). This evidence uses happens-before credit only
+initialization arrivals are plain (no commit among them, and their role's CTA holds the
+slot: a remote arrival travels) and surely precede every other role's first arrive event
+(a commit lands after its event, so it is later still; a wait before them just blocks
+until they land). This evidence uses happens-before credit only
 from slots whose contents need none (every arriving role has a positive least share, no
 initialization arrival) and never from the slot itself, so it does not justify itself.
 Transaction bytes are attributed through the issuing role's own arrivals: an expect_tx
@@ -493,6 +497,11 @@ def SlotLedger.lockstep (L : SlotLedger) : Int := min L.waited L.completions
 
 /-- Phases complete by arrivals alone: no transaction bytes and no commit arrivals. -/
 def SlotLedger.plain (L : SlotLedger) : Bool := !L.async && L.expectBytes == 0 && L.tmaBytes == 0
+
+/-- Phases complete by arrivals alone that land at their events: `plain`, and no remote
+arrivals (a remote arrival travels to the slot's CTA: module doc, "Happens-before"). -/
+def SlotLedger.byArrivals (L : SlotLedger) : Bool :=
+  L.plain && !L.roles.any (fun rs => rs.remote && 0 < rs.total)
 
 /-- `role` waits, arrives or issues transaction bytes on the slot (a `bar_init` does not
 count; a role that only arrives or issues bytes on it is one of its producers). -/
@@ -1089,11 +1098,11 @@ def classify (L : Array SlotLedger) (bounds : Array (Array WaitPos)) (sizes : Ar
     { l with roles := l.roles.map fun rs => Id.run do
       let surely (w : WaitRec) (k : Int) : Option Evidence :=
         let (d, e) := hb rs.role w.pos
-        completed d i k l.plain e
+        completed d i k l.byArrivals e
       -- with the lockstep credit: only turns a stale wait into a presumed skip
       let presumably (w : WaitRec) (k : Int) : Bool :=
         let (d, e) := hbCredited rs.role w.pos
-        (completed d i k l.plain e).isSome
+        (completed d i k l.byArrivals e).isSome
       -- (k', lap): the first of k, k+2, ... whose next phase is not sure to complete before
       -- the wait, which therefore returns at k' or later; lap: (k, why phase k+1 did)
       let settle (w : WaitRec) (k : Int) : Int × Option (Int × Evidence) := Id.run do
@@ -1259,7 +1268,8 @@ def lockstepContents (l : SlotLedger) (W : Int) (surely : Nat → Nat → Int �
     let a := rs.firstArrival (·.2 ≥ l.count)
     if a < rs.arrivals.size && rs.arrivals[a]!.2 == l.count then
       let e := (rs.role, rs.arrivals[a]!.1)
-      let plain := rs.firstCommit.all (a < ·)
+      -- (a commit lands after its event, a remote arrival travels: neither at its event)
+      let plain := !rs.remote && rs.firstCommit.all (a < ·)
       let alone := l.roles.all fun o => o.role == rs.role || match o.arrivals[0]? with
         | some (p, _) => surely o.role p 1 || (plain && before e (o.role, p))
         | none => true
@@ -1286,7 +1296,7 @@ def decompose (L : Array SlotLedger) (bounds : Array (Array WaitPos)) (locAt : N
     if !l.used || W ≤ 0 then { l with contents := none } else
     let E := assumed.modify i ({ · with contents := none })
     let surely (role pos : Nat) (k : Int) : Bool :=
-      (completedIn E bounds locAt (surelyBefore E bounds role pos) i k l.plain).isSome
+      (completedIn E bounds locAt (surelyBefore E bounds role pos) i k l.byArrivals).isSome
     let before (a b : Nat × Nat) : Bool := (surelyBefore E bounds b.1 b.2)[a.1]! > a.2
     { l with contents := lockstepContents l W surely before }
 
@@ -1496,7 +1506,7 @@ without remote arrivals, that many phases' arrivals. -/
 def SlotLedger.floorIn (L : SlotLedger) (bounds : Array (Array WaitPos)) (i : Nat)
     (hb : Nat → Nat → Array Nat) (role pos : Nat) : Int :=
   let done := hb role pos
-  let byArrivals := L.plain && 0 < L.count && !L.roles.any (fun rs => rs.remote && 0 < rs.total)
+  let byArrivals := L.byArrivals && 0 < L.count
   max (completedUpTo bounds done i) (if byArrivals then L.arrivedBefore done / L.count else 0)
 
 /-! ## The ledger -/
@@ -1623,7 +1633,8 @@ def ledger (h : Host) (c : ClusterTrace) (precise : Bool := false) (ref : Bool :
   -- what a round reads of the round before: the bounds, every slot's contents and waits
   let state (b : Array (Array WaitPos)) (L : Array SlotLedger) := (b, L.map fun l => (l.contents, l.roles.map (·.waits)))
   let mut bounds : Array (Array WaitPos) := Array.replicate n #[]
-  let mut cur := L
+  -- (remote: a role of another CTA than the slot's, whose arrivals travel)
+  let mut cur := L.map fun l => { l with roles := l.roles.map fun rs => { rs with remote := rs.role / nr != l.slot.cta } }
   let mut prev := state bounds cur
   let mut converged := false
   for _ in [0:positions.foldl (· + ·.size) 2] do
@@ -1652,7 +1663,7 @@ def ledger (h : Host) (c : ClusterTrace) (precise : Bool := false) (ref : Bool :
   let inited := initDeclared h
   let mark (rs : RoleSlot) : RoleSlot := { rs with waits := rs.waits.map fun w =>
     { w with blocked := (blocked.find? fun (r, p, _) => r == rs.role && p == w.pos).map (·.2.2) } }
-  let fin := cur.map fun l => { l with roles := l.roles.map fun rs => { mark rs with remote := rs.role / nr != l.slot.cta } }
+  let fin := cur.map fun l => { l with roles := l.roles.map mark }
   -- Landers (module doc): per role the positions of its landings, ascending, and the
   -- prefixes that surely happened before each (sound happens-before, precise needs)
   let landings := fin.foldl (init := Array.replicate n #[]) fun acc l =>

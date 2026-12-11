@@ -46,3 +46,17 @@ pair_release           load_then_wait   PASS FAIL PASS UNDECIDED PASS
 # complete without l2's, so w's release may complete phase 1 of e (two_landers, FAIL).
 unproven_landing       one_lander       PASS PASS PASS PASS PASS
 unproven_landing       two_landers      PASS FAIL PASS FAIL PASS
+# A waiter repeats the parity of x after h, on which the producer arrives after its second
+# arrival on x: a skip to phase 3 if phase 2 surely completed before it. local: the producer's
+# arrivals land at their events (PASS); remote: it serves the other CTA's x and h, and a remote
+# arrival travels, so h's completion shows nothing about x (stale: P0-4 FAIL).
+remote_skip            local            PASS PASS PASS PASS PASS
+remote_skip            remote           PASS PASS PASS FAIL PASS
+# An initialization arrival (2 at once, then a signal on h) forms phase 1 of x; r1 and r2 wait h
+# and release the next phases. local, local_commits (r2 releases with commits): it lands before
+# their arrivals (PASS); remote, remote_commits: it serves the other CTA and travels, so r1 and
+# r2 may complete phase 1 first (FAIL).
+remote_init            local            PASS PASS PASS PASS PASS
+remote_init            remote           PASS FAIL PASS PASS PASS
+remote_init            remote_commits   PASS FAIL PASS PASS PASS
+remote_init            local_commits    PASS PASS PASS PASS PASS
