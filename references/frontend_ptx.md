@@ -348,7 +348,8 @@ variant must have the same block and cluster.
   run of known captures, evaluated on every input. Such a write over a capture is no
   certain violation (it may land after the workers read it), so where the assumption
   does not hold the role stops there: the input is undecided, not a FAIL (P0-1..P0-5,
-  P1-1, P1-2: `specs.md`, "Undecided specs"; the P0-6 pass reads no captures), and the report
+  P1-1, P1-2: `specs.md`, "Undecided specs"; P0-6 too: the P0-6 pass reads the captures by
+  these rules, "The P0-6 barrier pass"), and the report
   names the assumption. An mbarrier object changes at all its events but waits (some
   asynchronous, some from another CTA, at an index that may be loop-carried): after
   every role, each mbarrier array's bytes (a PASS needs every index in range) must miss
@@ -1154,6 +1155,26 @@ the named barriers and the values that decide them.
   row computes `t` data unless it may be a barrier or a branch (error). An instruction
   under a data predicate leaves its destinations, and the carry flag a `.cc` instruction
   writes, merged with their earlier values (the classes joined).
+- **Captures.** A TLX/Triton dispatch's warp-specialize captures ("Threads and roles")
+  are forwarded by the P0 translation's rules (interp.py; the default translated first):
+  a worker's `ld.shared` of capture bytes holds the default's value of the launch, exact
+  (e.g. a per-cluster plan read from a metadata tensor, so the workers' loops over it are
+  exact KIR loops), and its registers of other bytes are shared-memory data. The pass's
+  own paths keep those rules sound: a capture store inside an arm of a branch on data or
+  of an `nb_rep` region, or in a divergent region, records none; a default split by warps
+  records none; a TMA load (no box here) and an instruction without an op table row, or
+  one it refuses, that has a memory operand may write any byte (the latter of any CTA); an
+  mbarrier event and the mbarrier operand of a bulk copy, `st.async` or CLC request write
+  its object's 8 bytes asynchronously (per event: the P0 translation instead refuses a
+  kernel whose forwarded capture lies in an mbarrier array, `check_capture_barriers`); a
+  write whose offsets have no static bounds gets the P0 translation's KIR `assume`s (a
+  thread loop where they differ per thread), unless one would read a symbol of a loop
+  translated by classes: then the captures it may touch are unknown. A write that may
+  overwrite a capture a worker read (also where a loop's exact attempt caught the
+  refusal), a refusal of a kernel with a dispatch, and a translation that forwarded
+  nothing but assumed such misses make the pass translate the variant again without
+  captures; the KIR's `nbar.captured` counts the capture bytes forwarded and
+  `nbar.captures_why` says why there are none (kir.md change 34).
 - **Control flow.** An If deciding no barrier runs both arms for their values; one
   deciding a barrier is a KIR `if` (exact uniform), a split (per warp), two `nb_rep`
   regions (class-u data or a symbol), or divergent: both arms translated with every
@@ -1246,12 +1267,10 @@ no data predicate around the instruction ("exact" below).
   code before its one controlling branch, from the load on, holds only value
   instructions, executed again with the loaded register bound to the take's variable.
   The registers the spin publishes read that variable.
-- **Captures.** The warp-specialize capture forwarding of the P0 translation runs here too
-  (the default's stores of exact values to the capture bytes before its first fork barrier,
-  each worker's loads after its first): a value made from takes of words of the launch
-  alone reaches a worker, which takes the same words with the same tests (the published
-  value, again); a shared write that may touch a recorded capture clobbers it (a TMA load
-  any byte, an mbarrier object its 8 bytes).
+- **Captures.** The warp-specialize capture forwarding of the barrier pass runs here too,
+  where a value made from takes of words of the launch alone also reaches a worker, which
+  takes the same words with the same tests (the published value, again); a conflict with
+  a capture a worker read refuses the witness KIR.
 - **Partly fixed conditions.** `and.pred` / `or.pred` of an exact predicate `a` and a data
   one is data except where `a` decides it (false for `and`, true for `or`); a branch on it
   around barriers or sync accesses, where the run fixes the control, is a KIR `if` on that

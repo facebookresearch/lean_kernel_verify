@@ -43,9 +43,19 @@ sync words leaves each without value, one of part of a word refuses the witness 
 threads that store different values or to different words store no one value (a word of the
 launch alone left without value, another not seen); a take forwarded to a worker through a
 warp-specialize capture is the worker's own take, after the fork barriers the witness KIR
-keeps; a data branch that may leave an exact loop stops the role under a uniform condition
-and makes the loop a class loop without one; `a & d` with `a` a constant takes its arm or
-stops the role.
+keeps (none for a store in an arm of a branch on data; under the KIR assume where a write
+without static bounds may touch it); a data branch that may leave an exact loop stops the
+role under a uniform condition and makes the loop a class loop without one; `a & d` with
+`a` a constant takes its arm or stops the role. The warp-specialize captures (CaptureTest):
+a capture of n + 7 or of a metadata load bounds an exact KIR loop, of uniform data a
+repeated region; none is forwarded where the default stores it between its fork barriers,
+in an arm of a branch on data or of a repeated region, or split by warps, nor where an
+mbarrier object, a TMA load or a refused instruction may write it (a bulk copy's mbarrier
+object included; reads the op table lacks or refuses do not), nor for a read at a per-lane
+address (a divergent loop); a vector read of a capture and unknown bytes; a write without
+static bounds keeps the capture under KIR assumes (in a thread loop for per-lane offsets),
+not in a loop translated by classes; a conflict, a refusal or assumes no capture needs
+translate the variant again without captures.
 """
 
 import sys
@@ -136,7 +146,11 @@ WS_ZERO = (
 
 
 def facts(
-    body: str, threads: int = 128, family: str = "ttgir", meta: Iterable[str] = ()
+    body: str,
+    threads: int = 128,
+    family: str = "ttgir",
+    meta: Iterable[str] = (),
+    cluster: int = 1,
 ) -> "nbar.Facts":
     params = [{"ptx": "k_param_0", "kind": "ptr", "name": "x", "size": 8, "fields": {}},
               {"ptx": "k_param_1", "kind": "scalar", "name": "n", "size": 4, "fields": {}}]  # fmt: skip
@@ -144,7 +158,7 @@ def facts(
         family, src_root=SRC, params=params, tensors={"x": {"elem_bytes": 4}}
     )
     pol["nb_meta"] = frozenset(meta)
-    rec = {"block": [threads, 1, 1], "cluster": [1, 1, 1]}
+    rec = {"block": [threads, 1, 1], "cluster": [cluster, 1, 1]}
     return nbar.translate(kernel(body, threads=threads), "k", [rec], pol)
 
 
@@ -284,6 +298,60 @@ $PAD:
     barrier.sync 1;
 $RET:
     ret;"""
+
+
+# A Triton direct dispatch (8 warps: the default 0-3, partition0 = warp 6, warp 7 and warps
+# 4-5 padding unless a hook gives warp 7 more to do): the default stores n + 7 (`value`,
+# `store`) at smem+32 before its fork barriers, warp 6 reads it (`read`) between its fork
+# barriers and syncs barrier 2 (32 threads) that many times. Hooks: `early` (the default
+# before its store), `default` (after it), `between` (between its fork barriers), `after`
+# (after them), `late` (warp 7 before its second fork barrier), `w7` (warp 7's whole
+# region).
+CAPTURED = """
+    mov.u32 %r1, %tid.x;
+    shr.u32 %r2, %r1, 5;
+    shfl.sync.idx.b32 %r3, %r2, 0, 31, -1;
+    ld.param.u64 %rd1, [k_param_0];
+    ld.param.b32 %r20, [k_param_1];
+    mov.u32 %r30, smem;
+    setp.lt.u32 %p1, %r3, 4;
+    @!%p1 bra $HDR;
+{early}{value}{store}{default}    barrier.sync 1;
+{between}    barrier.sync 1;
+{after}    bra.uni $RET;
+$HDR:
+    barrier.sync 1;
+    setp.gt.u32 %p2, %r3, 6;
+    @!%p2 bra $L2;
+{w7}$L2:
+    setp.eq.b32 %p3, %r3, 6;
+    @!%p3 bra $PAD;
+{read}    barrier.sync 1;
+    mov.u32 %r70, 0;
+    setp.lt.s32 %p12, %r4, 1;
+    @%p12 bra $RET;
+$NB:
+    bar.sync 2, 32;
+    add.s32 %r70, %r70, 1;
+    setp.lt.s32 %p13, %r70, %r4;
+    @%p13 bra $NB;
+    bra.uni $RET;
+$PAD:
+    barrier.sync 1;
+$RET:
+    ret;"""
+_CAPTURED = {"early": "", "value": "    add.s32 %r40, %r20, 7;\n",
+             "store": "    st.shared.b32 [smem+32], %r40;\n", "default": "", "between": "",
+             "after": "",
+             "late": "", "w7": "{late}    barrier.sync 1;\n    bra.uni $RET;\n",
+             "read": "    ld.shared.b32 %r4, [smem+32];\n"}  # fmt: skip
+
+
+def captured(**hooks: str) -> str:
+    """CAPTURED with the hooks given (the others as _CAPTURED)."""
+    h = {**_CAPTURED, **hooks}
+    h["w7"] = h["w7"].replace("{late}", h["late"])
+    return CAPTURED.format(**h)
 
 
 def assumes(f: "nbar.Facts") -> list[str]:
@@ -1219,6 +1287,237 @@ $E1:
     ret;"""
 
 
+class CaptureTest(unittest.TestCase):
+    """The warp-specialize captures in the barrier pass (nbar.py module doc; interp.py's
+    rules): CAPTURED's warp 6 syncs barrier 2 as many times as the capture it reads."""
+
+    @staticmethod
+    def bar2(f: "nbar.Facts") -> dict:
+        (s,) = [s for s in f.sites if s["id"] == 2]
+        return s
+
+    def exact(self, f: "nbar.Facts", captured: int = 4) -> None:
+        """f forwards `captured` capture bytes, warp 6's barrier in an exact KIR loop."""
+        self.assertEqual(f.refusals, [])
+        self.assertEqual(f.captured, captured)
+        s = self.bar2(f)
+        self.assertEqual((s["status"], s["rep"]), ("counted", False))
+        (six,) = [r for r in f.roles if r["w0"] == 6]
+        (loop,) = [x for x in _stmts(six["body"]) if x["op"] in ("for", "while")]
+        self.assertEqual(
+            [e["id"]["v"] for e in _stmts(loop["body"]) if e.get("ev") == "named_bar"],
+            [2],
+        )
+
+    def repeated(self, f: "nbar.Facts") -> None:
+        """f forwards no capture: warp 6's bound is shared-memory data, uniform over its
+        role (a repeated region)."""
+        self.assertEqual(f.refusals, [])
+        self.assertEqual(f.captured, 0)
+        s = self.bar2(f)
+        self.assertEqual((s["status"], s["rep"]), ("counted", True))
+
+    def test_exact_capture_bounds_an_exact_loop(self) -> None:
+        f = facts(captured(), threads=256)
+        self.exact(f)
+        self.assertEqual(f.captures_why, "")
+        self.assertIn("n", f.params)  # the bound n + 7 reads the parameter
+        d = doc(f)
+        self.assertEqual(kir.validate(d), [])
+        self.assertEqual(d["nbar"]["captured"], 4)
+        with mock.patch.object(nbar, "_captured", lambda *a: "off"):  # no captures
+            g = facts(captured(), threads=256)
+        self.repeated(g)
+        self.assertNotIn("captured", doc(g)["nbar"])
+
+    def test_metadata_capture_is_exact_uniform_data_is_not(self) -> None:
+        body = captured(value="    ld.global.u32 %r40, [%rd1];\n")
+        f = facts(body, threads=256, meta=["x"])
+        self.exact(f)
+        self.assertEqual(f.meta, {"x": 4})
+        (six,) = [r for r in f.roles if r["w0"] == 6]
+        self.assertTrue(any(n.get("e") == "load" for n in T._expr_nodes(six["body"])))
+        # without recorded contents x[0] is uniform data (no value of the launch): the
+        # capture is unknown and its read shared-memory data, never more
+        self.repeated(facts(body, threads=256))
+
+    def test_capture_overwritten_or_unknown(self) -> None:
+        tma = ("    cp.async.bulk.tensor.2d.shared::cta.global.mbarrier::complete_tx::bytes "
+               "[smem+1024], [%rd1, {%r20, %r20}], [smem+64];\n")  # fmt: skip
+        for hooks in (
+            # the default's store between its fork barriers, as the workers read
+            {"between": "    st.shared.b32 [smem+32], %r20;\n"},
+            # an mbarrier object at the capture's bytes (changed asynchronously)
+            {"default": "    mbarrier.init.shared::cta.b64 [smem+32], 1;\n"},
+            # a TMA load before the store (no box here: it may land on any byte later)
+            {"early": tma},
+            # a bulk copy whose transactions complete on an mbarrier object there
+            {
+                "early": "    cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes "
+                "[smem+1024], [%rd1], 16, [smem+32];\n"
+            },
+            # an instruction the op table refuses that may write memory: any byte
+            {"early": "    discard.global.L2 [%rd1], 128;\n"},
+            # a read at an address that holds no capture
+            {"read": "    ld.shared.b32 %r4, [smem+36];\n"},
+        ):
+            with self.subTest(hooks=hooks):
+                self.repeated(facts(captured(**hooks), threads=256))
+        # an mbarrier object elsewhere leaves it
+        self.exact(facts(captured(default="    mbarrier.init.shared::cta.b64 [smem+64], 1;\n"),
+                         threads=256))  # fmt: skip
+
+    def test_reads_leave_the_captures(self) -> None:
+        # warp 7, before its second fork barrier, reads shared memory with instructions the
+        # op table lacks (ld.shared::cluster) or refuses (a try_wait outside the wait idiom)
+        for late in (
+            "    ld.shared::cluster.u32 %r90, [%r30+32];\n",
+            "    mbarrier.try_wait.parity.shared::cta.b64 %p30, [smem+32], 0;\n",
+        ):
+            with self.subTest(late=late):
+                self.exact(facts(captured(late=late), threads=256))
+
+    def test_writes_after_the_second_fork_barrier(self) -> None:
+        # the default refreshing the slot after its second fork barrier, and warp 7
+        # writing it after its own, follow every worker's read: the capture stays
+        st = "    st.shared.b32 [smem+32], %r1;\n"
+        for hooks in (
+            {"after": st},
+            {"w7": f"    barrier.sync 1;\n{st}    bra.uni $RET;\n"},
+        ):
+            with self.subTest(hooks=hooks):
+                self.exact(facts(captured(**hooks), threads=256))
+        # another CTA's write into it (st.async to a mapa address) is ordered by no
+        # barrier of this CTA, also after warp 7's second fork barrier: translated again
+        remote = ("    barrier.sync 1;\n    add.s32 %r90, %r30, 32;\n"
+                  "    mapa.shared::cluster.u32 %r91, %r90, 1;\n    add.s32 %r92, %r30, 64;\n"
+                  "    mapa.shared::cluster.u32 %r93, %r92, 1;\n"
+                  "    st.async.shared::cluster.mbarrier::complete_tx::bytes.b32 [%r91], %r1, "
+                  "[%r93];\n    bra.uni $RET;\n")  # fmt: skip
+        f = facts(captured(w7=remote), threads=256, cluster=2)
+        self.repeated(f)
+        self.assertIn("may overwrite a warp-specialize capture", f.captures_why)
+        # (elsewhere it leaves the capture)
+        elsewhere = remote.replace("%r90, %r30, 32", "%r90, %r30, 128")
+        self.exact(facts(captured(w7=elsewhere), threads=256, cluster=2))
+
+    def test_worker_writes_a_capture_slot(self) -> None:
+        # warp 6 writes the slot before it reads it: no capture, its read is shared-memory
+        # data (warp 7 writing it after warp 6 read it: test_conflict_...)
+        read = "    st.shared.b32 [smem+32], %r1;\n    ld.shared.b32 %r4, [smem+32];\n"
+        self.repeated(facts(captured(read=read), threads=256))
+
+    def test_conditional_capture_store(self) -> None:
+        # the default stores n + 7 over 5 only where x[1] is 0: in an arm of a branch on a
+        # strong load (data), or of a repeated region around a barrier of the default
+        # (uniform data): either value, no capture
+        for load, bar in (
+            ("ld.volatile.global", ""),
+            ("ld.global", "    bar.sync 3, 128;\n"),
+        ):
+            store = (f"    st.shared.b32 [smem+32], 5;\n    {load}.u32 %r41, [%rd1+4];\n"
+                     "    setp.ne.u32 %p20, %r41, 0;\n    @%p20 bra $SKIP;\n"
+                     f"{bar}    st.shared.b32 [smem+32], %r40;\n$SKIP:\n")  # fmt: skip
+            with self.subTest(load=load):
+                self.repeated(facts(captured(store=store), threads=256))
+
+    def test_split_default_forwards_no_capture(self) -> None:
+        # warps 0-1 alone sync barrier 3 before the store: the default is split by warps
+        split = ("    setp.lt.u32 %p21, %r3, 2;\n    @!%p21 bra $J;\n    bar.sync 3, 64;\n"
+                 "$J:\n")  # fmt: skip
+        f = facts(captured(early=split), threads=256)
+        self.assertIn("default:w0-1", [r["name"] for r in f.roles])
+        self.repeated(f)
+
+    def test_capture_read_per_lane(self) -> None:
+        read = ("    and.b32 %r5, %r1, 31;\n    shl.b32 %r6, %r5, 2;\n"
+                "    add.s32 %r7, %r30, %r6;\n    ld.shared.b32 %r4, [%r7+32];\n")  # fmt: skip
+        f = facts(captured(read=read), threads=256)
+        self.assertEqual(f.captured, 0)
+        s = self.bar2(f)
+        self.assertEqual(
+            (s["status"], s["kind"], s["certain"]), ("open", "loop", False)
+        )
+
+    def test_vector_read_of_a_capture_and_unknown_bytes(self) -> None:
+        # warp 6 reads bytes 28-35: its bound %r4 (28-31) holds no capture, %r8 the
+        # capture: %r4 is shared-memory data as any read (uniform: a repeated region)
+        f = facts(captured(read="    ld.shared.v2.b32 {%r4, %r8}, [smem+28];\n"),
+                  threads=256)  # fmt: skip
+        self.assertEqual((f.refusals, f.captured), ([], 4))
+        s = self.bar2(f)
+        self.assertEqual((s["status"], s["rep"]), ("counted", True))
+
+    def test_conflict_translates_again_without_captures(self) -> None:
+        # warp 7 (translated after warp 6) writes the capture before its second fork
+        # barrier: a store, a write of any byte (a refused instruction), each in either arm
+        # of a branch on data whose arms both hold that barrier (each arm counts the fork
+        # barriers from the If)
+        writes = (
+            "    st.shared.b32 [smem+32], %r1;\n",
+            "    discard.global.L2 [%rd1], 128;\n",
+        )
+        for w in writes:
+            for arms in ((w, ""), ("", w)):
+                w7 = ("    ld.volatile.global.u32 %r42, [%rd1+12];\n"
+                      "    setp.eq.u32 %p23, %r42, 0;\n    @%p23 bra $W7;\n"
+                      f"{arms[0]}    barrier.sync 1;\n    bra.uni $RET;\n"
+                      f"$W7:\n{arms[1]}    barrier.sync 1;\n    bra.uni $RET;\n")  # fmt: skip
+                with self.subTest(write=w, arms=arms):
+                    f = facts(captured(w7=w7), threads=256)
+                    self.repeated(f)
+                    self.assertIn(
+                        "may overwrite a warp-specialize capture", f.captures_why
+                    )
+                    self.assertEqual(doc(f)["nbar"]["captures_why"], f.captures_why)
+
+    def test_write_without_static_bounds(self) -> None:
+        ring = ("    mov.b32 %r71, 0;\n    mov.b32 %r72, 0;\n$RING:\n"
+                "    add.s32 %r73, %r30, %r72;\n"
+                "    cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [%r73], "
+                "[%rd1], 16, [smem+64];\n    add.s32 %r72, %r72, 4096;\n"
+                "    add.s32 %r71, %r71, 1;\n    setp.lt.s32 %p22, %r71, BOUND;\n"
+                "    @%p22 bra $RING;\n")  # fmt: skip
+        miss = "a shared write misses the warp-specialize captures [32, 36)"
+        # in a loop on n (exact) the capture stays, under a KIR assume per landing
+        f = facts(captured(late=ring.replace("BOUND", "%r20")), threads=256)
+        self.exact(f)
+        self.assertEqual(assumes(f), [miss])
+        self.assertEqual(kir.validate(doc(f)), [])
+        # per issuing thread (a lane's own offset) in a thread loop
+        lanes = ring.replace("    add.s32 %r73, %r30, %r72;\n", "    and.b32 %r74, %r1, 31;\n"
+                             "    shl.b32 %r75, %r74, 4;\n    add.s32 %r76, %r72, %r75;\n"
+                             "    add.s32 %r73, %r30, %r76;\n")  # fmt: skip
+        g = facts(captured(late=lanes.replace("BOUND", "%r20")), threads=256)
+        self.exact(g)
+        (t,) = [s for r in g.roles for s in _stmts(r["body"])
+                if s["op"] == "for" and any(x["op"] == "assume" for x in s["body"])]  # fmt: skip
+        self.assertEqual(t["ub"]["v"], 32)
+        self.assertEqual(kir.validate(doc(g)), [])
+        # a loop on data (translated by classes): no KIR expression reads its offset, so
+        # the landing may touch the capture warp 6 read: translated again without captures
+        h = facts(captured(late="    ld.global.u32 %r77, [%rd1+8];\n"
+                           + ring.replace("BOUND", "%r77")), threads=256)  # fmt: skip
+        self.repeated(h)
+        self.assertIn("without static bounds", h.captures_why)
+        self.assertEqual(assumes(h), [])
+        # no capture reaches a worker: again without captures, which needs no assume
+        k = facts(captured(late=ring.replace("BOUND", "%r20"),
+                           read="    ld.shared.b32 %r4, [smem+36];\n"), threads=256)  # fmt: skip
+        self.repeated(k)
+        self.assertEqual((assumes(k), k.captures_why), ([], ""))
+
+    def test_refusal_with_captures_translates_again(self) -> None:
+        def refuse(tr, i):
+            tr.fail(i, "a test refusal")
+
+        with mock.patch.object(nbar._Nb, "_capture_load", refuse):
+            f = facts(captured(), threads=256)
+        self.repeated(f)
+        self.assertIn("refused with them", f.captures_why)
+        self.assertIn("a test refusal", f.captures_why)
+
+
 class WitnessTest(unittest.TestCase):
     """The witness pass (frontend/ptx/nbwit.py, KIR change 23)."""
 
@@ -1336,6 +1635,33 @@ $LOOP:
         forks = [e for e in events(w, "named_bar") if e.get("all")]
         self.assertEqual(sorted({e["id"]["v"] for e in forks}), [1])
         self.assertEqual(kir.validate(witness_doc(f)), [])
+
+    def test_capture_rules_in_the_witness_pass(self) -> None:
+        # the default's capture store in an arm of a branch on data may not run: warp 6
+        # replays no take, so its branch on the value is data and its nb_open not certain
+        arm = ("    ld.volatile.global.u32 %r51, [%rd1+4];\n    setp.ne.u32 %p27, %r51, 0;\n"
+               "    @%p27 bra $NOST;\n    st.shared.b32 [smem+32], %r50;\n$NOST:\n")  # fmt: skip
+        f = facts(
+            CAPTURE.replace("    st.shared.b32 [smem+32], %r50;\n", arm), threads=256
+        )
+        self.assertEqual((f.witness, f.witness_why),
+                         (None, "the witness run reaches no certain nb_open"))  # fmt: skip
+        # warp 7's bulk copies at offsets without static bounds before its second fork
+        # barrier: the take stays, under the KIR assume that they miss the capture
+        ring = ("    ld.param.b32 %r20, [k_param_1];\n    mov.u32 %r30, smem;\n"
+                "    mov.b32 %r71, 0;\n    mov.b32 %r72, 0;\n$RING:\n"
+                "    add.s32 %r73, %r30, %r72;\n"
+                "    cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [%r73], "
+                "[%rd1], 16, [smem+64];\n    add.s32 %r72, %r72, 4096;\n"
+                "    add.s32 %r71, %r71, 1;\n    setp.lt.s32 %p22, %r71, %r20;\n"
+                "    @%p22 bra $RING;\n")  # fmt: skip
+        w = facts(CAPTURE.replace("    @!%p2 bra $L2;\n", "    @!%p2 bra $L2;\n" + ring),
+                  threads=256).witness  # fmt: skip
+        assert w is not None
+        self.assertEqual(
+            assumes(w), ["a shared write misses the warp-specialize captures [32, 36)"]
+        )
+        self.assertEqual(sites(w, "open")[0]["certain"], True)
 
     def test_data_exit_of_an_exact_loop(self) -> None:
         guarded = facts(EXIT).witness

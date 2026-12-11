@@ -14,6 +14,7 @@ held_cycle nb.py:5: cta (0,0,0) role c: not decided on this input: barrier 2: ro
 rep_mixed nb.py:5: cta (0,0,0) role b: not decided on this input: barrier 1: role b joins an instance opened at nb.py:2 from another nest of repeated regions
 meta_stop nb.py:5: cta (1,0,0) role all: not decided on this input: 1 role trace(s) stop at an out-of-bounds metadata load
 meta_stop_two_roles nb.py:5: cta (1,0,0) role a: not decided on this input: 1 role trace(s) stop at an out-of-bounds metadata load
+assume_stop nb.py:5: cta (1,0,0) role a: not decided on this input: 1 role trace(s) stop at a model assumption that does not hold (a shared write misses the warp-specialize captures [32, 36))
 short_arrive_after nb.py:7: cta (0,0,0) role w0: barrier 1: role w0 waits forever
 mix_alone nb.py:3: cta (0,0,0) role w0_1: not decided on this input: barrier 5: role w0_1 completes an instance of count 64 alone, and role w2_3 uses the barrier too: which warps complete each instance depends on timing
 mix_counts nb.py:3: cta (0,0,0) role w0: not decided on this input: barrier 6: role w0 completes an instance of count 32 alone, and role w1_3 uses the barrier too

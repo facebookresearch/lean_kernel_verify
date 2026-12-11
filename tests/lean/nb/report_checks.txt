@@ -6,6 +6,7 @@ rep_private 0 not counted (nb_open), 1 repeated region(s) reached
 arrive_ahead 1 arrival(s) held under the warp-ahead reading
 arrive_double !held under the warp-ahead reading
 meta_stop_two_roles !waits forever
+assume_stop !waits forever
 pairing 1 arrival(s) held under the warp-ahead reading
 forced_pair !held under the warp-ahead reading
 all_exit !waits forever

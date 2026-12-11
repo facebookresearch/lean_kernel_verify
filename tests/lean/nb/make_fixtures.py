@@ -19,6 +19,10 @@ each with the verdicts nb/expected.txt lists:
   meta_stop_two_roles  the same load in one of two roles that sync one barrier: PASS in
                  range; UNDECIDED, not FAIL, out of range (CTA 1 is not paired: the other
                  role does not wait forever on a trace that stopped)
+  assume_stop    grid 2: role a assumes per thread, in a thread loop, that a write misses
+                 the warp-specialize captures (the barrier pass's KIR `assume`s) before a
+                 barrier it syncs with role b: PASS where that holds; UNDECIDED, not FAIL,
+                 where it fails in CTA 1 (its trace stops there, as at meta_stop_two_roles)
   pairing        producers arrive and consumers sync, twice, on one barrier: PASS
   forced_pair    roles of 13 and 1 warps: [sync, arrive] / [sync, sync] (FA4's tile
                  barrier): PASS
@@ -184,6 +188,16 @@ META_INPUTS = [
 META_TENSOR = {"name": "meta", "kind": "global", "elem_bytes": 4,
                "shape": [{"e": "var", "name": "N_META", "w": 32}], "strides": [c32(1)],
                "segments": None, "role": "input", "metadata": True}  # fmt: skip
+
+
+# Thread t of CTA pid assumes a write misses the captures: false where t * pid == HIT.
+ASSUME_MISS = {"op": "assume", "loc": "nb.py:5",
+               "msg": "a shared write misses the warp-specialize captures [32, 36)",
+               "cond": {"e": "cmp", "o": "ne", "w": 1,
+                        "a": {"e": "bin", "o": "mul", "w": 32,
+                              "a": {"e": "var", "w": 32, "name": "t"},
+                              "b": {"e": "pid", "axis": 0, "w": 32}},
+                        "b": {"e": "var", "w": 32, "name": "HIT"}}}  # fmt: skip
 
 
 def sync_tensor(n):
@@ -607,6 +621,19 @@ FIXTURES = {
             grid=(2, 1, 1),
         ),
         tensors=[META_TENSOR],
+    ),
+    "assume_stop": kir(
+        "assume_stop",
+        [
+            role("a", 2, [loop(64, [ASSUME_MISS], var="t"), bar(1, 128, line=6)]),
+            role("b", 2, [bar(1, 128, line=7)]),
+        ],
+        [
+            {"name": "hold", "params": {"HIT": -1}},
+            {"name": "miss", "params": {"HIT": 5}},
+        ],
+        params=("HIT",),
+        grid=(2, 1, 1),
     ),
     "pairing": kir(
         "pairing",

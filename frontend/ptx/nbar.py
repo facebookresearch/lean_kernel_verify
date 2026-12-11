@@ -53,6 +53,23 @@ base of a PASS (references/specs.md "P0-6"):
   in the policy's `nb_meta` (the family hook's metadata tensors: recorded contents) is an
   exact metadata `load` instead (mem.Memory._load, as in the P0 translation), so loops
   bounded by it are exact KIR loops whose passes Lean counts;
+* warp-specialize captures (a TLX/Triton dispatch; interp.py's rules, the P0
+  translation's): a worker's ld.shared, between its first and second fork barrier, of
+  bytes every thread of the default stored before its first one, one value of the launch
+  (parameters, program id, a metadata load) that no shared write may overwrite before the
+  workers read it, holds that value, exact (a loop it bounds is an exact KIR loop); its
+  registers of other bytes are shared-memory data (below). Here also: a store in an arm of
+  a branch on data or of a repeated region, or in a divergent region, may not run (no
+  capture); a default split by warps records none; a TMA load, and an instruction the op
+  table lacks or refuses that has a memory operand, may write any byte; an mbarrier
+  event, and the mbarrier operand of a copy or store that completes transactions, writes
+  its object's 8 bytes asynchronously; a write without static bounds is assumed per input
+  to miss the known captures (interp's KIR `assume`s, per issuing thread in a thread
+  loop), or makes them unknown where no KIR expression can read its offset (a loop
+  translated by classes). A write that may overwrite a capture a worker read, a refusal
+  of a kernel with a dispatch, and a translation that forwarded nothing but assumed such
+  misses translate the variant again without captures (Facts.captured, captures_why:
+  KIR change 34);
 * shared-memory data (a weak ld.shared, ldmatrix, a generic load of a shared address,
   the CLC response; a strong ld.shared is a strong load): a load at an address of class
   u (l, w) has class u (l, w), an ldmatrix at an address of class u or l class l.
@@ -113,7 +130,7 @@ condition around it, and it lies in no `nb_rep` region (which may run no pass); 
 certain. Lanes of a warp that diverge at a barrier without `.aligned` are never certain:
 each thread arrives on its own, which the model does not count.
 A blocking mbarrier wait (regions.Wait), mbarriers, memory, TMA, tcgen05 and CLC emit
-nothing here.
+nothing here (their shared-memory writes only make captures unknown, above).
 
 Named barrier instructions: id and count must be constants (count absent: the block's
 threads); a per-warp value splits the role, any other value is an `nb_open` (kind
@@ -213,6 +230,11 @@ class Facts:
     # the witness pass (nbwit.py, kir.md change 23): its Facts, or why there are none
     witness: "Facts | None" = None
     witness_why: str = ""
+    # the warp-specialize captures (module doc): the capture bytes a worker read as known,
+    # the KIR assumes that writes miss them, why the pass forwarded none (translated again)
+    captured: int = 0
+    capture_assumes: int = 0
+    captures_why: str = ""
     # the tensors an atomic or a strong load accesses (the witness pass's sync tensors)
     synced: frozenset = frozenset()
     # of a witness pass's Facts: sync tensor -> word width, claims made, writes of sync
@@ -228,6 +250,11 @@ class _Fallback(Exception):
 
 class _Symbolic(_Fallback):
     """A KIR expression would read a symbol of a loop translated by classes."""
+
+
+class _CaptureConflict(interp.Unsupported):
+    """A shared write may overwrite a warp-specialize capture a worker read: the barrier
+    pass translates the variant again without captures (translate)."""
 
 
 def _lanes_of(fv) -> range:
@@ -398,6 +425,9 @@ class _Nb(interp.Translator):
         self._ctl: list = [_NONE]
         self._exits: list = []
         self.keyed: list = []
+        # open arms of branches on data or of repeated regions, translated unconditionally
+        # (a capture store there may not run: _capture_store)
+        self.arms = 0
 
     def where(self, i) -> str:
         """`file.py:line (PTX line n)` of an instruction, for messages (the event's own
@@ -425,12 +455,12 @@ class _Nb(interp.Translator):
 
     def snapshot(self):
         return super().snapshot() + (
-            (len(self.sites), self.reps, len(self.keyed)),
+            (len(self.sites), self.reps, len(self.keyed), self.forks),
         )  # base indexes the rest
 
     def restore(self, snap, forget: bool = True) -> None:
         super().restore(snap[:-1], forget)
-        n, self.reps, nk = snap[-1]
+        n, self.reps, nk, self.forks = snap[-1]
         del self.sites[n:]
         del self.keyed[nk:]  # the keyed regions of the dropped statements
 
@@ -717,6 +747,7 @@ class _Nb(interp.Translator):
         except ops.UnknownInstruction as e:
             if i.base in _CONTROL:  # it could be a barrier or move control: fail closed
                 self.fail(i, str(e), kind="error")
+            self._capture_unmodeled(i)
             for r in R.dests(i):  # no barrier, no control: only its results matter here
                 self.env[r] = NbData(f"{i.opcode} at {self.where(i)} (no op table row)")
             return
@@ -728,6 +759,7 @@ class _Nb(interp.Translator):
                              "are not analyzed")  # fmt: skip
             mn = ops.mnemonic(i.opcode)
             nondet = mn.startswith(("mbarrier.try_wait", "mbarrier.test_wait"))
+            self._capture_unmodeled(i, nondet)
             for r in R.dests(i):
                 self.env[r] = NbData(f"{i.opcode} at {self.where(i)}", "t", nondet)
             return
@@ -740,6 +772,7 @@ class _Nb(interp.Translator):
 
     def execute(self, i, cls) -> None:
         mn = ops.mnemonic(i.opcode)
+        self._capture_step(i, mn)
         if is_named(mn):
             self.named_bar(i, mn)
             if mn.startswith(_RED):
@@ -773,8 +806,9 @@ class _Nb(interp.Translator):
     def _shared_load(self, i, mn: str) -> None:
         """ld.shared, ldmatrix: data by the class of the address (module doc; assumed
         written before a synchronization every reader passed), a strong ld.shared as a
-        strong global load. ld.shared::cluster has no op table row: its results are
-        class t (step)."""
+        strong global load; a worker's ld.shared of warp-specialize captures their values
+        (interp's _capture_load), its registers of bytes no capture holds data as any.
+        ld.shared::cluster has no op table row: its results are class t (step)."""
         op = i.operands[1]
         try:
             a = cluster._address(self, op) if op[0] == "mem" else None
@@ -788,8 +822,124 @@ class _Nb(interp.Translator):
         if mn.startswith("ldmatrix"):  # each lane receives its own part of the tile
             var = "l" if var in ("u", "l") else "t"
         cls = (var, False, _NONE, var == "u" and ka[3], ka[4])
+        known = (self.k.captures is not None and mn == "ld.shared"
+                 and self._capture_load(i))  # fmt: skip
         for r in R.dests(i):
-            self.env[r] = self._val(f"{i.opcode} at {self.where(i)}", cls, (r,))
+            if not known or type(self.env.get(r)) is interp.Data:
+                self.env[r] = self._val(f"{i.opcode} at {self.where(i)}", cls, (r,))
+
+    # ------------------------------------------------- warp-specialize captures
+    def _capture_step(self, i, mn: str) -> None:
+        """For the captures: a fork barrier (named_bar skips them) counts, a write of shared
+        memory may record one or make some unknown (_capture_shared)."""
+        if id(i) in self.ctx["forks"]:
+            self.forks += 1
+        kind = interp.shared_write(mn) if self.k.captures is not None else None
+        if kind is not None:
+            self._capture_shared(i, mn, kind)
+
+    def _capture_shared(self, i, mn: str, kind: str) -> None:
+        """A write of shared memory (its interp.SHARED_WRITERS kind), for the
+        warp-specialize captures (interp.py's; module doc): a st.shared may record one
+        (_capture_store; under a data predicate it may not run), any other write makes
+        what it may touch unknown (_capture_write): a TMA tensor load any byte (no box
+        here), an mbarrier event and the mbarrier operand of a copy or store that
+        completes transactions its object's 8 bytes (_capture_mbarrier)."""
+        if kind == "st.shared":
+            p = self.env.get(i.guard[0]) if i.guard is not None else None
+            data = i.guard is not None and (p is None or isinstance(p, interp.Data))
+            self._capture_store(i, data)
+            return
+        mems = [x for x in i.operands if x[0] == "mem"]
+        if kind == "tma.load":
+            self._capture_clobber(i, None, None, asynchronous=True,
+                                  remote="multicast" in mn)  # fmt: skip
+        elif kind == "mbarrier":
+            self._capture_mbarrier(i, mn, mems[0] if mems else None)
+        else:
+            self._capture_write(i, mn)
+            if (
+                kind in ("bulk.load", "bulk.cluster", "st.async", "clc")
+                and len(mems) > 1
+            ):
+                self._capture_mbarrier(i, mn, mems[-1])
+
+    def _capture_mbarrier(self, i, mn: str, op) -> None:
+        """The 8 bytes of the mbarrier object at memory operand op (any byte if its
+        address is unknown), written asynchronously (transactions complete, other CTAs
+        arrive), also in another CTA where op is a mapa address or i multicasts."""
+        try:
+            a = cluster._address(self, op) if op is not None else None
+        except interp.Unsupported:
+            a = None
+        remote = "multicast" in mn or isinstance(a, (cluster.Remote, cluster.Peer))
+        self._capture_clobber(i, a, 8, asynchronous=True, remote=remote)
+
+    def _capture_unmodeled(self, i, reads: bool = False) -> None:
+        """An instruction without an op table row, or one the op table refuses, that may
+        write memory (a memory operand; no load, nor `reads`: a test or try wait): for the
+        captures, any byte of this or another CTA, asynchronously."""
+        if (self.k.captures is None or reads
+                or i.base in ("ld", "ldu", "prefetch", "prefetchu")):  # fmt: skip
+            return
+        if any(x[0] == "mem" for x in i.operands):
+            self._capture_clobber(i, None, None, asynchronous=True, remote=True)
+
+    def _capture_store(self, i, maybe: bool) -> None:
+        """interp's capture store; one in an arm of a branch on data or of a repeated
+        region, or in a divergent region, may not run (`maybe`: no capture recorded, the
+        bytes it may touch unknown)."""
+        maybe = maybe or self.arms > 0 or self.reps > 0 or bool(self.div)
+        super()._capture_store(i, maybe)
+
+    def _capture_clobber(self, i, a, nbytes, asynchronous=False, remote=False,
+                         checked=False):  # fmt: skip
+        """interp's; a write that may overwrite a capture a worker read is a
+        _CaptureConflict, also recorded in the context (a translation that catches
+        refusals, e.g. a loop's exact attempt, does not hide it: translate translates the
+        variant again without captures)."""
+        try:
+            super()._capture_clobber(i, a, nbytes, asynchronous, remote, checked)
+        except interp.Unsupported as e:
+            self.ctx["conflict"] = self.ctx["conflict"] or str(e)
+            if isinstance(e, _CaptureConflict):
+                raise
+            raise _CaptureConflict(e.op, e.loc, e.why) from None
+
+    def _capture_assume(self, fp) -> frozenset:
+        """interp's KIR `assume`s that a write whose offsets have no static bounds (fp:
+        ("dyn", region, offset, nbytes)) misses each run of known captures of its region
+        (assume; the captures it assumes missed); where one would read a symbol of a loop
+        translated by classes, which no KIR expression reads, the known captures of its
+        region become unknown instead (a conflict where a worker read one), none assumed
+        missed."""
+        if not (self._symbolic(fp[2]) or self._symbolic(self.mask)):
+            return super()._capture_assume(fp)
+        caps = self.k.captures or {}
+        hit = [b for b, v in caps.items() if b is not None and v is not None
+               and self._region(b[0]) == fp[1]]  # fmt: skip
+        if hit and self.k.capture_forwarded:
+            self.fail(self.cur, "a shared write without static bounds that may overwrite "
+                                "a warp-specialize capture another role read")  # fmt: skip
+        for b in hit:
+            caps[b] = None
+        return frozenset()
+
+    def assume(self, cond, msg: str) -> None:
+        """interp's KIR `assume` (change 16), which this pass emits for the captures only
+        (_capture_assume): require's, also per issuing thread in a thread loop (require
+        and thread_event emit nothing here)."""
+        u = self.uniform(cond)
+        if u is not None and E.is_const(u, 1):
+            return
+        if u is not None and E.is_const(self.mask, 1):
+            self.emit({"op": "assume", "cond": self.json(u), "msg": msg})
+            return
+        loc = self.loc()
+        interp.Translator.thread_event(
+            self, [cond],
+            lambda v, j: {"op": "assume", "cond": j(v[0]), "msg": msg, "loc": loc},
+            tag="assume")  # fmt: skip
 
     def predicated(self, i, cls) -> None:
         reg, neg = i.guard
@@ -1111,14 +1261,21 @@ class _Nb(interp.Translator):
         self._data_merge(node, c, env0, arms)
 
     def _data_arms(self, node) -> tuple:
-        """The environment before a data If and after each of its arms, run unmasked."""
-        env0, arms = self.env, []
-        for side, seq in ((1, node.then), (0, node.else_)):
-            self.env = dict(env0)
-            self.regions.append((id(node), side))
-            self.run(seq)
-            self.regions.pop()
-            arms.append(self.env)
+        """The environment before a data If and after each of its arms, run unmasked,
+        each arm counting fork barriers from the If (as interp's ifs)."""
+        env0, arms, f0, forks = self.env, [], self.forks, []
+        self.arms += 1
+        try:
+            for side, seq in ((1, node.then), (0, node.else_)):
+                self.env, self.forks = dict(env0), f0
+                self.regions.append((id(node), side))
+                self.run(seq)
+                self.regions.pop()
+                arms.append(self.env)
+                forks.append(self.forks)
+        finally:
+            self.arms -= 1
+        self.forks = max(forks)
         return env0, arms
 
     def _data_merge(self, node, c, env0, arms) -> None:
@@ -1228,24 +1385,37 @@ class _Nb(interp.Translator):
                f"role ({what}): taken or not, alike in every warp")  # fmt: skip
         key = self._key(node.branch.line, self.klass(c)[3])
         spec = ((node.branch.guard[0],), {dec} if dec else _NONE)
-        for side, seq in ((1, node.then), (0, node.else_)):
-            self.env = dict(env0)
-            mark = self.push_scope()
-            self.regions.append((id(node), side))
-            rep = self._bars(seq)
-            if rep:
-                self._rep(True, why, f"{key}/{side}" if key else "", spec)
-            self.run(seq)
-            self.flush()
-            if rep:
-                self._rep(False, why, f"{key}/{side}" if key else "")
-            self.regions.pop()
-            self.pop_scope(mark)
-            arms.append(self.env)
+        f0, forks = self.forks, []  # (each arm from the fork barriers before the If)
+        self.arms += 1
+        try:
+            for side, seq in ((1, node.then), (0, node.else_)):
+                self.env, self.forks = dict(env0), f0
+                self._rep_arm(
+                    node, side, seq, why, f"{key}/{side}" if key else "", spec
+                )
+                arms.append(self.env)
+                forks.append(self.forks)
+        finally:
+            self.arms -= 1
+        self.forks = max(forks)
         self.env = dict(env0)
         self.cur = node.branch
         for r in self._live(node):
             self.env[r] = self._select(c, arms[0].get(r), arms[1].get(r), r)
+
+    def _rep_arm(self, node, side: int, seq, why: str, key: str, spec) -> None:
+        """One arm of _rep_if: an nb_rep region if it holds a barrier."""
+        mark = self.push_scope()
+        self.regions.append((id(node), side))
+        rep = self._bars(seq)
+        if rep:
+            self._rep(True, why, key, spec)
+        self.run(seq)
+        self.flush()
+        if rep:
+            self._rep(False, why, key)
+        self.regions.pop()
+        self.pop_scope(mark)
 
     def _certain(self, c) -> bool:
         """The model admits participants that see different values of the condition c:
@@ -1293,6 +1463,8 @@ class _Nb(interp.Translator):
             try:
                 super().run_loop(node)
                 return
+            except _CaptureConflict:
+                raise
             except (_Fallback, interp.Unsupported):
                 pass
             finally:
@@ -1668,6 +1840,10 @@ def document(facts: Facts, kernel: str, source: str, case_name: str, inputs: lis
             doc["representative"] = ["claims"]
     elif facts.witness_why:
         info["witness_why"] = facts.witness_why
+    if facts.captured:
+        info["captured"] = facts.captured
+    if facts.captures_why:
+        info["captures_why"] = facts.captures_why
     if facts.target in ("sm_100", "sm_103"):
         doc["target"] = facts.target
     if compiler:
@@ -1686,8 +1862,16 @@ def translate(ptx_text: str, entry: str, launch_records: list, pol: dict,
     `module`: ptx_text already parsed (never modified: the pass works on a copy of the
     entry function)."""
     facts = Facts(entry)
-    if T.guarded(facts, lambda: _translate(facts, ptx_text, entry, launch_records, pol,
-                                           module)):  # fmt: skip
+
+    def run() -> None:
+        why = _captured(facts, ptx_text, entry, launch_records, pol, module)
+        if why is not None:  # (module doc: again without captures)
+            facts.__dict__.update(Facts(entry, captures_why=why).__dict__)
+            _translate(
+                facts, ptx_text, entry, launch_records, pol, module, captures=False
+            )
+
+    if T.guarded(facts, run):
         facts.roles, facts.sites, facts.params = [], [], {}
         return facts
     if facts.rep_blocked:  # the witness pass (nbwit.py) may decide those nb_opens
@@ -1707,12 +1891,30 @@ def translate(ptx_text: str, entry: str, launch_records: list, pol: dict,
     return facts
 
 
-def _translate(facts, text, entry, records, pol, module=None, witness=None) -> None:
+def _captured(facts, text, entry, records, pol, module) -> str | None:
+    """The barrier pass with the warp-specialize captures into `facts`: None where those
+    Facts stand, else why the variant is translated again without them (a write that may
+    overwrite a capture a worker read; a refusal of a kernel with a dispatch, which the
+    captures may cause; "" where no capture reached a worker but the KIR assumes that
+    writes miss some, which the pass without captures does not need)."""
+    try:
+        _translate(facts, text, entry, records, pol, module)
+    except interp.Unsupported as e:
+        if not facts.dispatch:
+            raise
+        return str(e) if isinstance(e, _CaptureConflict) else f"refused with them: {e}"
+    if facts.captures_why:
+        return facts.captures_why
+    return "" if facts.capture_assumes and not facts.captured else None
+
+
+def _translate(facts, text, entry, records, pol, module=None, witness=None,
+               captures=True) -> None:  # fmt: skip
     """The barrier pass (facts.synced: the tensors an atomic or a strong load accesses), or
     with `witness` (sync tensor -> word width) the witness pass (nbwit.py: its memory and
-    translator, the warp-specialize captures, each role's writes of sync words the run does
-    not fix at its start)."""
-    memory, cls, forwards = _pass_classes(witness)
+    translator, each role's writes of sync words the run does not fix at its start); both
+    with the warp-specialize captures unless not `captures` (module doc)."""
+    memory, cls = _pass_classes(witness)
     module = module or parse.parse(text)
     fn = module.function(entry)
     # a copy, so that the caller's module stays as it is
@@ -1734,10 +1936,12 @@ def _translate(facts, text, entry, records, pol, module=None, witness=None) -> N
                   "shared_align": align, "dispatch": False, "nb_sync": witness or {},
                   "written": None if written is None else set(written)})  # fmt: skip
     facts.written = written
+    # the default first (interp.py: a capture is the default's store, a worker's read of
+    # it follows every role's shared writes translated before)
+    captures = captures and dispatch is not None and roles[0].name == "default"
     k = interp.Kernel(fn, mem, locs, facts.block, facts.cluster, pol["max_iters"],
                       split=True, vectorize=False, srclocs=srclocs,
-                      switches=switches,
-                      captures={} if forwards and dispatch is not None else None,
+                      switches=switches, captures={} if captures else None,
                       gate_at=dispatch.gate if dispatch is not None else None)  # fmt: skip
     k.data_pred_ok = frozenset(pol.get("data_pred_ok") or ())
     facts.dispatch = dispatch is not None
@@ -1753,7 +1957,8 @@ def _translate(facts, text, entry, records, pol, module=None, witness=None) -> N
 
     ctx = {"forks": forks, "dispatch": facts.dispatch, "loads": {}, "spins": {},
            "pub": {}, "loop_instrs": loop_instrs, "nsym": 0, "sym_ou": set(),
-           "rep_blocked": 0, "takes": {}, "claims": False, "unseen": {}, "cls": cls}  # fmt: skip
+           "rep_blocked": 0, "takes": {}, "claims": False, "unseen": {}, "cls": cls,
+           "conflict": ""}  # fmt: skip
     nwarps = facts.block[0] // 32
     for role in roles:
         tree = R.build(cfg, role)
@@ -1761,23 +1966,36 @@ def _translate(facts, text, entry, records, pol, module=None, witness=None) -> N
         # _bars' and _arm_defs' memos, by id of this role's region tree's lists and Ifs
         # (the tree outlives them: its ids stay its own)
         ctx["bars"], ctx["defs"] = {}, {}
-        for tr in _role(k, tree, role.name, warps[0], len(warps), ctx, role.gate):
+        trs = _role(k, tree, role.name, warps[0], len(warps), ctx, role.gate)
+        if role.name == "default" and len(trs) > 1 and k.captures is not None:
+            # parts of a default split by warps may store different values, or one part
+            # may clobber what another stored: no capture is known
+            k.captures.clear()
+            k.captures[None] = None
+        for tr in trs:
             name = _name(pol["family"], role.name, tr, warps)
             # (the witness pass: the role's writes of sync words it does not fix first)
             facts.roles.append({"name": name, "w0": tr.w0, "warps": tr.nw,
                                 "body": [*getattr(tr, "dirty", {}).values(), *tr.stmts]})  # fmt: skip
             facts.sites += [{**s, "role": name} for s in tr.sites]
+    if k.captures is not None:
+        if ctx["conflict"] and witness is not None:  # one a refusal handler caught
+            raise _CaptureConflict("captures", entry, ctx["conflict"])
+        facts.captures_why = ctx["conflict"]
+        facts.captured = len(k.capture_forwarded)
+        facts.capture_assumes = sum(s["op"] == "assume" for r in facts.roles
+                                    for s in T._statements(r["body"]))  # fmt: skip
     _finish(facts, ctx, mem, pol["tensors"], witness or {})
 
 
 def _pass_classes(witness: dict | None) -> tuple:
-    """(memory class, translator class, whether warp-specialize captures are forwarded) of
-    the barrier pass, or with `witness` of the witness pass (nbwit.py)."""
+    """(memory class, translator class) of the barrier pass, or with `witness` of the
+    witness pass (nbwit.py)."""
     from . import nbwit  # nbwit.py subclasses this module's classes
 
     if witness is None:
-        return _Memory, _Nb, False
-    return nbwit.witness_memory(), nbwit.witness_translator(), True
+        return _Memory, _Nb
+    return nbwit.witness_memory(), nbwit.witness_translator()
 
 
 def _finish(facts, ctx: dict, mem, tensors: dict, sync: dict) -> None:

@@ -504,8 +504,8 @@ z, dims that do not divide the grid), a CuTe launch with a preferred cluster and
 launch whose function's required cluster differs from its cluster (both with their P0-6
 KIRs). A
 warp-specialize capture (a value passed to the partitions through shared memory) is
-forwarded only where every thread of the default stores it and no shared write may
-overwrite it before the partitions read it
+forwarded (also to the P0-6 KIR) only where every thread of the default stores it and no
+shared write may overwrite it before the partitions read it
 (a strength-reduced offset: assumed per input by a KIR `assume`, which leaves the input
 undecided where it does not hold). A TMA load through an in-kernel descriptor assumes
 that no other role rewrites the descriptor's slot and that its role does not while the

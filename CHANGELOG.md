@@ -776,3 +776,23 @@ First public release.
   through a select was refused ("TMA descriptor address of unknown provenance"), and a
   store or reduce was translated only through two whole-box TTGIR descriptors issued by one
   lane per warp, and refused in the P1-2 pass (`tests/ptx/test_tma.py` `Selects`).
+- P0-6: the barrier pass reads TLX/Triton warp-specialize captures by the P0 translation's
+  rules: a worker's `ld.shared` of capture bytes the default stored before its first fork
+  barrier, a value of the launch (parameters, program id, a metadata load), holds that
+  exact value, so the loops and branches the workers decide on it (e.g. a per-cluster plan
+  read from a metadata tensor) are exact KIR control. Before, every capture was
+  shared-memory data (uniform): a loop it bounded was translated by classes, where a
+  strength-reduced pointer into a metadata tensor lost its tensor and the loads through it
+  were data that may differ, so the barriers under conditions computed from them were
+  undecided `nb_open`s. The pass's own paths keep the capture rules sound: a store in an
+  arm of a branch on data or of a repeated region records no capture, nor does a default
+  split by warps; a TMA load, and an instruction without an op table row or refused with a
+  memory operand, may write any byte; an mbarrier object's events (also the completion of
+  a bulk copy, `st.async` or CLC request on it) write its 8 bytes asynchronously; a write
+  without static bounds gets the P0 translation's KIR `assume`s, in a thread loop where
+  they differ per thread. A write that may overwrite a capture a worker read, a refusal of
+  a kernel with a dispatch, or assumes no forwarded capture needs make the pass translate
+  the variant again without captures (KIR change 34: `nbar.captured`,
+  `nbar.captures_why`; `tests/ptx/test_nbar.py` `CaptureTest`, `tests/lean/nb`
+  `assume_stop`). The witness pass shares this code: before, it recorded a capture stored
+  in an arm of a branch on data and emitted no assume for a write without static bounds.

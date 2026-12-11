@@ -13,6 +13,8 @@ meta_stop              in_range      PASS
 meta_stop              out_of_range  UNDECIDED
 meta_stop_two_roles    in_range      PASS
 meta_stop_two_roles    out_of_range  UNDECIDED
+assume_stop            hold    PASS
+assume_stop            miss    UNDECIDED
 pairing                one     PASS
 forced_pair            one     PASS
 count_mismatch         one     FAIL

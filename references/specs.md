@@ -549,7 +549,13 @@ pass" has the rules). A value is uniform over a role when it is equal in all its
 an exact expression whose thread-index instances fold to one value over the role, or
 data the pass classifies as uniform:
 
-1. kernel parameters, constants, ctaid, cluster rank (exact);
+1. kernel parameters, constants, ctaid, cluster rank (exact), and what a worker reads from
+   the default's warp-specialize captures where the P0 translation's rules forward it (a
+   value of the launch every thread of the default stores before its first fork barrier
+   that no shared write may overwrite before the workers read it; a write without static
+   bounds is assumed per input to miss it, a KIR `assume` that leaves the input undecided
+   where it does not hold; frontend_ptx.md "The P0-6 barrier pass"): exact, so loops it
+   bounds are exact KIR loops;
 2. a weak global load, at an address uniform over the role, of a tensor the kernel never
    writes (`translate.writes`, ignoring stores of shared memory only; a value loaded with a
    type of 32 bits or less is **assumed** to be no pointer, so an index read from memory
@@ -562,7 +568,8 @@ data the pass classifies as uniform:
    the recorded contents are what the kernel reads); then loops bounded by such data are
    exact and Lean counts their passes;
 3. shared-memory data at a uniform address (a weak `ld.shared`, a generic load of a
-   shared address; `ldmatrix` at a uniform address is the same in every warp, per lane),
+   shared address; `ldmatrix` at a uniform address is the same in every warp, per lane;
+   a worker's read of a warp-specialize capture item 1 does not forward too),
    and the CLC response: **assumed** written before a synchronization every reader
    passed, so every reader sees the same value;
 4. **published values**: the value a spin loop accepted (the loop re-reads a location

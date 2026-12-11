@@ -28,8 +28,9 @@ values the barrier pass leaves unknown are fixed:
   test on a strong load of a uniform address) is the value of a store that the test
   accepts (`gtake`, its test the loop's exit condition as a function of the loaded value):
   the published-value assumption (trust item 7: the producer publishes that value once);
-* a warp-specialize capture (interp.py's) of a value made from takes reaches the workers,
-  which take the same word with the same test (the published value, again);
+* a warp-specialize capture (nbar.py's, interp.py's rules) of a value made from takes also
+  reaches the workers, which take the same word with the same test (the published value,
+  again);
 * a branch on `a & d` or `a | d` (predicates) with `a` fixed and `d` not is decided where
   `a` decides it (`a` false, resp. true); elsewhere the role stops there (a KIR `assume`
   false: the run does not fix that branch, so that CTA's role ends its part of the run);
@@ -54,7 +55,7 @@ what the barrier pass makes it, so the witness KIR's PASS says nothing: Lean eva
 import dataclasses
 import re
 
-from . import cfg as C, cluster, expr as E, interp, mem as M, nbar, ops, regions as R
+from . import expr as E, interp, mem as M, nbar, ops, regions as R
 
 _FALSE = {"e": "const", "w": 1, "v": 0}
 # The roles' writes of a sync word the run does not fix: at most this many words per role
@@ -655,14 +656,9 @@ class _NbW(nbar._Nb):
 
     def execute(self, i, cls) -> None:
         mn = ops.mnemonic(i.opcode)
-        if C._is_fork(i, mn):  # nbar.named_bar skips them: the captures count them
-            self.forks += 1
         if mn in ("and", "or", "not") and i.opcode.endswith(".pred"):
             if self._partial(i, mn):
                 return
-        shared = interp.shared_write(mn)
-        if shared is not None and self.k.captures is not None:
-            self._capture_shared(i, mn, shared)
         super().execute(i, cls)
 
     def _partial(self, i, mn: str) -> bool:
@@ -690,37 +686,6 @@ class _NbW(nbar._Nb):
                                            known=x, dec=dec, res=dec)  # fmt: skip
                 return True
         return False
-
-    def _capture_shared(self, i, mn: str, kind: str) -> None:
-        """A write of shared memory, for the warp-specialize captures (interp.py's): a
-        st.shared may record one (_capture_store), any other write clobbers what it may
-        touch (_capture_write; a TMA tensor load any byte, an mbarrier object its 8
-        bytes)."""
-        if kind == "st.shared":
-            p = self.env.get(i.guard[0]) if i.guard is not None else None
-            self._capture_store(
-                i, i.guard is not None and (p is None or isinstance(p, interp.Data))
-            )
-            return
-        if kind == "tma.load":
-            self._capture_clobber(i, None, None, asynchronous=True)
-        elif kind == "mbarrier":
-            op = next((x for x in i.operands if x[0] == "mem"), None)
-            try:
-                a = cluster._address(self, op) if op is not None else None
-            except interp.Unsupported:
-                a = None
-            remote = isinstance(a, (cluster.Remote, cluster.Peer))
-            self._capture_clobber(i, a, 8, asynchronous=True, remote=remote)
-        else:
-            self._capture_write(i, mn)
-
-    def _shared_load(self, i, mn: str) -> None:
-        """A worker's load of a warp-specialize capture (interp.py's): the default's value
-        (_capture_load); any other shared load as in the barrier pass."""
-        if self.k.captures is not None and mn == "ld.shared" and self._capture_load(i):
-            return
-        super()._shared_load(i, mn)
 
     def _capture_values(self, i, nb: int):
         """interp's capture values, also of values made from takes (another role takes the

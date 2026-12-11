@@ -354,6 +354,11 @@ follow items 1 to 3, 6 and 8.
     no role can run first in, are a limit. `frontend/kir.py` no longer refuses a putter's
     read; the PTX translation finds such channels in further translations (frontend_ptx.md,
     "Handoffs").
+34. **P0-6 capture fields (informational).** A P0-6 KIR's `nbar` may carry `captured` (an
+    integer: the warp-specialize capture bytes the barrier pass forwarded to a worker as
+    known values, frontend_ptx.md "The P0-6 barrier pass"; absent: none) and
+    `captures_why` (a string: why the pass translated the variant again without
+    captures). Audit only: Layer 2 ignores both and `emit_lean.py` emits nothing for them.
 
 32. **Handoff reads at the most recent recorded wait, shown by the barrier ledgers.** A
     `handoff_get` (change 17) reads the value recorded at the putters' k-th `arrive` on s for
@@ -492,7 +497,9 @@ follow items 1 to 3, 6 and 8.
   barrier instruction reached,
   `{role, op, id, count, loc, ptx_line, status, kind, certain, rep, why}`,
   `status` `counted` or `open`; report.json `nb_sites`); optional `witness_why` (why
-  the witness pass gave no witness KIR, change 23). Not in a KIR with `tmem` or `p1`.
+  the witness pass gave no witness KIR, change 23), `captured` and `captures_why` (the
+  warp-specialize captures of the barrier pass, change 34). Not in a KIR with `tmem` or
+  `p1`.
   In a witness KIR (change 23) `witness` is `true` (the one field Layer 2 reads:
   `emit_lean` emits it as `Kernel.witness`), `unseen` counts per sync tensor the writes of
   its words the witness pass does not see, and the optional `start_assumed` names the sync
