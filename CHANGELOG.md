@@ -755,3 +755,7 @@ First public release.
   epilogue: warps 0 and 1 each store one box) keeps each message's `bulk_store` and emits no
   block `tma_store`, which only the P0 specs read; it was refused as an incomplete block
   (`tests/ptx/test_tma.py` `test_block_split_over_warps_in_a_p1_pass`).
+- P1-2/P1-3: a generic shared write whose executing lanes depend on runtime values (a bias
+  staged by the threads `t < 28` with `8 t < n - 224 tile`) is checked as a write under a
+  data predicate over the bytes of every thread its mask's static conjuncts allow (through
+  LLVM's `not (a or b)`); it was refused (`tests/ptx/test_bulk.py` `RuntimeLanes`).

@@ -73,9 +73,10 @@ a data predicate it is no event (an order left out, never one added). The other 
 warp instructions (shfl.sync, vote.sync, redux.sync, match.sync) synchronize the same way
 but are no event: P1-2 leaves a pair they might order undecided (U2), not FAIL.
 
-Checks, refusals (the P1-2 pass refuses; P0 is unaffected): every executing thread of a write
-must be statically known (no lane condition that depends on runtime values), and so must
-the issuers of stores and groups; none of them may depend on which lane elect.sync elects
+Checks, refusals (the P1-2 pass refuses; P0 is unaffected): every executing thread of an
+async-proxy write must be statically known (no lane condition that depends on runtime
+values), and so must the issuers of stores and groups (a generic write under such a lane
+condition is checked as a write under a data predicate, by every thread: _lane_maybe); none of them may depend on which lane elect.sync elects
 (interp._check_elected) or run under a negated elect.sync; an address that is no shared
 symbol plus an offset; a write under a predicate that depends on data, and shared bytes
 written outside the events (mbarrier objects, tensormap staging buffers, tcgen05.alloc's
@@ -142,6 +143,9 @@ class State:
         # shared bytes written outside the events: (symbol, (lo, hi) or None, what, loc,
         # whether P1-3 checks them too)
         self.fixed: list = []
+        # generic writes under a lane condition that depends on runtime values: (symbol,
+        # (lo, hi) or None, what, loc), checked at finish as writes under a data predicate
+        self.lane_maybes: list = []
         # id(instruction) -> the holder of its load's mbarrier use, for its latest landing
         self.holders: dict = {}
 
@@ -509,6 +513,9 @@ def _write(st: State, tr, i, op, nbytes: int, what: str, sync=False, async_=Fals
         return _remote_write(st, tr, i, a, nbytes, what, proxy, slot)
     t = tag(st)
     sym, off = _shared_offset(tr, i, a, what, t)
+    if not (proxy or async_ or sync) and cta is None and _lane_maybe(st, tr, a, sym, off,
+                                                                     nbytes, what):  # fmt: skip
+        return
     act, elect = _threads(tr, what, [off], t)
     if not act:
         return
@@ -543,6 +550,45 @@ def _write(st: State, tr, i, op, nbytes: int, what: str, sync=False, async_=Fals
         return e
 
     tr.thread_event(ops, build, tag="p1_2")
+
+
+def _lane_maybe(st: State, tr, a, sym: str, off, nbytes: int, what: str) -> bool:
+    """A generic write whose executing lanes depend on runtime values (a bias staged into
+    shared memory by the threads `t < 28` with `8 t < n - 224 tile`): checked as a write
+    under a data predicate (_maybe at finish: refused where it may meet a store source or,
+    in a P1-3 pass, an async-proxy access with static bounds), over the bytes of every
+    thread its mask's conjuncts of static lanes allow, whichever runtime values hold
+    (Translator._footprint over them). True if it is one (no event), False if its lanes
+    are static (_threads decides)."""
+    _uni, var = tr.split_mask()
+    tr._check_elected(var, [off])
+    cs = _lane_parts(var)
+    if tr.active(var) is not None or any(map(interp._bare_elect, cs)):
+        return False
+    act = set(range(32 * tr.nw))
+    for c in cs:
+        if (lanes := tr.active(c)) is not None:
+            act &= set(lanes)
+    if act:
+        fp = tr._footprint(a, nbytes, _iv, sorted(act))
+        iv = (fp[1], fp[2]) if fp is not None and len(fp) == 3 else None
+        st.lane_maybes.append((sym, iv, what, tr.loc()))
+    return True
+
+
+def _lane_parts(c) -> list:
+    """The conjuncts of a 1-bit mask c, through `not (a or b)` = `not a and not b` too
+    (LLVM's `@p bra skip` over a write, p = a or b)."""
+    if c[0] == "bin" and c[1] == 1 and c[2] == "and":
+        return _lane_parts(c[3]) + _lane_parts(c[4])
+    if c[0] == "bin" and c[1] == 1 and c[2] == "xor" and E.is_const(c[4], 1):
+        a = c[3]
+        if a[0] == "bin" and a[1] == 1 and a[2] == "or":
+            one = E.const(1, 1)
+            return _lane_parts(E.bin("xor", a[3], one)) + _lane_parts(
+                E.bin("xor", a[4], one)
+            )
+    return [] if E.is_const(c, 1) else [c]
 
 
 def _remote_write(
@@ -923,6 +969,9 @@ def finish(st: State, translators: list) -> tuple:
     misses: dict = {}  # symbol -> [(lo, hi, what)]: bytes its unbounded sources must miss
     lmisses: dict = {}  # P1-3: the same for its unbounded landings
     _check_fixed(st, translators, found, misses, lmisses)
+    for sym, iv, what, loc in st.lane_maybes:
+        xs, ls = found.stores.get(sym, []), found.landings.get(sym, [])
+        _maybe(st, loc, (sym, iv, what), (xs, ls), (misses, lmisses), True)
     keep = _keeps(st, found, misses, lmisses)
     for tr in translators:
         tr.stmts[:] = _lone_warp_syncs_dropped(_prune(tr.stmts, keep))
@@ -1054,6 +1103,8 @@ def _maybe(
         if not write:
             which = "read under a predicate that depends on data may overlap an async-proxy write"
         raise interp.Unsupported(what, loc, f"P1-3: a shared-memory {which}")
+    if iv is None:  # (no source or access of its symbol: nothing to check)
+        return False
     run = (*iv, f"{what} under a data predicate")
     if (st.p12 or st.p13) and None in xs:
         out[0].setdefault(sym, []).append(run)

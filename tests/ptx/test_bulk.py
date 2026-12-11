@@ -412,6 +412,67 @@ LOOP:
                       "source", refusal(f))  # fmt: skip
 
 
+class RuntimeLanes(unittest.TestCase):
+    # the threads t < n (n a parameter) each stage a word at smem + AT + 4 t, then a bulk
+    # store from smem [0, 2048): the write's lanes depend on a runtime value, so it is
+    # checked as a write under a data predicate over the bytes of every thread
+    BODY = """
+    ld.param.u32 %r30, [k_param_1];
+    setp.lt.s32 %p14, %r1, %r30;
+    shl.b32 %r31, %r1, 2;
+    add.s32 %r32, %r10, %r31;
+    @%p14 st.shared.u32 [%r32+AT], %r1;
+    bar.sync 1, 128;
+    fence.proxy.async.shared::cta;
+    @%p3 cp.async.bulk.global.shared::cta.bulk_group [%rd1], [%r10], 2048;
+    @%p3 cp.async.bulk.commit_group;
+    @%p3 cp.async.bulk.wait_group.read 0;
+"""
+
+    def test_write_under_runtime_lanes(self) -> None:
+        f = p12(self.BODY.replace("AT", "4096"))
+        self.assertEqual((f.refusals, f.p1), ([], ["P1-2"]))
+        self.assertEqual(events(f, "smem_write"), [])
+        self.assertEqual(kir_errors(f), [])
+        f = p12(self.BODY.replace("AT", "1536"))  # thread 127's word: [2044, 2048)
+        self.assertIn("P1-2: a shared-memory write under a predicate that depends on data "
+                      "may overlap a bulk store source", refusal(f))  # fmt: skip
+
+    # LLVM's skip `@(t > 27 || t >= n) bra`: the lanes t <= 27 bound the write's bytes to
+    # smem [1600, 1712), clear of a store from smem [2048, 4096) that the threads up to 127
+    # would reach
+    SKIP = """
+    ld.param.u32 %r30, [k_param_1];
+    setp.gt.u32 %p15, %r1, 27;
+    setp.ge.s32 %p16, %r1, %r30;
+    or.pred %p17, %p15, %p16;
+    shl.b32 %r31, %r1, 2;
+    add.s32 %r32, %r10, %r31;
+    @%p17 bra SKIP;
+    st.shared.u32 [%r32+1600], %r1;
+SKIP:
+    bar.sync 1, 128;
+    fence.proxy.async.shared::cta;
+    add.s32 %r33, %r10, 2048;
+    @%p3 cp.async.bulk.global.shared::cta.bulk_group [%rd1], [%r33], 2048;
+    @%p3 cp.async.bulk.commit_group;
+    @%p3 cp.async.bulk.wait_group.read 0;
+"""
+
+    def test_unbounded_write_of_a_symbol_without_stores(self) -> None:
+        # bytes without static bounds in a symbol no store or landing reads: nothing to check
+        st = bulk.State(p12=True, p13=True)
+        self.assertFalse(bulk._maybe(st, "k.py:1", ("smem", None, "st.shared"), ([], []),
+                                     ({}, {}), True))  # fmt: skip
+
+    def test_static_lanes_of_the_mask_bound_the_bytes(self) -> None:
+        f = p12(self.SKIP)
+        self.assertEqual((f.refusals, f.p1), ([], ["P1-2"]))
+        self.assertEqual(kir_errors(f), [])
+        f = p12(self.SKIP.replace("%r1, 27;", "%r1, 127;"))
+        self.assertIn("may overlap a bulk store source", refusal(f))
+
+
 class UnboundedSource(unittest.TestCase):
     # a store from smem + 2048 n (n a parameter: no static bound) with an mbarrier object at
     # smem+64 and tcgen05.alloc's slot at smem+72 (one run of shared bytes, [64, 76)), and a

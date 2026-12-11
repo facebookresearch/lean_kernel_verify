@@ -2966,15 +2966,15 @@ class Translator:
     def _region(self, sym: str) -> str:
         return _region(self.k, sym)
 
-    def _footprint(self, a, nbytes: int | None, iv=None, dyn: bool = False):
+    def _footprint(self, a, nbytes: int | None, iv=None, act=None, dyn: bool = False):
         """The shared bytes a write of nbytes per executing thread at address a (window
         or generic; a mapa Remote or Peer: its address in that CTA) may touch: (region,
         lo, hi) over the threads of the role that may execute it, whichever lane
-        elect.sync elects (all of them where that depends on runtime values), () if none
-        may, ("dyn", region, offset, nbytes) if the offsets have no static bounds
-        (_capture_assume), None if the address is no shared symbol plus an offset or its
-        offset depends on the elected lane (any byte). `iv`: the bounds of an offset
-        (default `bounds`; P1-2's pruning: bulk._iv). `dyn`: the "dyn" form whatever the
+        elect.sync elects (all of them where that depends on runtime values; `act`: those
+        threads, given), () if none may, ("dyn", region, offset, nbytes) if the offsets
+        have no static bounds (_capture_assume), None if the address is no shared symbol
+        plus an offset or its offset depends on the elected lane (any byte). `iv`: the
+        bounds of an offset (default `bounds`; P1-2's pruning: bulk._iv). `dyn`: the "dyn" form whatever the
         bounds (_capture_clobber)."""
         from . import cluster  # (it imports this module)
         from .mem import peel
@@ -2986,7 +2986,8 @@ class Translator:
         p = peel(a)
         if p is None or p[0][2][:3] not in ("%s:", "%S:"):
             return None
-        act = self.active(_any_elected(self.split_mask()[1]))
+        if act is None:
+            act = self.active(_any_elected(self.split_mask()[1]))
         if act is None:
             act = list(range(32 * self.nw))
         if not act:

@@ -986,7 +986,10 @@ of it). Shared bytes written outside the events must not meet a store source: th
 mbarrier objects (8 bytes per initialized slot), tensormap staging buffers
 (`tensormap.replace`, 128 bytes), tcgen05.alloc's address slot (4 bytes) and CLC
 responses (16 bytes); a write under a predicate that depends on data must not meet one
-either (it is no event). Such an object's bytes take the basic induction variables'
+either (it is no event), and neither may a generic write whose lanes depend on runtime
+values (CuTe's bias staging by the threads `t < 28` with `8 t < n - 224 tile`), checked
+as one over the bytes of every thread its mask's static conjuncts allow (through LLVM's
+`not (a or b)`; `bulk._lane_maybe`). Such an object's bytes take the basic induction variables'
 bounds where its offset has none of its own ("Handoffs" above: CLC responses in a ring
 that a pointer stepped beside the loop counter indexes), and the store sources and the
 async-proxy landings they are checked against take them too, met with their own
