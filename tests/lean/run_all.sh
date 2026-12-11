@@ -113,6 +113,25 @@ python3 -I "$T/kir_negative.py" || bad "kir_negative.py"
 python3 -I "$T/emit_shared.py" || bad "emit_shared.py"
 "$S/scripts/build_lean.sh" >/dev/null || { bad "scripts/build_lean.sh"; exit 1; }
 
+# Each check_fixtures call emits and checks the Lean files of its fixtures LKV_TEST_JOBS at a
+# time (default: the CPUs, at most 16), each Lean check on LKV_LEAN_THREADS threads (default 2
+# here), then compares their outputs one fixture after another.
+JOBS="${LKV_TEST_JOBS:-$(n="$(nproc)"; echo $(( n < 16 ? n : 16 )))}"
+export S FIXTURE_THREADS="${LKV_LEAN_THREADS:-2}"
+
+# fixture_job KIR LEAN OUT [FLAG]: `emit_lean.py KIR [FLAG] -o LEAN`, then LEAN's Lean check with
+# its output in OUT; OUT.status gets Lean's exit status, or `emit` if emit_lean.py failed (its
+# output in OUT.emit).
+fixture_job() {
+  if python3 -I "$S/frontend/emit_lean.py" "$1" ${4:+"$4"} -o "$2" >"$3.emit" 2>&1; then
+    LKV_LEAN_THREADS="$FIXTURE_THREADS" "$S/scripts/run_lean_check.sh" "$2" >"$3" 2>&1
+    echo $? >"$3.status"
+  else
+    echo emit >"$3.status"
+  fi
+}
+export -f fixture_job
+
 # check_fixtures SUB KIRS LABEL...: every fixture KIRS/<fixture>.kir.json against the tables of
 # tests/lean/SUB (tests/lean itself for an empty SUB): its VERDICT and THEOREM lines of the specs
 # LABEL... against expected.txt (one column per LABEL), its report against expected_messages.txt
@@ -128,18 +147,29 @@ check_fixtures() {
   case "$sub" in p1) search=TmemReuse ;; p1_2) search=StoreReuse ;; p1_3) search=ProxyFence ;; *) search= ;; esac
   local checks=("$dir/expected_messages.txt")
   [[ -f "$dir/report_checks.txt" ]] && checks+=("$dir/report_checks.txt")
+  # every fixture's Lean file emitted and checked, JOBS at a time (fixture_job)
+  for f in "$kirs"/*.kir.json; do
+    n="$(basename "$f" .kir.json)"
+    self=--with-selfcheck
+    [[ " ${NO_SELFCHECK[*]} " == *" ${sub:+$sub/}$n "* ]] && self=
+    rm -f "$OUT/${sub:+${sub}_}$n.out.status"
+    printf '%s\0' "$f" "$OUT/${sub:+${sub}_}$n.lean" "$OUT/${sub:+${sub}_}$n.out" "$self"
+  done | xargs -0 -n 4 -P "$JOBS" bash -c 'fixture_job "$@"' _
   for f in "$kirs"/*.kir.json; do
     n="$(basename "$f" .kir.json)"
     name="${sub:+$sub/}$n"
     lean="$OUT/${sub:+${sub}_}$n.lean"
     out="$OUT/${sub:+${sub}_}$n.out"
     nfix=$((nfix + 1))
-    self=(--with-selfcheck)
-    [[ " ${NO_SELFCHECK[*]} " == *" $name "* ]] && self=()
-    python3 -I "$S/frontend/emit_lean.py" "$f" "${self[@]}" -o "$lean" ||
-      { bad "$name: invalid KIR or emit_lean.py failed (its errors above)"; continue; }
-    "$S/scripts/run_lean_check.sh" "$lean" >"$out" 2>&1
-    status=$?
+    status="$(cat "$out.status" 2>/dev/null)"
+    if [[ "$status" == emit ]]; then
+      cat "$out.emit"
+      bad "$name: invalid KIR or emit_lean.py failed (its errors above)"
+      continue
+    elif [[ -z "$status" ]]; then
+      bad "$name: its Lean check did not run"
+      continue
+    fi
 
     want="$(awk -v f="$n" -v labels="$labels" 'BEGIN { k = split(labels, L, " ") }
       $1 == f { for (i = 1; i <= k; i++) printf "VERDICT %s %s %s\n", $2, L[i], $(i + 2) }' \

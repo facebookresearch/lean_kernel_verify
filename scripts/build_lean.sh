@@ -82,6 +82,10 @@ while (( ${#ORDER[@]} < ${#MODS[@]} )); do
   fi
 done
 
+# The C of each module is compiled in the background, LKV_BUILD_JOBS at a time (default: the
+# CPUs), while the next modules are elaborated (they need its .olean, not its .o).
+JOBS="${LKV_BUILD_JOBS:-$(nproc)}"
+PIDS=()
 OBJS=()
 for m in "${ORDER[@]}"; do
   rel="${m//.//}"
@@ -99,9 +103,15 @@ for m in "${ORDER[@]}"; do
   fi
   if [[ ! -f "$OUT/$rel.o" || "$OUT/$rel.c" -nt "$OUT/$rel.o" ]]; then
     echo "build_lean.sh: leanc $m" >&2
-    "$LEANC" -c -O2 -fPIC -DLEAN_EXPORTING -o "$OUT/$rel.o" "$OUT/$rel.c" >&2
+    while (( $(jobs -rp | wc -l) >= JOBS )); do wait -n; done
+    # an object that failed to compile is removed, so a later build compiles it again
+    { "$LEANC" -c -O2 -fPIC -DLEAN_EXPORTING -o "$OUT/$rel.o" "$OUT/$rel.c" >&2 || { rm -f "$OUT/$rel.o"; exit 1; }; } &
+    PIDS+=($!)
   fi
   OBJS+=("$OUT/$rel.o")
+done
+for p in "${PIDS[@]}"; do
+  wait "$p" || { echo "build_lean.sh: leanc failed" >&2; exit 1; }
 done
 
 LIB="$OUT/libKV.so"
