@@ -920,6 +920,9 @@ def check_kir(
             else {}
         ),
         input_names=[i.get("name") for i in k.get("case", {}).get("inputs", [])],
+        **(
+            {"frontend_notes": k["notes"]} if k.get("notes") else {}
+        ),  # kir.md change 27
     )
     if entry["p1"]:
         entry["p1_specs"] = kir.labels(k)
@@ -1638,6 +1641,32 @@ def md_notes(report):
     )
 
 
+def md_frontend_notes(report):
+    """The KIRs' frontend notes (kir.md change 27), once per finding with the variants
+    whose KIRs carry it."""
+    seen: dict = {}
+    for v in (
+        report["variants"]
+        + report.get("variants_nb", [])
+        + report.get("variants_p1", [])
+    ):
+        for n in v.get("frontend_notes", []):
+            name = re.sub(r"\.(nb|nbw|p1)$", "", v["variant"])
+            seen.setdefault((n["loc"], n["msg"]), set()).add(name)
+    if not seen:
+        return []
+    out = [
+        "## Frontend notes",
+        "",
+        "Findings of the translation that are not violations of a spec: they change no",
+        "verdict.",
+        "",
+    ]
+    for (loc, msg), names in sorted(seen.items()):
+        out.append(f"- {code(loc)}: {msg} ({', '.join(map(code, sorted(names)))})")
+    return out
+
+
 def md_variants(report):
     out = []
     if report["host_rejected"]:
@@ -2037,6 +2066,7 @@ def markdown(report):
         lambda r: md_errors(p0, nv, labels),
         lambda r: md_gaps(p0, nv, labels),
         md_notes,
+        md_frontend_notes,
         md_variants,
         md_witness,
         md_nb_sites,

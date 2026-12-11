@@ -1699,6 +1699,7 @@ def build_ptx(
     doc |= T.p1_top(facts) if p1 else T.p0_top(facts)
     if facts.representative:  # kir.md change 18
         doc["representative"] = list(facts.representative)
+    doc |= T.notes_top(facts)
     return (doc, results) if p1 else doc
 
 

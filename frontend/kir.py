@@ -132,6 +132,10 @@ Rules of kir.md beyond its field tables, which lean/KV relies on:
   "capacity" {"ctas": int, "clusters": int (optional)} and "sync_groups" (lists of linear CTA
   indices that synchronize outside the model). A KIR with `gclaim` events has a top-level
   "representative" list naming "claims".
+* Frontend notes (kir.md, change 27): an optional top-level "notes", a list of {"loc": string,
+  "msg": string}: findings of the frontend that are not violations of a spec and block no
+  verdict (a .aligned instruction whose lanes reach it on different paths). Layer 2
+  ignores them; scripts/lkv.py lists them in the report.
 * Store sources without static bounds (kir.md, change 19): a `bulk_store` may carry "misses",
   a non-empty list of byte runs {"lo": int, "hi": int, "what": string} (lo < hi) of its
   `sym` written outside the P1-2 events, `what` naming the writes; on an input where the
@@ -309,6 +313,7 @@ TOP_OPTIONAL = {"target", "compiler", "tmem", "cluster", "nbar", "p1", "cta_thre
 TOP_OPTIONAL |= {"representative"}  # change 18: the claims' representative schedule
 TOP_OPTIONAL |= {"spins"}  # change 29: spins on shared memory translated as nothing
 TOP_OPTIONAL |= {"counters"}  # change 35: shared-memory counter words
+TOP_OPTIONAL |= {"notes"}  # change 27: findings of the frontend that block no verdict
 CLUSTER_FIELDS = ("cta", "cta_mask")
 TENSOR_FIELDS = {
     "name",
@@ -1463,6 +1468,13 @@ class _Checker:
         if "spins" in k:
             self.spins(k)
         self.counters(k)
+        notes = k.get("notes", [])
+        if not isinstance(notes, list) or not all(
+            isinstance(n, dict) and set(n) == {"loc", "msg"}
+            and all(isinstance(n[f], str) for f in n)
+            for n in notes
+        ):  # fmt: skip
+            self.err("$.notes", "expected a list of {loc, msg} objects of two strings")
         self.case(k["case"])
 
     def ctr_event(self, path, ev, s, scope):

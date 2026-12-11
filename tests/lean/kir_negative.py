@@ -727,6 +727,30 @@ MUTATIONS = [
     ("pipeline_ok", "nested event object", nest_event, "expected 'ev' in"),
     (
         "pipeline_ok",
+        "frontend notes not a list (KIR change 27)",
+        lambda k: k.update(notes={"loc": "k.py:1", "msg": "m"}),
+        "expected a list of {loc, msg} objects",
+    ),
+    (
+        "pipeline_ok",
+        "a frontend note without its msg",
+        lambda k: k.update(notes=[{"loc": "k.py:1"}]),
+        "expected a list of {loc, msg} objects",
+    ),
+    (
+        "pipeline_ok",
+        "a frontend note with another field",
+        lambda k: k.update(notes=[{"loc": "k.py:1", "msg": "m", "spec": "P0-6"}]),
+        "expected a list of {loc, msg} objects",
+    ),
+    (
+        "pipeline_ok",
+        "a frontend note whose msg is no string",
+        lambda k: k.update(notes=[{"loc": "k.py:1", "msg": 3}]),
+        "expected a list of {loc, msg} objects",
+    ),
+    (
+        "pipeline_ok",
         "event without loc",
         lambda k: loop_body(k)[5].pop("loc"),
         "missing field 'loc'",
@@ -896,6 +920,11 @@ ACCEPTED = [
         lambda k: k.update(spins=[{"role": "consumer", "loc": "k.py:1", "line": 3}]),
     ),
     ("pipeline_ok", "target sm_103", lambda k: k.update(target="sm_103")),
+    (
+        "pipeline_ok",
+        "frontend notes (KIR change 27)",
+        lambda k: k.update(notes=[{"loc": "k.py:1", "msg": "an .aligned instruction"}]),
+    ),
     (
         "pipeline_ok",
         "a desc read through a pointer parameter (KIR change 21)",

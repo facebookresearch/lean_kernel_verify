@@ -293,6 +293,9 @@ def execute(tr: Translator, i, mn: str) -> None:
 # ------------------------------------------------------------------- tcgen05
 
 
+_ALLOC_OPS = ("tcgen05.alloc.", "tcgen05.dealloc.", "tcgen05.relinquish_alloc_permit.")
+
+
 def _tcgen05(tr: Translator, i, mn: str) -> None:
     if "cta_group::2" in mn:
         cluster.pair(tr, i, mn)
@@ -311,8 +314,8 @@ def _tcgen05(tr: Translator, i, mn: str) -> None:
         fields = cluster.commit_fields(tr, i, mn)  # a multicast commit's cta_mask
         tr.barrier_event("commit_arrive", sym, off, "thread", **fields)
         return
-    if ".sync.aligned" in mn:
-        tr.aligned(mn)
+    if ".sync.aligned" in mn:  # the allocation's ops emit no event: judged per warp
+        tr.aligned(mn, defer=mn.startswith(_ALLOC_OPS))
     for r in R.dests(i):  # tcgen05.ld: TMEM contents (ld.red: and their reduction)
         tr.env[r] = Data(f"{i.opcode} at {tr.loc(i)}")
 

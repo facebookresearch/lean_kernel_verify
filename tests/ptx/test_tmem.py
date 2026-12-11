@@ -34,6 +34,7 @@ import sys
 import unittest
 from pathlib import Path
 from types import ModuleType
+from unittest import mock
 
 if __package__ in (None, ""):
     sys.dont_write_bytecode = True
@@ -42,6 +43,7 @@ if __package__ in (None, ""):
     sys.modules["lkv_root"] = _root
     __package__ = "lkv_root.tests.ptx"  # noqa: A001
 
+from ...frontend.ptx import interp, translate as T  # noqa: E402
 from .fixtures.kernels import (  # noqa: E402
     evaluate,
     events,
@@ -432,6 +434,102 @@ L:
         self.assertEqual(
             (f.refusals, f.tmem), ([], None)
         )  # nothing allocated or accessed
+
+
+class AlignedPaths(unittest.TestCase):
+    """LLVM's jump threading of `if (tid == 0) {init}; if (warp == 0) {alloc}`: the alloc
+    block entered from the init block (lane 0) and from the else arm (lanes 1-31), so
+    regions.py emits it on both paths (interp.check_aligned_paths)."""
+
+    JT = """
+    setp.eq.s32 %p1, %r1, 0;
+    @!%p1 bra $L__BB0_2;
+    mbarrier.init.shared::cta.b64 [%r10+8], 1;
+    bra.uni $L__BB0_3;
+$L__BB0_2:
+    setp.gt.u32 %p2, %r1, {last};
+    @%p2 bra $L__BB0_4;
+$L__BB0_3:
+    tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%r10+16], 512;
+    tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;
+$L__BB0_4:
+    bar.sync 0;
+"""
+    ACCESS = Allocation.ACCESS
+
+    def p0(self, alloc):
+        return run(
+            PRE + alloc + self.ACCESS + "\n    ret;\n", family="cute", threads=64
+        )
+
+    def test_paths_of_whole_warps(self):
+        jt = self.JT.replace("{last}", "31")
+        f = self.p0(jt)  # P0: one execution per warp, and a note per instruction
+        self.assertEqual(f.refusals, [])
+        self.assertEqual(kir_errors(f), [])
+        self.assertEqual(len(f.notes), 2)
+        self.assertEqual(T.notes_top(f), {"notes": f.notes})  # what every writer adds
+        self.assertEqual(T.notes_top(self.p0("")), {})
+        for n, what in zip(
+            f.notes, ("tcgen05.alloc", "tcgen05.relinquish_alloc_permit")
+        ):
+            self.assertIn(f"{what}.cta_group::1.sync.aligned", n["msg"])
+            self.assertIn("reached by the lanes of warp(s) [0] on 2 paths", n["msg"])
+        f = p1(self.ACCESS, alloc=jt, threads=64)  # P1-1: one allocation (warp 0)
+        self.assertEqual((f.refusals, f.tmem), ([], {"cols": 512, "base": "zero"}))
+        self.assertEqual(len(f.notes), 2)
+
+    def test_refusals(self):
+        jt = self.JT.replace("{last}", "15")  # lanes 0-15 of warp 0: not whole warps
+        loop = (
+            "    mov.b32 %r20, 0;\nL:\n"
+            + self.JT.replace("{last}", "31").replace("$L__BB0_4:", "$L__BB0_4:\n"
+              "    add.s32 %r20, %r20, 1;\n    setp.lt.s32 %p13, %r20, %r2;\n    @%p13 bra L;")
+        )  # fmt: skip
+        differs = "tcgen05.alloc.cta_group::1.sync.aligned.shared under a condition that differs"
+        cases = {  # alloc -> the P0 refusal, the P1-1 one
+            jt: (differs, differs),
+            # a bound that is a runtime value: the paths' lanes are not known
+            self.JT.replace("{last}", "%r2"): (differs, "R2: tcgen05.alloc under a runtime lane condition"),
+            loop: (differs, "R2: tcgen05.alloc inside a loop"),  # in a loop: judged at once
+        }  # fmt: skip
+        for alloc, (want0, want1) in cases.items():
+            with self.subTest(alloc=alloc):
+                self.assertIn(want0, refusal(self.p0(alloc)))
+                self.assertIn(want1, refusal(p1(self.ACCESS, alloc=alloc, threads=64)))
+
+    def test_overlapping_paths(self):
+        # executions whose masks overlap (lane 0 on two of them) are no single run in every
+        # lane of the warp, though their union is: refused. A CFG's paths are disjoint (each
+        # lane takes one), so the overlap is injected: a third execution under the union of
+        # the real two (lane 0 via the init block, lanes 1-31 via the else arm)
+        real = interp.Translator.check_aligned_paths
+
+        def overlapping(tr) -> None:
+            for i, what, _mask, _ok in list(tr.aligned_paths)[:1]:
+                masks = [m for j, _w, m, _o in tr.aligned_paths if j is i]
+                tr.aligned_paths.append((i, what, interp._fold("or", masks), False))
+            real(tr)
+
+        jt = self.JT.replace("{last}", "31")
+        with mock.patch.object(interp.Translator, "check_aligned_paths", overlapping):
+            self.assertIn(
+                "tcgen05.alloc.cta_group::1.sync.aligned.shared under a condition that differs",
+                refusal(self.p0(jt)),
+            )
+
+    def test_two_warps_on_two_paths(self):
+        # warp 0 reaches the alloc through the init block, warp 1 through the else arm: each
+        # execution is a whole warp's (no note), and P1-1 counts one allocation per
+        # execution: two, refused (R2)
+        jt = self.JT.replace("setp.eq.s32 %p1, %r1, 0;", "setp.lt.u32 %p1, %r1, 32;")
+        jt = jt.replace("{last}", "63")
+        f = self.p0(jt)
+        self.assertEqual((f.refusals, f.notes), ([], []))
+        self.assertIn(
+            "R2: 2 TMEM allocations (exactly one is supported)",
+            refusal(p1(self.ACCESS, alloc=jt, threads=64)),
+        )
 
 
 class RelativeAddresses(unittest.TestCase):

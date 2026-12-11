@@ -1200,6 +1200,50 @@ $L_WAIT:
         )
 
 
+class FrontendNotes(unittest.TestCase):
+    """kir.md change 27: the PTX translation's notes (Facts.notes, injected here) reach the
+    P0 KIR of each family's writer: TTGIR build_ptx and the CuTe assembly."""
+
+    NOTE = {"loc": "k.py:1", "msg": "an .aligned instruction on 2 paths"}
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+        real = T._translate_once
+
+        def once(*args, **kwargs):
+            facts = real(*args, **kwargs)
+            if not facts.refusals:
+                facts.notes = [dict(self.NOTE)]
+            return facts
+
+        patch = mock.patch.object(T, "_translate_once", once)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_ttgir(self):
+        fixture("probe_tlx.ptx", self.tmp)
+        dump = fixture("probe_tlx.dump.json", self.tmp)
+        case = json.loads((SKILL / "tests/e2e/cases/probe_tlx.json").read_text())
+        with mock.patch.dict(os.environ, PTX_MODE):
+            results = ttgir_to_kir.translate(dump, case)
+        self.assertTrue(results)
+        for key, k in results.items():
+            self.assertEqual((k["notes"], kir.validate(k)), ([self.NOTE], []), key)
+
+    def test_cute(self):
+        ptx = fixture("probe_cute.ptx", self.tmp)
+        dump = json.loads(fixture("probe_cute.dump.json", self.tmp).read_text())
+        for c in dump["compiles"]:
+            c["ptx"]["file"] = str(ptx)
+        (self.tmp / "dump.json").write_text(json.dumps(dump))
+        with mock.patch.dict(os.environ, PTX_MODE):
+            cute_to_kir.run(SKILL / "tests/e2e/cases/probe_cute.json", self.tmp)
+        variant = json.loads((self.tmp / "kir/report.json").read_text())[0]
+        k = json.loads(Path(variant["kir"]).read_text())
+        self.assertEqual((k["notes"], kir.validate(k)), ([self.NOTE], []))
+
+
 class CuteP1(unittest.TestCase):
     """to_kir step 6 under LKV_FRONTEND=ptx (translate_p1_ptx): the probe with a TMEM
     allocation by warp 0 and a tcgen05.ld of every warp's lane quarter (or one in a shape

@@ -686,7 +686,7 @@ class PtxVariant(Variant):
             facts.representative
         ):  # kir.md change 18: claims on the representative schedule
             doc["representative"] = list(facts.representative)
-        return doc
+        return doc | _ptx("translate").notes_top(facts)
 
     def tensors(self) -> list:
         out = super().tensors()

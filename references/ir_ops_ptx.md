@@ -365,7 +365,11 @@ Clusters (both families):
 
 P0: `tcgen05.alloc`, `dealloc`, `relinquish_alloc_permit`, `ld`, `st`, `wait::ld/st`,
 `cp`, `shift`, `mma` emit nothing (the P0 specs do not see TMEM); their `.sync.aligned`
-forms need a mask uniform per warp, and tcgen05.ld results are Data
+forms need a mask uniform per warp (`alloc`, `dealloc` and `relinquish_alloc_permit`
+outside loops: a block reached on several paths whose masks are disjoint and together
+uniform per warp, LLVM's jump threading of an alloc into the arms of an earlier branch,
+runs once per warp, and a frontend note, kir.md change 27, records the PTX-level
+divergence), and tcgen05.ld results are Data
 (`tcgen05.ld.red`'s reduction register too). `tcgen05.commit`
 (`.cta_group::{1,2}.mbarrier::arrive::one`, optionally `.multicast::cluster` with a mask
 m) `[a]` is a `commit_arrive(bar(a))` per issuing thread (it arrives once the issuing
@@ -387,7 +391,7 @@ a TMEM address is absolute or the allocation's address (an `ld.shared.{b,u,s}32`
 | `tcgen05.shift.cta_group::{1,2}.down [taddr]` | as a cp writing lanes [0, 128) x [C, C+8) (an over-approximation) | as cp |
 | `tcgen05.mma.cta_group::{1,2}.kind::* [d], a, b, idesc, ...` | `tmem` mma: `d` write 128 lanes x N columns (N / 2 for M = 128 with cta_group::2); `a` read 8 columns when A is in TMEM (also under `.collector::a::use`/`::lastuse`, which read the copy of A an earlier `::fill` kept: an over-approximation of A's reads); block-scaled kinds: `sf` reads SFA 4 columns, SFB 4 per 128 rows of N | as cp; M and N from the known bits of idesc (N >> 3 at bits 17-22; M >> 4 at bits 24-28, block-scaled M >> 7 at bits 27-28) |
 | `tcgen05.wait::ld` / `::st` | `tmem_wait` of the whole role | every thread of the role |
-| `tcgen05.alloc` | the KIR `tmem` allocation | one per issuing warp, once per kernel |
+| `tcgen05.alloc` | the KIR `tmem` allocation | one per issuing warp (the lanes of all its executions, whole warps), once per kernel |
 | `tcgen05.dealloc`, `relinquish_alloc_permit`, `fence::*` | none (lifetime and fences are not checked) | |
 
 A cta_group::2 cp or mma accesses the same rectangles in both CTAs of the pair

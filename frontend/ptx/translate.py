@@ -231,6 +231,9 @@ class Facts:
     cta_threads: int = 0
     sync: dict = field(default_factory=dict)  # policy gsync: {sync tensor: word bits}
     refusals: list = field(default_factory=list)
+    # findings that block no verdict, {"loc", "msg"} each (interp.Kernel.notes; the KIR's
+    # top-level `notes`, kir.md change 27)
+    notes: list = field(default_factory=list)
     # "claims" when the KIR leans on a representative schedule (gsev.py)
     representative: list = field(default_factory=list)
     # the spins on shared memory translated as nothing: {"role", "loc", "line"} each
@@ -338,6 +341,7 @@ def _translate_once(ptx_text: str, entry: str, launch_records: list, pol: dict,
     if facts.refusals:
         facts.roles, facts.barriers, facts.tensors, facts.params = [], [], {}, {}
         facts.descs, facts.values, facts.tmem, facts.p1 = {}, [], None, []
+        facts.notes = []
     return facts
 
 
@@ -448,6 +452,12 @@ def p0_top(facts) -> dict:
     if facts.counters:
         out["counters"] = sorted(facts.counters.values())
     return out
+
+
+def notes_top(facts) -> dict:
+    """The top-level `notes` of a KIR from its Facts (kir.md change 27): the translation's
+    findings that block no verdict, if any (every family's writer adds them)."""
+    return {"notes": list(facts.notes)} if facts.notes else {}
 
 
 def p1_top(facts) -> dict:
@@ -719,6 +729,7 @@ def _translate(
         ]
     )
     facts.params = dict(sorted(mem.used_params.items()))
+    facts.notes = list({(n["loc"], n["msg"]): n for n in k.notes}.values())
     if k.gsync is not None:
         facts.representative = sorted(k.gsync.used)
         facts.sync = {n: mem.tensors[n]["elem_bytes"] * 8 for n in sorted(k.gsync.sync)
@@ -783,6 +794,7 @@ def split_role(make, tree, w0: int, nw: int, gate=None, finish=None,
             else:
                 tr.run_gated(tree.body, gate)
             tr.flush()
+            tr.check_aligned_paths()
         except interp.SplitWarps as s:
             todo = s.groups + todo
             continue

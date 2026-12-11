@@ -417,6 +417,7 @@ def build_ptx(
         doc |= T.p1_top(facts)
     if facts.representative:
         doc["representative"] = list(facts.representative)
+    doc |= T.notes_top(facts)
     return (doc, results) if p1 else doc
 
 

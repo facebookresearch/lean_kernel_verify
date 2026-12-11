@@ -100,6 +100,7 @@ role of several warps; R10 a role whose cp/mma and commits are not all issued al
 own): P1-1 takes a commit as covering the same thread's earlier cp/mma.
 """
 
+import collections
 import re
 import weakref
 from dataclasses import dataclass, field
@@ -128,8 +129,10 @@ class _Role:
     """What a role's translator recorded (top() reads the final roles' only: a role that
     split, or a loop translated again, leaves no trace)."""
 
-    # id(tcgen05.alloc) -> (issuing warps, columns, loc): by instruction, so that an arm
-    # translated twice (interp._inert's trial, a loop widened) counts once
+    # id(tcgen05.alloc) -> (issuing threads, columns, loc, first warp): by instruction, so
+    # that an arm translated twice (interp._inert's trial, a loop widened) counts once; the
+    # threads of all its executions (a block on two paths: interp.check_aligned_paths),
+    # whole warps each (top())
     allocs: dict = field(default_factory=dict)
     accessed: bool = False  # a tcgen05 ld/st/cp/shift/mma
     issuers: dict = field(default_factory=dict)  # cp/mma/commit issuer -> loc
@@ -289,9 +292,14 @@ class P1:
         if "P1-1" not in self.specs:
             return None
         roles = [self._role(tr) for tr in translators]
-        allocs = [
-            (c, loc) for r in roles for n, c, loc in r.allocs.values() for _ in range(n)
-        ]
+        allocs = []
+        for threads, c, loc, w0 in (a for r in roles for a in r.allocs.values()):
+            lanes = collections.Counter(t // 32 for t in threads)
+            partial = sorted(w0 + w for w, n in lanes.items() if n != 32)
+            if partial:
+                raise interp.Unsupported("tcgen05.alloc", loc, f"tcgen05.alloc with only "
+                                         f"part of warp(s) {partial} active (undefined in PTX)")  # fmt: skip
+            allocs += [(c, loc)] * len(lanes)
         if not allocs and not any(r.accessed for r in roles):
             return None
         if len(allocs) != 1:
@@ -414,9 +422,10 @@ class P1:
         act = tr.active(var)
         if act is None:
             tr.fail(i, "R2: tcgen05.alloc under a runtime lane condition")
-        if act:  # warp-collective: one allocation per issuing warp
-            n = tr.full_warps(act, "tcgen05.alloc")
-            self._role(tr).allocs[id(i)] = (n, u[2], tr.loc())
+        if act:  # warp-collective: one allocation per issuing warp (top())
+            prev = self._role(tr).allocs.get(id(i))
+            threads = frozenset(act) | (prev[0] if prev else frozenset())
+            self._role(tr).allocs[id(i)] = (threads, u[2], tr.loc(), tr.w0)
 
     def _addr(
         self, tr: interp.Translator, i, op, what: str, sf: bool = False, plus: int = 0

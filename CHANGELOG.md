@@ -894,3 +894,18 @@ First public release.
   elect conjunct, negated or not, as the elected lane, so the pair passed R10 and P1-1 took
   the other lanes' commit as completing the MMA (`tests/ptx/test_tmem.py`
   `test_commit_issuers`).
+- PTX translation: a warp-collective `.aligned` instruction without a P0 event
+  (`tcgen05.alloc`, `dealloc`, `relinquish_alloc_permit`) that the lanes of a warp reach
+  on several paths, as after LLVM's jump threading of `if (tid == 0) { init } if (warp ==
+  0) { tcgen05.alloc }`, is judged once the role is translated, with all its executions
+  (`Translator.check_aligned_paths`): accepted when their masks are pairwise disjoint and
+  their union is the same in all lanes of each warp (it runs once in every thread of whole
+  warps), else refused as before. The model then takes one execution per warp, and P1-1
+  counts one allocation per warp. PTX leaves such an instruction undefined unless the warp
+  executes it convergently, so the translation records a frontend note.
+- KIR change 27, frontend notes: an optional top-level `notes`, a list of {`loc`, `msg`},
+  findings of the frontend that are no violation of a spec and block no verdict.
+  `frontend/kir.py` checks it, Layer 2 ignores it, and the PTX-translated KIRs of all
+  three frontends carry it (`translate.notes_top`). `lkv.py` copies it into each KIR's
+  report entry (`frontend_notes`) and lists each note once in report.md ("Frontend
+  notes").

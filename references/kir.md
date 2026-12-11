@@ -389,6 +389,16 @@ follow items 1 to 3, 6 and 8.
     counter event in a KIR without `counters` or of a counter it does not declare, a `cmp`
     outside the four and an `n` or `bound` of another width. IR.lean's `Event` gained the
     three events (`CtrCmp`); old KIR stays valid and is decided as before.
+27. **Frontend notes (informational).** An optional top-level `notes`: a list of {`loc`,
+    `msg`} (two strings), findings of the frontend that are not violations of a spec and
+    block no verdict. The PTX translation notes a `.aligned` instruction that emits no
+    event and that the lanes of a warp reach on several paths whose conditions differ
+    between them, each lane on one (`tcgen05.alloc` after LLVM's jump threading:
+    `ir_ops_ptx.md`, "tcgen05"): PTX leaves it undefined unless the warp executes it
+    convergently, and the model takes one execution per warp. `frontend/kir.py` rejects
+    `notes` that are no such list; Layer 2 ignores them (`emit_lean.py` emits nothing for
+    them); `scripts/lkv.py` copies them into the KIR's report entry (`frontend_notes`) and
+    lists them in report.md ("Frontend notes").
 
 32. **Handoff reads at the most recent recorded wait, shown by the barrier ledgers.** A
     `handoff_get` (change 17) reads the value recorded at the putters' k-th `arrive` on s for

@@ -896,6 +896,29 @@ class Unit(unittest.TestCase):
             env,
         )
 
+    def test_report_lists_frontend_notes(self):
+        # KIR change 27: a KIR's top-level `notes` reach its report entry (check_kir; here
+        # through an invalid KIR, which returns before Lean) and report.md lists each once
+        # with the variants whose KIRs carry it (a P0 and a P1 KIR of one variant: one name).
+        note = {"loc": "k.py:3", "msg": "an .aligned instruction on 2 paths"}
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "k__1.p1.json"
+            path.write_text(json.dumps({"kir_version": 1, "notes": [note]}))
+            entry = lkv_py.check_kir(path, Path(d), None, 60)
+        self.assertEqual(
+            (entry["status"], entry["frontend_notes"]), ("invalid_kir", [note])
+        )
+        report = self.report(LEAN_OUT, 1)
+        self.assertNotIn("## Frontend notes", markdown(report))
+        report["variants"][0]["frontend_notes"] = [note]
+        report["variants_p1"] = [dict(entry, p1_specs=["P1-1"])]
+        notes = markdown(report).split("## Frontend notes")[1].split("\n## ")[0]
+        self.assertIn("they change no", notes)
+        self.assertEqual(
+            [ln for ln in notes.splitlines() if ln.startswith("- ")],
+            ["- `k.py:3`: an .aligned instruction on 2 paths (`k__1`)"],
+        )
+
     def test_report_lists_entries_that_apply_to_no_tensor(self):
         # A TLX/Triton case entry whose parameter is None or a scalar in a variant.
         absent = {"k__2": {"stat_ptr": "None", "n": "i32"}}

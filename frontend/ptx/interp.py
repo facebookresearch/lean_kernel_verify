@@ -229,6 +229,9 @@ class Kernel:
     # the ones that did: tensor -> (opcode, loc) of the first such store
     data_pred_ok: frozenset = frozenset()
     data_pred_writes: dict = field(default_factory=dict)
+    # Findings that block no verdict, {"loc", "msg"} each (Translator.check_aligned_paths;
+    # KIR top-level `notes`, kir.md change 27)
+    notes: list = field(default_factory=list)
     # (footprint, the captures it was assumed to miss) of the asynchronous or other-CTA
     # shared writes reported so far, by (instruction, role, its warps): a byte the default
     # stores later is not a known capture there (_capture_clobber, _capture_store); a role
@@ -478,6 +481,9 @@ class Translator:
         self.peek_vars: dict = {}
         self.peek_sym: dict = {}
         self.invals: list = []  # sync.py: (symbol, offset, instr) of each elided cycle
+        # (instr, what, mask, warp-uniform?) of each execution of a .aligned instruction
+        # that emits no event (aligned(defer=True); check_aligned_paths)
+        self.aligned_paths: list = []
         self.forks = 0  # fork barriers (barrier.sync 1, the whole CTA) executed so far
         # gsev.py (policy gsync): (statement list, its length) right after the role's last
         # named barrier of the whole role (mark_bar), else None
@@ -915,7 +921,7 @@ class Translator:
                 len(self.work_scopes), len(self.regions),
                 (self.nfresh, len(self.origin), dict(self.slot_iv), self.cur,
                  dict(self.iv_steps), dict(self.iv_affine)),
-                self.gs_bar, len(self.accessed))  # fmt: skip
+                self.gs_bar, len(self.accessed), len(self.aligned_paths))  # fmt: skip
 
     def restore(self, snap, forget: bool = True) -> None:
         """Back to a snapshot (a loop translated again): the statement lists, bindings,
@@ -924,8 +930,25 @@ class Translator:
         trace of the discarded work (forget), so that it does not change what the
         translation makes later (its variable numbers included)."""
         self.pending = None
-        n, nb, stmts, names, scopes, nc, env, facts, works, nw, nr, more, bar, na = snap
+        (
+            n,
+            nb,
+            stmts,
+            names,
+            scopes,
+            nc,
+            env,
+            facts,
+            works,
+            nw,
+            nr,
+            more,
+            bar,
+            na,
+            nal,
+        ) = snap
         del self.accessed[na:]
+        del self.aligned_paths[nal:]
         del self.work_scopes[nw:]
         del self.regions[nr:]
         self.stmts = stmts
@@ -1339,6 +1362,7 @@ class Translator:
         hoisted = self.hoist[-1][0] if self.hoist else []
         nhoisted = len(hoisted)
         env0, saved, arms = self.env, self.mask, []
+        aligned = []  # the arms' deferred .aligned executions (kept if the trial succeeds)
         for seq, m in ((node.then, c), (node.else_, None if c is None else E.not1(c))):
             self.env = dict(env0)
             self.mask = saved if m is None else E.and1(saved, m)
@@ -1353,9 +1377,11 @@ class Translator:
             finally:
                 self.mask = saved
             made.update(self.created[snap[5] :])
+            aligned += self.aligned_paths[snap[14] :]
             self.restore(snap, forget=False)  # a trial that succeeds keeps its values
             del hoisted[nhoisted:]
         if all(isinstance(a, dict) for a in arms):
+            self.aligned_paths += aligned
             self.env = dict(env0)
             for r in self._live(node):
                 x, y = arms[0].get(r), arms[1].get(r)
@@ -2546,15 +2572,62 @@ class Translator:
             self._emit_under(uni, {"op": "assert", "cond": self.json(ok), "msg": msg,
                                    "loc": self.loc()})  # fmt: skip
 
-    def aligned(self, what: str) -> None:
+    def aligned(self, what: str, defer: bool = False) -> None:
         """A .sync.aligned instruction: every thread of a warp executes it or none
-        (ISA: .aligned), so the mask must be the same in all lanes of each warp."""
-        _uni, var = self.split_mask()
-        if not E.is_const(var, 1) and (_has_elect(var) or self.per_warp(var) is None):
+        (ISA: .aligned), so the mask must be the same in all lanes of each warp. `defer`
+        (an instruction that emits no event, outside loops): the execution is recorded
+        and judged with the instruction's other executions once the role is translated
+        (check_aligned_paths)."""
+        uni, var = self.split_mask()
+        elect = _has_elect(var)
+        ok = E.is_const(var, 1) or not (elect or self.per_warp(var) is None)
+        if defer and not elect and not self.loops:
+            self.aligned_paths.append((self.cur, what, E.and1(uni, var), ok))
+            return
+        if not ok:
             self.fail(
                 self.cur,
                 f"{what} under a condition that differs between the lanes of a warp",
             )
+
+    def check_aligned_paths(self) -> None:
+        """The deferred executions of .aligned instructions (aligned(defer=True)). An
+        instruction some execution of which runs under a mask that differs between the
+        lanes of a warp is accepted when its executions together run it once in every
+        thread of whole warps: their masks are pairwise disjoint and their union is the
+        same in all lanes of each warp. regions.py emits a block reached on two paths on
+        each of them, so LLVM's jump threading of `if (tid == 0) {init}; if (warp == 0)
+        tcgen05.alloc` (the alloc block entered from the init block and from the else
+        arm) gives two such executions, lane 0 and lanes 1-31. PTX leaves an .aligned
+        instruction undefined unless all lanes of the warp evaluate the conditions on
+        their paths identically; ptxas reconverges the warp before it (WARPSYNC), and the
+        model takes one execution per warp, which a note records (Kernel.notes). Else
+        refused, as an execution under a lane-varying mask always was."""
+        execs: dict = {}
+        for i, what, mask, ok in self.aligned_paths:
+            execs.setdefault(id(i), (i, what, []))[2].append((mask, ok))
+        for i, what, copies in execs.values():
+            if all(ok for _, ok in copies):
+                continue
+            masks = [m for m, _ in copies]
+            disjoint = all(
+                E.is_const(x, 0)
+                for a, b in itertools.combinations(masks, 2)
+                for x in self.instances(E.and1(a, b))
+            )
+            union = _fold("or", masks)
+            if not disjoint or self.per_warp(union) is None:
+                self.fail(
+                    i,
+                    f"{what} under a condition that differs between the lanes of a warp",
+                )
+            warps = sorted({self.w0 + t // 32 for t in self.active(union) or ()})
+            self.k.notes.append({"loc": self.loc(i), "msg": (
+                f"{what} is reached by the lanes of warp(s) {warps} on {len(masks)} paths "
+                "whose conditions differ between the lanes (each lane on one of them): PTX "
+                "leaves an .aligned instruction undefined unless all lanes of the warp "
+                "execute it convergently; the model takes one execution per warp, as "
+                "when the warp reconverges before it")})  # fmt: skip
 
     def barrier_event(
         self, ev: str, sym: str, addr, mode: str, lanes: bool = False, **fields
