@@ -296,7 +296,7 @@ def _claim(tr, i, name: str, off, v, w: int, loc: str) -> None:
     """A claim (module doc): `gclaim` by its one issuing thread, its old value a fresh variable."""
     st = tr.k.gsync
     uni, var = tr.split_mask()
-    if not E.is_const(uni, 1):
+    if not E.is_const(uni, 1) and (E.thread_varying(uni) or interp._has_elect(uni)):
         tr.fail(i, f"a claim on the sync word {name} under a uniform mask")
     act = tr.active(var)
     if act is None or len(act) != 1:
@@ -312,8 +312,19 @@ def _claim(tr, i, name: str, off, v, w: int, loc: str) -> None:
             f"a claim on the sync word {name} whose word or add depends on the thread",
         )
     bind = tr.fresh("claim")
-    tr.emit({"op": "event", "ev": "gclaim", "tensor": name, "index": tr.json(idx),
-             "value": tr.json(E.resize(val, w, False)), "var": bind, "w": w, "loc": loc})  # fmt: skip
+    claim = {"op": "event", "ev": "gclaim", "tensor": name, "index": tr.json(idx),
+             "value": tr.json(E.resize(val, w, False)), "var": bind, "w": w, "loc": loc}  # fmt: skip
+    if E.is_const(uni, 1):
+        tr.emit(claim)
+    else:  # a claim of the CTAs where the uniform mask holds (a CuTe scheduler's `if
+        # cta_rank == 0`): Lean's claimers are the CTAs that claim (gclaim); its value,
+        # bound before the `if` (a KIR variable an `if` binds stays inside it), is 0 where
+        # it does not run, which only code under the same mask reads
+        inner = tr.fresh("claim")
+        claim["var"] = inner
+        tr.emit({"op": "let", "var": bind, "expr": tr.json(E.const(0, w)), "loc": loc})
+        tr.emit({"op": "if", "cond": tr.json(uni), "else": [], "loc": loc, "then": [
+            claim, {"op": "let", "var": bind, "expr": tr.json(E.var(inner, w)), "loc": loc}]})  # fmt: skip
     st.used.add("claims")
     dst = i.operands[0]
     if dst[0] == "reg":

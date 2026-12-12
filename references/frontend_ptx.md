@@ -1703,8 +1703,12 @@ key is off.
   last-arriver ticket (`old == N - 1`, `old % k == k - 1`: the CTA whose turn is last
   finishes a reduction; one claim per CTA, so under the representative turns the last
   claiming CTA in linear order is the last arriver) is a `gclaim`, its old value a fresh
-  variable; the KIR's top level then says `representative: ["claims"]`. Any other atomic on a
-  sync word is refused, and so is a claim without the case key.
+  variable; the KIR's top level then says `representative: ["claims"]`. A claim under a
+  thread-uniform condition of the mask without an elect symbol (a CuTe scheduler's CTA
+  rank, an `@p atom` of some CTAs) is a `gclaim` in a KIR `if` on it, its value a variable
+  bound to 0 before the `if` (only code under the same condition reads it): Lean's claimers
+  are the CTAs that claim. Any other atomic on a sync word is refused, and so is a claim
+  without the case key.
 - *Exchanges*: an `atom.exch` of a sync word is a store of its operand (`gsig`), its old
   value Data (Triton's last arriver resets its ticket word with `tl.atomic_xchg(cnt, 0)`;
   the evaluation checks that the store follows the word's last claim, specs.md "P0-7").

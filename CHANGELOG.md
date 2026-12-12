@@ -1327,3 +1327,8 @@ First public release.
   scheduler's `cta_rank == 0 and lane == 0`) is split into `a == 0` and `b == 0`, so its
   CTA-uniform and lane parts separate. Before, an event under it was refused for a lane
   condition that depends on runtime values (`tests/ptx/test_interp.py` `MaskConjuncts`).
+- PTX translation, claims: a claim under a thread-uniform condition of the mask (a CuTe
+  scheduler's `if cta_rank == 0`, an `@p atom` of some CTAs) is a `gclaim` in a KIR `if` on
+  that condition, its value bound to 0 before the `if`. Lean's claimers are the CTAs that
+  claim. Before, it was refused "under a uniform mask" (`tests/ptx/test_proto.py`
+  `test_claim_under_a_cta_uniform_condition`).

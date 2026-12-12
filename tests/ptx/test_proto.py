@@ -27,6 +27,7 @@ region's rewrite, never changed: the Facts are those of the text.
 """
 
 import contextlib
+import json
 import sys
 import unittest
 from collections.abc import Iterable, Iterator
@@ -459,6 +460,33 @@ class Claims(unittest.TestCase):
         (st,) = [e for e in events(f, "gstore") if e["tensor"] == "out"]
         self.assertIn(c["var"], str(st["offsets"]))
         self.assertEqual(kir_errors(f), [])
+
+    def test_claim_under_a_cta_uniform_condition(self) -> None:
+        # thread 0 of the CTAs with an even program id claims (`@p atom` with p their
+        # conjunction: its CTA-uniform part a KIR `if` around the gclaim, its value a
+        # variable bound before it, 0 where the CTA does not claim)
+        body = CLAIM.replace(
+            "    setp.eq.s32 %p1, %r1, 0;\n",
+            "    mov.u32 %r8, %ctaid.x;\n    and.b32 %r9, %r8, 1;\n"
+            "    setp.eq.s32 %p7, %r9, 0;\n    setp.eq.s32 %p8, %r1, 0;\n"
+            "    and.pred %p1, %p7, %p8;\n",
+        )
+        f = run(body, family="ttgir", ptrs=("ctr", "out"), scalars=(), threads=32,
+                gsync=True, claims="representative")  # fmt: skip
+        self.assertEqual(f.refusals, [])
+        (c,) = events(f, "gclaim")
+        (gate,) = [s for r in f.roles for s in statements(r["body"]) if s["op"] == "if"
+                   and c in s["then"]]  # fmt: skip
+        self.assertNotIn("%lane", json.dumps(gate["cond"]))
+        bind = gate["then"][1]
+        self.assertEqual((bind["op"], bind["expr"]["name"]), ("let", c["var"]))
+        self.assertEqual(kir_errors(f), [])
+        # a claim under a condition on the elected lane stays refused
+        elect = CLAIM.replace("    setp.eq.s32 %p1, %r1, 0;\n",
+                              "    elect.sync %r9|%p1, -1;\n")  # fmt: skip
+        f = run(elect, family="ttgir", ptrs=("ctr", "out"), scalars=(), threads=32,
+                gsync=True, claims="representative")  # fmt: skip
+        self.assertTrue(f.refusals)
 
     def test_claim_without_the_policy_is_refused(self) -> None:
         self.assertTrue(self.claim().refusals)
