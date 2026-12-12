@@ -542,6 +542,11 @@ def tensor(t):
         f"      box := {llist(map(str, t.get('box', [])))}"
         + (f", sync := some {t['sync']['width']}" if "sync" in t else "")
         + (", metadataWritten := true" if t.get("metadata_written") else "")
+        + (
+            f", alloc := some ({expr(t['alloc'][0])}, {expr(t['alloc'][1])})"
+            if "alloc" in t
+            else ""
+        )
         + " }"
     )
 

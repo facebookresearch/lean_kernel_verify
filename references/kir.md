@@ -681,6 +681,20 @@ follow items 1 to 3, 6 and 8.
     reads only params, constants and the CTA's ids, and still refuses one that reads a
     tensor or a value the kernel computes (`mem.Memory.barriers`).
 
+50. **Storage spans (P0-1).** A global data tensor may carry `alloc` [lo, hi] (w=64 Exprs):
+    the elements [lo, hi) of its recorded storage around its base, lo <= 0 < hi (frontend/
+    kir.py; Lean: a span that does not hold the base is an evaluation error). P0-1 takes a
+    `gload` lane outside the tensor's elements but inside the span as in bounds, with a
+    note ("inside the storage, outside the view"); a lane past the span fails as before,
+    and so does any write (gstore, gatomic, part stores) outside the elements, whose bytes
+    may belong to another view of the storage that P0-3 counts apart. Every other spec
+    keeps the tensor's own elements. The CuTe PTX translation emits it, with per-input
+    params `<t>_alloc_lo`/`<t>_alloc_hi` from the storage and byte offset the dump records
+    for each tensor argument, only where the storage extends past the view in some launch
+    (a kernel reading data its host packs behind a tensor in the same allocation, as
+    FlashAttention-style code reads scale codes behind a payload). A KIR without it is
+    decided as before. IR.lean's `Tensor` gained `alloc`; the data files carry it.
+
 ## Top level
 
 ```json
@@ -745,6 +759,11 @@ follow items 1 to 3, 6 and 8.
   - `kind = "global"`: P0-1 takes its elements as the allocation (every
     coordinate inside its extent) when the strides do not overlap, else the
     offset span. Padding between rows is therefore outside the tensor.
+  - `alloc` (optional, change 50): `[lo, hi]`, two w=64 Exprs: the elements [lo, hi) of
+    the tensor's recorded storage around its base (lo <= 0 < hi), on a global data tensor
+    whose storage extends past its view. P0-1 only: a `gload` lane inside it is in bounds
+    (a note, "inside the storage, outside the view"); writes and every other spec keep
+    the tensor's own elements.
   - `metadata = true`: an integer tensor whose contents the kernel reads to
     steer control flow or addresses (cu_seqlens, tile tables). Its contents are
     given per input.

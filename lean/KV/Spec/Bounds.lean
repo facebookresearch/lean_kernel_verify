@@ -11,6 +11,8 @@ extracted model, whatever the data values:
 
 * gload/gstore/gatomic: a masked-in lane outside the tensor's allocation (`inAlloc`: no
   element of the tensor when its strides do not overlap, else outside the allocation span);
+  a gload lane inside the tensor's recorded storage (KIR change 50, `inStorage`) is in
+  bounds, with a note ("inside the storage, outside the view");
 * plain writes (gstore lanes, tma_store in-extent rows) outside the segment owned by the
   current work item; a work item that does not name the segment field owns no segment.
   TMA clips at the descriptor extents (zero fill on load, dropped on store), so a TMA box
@@ -43,11 +45,15 @@ import KV.Spec.Common
 namespace KV.Bounds
 
 def LanesInAlloc (t : TensorInfo) (offs : Offs) : Prop := ∀ o ∈ offs, t.inAlloc o = true
+/-- A read's lanes: in the allocation, or (KIR change 50) in the tensor's recorded storage. -/
+def LanesReadable (t : TensorInfo) (offs : Offs) : Prop :=
+  ∀ o ∈ offs, t.inAlloc o = true ∨ t.inStorage o = true
 
 def EventOk (h : Host) (e : TEvent) : Prop :=
   match e.ev with
   | .overflow .. | .tmaWrap .. => False
-  | .gload t offs | .gatomic t offs => LanesInAlloc h.tensors[t]! offs
+  | .gload t offs => LanesReadable h.tensors[t]! offs
+  | .gatomic t offs => LanesInAlloc h.tensors[t]! offs
   | .gstore t offs =>
     LanesInAlloc h.tensors[t]! offs ∧ ∀ o ∈ offs, RowInSegment (h.segOf t e.work) (h.tensors[t]!.rowOf o)
   | .gpart t us n =>
@@ -57,7 +63,7 @@ def EventOk (h : Host) (e : TEvent) : Prop :=
   | _ => True
 
 instance (h : Host) (e : TEvent) : Decidable (EventOk h e) := by
-  unfold EventOk LanesInAlloc; split <;> infer_instance
+  unfold EventOk LanesInAlloc LanesReadable; split <;> infer_instance
 
 /-- Every event satisfies `EventOk`: P0-1's condition, or P0-5's on an input that sets an
 elision flag. -/
@@ -84,12 +90,22 @@ theorem lanesInAllocB_iff (t : TensorInfo) (offs : Offs) :
     lanesInAllocB t offs = true ↔ LanesInAlloc t offs := by
   simp only [lanesInAllocB, LanesInAlloc, Offs.all_eq_true, TensorInfo.inAlloc_eq_with]
 
+/-- `decide (LanesReadable t offs)`, the tensor's span computed once (`lanesReadableB_iff`). -/
+def lanesReadableB (t : TensorInfo) (offs : Offs) : Bool :=
+  let sp := t.span
+  offs.all fun o => t.inAllocWith sp o || t.inStorage o
+theorem lanesReadableB_iff (t : TensorInfo) (offs : Offs) :
+    lanesReadableB t offs = true ↔ LanesReadable t offs := by
+  simp only [lanesReadableB, LanesReadable, Offs.all_eq_true, Bool.or_eq_true,
+    TensorInfo.inAlloc_eq_with]
+
 /-- `decide (EventOk h e)`, with the tensor's span and the segment of the event's work item
 computed once per event instead of once per lane (`eventOkB_eq`). -/
 def eventOkB (h : Host) (e : TEvent) : Bool :=
   match e.ev with
   | .overflow .. | .tmaWrap .. => false
-  | .gload t offs | .gatomic t offs => lanesInAllocB h.tensors[t]! offs
+  | .gload t offs => lanesReadableB h.tensors[t]! offs
+  | .gatomic t offs => lanesInAllocB h.tensors[t]! offs
   | .gstore t offs =>
     let ti := h.tensors[t]!
     let c := h.segOf t e.work
@@ -106,8 +122,8 @@ def eventOkB (h : Host) (e : TEvent) : Bool :=
 
 theorem eventOkB_iff (h : Host) (e : TEvent) : eventOkB h e = true ↔ EventOk h e := by
   cases hev : e.ev <;>
-    simp only [eventOkB, EventOk, hev, lanesInAllocB_iff, Array.all_eq_true', Offs.all_eq_true,
-      decide_eq_true_eq, Bool.and_eq_true] <;> simp
+    simp only [eventOkB, EventOk, hev, lanesInAllocB_iff, lanesReadableB_iff, Array.all_eq_true',
+      Offs.all_eq_true, decide_eq_true_eq, Bool.and_eq_true] <;> simp
 
 theorem eventOkB_eq (h : Host) (e : TEvent) : eventOkB h e = decide (EventOk h e) := by
   rw [Bool.eq_iff_iff, decide_eq_true_iff]; exact eventOkB_iff h e
@@ -145,19 +161,24 @@ def boxWhat (h : Host) (e : TEvent) (t : Nat) (cs : Array Int) : String :=
   s!"{what h e t} box at {cs.toList} (box {h.tensors[t]!.decl.box})"
 
 /-- Lanes of a pointer access outside the allocation, as messages. -/
-def allocIssues (h : Host) (e : TEvent) (t : Nat) (lanes : Offs) : Array String :=
-  if lanesInAllocB h.tensors[t]! lanes then #[] else
+def allocIssues (h : Host) (e : TEvent) (t : Nat) (lanes : Offs) (read : Bool := false) :
+    Array String :=
+  if (if read then lanesReadableB h.tensors[t]! lanes else lanesInAllocB h.tensors[t]! lanes) then #[] else
   let offs := lanes.toArray
   let info := h.tensors[t]!
   let sp := info.span
-  let outside := offs.filter (!info.inAllocWith sp ·)
+  -- a read inside the recorded storage is in bounds (KIR change 50; a note)
+  let outside := offs.filter fun o => !info.inAllocWith sp o && !(read && info.inStorage o)
   match sp with
   | none => if outside.isEmpty then #[] else #[s!"{what h e t}: {outside.size} lane(s) on an empty tensor"]
   | some (lo, hi) =>
     let beyond := outside.filter fun o => o < lo || o > hi
     let holes := outside.filter fun o => lo ≤ o && o ≤ hi
+    let store := match info.storage with
+      | some (a, b) => if read then s!" and its recorded storage [{a}, {b})" else s!" (a write: its recorded storage [{a}, {b}) does not count, KIR change 50)"
+      | none => ""
     (if beyond.isEmpty then #[]
-     else #[s!"{what h e t}: {beyond.size} lane(s) outside allocation [{lo}, {hi}]: offsets {runs beyond}"]) ++
+     else #[s!"{what h e t}: {beyond.size} lane(s) outside allocation [{lo}, {hi}]{store}: offsets {runs beyond}"]) ++
     (if holes.isEmpty then #[]
      else #[s!"{what h e t}: {holes.size} lane(s) inside [{lo}, {hi}] but at no element of shape {info.shape.toList} strides {info.strides.toList} (a coordinate outside its extent): offsets {runs holes}"])
 
@@ -172,7 +193,8 @@ def eventIssues (h : Host) (e : TEvent) : Array String :=
     allocIssues h e t offs ++ ((segIssue c rows).map (s!"{what h e t}: " ++ ·)).toArray
   match e.ev with
   | .overflow what r w true => #[s!"i{w} wrap in address arithmetic: {what} = {r}"]
-  | .gload t offs | .gatomic t offs => allocIssues h e t offs
+  | .gload t offs => allocIssues h e t offs (read := true)
+  | .gatomic t offs => allocIssues h e t offs
   | .gstore t offs => storeIssues t offs
   | .gpart t us n => storeIssues t (h.partOffs t us n)
   | .tmaStore t cs =>
@@ -193,8 +215,16 @@ def eventNotes (h : Host) (e : TEvent) : Array String :=
     let ti := h.tensors[t]!
     let sp := ti.span
     (offs.toArray.filter (ti.inAllocWith sp)).map ti.rowOf
+  -- KIR change 50: a read's lanes outside the tensor but inside its recorded storage
+  let storageNote (t : Nat) (offs : Offs) : Array String :=
+    let ti := h.tensors[t]!
+    if ti.storage.isNone then #[] else
+    let sp := ti.span
+    let lanes := offs.toArray.filter fun o => !ti.inAllocWith sp o && ti.inStorage o
+    if lanes.isEmpty then #[] else
+    #[s!"{what h e t}: {lanes.size} lane(s) inside the storage, outside the view: offsets {runs lanes} (in bounds of its recorded storage, KIR change 50; another view of the storage may own them)"]
   match e.ev with
-  | .gload t offs => spill (what h e t) t (laneRows t offs) true
+  | .gload t offs => storageNote t offs ++ spill (what h e t) t (laneRows t offs) true
   | .gatomic t offs => spill (what h e t) t (laneRows t offs) false
   | .tmaLoad t cs _ _ => spill (boxWhat h e t cs) t (fun _ => h.tensors[t]!.tmaRows cs) true
   | .tmaReduce t cs => spill (boxWhat h e t cs) t (fun _ => h.tensors[t]!.tmaRows cs) false

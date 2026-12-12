@@ -1,0 +1,404 @@
+{
+ "kir_version": 1,
+ "kernel": "storage_span",
+ "source": "tests/lean/storage_span.kir.json",
+ "ir": "ptx",
+ "grid": [
+  {
+   "e": "const",
+   "v": 1,
+   "w": 32
+  },
+  {
+   "e": "const",
+   "v": 1,
+   "w": 32
+  },
+  {
+   "e": "const",
+   "v": 1,
+   "w": 32
+  }
+ ],
+ "params": [
+  {
+   "name": "R",
+   "type": "i32"
+  },
+  {
+   "name": "R2",
+   "type": "i32"
+  },
+  {
+   "name": "S",
+   "type": "i32"
+  }
+ ],
+ "tensors": [
+  {
+   "name": "x",
+   "kind": "global",
+   "elem_bytes": 4,
+   "shape": [
+    {
+     "e": "const",
+     "v": 16,
+     "w": 32
+    }
+   ],
+   "strides": [
+    {
+     "e": "const",
+     "v": 1,
+     "w": 32
+    }
+   ],
+   "segments": null,
+   "role": "input",
+   "metadata": false,
+   "alloc": [
+    {
+     "e": "const",
+     "v": -2,
+     "w": 64
+    },
+    {
+     "e": "const",
+     "v": 20,
+     "w": 64
+    }
+   ]
+  },
+  {
+   "name": "x2",
+   "kind": "global",
+   "elem_bytes": 4,
+   "shape": [
+    {
+     "e": "const",
+     "v": 16,
+     "w": 32
+    }
+   ],
+   "strides": [
+    {
+     "e": "const",
+     "v": 1,
+     "w": 32
+    }
+   ],
+   "segments": null,
+   "role": "input",
+   "metadata": false
+  },
+  {
+   "name": "y",
+   "kind": "global",
+   "elem_bytes": 4,
+   "shape": [
+    {
+     "e": "const",
+     "v": 16,
+     "w": 32
+    }
+   ],
+   "strides": [
+    {
+     "e": "const",
+     "v": 1,
+     "w": 32
+    }
+   ],
+   "segments": null,
+   "role": "output",
+   "metadata": false
+  },
+  {
+   "name": "w",
+   "kind": "global",
+   "elem_bytes": 4,
+   "shape": [
+    {
+     "e": "const",
+     "v": 16,
+     "w": 32
+    }
+   ],
+   "strides": [
+    {
+     "e": "const",
+     "v": 1,
+     "w": 32
+    }
+   ],
+   "segments": null,
+   "role": "output",
+   "metadata": false,
+   "alloc": [
+    {
+     "e": "const",
+     "v": 0,
+     "w": 64
+    },
+    {
+     "e": "const",
+     "v": 20,
+     "w": 64
+    }
+   ]
+  }
+ ],
+ "barriers": [],
+ "roles": [
+  {
+   "name": "default",
+   "warps": 1,
+   "threads_per_issue": 32,
+   "body": [
+    {
+     "op": "event",
+     "ev": "gload",
+     "tensor": "x",
+     "loc": "storage_span.py:3",
+     "mask": {
+      "t": "cmp",
+      "o": "slt",
+      "shape": [
+       32
+      ],
+      "w": 1,
+      "a": {
+       "t": "range",
+       "start": 0,
+       "end": 32,
+       "shape": [
+        32
+       ],
+       "w": 32
+      },
+      "b": {
+       "t": "splat",
+       "shape": [
+        32
+       ],
+       "w": 32,
+       "a": {
+        "e": "bin",
+        "o": "add",
+        "w": 32,
+        "a": {
+         "e": "const",
+         "v": 16,
+         "w": 32
+        },
+        "b": {
+         "e": "var",
+         "name": "R",
+         "w": 32
+        }
+       }
+      }
+     },
+     "offsets": {
+      "t": "range",
+      "start": 0,
+      "end": 32,
+      "shape": [
+       32
+      ],
+      "w": 32
+     }
+    },
+    {
+     "op": "event",
+     "ev": "gload",
+     "tensor": "x2",
+     "loc": "storage_span.py:4",
+     "mask": {
+      "t": "cmp",
+      "o": "slt",
+      "shape": [
+       32
+      ],
+      "w": 1,
+      "a": {
+       "t": "range",
+       "start": 0,
+       "end": 32,
+       "shape": [
+        32
+       ],
+       "w": 32
+      },
+      "b": {
+       "t": "splat",
+       "shape": [
+        32
+       ],
+       "w": 32,
+       "a": {
+        "e": "bin",
+        "o": "add",
+        "w": 32,
+        "a": {
+         "e": "const",
+         "v": 16,
+         "w": 32
+        },
+        "b": {
+         "e": "var",
+         "name": "R2",
+         "w": 32
+        }
+       }
+      }
+     },
+     "offsets": {
+      "t": "range",
+      "start": 0,
+      "end": 32,
+      "shape": [
+       32
+      ],
+      "w": 32
+     }
+    },
+    {
+     "op": "event",
+     "ev": "gstore",
+     "tensor": "y",
+     "loc": "storage_span.py:5",
+     "mask": null,
+     "offsets": {
+      "t": "range",
+      "start": 0,
+      "end": 16,
+      "shape": [
+       16
+      ],
+      "w": 32
+     }
+    },
+    {
+     "op": "event",
+     "ev": "gstore",
+     "tensor": "w",
+     "loc": "storage_span.py:6",
+     "mask": {
+      "t": "cmp",
+      "o": "slt",
+      "shape": [
+       32
+      ],
+      "w": 1,
+      "a": {
+       "t": "range",
+       "start": 0,
+       "end": 32,
+       "shape": [
+        32
+       ],
+       "w": 32
+      },
+      "b": {
+       "t": "splat",
+       "shape": [
+        32
+       ],
+       "w": 32,
+       "a": {
+        "e": "bin",
+        "o": "add",
+        "w": 32,
+        "a": {
+         "e": "const",
+         "v": 16,
+         "w": 32
+        },
+        "b": {
+         "e": "var",
+         "name": "S",
+         "w": 32
+        }
+       }
+      }
+     },
+     "offsets": {
+      "t": "range",
+      "start": 0,
+      "end": 32,
+      "shape": [
+       32
+      ],
+      "w": 32
+     }
+    }
+   ]
+  }
+ ],
+ "case": {
+  "name": "storage_span",
+  "inputs": [
+   {
+    "name": "view_only",
+    "params": {
+     "R": 0,
+     "R2": 0,
+     "S": 0
+    },
+    "intended_writes": {
+     "y": "all",
+     "w": "all"
+    }
+   },
+   {
+    "name": "in_storage",
+    "params": {
+     "R": 4,
+     "R2": 0,
+     "S": 0
+    },
+    "intended_writes": {
+     "y": "all",
+     "w": "all"
+    }
+   },
+   {
+    "name": "past_storage",
+    "params": {
+     "R": 6,
+     "R2": 0,
+     "S": 0
+    },
+    "intended_writes": {
+     "y": "all",
+     "w": "all"
+    }
+   },
+   {
+    "name": "no_alloc",
+    "params": {
+     "R": 0,
+     "R2": 2,
+     "S": 0
+    },
+    "intended_writes": {
+     "y": "all",
+     "w": "all"
+    }
+   },
+   {
+    "name": "store_in_storage",
+    "params": {
+     "R": 0,
+     "R2": 0,
+     "S": 2
+    },
+    "intended_writes": {
+     "y": "all",
+     "w": "all"
+    }
+   }
+  ]
+ }
+}

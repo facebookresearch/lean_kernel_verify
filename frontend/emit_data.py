@@ -376,6 +376,7 @@ def _tensor(d: Data, t):
     d.seq(t.get("box", []), d.nat)
     d.opt(t["sync"]["width"] if "sync" in t else None, d.nat)
     d.put(_b(t.get("metadata_written") is True))  # change 41
+    d.opt(t.get("alloc"), lambda a: (d.expr(a[0]), d.expr(a[1])))  # change 50
 
 
 def _barrier(d: Data, b):

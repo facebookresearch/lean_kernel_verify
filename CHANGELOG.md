@@ -1593,3 +1593,11 @@ First public release.
   as a put (one issuer, constant destination CTAs, values the same in every lane, read with
   its elect predicate true), as a CuTe scheduler relays its work item to each CTA of the
   cluster; it was a write of the channel (`tests/ptx/test_handoffs.py` `AsyncPuts`).
+- KIR change 50, storage spans: a global data tensor may carry `alloc`, the elements of its
+  recorded storage around its base. P0-1 takes a read inside them but outside the tensor
+  as in bounds, with a note ("inside the storage, outside the view"); writes and the other
+  specs keep the tensor's elements. The CuTe PTX translation emits it from the storage and
+  byte offset the dump records, where the storage extends past the view: a read of data
+  the host packs right behind a tensor in the same allocation was a P0-1 FAIL
+  (`tests/lean/storage_span.kir.json`, `tests/lean/kir_negative.py`, `tests/cute/test_core.py`
+  `StorageSpanTest`).

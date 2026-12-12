@@ -1650,9 +1650,27 @@ class _Checker:
             path,
             t,
             TENSOR_FIELDS | ({"box"} if is_desc else set()),
-            {"sync", "metadata_written"} | ({"origin"} if is_desc else set()),
+            {"sync", "metadata_written", "alloc"} | ({"origin"} if is_desc else set()),
         ):
             return
+        if "alloc" in t:  # change 50: the storage span [lo, hi) around the view's base
+            a = t["alloc"]
+            if not (isinstance(a, list) and len(a) == 2) or t.get("kind") != "global" \
+                    or t.get("metadata") is not False or "sync" in t:  # fmt: skip
+                self.err(f"{path}.alloc", "expected [lo, hi] (two w=64 Exprs: the elements "
+                                          "[lo, hi) of its storage around its base), only "
+                                          "on a global data tensor (change 50)")  # fmt: skip
+            else:
+                for i, x in enumerate(a):
+                    self.expr(f"{path}.alloc[{i}]", x, host, device=False)
+                consts = [
+                    x.get("v")
+                    for x in a
+                    if isinstance(x, dict) and x.get("e") == "const"
+                ]
+                if len(consts) == 2 and not (consts[0] <= 0 < consts[1]):
+                    self.err(f"{path}.alloc", "the span [lo, hi) must hold the base: "
+                                              "lo <= 0 < hi (change 50)")  # fmt: skip
         if "origin" in t:  # change 21: a host-encoded tensormap in global memory
             o = t["origin"]
             if not (

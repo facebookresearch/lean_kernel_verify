@@ -230,3 +230,7 @@ part_stores tensor y: 1 intended element(s) written in parts with byte(s) no sto
 part_stores tensor w: 1 element(s) written in parts more than once (rows [0, 1)); e.g. offset 0 (row 0) written by 1 plain store(s) and by part stores
 part_stores part_stores.py:5: cta (0,0,0) role default: gstore y: 4 lane(s) outside allocation [0, 15]: offsets [16, 17)
 part_stores part_stores.py:5: cta (0,0,0) role default: gstore y: 1 element(s) outside the intended region (rows [16, 17))
+storage_span note: storage_span.py:3: cta (0,0,0) role default: gload x: 4 lane(s) inside the storage, outside the view: offsets [16, 20) (in bounds of its recorded storage, KIR change 50; another view of the storage may own them)
+storage_span gload x: 2 lane(s) outside allocation [0, 15] and its recorded storage [-2, 20): offsets [20, 22)
+storage_span gload x2: 2 lane(s) outside allocation [0, 15]: offsets [16, 18)
+storage_span gstore w: 2 lane(s) outside allocation [0, 15] (a write: its recorded storage [0, 20) does not count, KIR change 50): offsets [16, 18)

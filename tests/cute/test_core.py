@@ -236,6 +236,29 @@ class ExprTest(unittest.TestCase):
         self.assertEqual(j["e"], "select")  # a chain over the 32 entries
 
 
+class StorageSpanTest(unittest.TestCase):
+    """KIR change 50: a tensor argument's recorded storage around its data pointer, in whole
+    elements, and the tensors whose storage extends past their view."""
+
+    def test_span(self) -> None:
+        a = {"dtype": "bfloat16", "storage": [4096, 100], "byte_offset": 8}
+        self.assertEqual(to_kir._storage_span(a), (-4, 46))
+        b = {"dtype": "float8_e4m3fn", "storage": [4096, 400], "byte_offset": 0}
+        self.assertEqual(to_kir._storage_span(b), (0, 400))
+
+    def test_allocs(self) -> None:
+        # a payload view of 4 x 8 bytes in a 40-byte storage (codes behind it): its storage
+        # extends past it; a view of the whole storage does not
+        payload = {"kind": "tensor", "dtype": "uint8", "shape": [4, 8], "stride": [8, 1],
+                   "storage": [4096, 40], "byte_offset": 0}  # fmt: skip
+        whole = {**payload, "storage": [8192, 32]}
+        with mock.patch.object(
+            to_kir, "_named_args", lambda _p, args: list(zip(["mA", "mB"], args))
+        ):
+            got = to_kir._storage_allocs([], [("in", [payload, whole])])
+        self.assertEqual(got, {"mA"})
+
+
 class LayoutTest(unittest.TestCase):
     def test_crd2idx_hierarchical_and_dynamic(self):
         shape, stride = L.parse_layout("((8,1),8,1):((1,0),?{i64 div=128},0)")

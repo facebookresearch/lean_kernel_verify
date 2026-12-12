@@ -400,6 +400,9 @@ structure TensorInfo where
   the span of the other dims with a smaller or equal stride, so an element offset has
   unique coordinates (`TensorInfo.isElem`). -/
   exact : Bool
+  /-- KIR change 50: the elements [lo, hi) of its recorded storage (`Tensor.alloc`
+  evaluated), else `none`. -/
+  storage : Option (Int × Int) := none
   deriving Inhabited
 
 /-- Lowest and highest element offset of the tensor; `none` if it has no elements. -/
@@ -2015,7 +2018,15 @@ def setupHost (k : Kernel) (inp : Input) : Except EvalError Host := do
     let spanBelow (j : Nat) (s : Int) : Int :=
       big.foldl (fun acc ((n, si), i) => if i != j && si ≤ s then acc + (n - 1) * si else acc) 0
     let exact := big.all fun ((_, s), j) => 0 < s && spanBelow j s < s
-    let info : TensorInfo := { decl := t, shape, strides, contents, rowOuter, order, exact }
+    let storage ← match t.alloc with
+      | none => pure none
+      | some (a, b) => do
+        let ab ← host [a, b]
+        let (lo, hi) := (ab[0]!, ab[1]!)
+        unless lo ≤ 0 && 0 < hi do
+          hostErr s!"tensor {t.name}: storage span [{lo}, {hi}) does not hold its base (KIR change 50)"
+        pure (some (lo, hi))
+    let info : TensorInfo := { decl := t, shape, strides, contents, rowOuter, order, exact, storage }
     if t.segments.isSome && t.kind == .global && !shape.any (· ≤ 0) && shape.getD rowDim 0 > 1 then
       -- The row of an element offset is read off greedily, dividing by the strides from
       -- the largest down to the row dim's. That is exact only if the row dim's stride and

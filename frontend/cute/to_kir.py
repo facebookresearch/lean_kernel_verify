@@ -620,6 +620,7 @@ class PtxVariant(Variant):
         self.params = {}
         self.descs: dict = {}  # Facts.descs
         self.dims: list = []  # per launch: {tensor: (shape, strides)}
+        self.allocs: set = set()  # tensors with a storage span (kir.md change 50)
         # host_args and k.tensors in Variant's form, so that its assembly and
         # _check_provenance read them as they read the legacy translation's (of k only
         # tensors, descs and cluster: nothing is translated with it)
@@ -646,6 +647,8 @@ class PtxVariant(Variant):
     def _tensor_params(self, name, info, a, params) -> None:
         for i, (n, s) in enumerate(zip(a["shape"], a["stride"])):
             params[f"{name}_shape{i}"], params[f"{name}_stride{i}"] = n, s
+        if name in self.allocs:  # kir.md change 50: its recorded storage span
+            params[f"{name}_alloc_lo"], params[f"{name}_alloc_hi"] = _storage_span(a)
 
     def assemble(self, facts, table: list, launches: list, records: list) -> dict:
         """The KIR: Facts' roles (LLVM's unrolled blocks rerolled) and barriers, the
@@ -658,6 +661,11 @@ class PtxVariant(Variant):
         self.descs = facts.descs
         self.dims = [{n: (a["shape"], a["stride"]) for n, a in _named_args(self.launched, args)
                       if a["kind"] == "tensor"} for _n, args in launches]  # fmt: skip
+        self.allocs = {n for n in _storage_allocs(self.launched, launches)
+                       if n in self.k.tensors and not self.k.tensors[n]["metadata"]
+                       and n not in facts.sync}  # fmt: skip
+        for n in self.allocs:
+            self.params[f"{n}_alloc_lo"] = self.params[f"{n}_alloc_hi"] = 64
         self.mark_segment_offsets()
         self.check_metadata_writes(launches, set(facts.sync))
         inputs = self.inputs(launches)
@@ -736,6 +744,12 @@ class PtxVariant(Variant):
                 )
                 if t["metadata"]:
                     t["metadata_written"] = True
+            elif (
+                t["name"] in self.allocs and t["kind"] == "global" and not t["metadata"]
+            ):
+                t["alloc"] = [
+                    E.to_json(E.var(f"{t['name']}_alloc_{e}", 64)) for e in ("lo", "hi")
+                ]
         return (
             out + [self._desc(n, d) for n, d in self.descs.items()] + self.clc_tensors
         )
@@ -1616,6 +1630,39 @@ def reroll(body: list) -> list:
     it defines, unless every block defines that same name and it is visible before the run
     (the loop then leaves it as the last block did)."""
     return _Reroll(body).stmts(body, frozenset())
+
+
+def _storage_allocs(launched: list, launches: list) -> set:
+    """The tensors whose recorded storage extends past their view in some launch (kir.md
+    change 50): their KIR tensors carry the storage span as `alloc`, P0-1's allocation for
+    reads (host_patches records each tensor argument's storage and byte offset; never
+    guessed)."""
+    out = set()
+    for _n, args in launches:
+        for name, a in _named_args(launched, args):
+            if (
+                a["kind"] != "tensor"
+                or "storage" not in a
+                or a["dtype"] not in TORCH_BITS
+            ):
+                continue
+            shape, stride = a["shape"], a["stride"]
+            if any(n <= 0 for n in shape):
+                continue
+            vlo = sum(min(0, (n - 1) * st) for n, st in zip(shape, stride))
+            vhi = sum(max(0, (n - 1) * st) for n, st in zip(shape, stride))
+            lo, hi = _storage_span(a)
+            if lo < vlo or hi > vhi + 1:
+                out.add(name)
+    return out
+
+
+def _storage_span(a: dict) -> tuple:
+    """(lo, hi): the elements [lo, hi) of a tensor argument's recorded storage, relative to
+    its data pointer (host_patches: `storage` [pointer, bytes], `byte_offset` of the view)
+    and whole elements only (kir.md change 50)."""
+    eb = TORCH_BITS[a["dtype"]] // 8
+    return -(a["byte_offset"] // eb), (a["storage"][1] - a["byte_offset"]) // eb
 
 
 class _Reroll:

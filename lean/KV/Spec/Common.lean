@@ -143,6 +143,13 @@ def TensorInfo.inAllocWith (t : TensorInfo) (sp : Option (Int × Int)) (o : Int)
 
 theorem TensorInfo.inAlloc_eq_with (t : TensorInfo) (o : Int) : t.inAlloc o = t.inAllocWith t.span o := rfl
 
+/-- KIR change 50: element offset `o` inside the tensor's recorded storage span (`storage`);
+false without one. -/
+def TensorInfo.inStorage (t : TensorInfo) (o : Int) : Bool :=
+  match t.storage with
+  | some (lo, hi) => lo ≤ o && o < hi
+  | none => false
+
 /-- Row of an element offset of a global tensor: its coordinate along the row dim, after
 removing the dims of larger stride greedily (largest first). Exact for segmented tensors,
 whose strides are checked not to overlap (`setupHost`). -/

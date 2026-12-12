@@ -571,3 +571,12 @@ part_stores               partial          PASS PASS FAIL PASS PASS
 part_stores               part_and_full    PASS PASS FAIL PASS PASS
 part_stores               oob              FAIL PASS FAIL PASS PASS
 part_stores               unchecked_part_view PASS PASS PASS PASS PASS
+# storage_span (KIR change 50): x's recorded storage is [-2, 20) around its 16 elements, w's
+# [0, 20): a read inside the storage is in bounds with a note (in_storage), past it a
+# certain FAIL (past_storage); x2 without a span (no_alloc) and a write into w's storage
+# outside the view (store_in_storage: writes keep the view) fail.
+storage_span              view_only        PASS PASS PASS PASS PASS
+storage_span              in_storage       PASS PASS PASS PASS PASS
+storage_span              past_storage     FAIL PASS PASS PASS PASS
+storage_span              no_alloc         FAIL PASS PASS PASS PASS
+storage_span              store_in_storage FAIL PASS FAIL PASS PASS

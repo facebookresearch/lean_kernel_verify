@@ -539,6 +539,44 @@ MUTATIONS = [
         "unknown field 'part'",
     ),
     (
+        "storage_span",
+        "an alloc that is no list (KIR change 50)",
+        lambda k: k["tensors"][0].update(alloc={"lo": c(0, 64)}),
+        "expected [lo, hi]",
+    ),
+    (
+        "storage_span",
+        "an alloc of one bound",
+        lambda k: k["tensors"][0].update(alloc=[c(20, 64)]),
+        "expected [lo, hi]",
+    ),
+    (
+        "storage_span",
+        "an alloc on a metadata tensor",
+        lambda k: k["tensors"][1].update(metadata=True, alloc=[c(0, 64), c(20, 64)]),
+        "only on a global data tensor",
+    ),
+    (
+        "storage_span",
+        "an alloc whose span starts past the base",
+        lambda k: k["tensors"][0].update(alloc=[c(1, 64), c(20, 64)]),
+        "must hold the base",
+    ),
+    (
+        "storage_span",
+        "an alloc whose span ends at the base",
+        lambda k: k["tensors"][0].update(alloc=[c(-4, 64), c(0, 64)]),
+        "must hold the base",
+    ),
+    (
+        "storage_span",
+        "an alloc bound naming no parameter",
+        lambda k: k["tensors"][0].update(
+            alloc=[{"e": "var", "name": "nope", "w": 64}, c(20, 64)]
+        ),
+        "unbound variable 'nope'",
+    ),
+    (
         "metadata_written",
         "metadata_written on a tensor that is not metadata (KIR change 41)",
         lambda k: k["tensors"][1].update(metadata_written=True),

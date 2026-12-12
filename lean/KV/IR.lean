@@ -365,6 +365,10 @@ structure Tensor where
   tensor too): the elements its `load`s read must be ones no write or sync event of any CTA
   touches (`checkMetaWritten`), else no spec is decided on the input. -/
   metadataWritten : Bool := false
+  /-- KIR change 50: the elements [lo, hi) of the tensor's recorded storage around its base
+  (host Exprs). P0-1 takes a read of an element outside the tensor but inside them as in
+  bounds (with a note); every other spec keeps the tensor's own elements. -/
+  alloc : Option (Expr × Expr) := none
   deriving Repr, Inhabited
 
 structure Barrier where
