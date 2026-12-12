@@ -611,7 +611,7 @@ class Memory:
                 r[0] != "reg"
                 or per != 1
                 or eb * 8 != bits
-                or (bits < 32 and not fm)
+                or bits < 8
                 or (_reg_type(tr, r[1]) == "f" and not fm)
             ):
                 out.append(Data(f"{i.opcode} of {name} at {tr.loc(i)}"))
@@ -629,6 +629,9 @@ class Memory:
                 continue
             if self.tensors[name].get("float"):  # its contents are never recorded
                 out.append(Data(f"{i.opcode} of {name} at {tr.loc(i)}"))
+                continue
+            if bits < 32:  # an 8- or 16-bit element: the low bits of its value
+                out.append(E.trunc(E.load(name, tr.guard(idx, 0), 32), bits))
                 continue
             out.append(E.load(name, tr.guard(idx, 0), bits))
         return out

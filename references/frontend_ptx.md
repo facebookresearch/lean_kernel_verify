@@ -444,7 +444,9 @@ the BitVec arithmetic) the value is that address again. Nothing is emitted for a
 a root needs it: an event operand, a branch condition, an address, a predicate, a barrier
 field, a work anchor (a loop slot's `let`s are bound at every back and exit edge; those
 nothing reads are dropped once the role is translated, translate.py `_drop_dead_lets`).
-Then each thread-uniform subexpression is bound by a `let` at its instruction's location.
+Then each thread-uniform subexpression is bound by a `let` at its instruction's location
+(a value of 8 or 16 bits, which KIR carries as its zero-extended i32 value,
+`expr.lower_narrow`, in that form).
 Data that reaches a root refuses the variant (`data value from <origin> reaches <use>
 (slice soundness)`): the frontend never guesses a dropped value (a value handed off
 through shared memory: "Handoffs"; one exchanged between the threads of a role:

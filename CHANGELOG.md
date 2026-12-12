@@ -109,6 +109,10 @@ First public release.
   `assume`, a model assumption: false on an input, its role stops there and the input
   is undecided) and 19 (`bulk_store` `misses`: the byte runs a store source without
   static bounds must miss on each input, checked by P1-2 alone, U5 where it meets one).
+- The PTX translation reads 8- and 16-bit integer metadata loads (the low bits of the recorded
+  element, extended as the load type says; before, their values were data), and binds a value
+  computed in 8- or 16-bit registers by a `let` at its instruction like any other value
+  (before, such values were copied into every expression that read them).
 - Lazy lets (KIR change 42): a `let` with `"lazy": true` takes effect at the first read of
   its variable, evaluated with the values its variables had at the `let`; its events and
   failures happen at that read, and one never read has no effect. The PTX translation binds

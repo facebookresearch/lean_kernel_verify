@@ -894,12 +894,22 @@ _ZEXT_CLOSED = ("and", "or", "xor", "udiv", "urem", "umin", "umax", "lshr")
 _SIGNED = ("sdiv", "srem", "smin", "smax")
 
 
+_LOWER_CACHE: dict = {}  # node -> its lower_narrow
+_LOWERED_FROM: dict = {}  # a lower_narrow result -> the first node it was the result of
+
+
+def lowered_from(x):
+    """The node with integers of widths KIR lacks whose lower_narrow is x (the first one
+    lowered to it), or None."""
+    return _LOWERED_FROM.get(x)
+
+
 def lower_narrow(e):  # noqa: C901 (one case per expression kind)
     """e with every integer of a width KIR lacks (i8, i16) carried as its zero-extended
     i32 value (a variable of such a width holds that value too), so that only widths 1,
     32 and 64 remain. Exact: each narrow result is reduced modulo 2^w, and signed ops and
     comparisons see the sign extension."""
-    memo: dict = {}
+    memo = _LOWER_CACHE
 
     def go(x):
         r = memo.get(x)
@@ -940,6 +950,8 @@ def lower_narrow(e):  # noqa: C901 (one case per expression kind)
         else:
             raise ExprError(f"unknown expression kind {k}")
         memo[x] = r
+        if r is not x:
+            _LOWERED_FROM.setdefault(r, x)
         return r
 
     return go(e)

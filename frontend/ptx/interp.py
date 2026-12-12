@@ -675,6 +675,14 @@ class Translator:
             )
         return self.origin if r else self.k.origin
 
+    def _bind_origin(self, x):
+        """The binding origin of x, or, for a node lower_narrow made, the origin of the node
+        with narrow integers it lowers (E.lowered_from): the instruction that computed its
+        value."""
+        o = self.origins(x).get(x)
+        x0 = E.lowered_from(x) if o is None else None
+        return o if x0 is None else self.origins(x0).get(x0)
+
     def _bind_deps(self, roots: list) -> None:
         """Bind the hoistable subexpressions of roots that an instruction computed (or that
         they share), in program order: a metadata load that fails stops the role where
@@ -682,12 +690,12 @@ class Translator:
         order, shared, arms, count = _hoistable(roots, self.names, True)
         keys: dict = {}
         for x in order:  # children first: an unmarked node runs after its last child
-            o = self.origins(x).get(x)
+            o = self._bind_origin(x)
             keys[x] = (
                 o[1] if o else max((keys.get(c, -1) for c in E.children(x)), default=-1)
             )
         for x in sorted(order, key=keys.__getitem__):
-            o = self.origins(x).get(x)
+            o = self._bind_origin(x)
             if not _bindable(x) or o is None and count[x] < 2:
                 continue
             if x in arms:  # evaluated only inside select arms: lazily

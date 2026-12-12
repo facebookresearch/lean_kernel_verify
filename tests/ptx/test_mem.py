@@ -547,6 +547,76 @@ $L__BB0_1:
         self.assertIn("'e': 'load'", str(f.roles[0]["body"]))
         self.assertEqual(kir_errors(f), [])
 
+    def test_narrow_metadata_loads(self):
+        # x[meta[lane]] with meta of 8 or 16 bits: zero- or sign-extended as the load type
+        # says, whatever the recorded values' sign (a uint8 255 or an int8 -1 are one byte)
+        for ld, eb, ext in (("ld.global.u8", 1, "cvt.u32.u16"), ("ld.global.s8", 1, "cvt.s32.s16"),
+                            ("ld.global.b16", 2, "cvt.u32.u16")):  # fmt: skip
+            f = run(
+                f"""
+    mov.u32 %r1, %tid.x;
+    ld.param.u64 %rd1, [k_param_0];
+    ld.param.u64 %rd4, [k_param_1];
+    cvt.u64.u32 %rd5, %r1;
+    mul.lo.s64 %rd6, %rd5, {eb};
+    add.s64 %rd7, %rd4, %rd6;
+    {ld} %rs1, [%rd7];
+    {ext} %r3, %rs1;
+    mul.wide.s32 %rd2, %r3, 4;
+    add.s64 %rd3, %rd1, %rd2;
+    st.global.b32 [%rd3], %r1;
+    ret;
+""",
+                ptrs=("x", "seg"),
+                scalars=(),
+                threads=32,
+                elem={"seg": eb},
+            )
+            self.assertEqual(f.refusals, [])
+            self.assertTrue(f.tensors["seg"]["metadata"])
+            self.assertEqual(kir_errors(f), [])
+            for meta in ([3, 255, 128] + [0] * 29, [3, -1, -128] + [0] * 29):
+                got = sorted(o for t in evaluate(f, {}, metadata={"seg": meta})
+                             if t[0] == "gstore" for o in t[2])  # fmt: skip
+                bits = 8 * eb
+                low = [m & ((1 << bits) - 1) for m in meta]
+                if ld.endswith("s8"):
+                    low = [v - (1 << bits) if v >> (bits - 1) else v for v in low]
+                self.assertEqual(got, sorted(low), (ld, meta))
+
+    def test_narrow_value_bound_once(self):
+        # x[seg[0]] and x[seg[0] + 1], seg of bytes: the zero extension of the byte (carried
+        # in i32, expr.lower_narrow) is bound by one let at its instruction, which both read
+        f = run(
+            """
+    mov.u32 %r1, %tid.x;
+    ld.param.u64 %rd1, [k_param_0];
+    ld.param.u64 %rd4, [k_param_1];
+    ld.global.u8 %rs1, [%rd4];
+    and.b16 %rs2, %rs1, 127;
+    cvt.u32.u16 %r3, %rs2;
+    setp.eq.s32 %p1, %r1, 0;
+    mul.wide.s32 %rd2, %r3, 4;
+    add.s64 %rd3, %rd1, %rd2;
+    @%p1 st.global.b32 [%rd3], %r1;
+    add.s32 %r4, %r3, 1;
+    mul.wide.s32 %rd5, %r4, 4;
+    add.s64 %rd6, %rd1, %rd5;
+    @%p1 st.global.b32 [%rd6], %r1;
+    ret;
+""",
+            ptrs=("x", "seg"),
+            scalars=(),
+            threads=32,
+            elem={"seg": 1},
+        )
+        self.assertEqual((f.refusals, kir_errors(f)), ([], []))
+        self.assertEqual(json.dumps(f.roles).count('"e": "load"'), 1)
+        stores = [
+            t[2] for t in evaluate(f, {}, metadata={"seg": [200]}) if t[0] == "gstore"
+        ]
+        self.assertEqual(stores, [[72], [73]])  # 200 & 127
+
     def test_cp_async(self):
         f = run(
             PRE
