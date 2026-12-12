@@ -1772,7 +1772,8 @@ def execEvent : Event → M Unit
         let old := ((BitVec.ofInt wd ((p : Int) * add)).toNat : Int)
         set { st with claims := st.claims.insert w (k + 1), claimed := st.claimed.push (w, old, add),
                       claimWords, env := st.env.insert var ⟨wd, BitVec.ofInt wd old⟩,
-                      poison := st.poison.erase var, claimWordOf := st.claimWordOf.insert var w }
+                      poison := st.poison.erase var, claimWordOf := st.claimWordOf.insert var w,
+                      imported := true }
         emit loc (.gclaim w add (some old))
       | none =>
         set { st with pending := some (w, k), claimWords }

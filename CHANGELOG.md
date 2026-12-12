@@ -1642,3 +1642,7 @@ First public release.
   the checks' file into an ERROR. `emit_lean.py` keeps them inline by default (`certs`)
   (`tests/e2e/test_e2e.py` `test_certificate_file_failure_leaves_inputs_uncertified`,
   `EndToEnd.test_certificate_file_timeout`).
+- The cursor certificate's pinned claims bind an imported value (`St.imported`), as the
+  representative claims do, so no role's access after its claim counts as certain on every
+  execution (`RoleTrace.exact`); the certificate keeps no verdict of a run that stops or fails,
+  so its results are unchanged (`tests/lean/cursors/enumerate.py`, `Cursors.exactClaimers`).

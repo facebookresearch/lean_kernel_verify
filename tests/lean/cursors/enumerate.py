@@ -8,7 +8,8 @@ pin maps of its complete runs) with a brute force over every order of the fetch-
 fixtures of make_fixtures.py: the same set of complete claim assignments, each once (a missing
 order, a duplicate or an order no execution has fails), and as many node evaluations as the
 distinct pin maps of their prefixes (no node evaluated twice or left out); and a complete run
-evaluated again with a pin no claim reads is caught (`KV.Cursors.extraPin`).
+evaluated again with a pin no claim reads is caught (`KV.Cursors.extraPin`); and no role that
+claimed counts as exact (`KV.Cursors.exactClaimers`: its accesses depend on its claims' values).
 
     python3 -I tests/lean/cursors/enumerate.py    (run by tests/lean/run_all.sh)
 
@@ -117,7 +118,8 @@ def lean_runs(k, inputs):
     end = f"end KIR.«{emit_lean.ident(k['kernel'])}»"
     evals = "\n".join(
         f"#eval IO.println (KV.Cursors.dump kernel {names[i]})\n"
-        f"#eval IO.println (KV.Cursors.extraPin kernel {names[i]})"
+        f"#eval IO.println (KV.Cursors.extraPin kernel {names[i]})\n"
+        f"#eval IO.println (KV.Cursors.exactClaimers kernel {names[i]})"
         for i in inputs
     )
     text = text.replace(end, evals + "\n\n" + end)
@@ -134,6 +136,7 @@ def lean_runs(k, inputs):
             "CURSOR_NODES",
             "CURSOR_ERROR",
             "CURSOR_EXTRA_PIN",
+            "CURSOR_EXACT",
         ):
             i = [k["case"]["inputs"][j]["name"] for j in inputs].index(parts[1])
             out.setdefault(inputs[i], []).append((parts[0], parts[2]))
@@ -157,6 +160,9 @@ def main():
             runs = [x for kind, x in lines if kind == "CURSOR_RUN"]
             evals = [x for kind, x in lines if kind == "CURSOR_NODES"]
             extra = [x for kind, x in lines if kind == "CURSOR_EXTRA_PIN"]
+            if [x for kind, x in lines if kind == "CURSOR_EXACT"] != ["0"]:
+                print(f"enumerate: {fx} input {i}: a role that claimed counts as exact")
+                failed += 1
             m = (
                 re.fullmatch(r"(\d+) pins, (\d+) claims read them", extra[0])
                 if extra

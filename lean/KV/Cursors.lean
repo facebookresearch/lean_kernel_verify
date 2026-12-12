@@ -325,4 +325,21 @@ def extraPin (k : Kernel) (i : Input) : String :=
     | _, _ => "no enumeration"
   s!"CURSOR_EXTRA_PIN {i.name} {why}"
 
+/-- The roles of the first complete run of `k` on `i` that claimed and are `exact` all the same
+(tests/lean/cursors/enumerate.py checks there are none: a claim binds a value the input alone does
+not fix, `St.imported`, so no access of a role after its claim is certain on every execution):
+`CURSOR_EXACT <input> <n>`. -/
+def exactClaimers (k : Kernel) (i : Input) : String :=
+  let n := match cursorSetup k i, explore k i [] false with
+    | .ok (h, order, _), .ok (leaves, _) =>
+      match leaves[0]? with
+      | some p =>
+        match evalCursor h order p with
+        | .ok r => toString (r.ctas.foldl (init := 0) fun n (c : CtaTrace) =>
+            c.roles.foldl (init := n) fun n (t : RoleTrace) => if !t.claimed.isEmpty && t.exact then n + 1 else n)
+        | .error e => s!"error: {e.msg}"
+      | none => "no complete run"
+    | _, _ => "no enumeration"
+  s!"CURSOR_EXACT {i.name} {n}"
+
 end KV.Cursors
