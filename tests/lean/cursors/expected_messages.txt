@@ -30,3 +30,5 @@ roles CURSORS two_roles certified (17 runs, 55 node evaluations)
 start_value CURSORS starts_at_0 certified (8 runs, 23 node evaluations)
 start_value CURSORS starts_at_5 not certified: the claimed word ctr[0] starts at 5, not 0 (the input's metadata contents)
 leaf_reset CURSORS reset_in_other_order not certified: in the claim order ctr[0]: cta (1,0,0) role 0, cta (0,0,0) role 0, cta (0,0,0) role 0, cta (1,0,0) role 0: the claimed word ctr[0] is also stored to
+relay CURSORS skip_ack_alone not certified: in the claim order ctr[0]: cta (2,0,0) role 0, cta (0,0,0) role 0, cta (0,0,0) role 0, cta (2,0,0) role 0: an open handoff read
+cursor CURSORS add_other_order_alone not certified: in the claim order ctr[0]: cta (1,0,0) role 0, cta (0,0,0) role 0, cta (1,0,0) role 0, cta (0,0,0) role 0: the claim assignment is not an outcome of the fetch-adds: the claims on ctr[0] add different or zero amounts

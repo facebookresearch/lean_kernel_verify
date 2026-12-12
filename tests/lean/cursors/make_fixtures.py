@@ -129,6 +129,12 @@ def cursor(name, grid, n, modes):
 
 
 FIX["cursor"] = cursor("cursor", 2, 3, [0, 1, 2, 3, 4, 5])
+# add_other_order_alone: MODE 5 with `out` unchecked, so P0-3 checks nothing and only the leaf's
+# claim chain (`checkRun`) refuses the orders whose claims add 2
+FIX["cursor"]["case"]["inputs"].append(
+    inp("add_other_order_alone", {"N": 3, "MODE": 5}, intended_writes={"out": "unchecked"},
+        capacity={"ctas": 2})
+)  # fmt: skip
 # grouped: the two CTAs synchronize outside the model (a protocol region), so the representative
 # turns may contradict that order: the representative run fails and gets no certificate (its
 # UNDECIDEDs stay; the enumeration would not need the turns, but the certificate keeps only what
@@ -194,7 +200,10 @@ FIX["words"] = words()
 # CTA that does not claim (not certified only if that CTA is evaluated again). MODE 2: cluster 1's
 # scheduler skips the ack wait of the round after it claims item 0, which only orders where it
 # claims first give it, so its next put may overwrite a tile before a consumer reads it (an open
-# handoff read in such orders: not certified).
+# handoff read in such orders: not certified). Its skipped wait also breaks the parity order of
+# the scheduler's waits, which P0-4 reports in such orders; MODE 3 skips it as MODE 2 does while
+# role z's wait of parity 2 makes P0-4 FAIL on every order, so P0-4 holds on no run and only the
+# open handoff read refuses the order.
 def relay():
     rank = b("urem", pid(), c(2))
     r = var("r")
@@ -211,7 +220,7 @@ def relay():
     }
     skip = b(
         "and",
-        mode(2),
+        b("or", mode(2), mode(3), 1),
         b("and", cmp("eq", pid(), c(2)), cmp("eq", var("k"), c(0)), 1),
         1,
     )
@@ -250,13 +259,15 @@ def relay():
         role("cons", 1, [let("cgo", c(1), "rl.py:10"),
                          for_("r", c(0), var("T"), [iff(cmp("ne", var("cgo"), c(0)), cons, loc="rl.py:11")],
                               "rl.py:11")]),
+        role("z", 1, [iff(mode(3), [ev("wait", "rl.py:20", bar="never", idx=c(0), parity=c(2))], loc="rl.py:20")]),
     ]  # fmt: skip
     k = kernel(
         "relay", 4, ["N", "T", "MODE"], [tensor("ctr", 1, sync=32), tensor("out", 4, role="output")],
         roles,
         [inp(n, {"N": 2, "T": 6, "MODE": m}, intended_writes={"out": "all"}, capacity={"ctas": 4})
-         for m, n in enumerate(["relayed", "peer_twice", "skip_ack"])],
-        barriers=[{"name": "full", "count": c(1), "num": c(1)}, {"name": "ack", "count": c(2), "num": c(1)}],
+         for m, n in enumerate(["relayed", "peer_twice", "skip_ack", "skip_ack_alone"])],
+        barriers=[{"name": "full", "count": c(1), "num": c(1)}, {"name": "ack", "count": c(2), "num": c(1)},
+                  {"name": "never", "count": c(1), "num": c(1)}],
     )  # fmt: skip
     k["cluster"] = [2, 1, 1]
     return k
@@ -534,8 +545,10 @@ FIX["start_value"] = start_value()
 # leaf_reset: CTAs 0 and 1 claim items from ctr until past N, storing out[k]; CTA 1 resets ctr to 0
 # after its last claim when its first item was 0 and its last claim read the last value, N + 1:
 # never in the representative order (nor in its first pass), so the representative run passes the
-# refusal of stored claimed words, and the store follows the word's last claim in its role (the
-# representative rule for stores); the leaf's own check refuses it.
+# refusal of stored claimed words. The reset is no defect: it follows the claim that read the top
+# value, so in coherence order it follows every claim and none reads it (the representative rule
+# for stores accepts it). The certificate refuses it anyway, conservatively, as it refuses every
+# claimed word that is also written: the leaf's own check (`storedClaimed`) does.
 def leaf_reset():
     reset = b(
         "and",
