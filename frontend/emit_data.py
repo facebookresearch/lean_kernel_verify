@@ -95,6 +95,9 @@ EVENTS = {
     "ctr_init": [("ctr", "str")],
     "ctr_add": [("ctr", "str"), ("n", "expr"), ("cta", "oexpr")],
     "ctr_wait": [("ctr", "str"), ("cmp", "ctrcmp"), ("bound", "expr")],
+    # KIR change 48: a gstore with `part` (KV.Event.gstore_part)
+    "gstore_part": [("tensor", "str"), ("offsets", "texpr"), ("mask", "otexpr"),
+                    ("part", "nat")],
 }  # fmt: skip
 EVENT_TAGS = _index(EVENTS)  # Load.lean's `event` tags
 CTR_CMPS = _index(["sle", "slt", "ule", "ult"])  # KV.CtrCmp
@@ -306,6 +309,8 @@ def _compound(d: Data, kind: str, s: dict, key: str):
 
 def _event(d: Data, s: dict):
     ev = s["ev"]
+    if ev == "gstore" and s.get("part") is not None:
+        ev = "gstore_part"
     d.nat(EVENT_TAGS[ev])
     for key, kind, *default in EVENTS[ev]:
         if kind in ("str", "nat"):

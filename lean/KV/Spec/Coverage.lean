@@ -13,7 +13,9 @@ extracted model:
   explicit opt-out);
 * for every output tensor with an intended region: an intended element that no plain
   store (gstore lane, in-extent tma_store element) writes, or that plain stores write more
-  than once;
+  than once; where part stores write it (KIR change 48: a gstore of some bytes of each
+  element, `Ledger.once`), one that a plain store writes too, or one of whose bytes part
+  stores write more than once or never;
 * a plain store to an element outside the intended region.
 
 A plain store whose footprint wrapped in the TMA unit's address arithmetic (KIR change 47,
@@ -96,6 +98,7 @@ def writes (h : Host) (e : TEvent) : Option (Nat × Bool × Array (Int × Int)) 
     | none => (t, xs)
   match e.ev with
   | .gstore t offs => let m := moved t (lanes t offs); some (m.1, true, m.2)
+  | .gpart t us n => let m := moved t (lanes t (h.partOffs t us n)); some (m.1, true, m.2)
   | .tmaStore t cs => let m := moved t (h.tensors[t]!.tmaElems cs); some (m.1, true, m.2)
   | .gatomic t offs => let m := moved t (lanes t offs); some (m.1, false, m.2)
   | .tmaReduce t cs => let m := moved t (h.tensors[t]!.tmaElems cs); some (m.1, false, m.2)
@@ -116,11 +119,12 @@ instance (h : Host) (tgs : Array Target) (e : TEvent) : Decidable (WriteOk₀ h 
   · split <;> infer_instance
   · infer_instance
 
-/-- The plain store `e` writes through a view the input names `unchecked` (KIR change 31,
-`Input.uncheckedViews`). -/
+/-- The plain store `e` (a part store too, KIR change 48) writes through a view the input
+names `unchecked` (KIR change 31, `Input.uncheckedViews`). -/
 def throughUncheckedView (h : Host) (e : TEvent) : Bool :=
   match e.ev with
-  | .gstore v _ | .tmaStore v _ => h.input.uncheckedViews.contains h.tensors[v]!.decl.name
+  | .gstore v _ | .gpart v _ _ | .tmaStore v _ =>
+    h.input.uncheckedViews.contains h.tensors[v]!.decl.name
   | _ => false
 
 /-- A plain store writes only intended elements of its tensor (if that has a target), unless
@@ -143,14 +147,60 @@ structure Ledger where
   /-- KIR change 47: a plain store of the target's tensor has an unknown footprint
   (`Ev.tmaWrap`): its coverage is not decided. -/
   unknown : Bool := false
+  /-- KIR change 48: per intended element that part stores write, how often each of its
+  bytes is written (an array of its `elem_bytes` counts); empty for a target no part store
+  writes. -/
+  parts : Std.HashMap Int (Array Nat) := {}
 
 def Ledger.plain (L : Ledger) (x : Int) : Nat := (L.counts[x]?.map (·.plain)).getD 0
 
-/-- Plain-store counts of the intended elements of every target, over all CTAs and roles. -/
+/-- Intended element `x` is written exactly once: by one plain store, or, where part stores
+write it (KIR change 48), by no plain store and each of its bytes by exactly one part
+store. -/
+def Ledger.once (L : Ledger) (x : Int) : Prop :=
+  match L.parts[x]? with
+  | some bs => L.plain x = 0 ∧ ∀ b ∈ bs, b = 1
+  | none => L.plain x = 1
+
+instance (L : Ledger) (x : Int) : Decidable (L.once x) := by
+  unfold Ledger.once; split <;> infer_instance
+
+/-- `decide (L.once x)` (`onceB_iff`). -/
+def Ledger.onceB (L : Ledger) (x : Int) : Bool :=
+  match L.parts[x]? with
+  | some bs => L.plain x == 0 && bs.all (· == 1)
+  | none => L.plain x == 1
+
+theorem Ledger.onceB_iff (L : Ledger) (x : Int) : L.onceB x = true ↔ L.once x := by
+  unfold Ledger.onceB Ledger.once
+  split <;> simp only [Bool.and_eq_true, beq_iff_eq, Array.all_eq_true']
+
+/-- KIR change 48: per target, the byte counts of its intended elements that part stores
+write, over all CTAs and roles (empty unless a part store writes the target's tensor). -/
+def partCounts (r : Run) (tgs : Array Target) : Array (Std.HashMap Int (Array Nat)) :=
+  r.forEvents (tgs.map fun _ => ({} : Std.HashMap Int (Array Nat))) fun acc _ _ e =>
+    match e.ev, writes r.host e with
+    | .gpart t0 us n, some (t, _, xs) =>
+      match tgs.findIdx? (·.t == t) with
+      | some i =>
+        let g := tgs[i]!
+        let eb := r.host.tensors[t0]!.decl.elem_bytes
+        acc.modify i fun m => (us.toList.zip xs.toList).foldl (init := m) fun m (u, (o, _)) =>
+          if !g.set.contains o then m
+          else
+            let lo := partLo eb n u
+            let bs := m.getD o (Array.replicate eb 0)
+            m.insert o ((List.range n).foldl (init := bs) fun bs j => bs.modify (lo + j) (· + 1))
+      | none => acc
+    | _, _ => acc
+
+/-- Plain-store counts of the intended elements of every target, over all CTAs and roles
+(part stores apart: `partCounts`). -/
 def ledgers (r : Run) (tgs : Array Target) : Array Ledger :=
   let counts := r.forEvents (tgs.map fun _ => (({} : Std.HashMap Int Count), false)) fun acc pid role e =>
     match writes r.host e with
     | some (t, true, xs) =>
+      if e.ev matches .gpart .. then acc else
       match tgs.findIdx? (·.t == t) with
       | some i =>
         let g := tgs[i]!
@@ -168,12 +218,14 @@ def ledgers (r : Run) (tgs : Array Target) : Array Ledger :=
         | some i => acc.modify i fun (m, _) => (m, true)
         | none => acc
       | _ => acc
-  tgs.zipWith (fun target (counts, unknown) => { target, counts, unknown }) counts
+  let parts := partCounts r tgs
+  tgs.zipWith (fun target ((counts, unknown), parts) => { target, counts, unknown, parts })
+    (counts.zip parts)
 
 def OkWith (tgs : Array Target) (Ls : Array Ledger) (r : Run) : Prop :=
   (∀ t ∈ r.host.tensors, HasIntent r.host t) ∧
   (∀ L ∈ Ls, L.unknown = false) ∧
-  (∀ L ∈ Ls, ∀ x ∈ L.target.elems, L.plain x.1 = 1) ∧
+  (∀ L ∈ Ls, ∀ x ∈ L.target.elems, L.once x.1) ∧
   ∀ c ∈ r.ctas, ∀ t ∈ c.roles, ∀ e ∈ t.events, WriteOk r.host tgs e
 
 instance (tgs : Array Target) (Ls : Array Ledger) (r : Run) : Decidable (OkWith tgs Ls r) := by
@@ -205,12 +257,22 @@ def writeOkB₀ (h : Host) (tgs : Array Target) (e : TEvent) : Bool :=
     | none => true
   match e.ev with
   | .gstore t offs => within t offs.all
+  | .gpart t us n => within t (h.partOffs t us n).all
   | .tmaStore t cs => within t ((h.tensors[t]!.tmaElems cs).map (·.1)).all
   | _ => true
 
 theorem writeOkB₀_iff (h : Host) (tgs : Array Target) (e : TEvent) :
     writeOkB₀ h tgs e = true ↔ WriteOk₀ h tgs e := by
-  cases hev : e.ev <;> simp only [writeOkB₀, WriteOk₀, writes, hev] <;>
+  cases hev : e.ev
+  case gpart t us n =>
+    simp only [writeOkB₀, WriteOk₀, writes, hev]
+    rcases hv : viewOf h t with _ | ⟨u, k⟩ <;> simp only [Option.getD_none, Option.getD_some] <;>
+      (try split) <;> (try simp only [Array.all_eq_true', Offs.all_eq_true]) <;> simp <;>
+      (try (constructor
+            · intro H _ _ _ hm he _; subst he; exact H _ hm
+            · intro H x hm; exact H _ _ x hm rfl rfl))
+  all_goals
+  simp only [writeOkB₀, WriteOk₀, writes, hev] <;>
     (try (rename_i t _
           rcases hv : viewOf h t with _ | ⟨u, k⟩ <;>
             simp only [Option.getD_none, Option.getD_some])) <;>
@@ -238,14 +300,14 @@ instance (h : Host) (t : TensorInfo) : Decidable (HasIntent h t) := by
 def okWithB (tgs : Array Target) (Ls : Array Ledger) (r : Run) : Bool :=
   (r.host.tensors.all fun t => decide (HasIntent r.host t)) &&
     (Ls.all fun L => !L.unknown) &&
-    (Ls.all fun L => L.target.elems.all fun x => L.plain x.1 == 1) &&
+    (Ls.all fun L => L.target.elems.all fun x => L.onceB x.1) &&
     (parMap (fun c => c.roles.all fun t => t.events.all (writeOkB r.host tgs)) r.ctas).all id
 
 theorem okWithB_iff (tgs : Array Target) (Ls : Array Ledger) (r : Run) :
     okWithB tgs Ls r = true ↔ OkWith tgs Ls r := by
   unfold okWithB OkWith
   simp only [parMap_eq, Array.all_map, Array.all_eq_true', Function.comp_def, id, writeOkB_iff,
-    Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq, and_assoc, Bool.not_eq_true']
+    Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq, and_assoc, Bool.not_eq_true', Ledger.onceB_iff]
 
 /-- `decide (Ok r)` from its targets `tgs = targets r.host` and their ledgers
 `Ls = ledgers r tgs`, computed once and shared with the report (`okB_eq`). -/
@@ -267,10 +329,10 @@ def intentIssues (h : Host) : Array Issue :=
     { loc := "", context := s!"tensor {t.decl.name}",
       msg := "output tensor without an intended_writes entry in this input: give its intended region, or \"unchecked\" to opt out of the coverage check" }
 
-/-- Intended elements no plain store writes. -/
+/-- Intended elements no plain store writes (nor a part store: `partHoleIssues`). -/
 def holeIssues (h : Host) (Ls : Array Ledger) : Array Issue :=
   Ls.filterMap fun L => if L.unknown then none else
-    let miss := L.target.elems.filter fun (o, _) => L.plain o == 0
+    let miss := L.target.elems.filter fun (o, _) => L.plain o == 0 && !L.parts.contains o
     if miss.isEmpty then none
     else some { loc := "", context := s!"tensor {h.tensorName L.target.t}",
                 msg := s!"{miss.size} intended element(s) never written by a plain store: rows {runs (dedup (miss.map (·.2)))}" }
@@ -286,12 +348,43 @@ def dupIssues (h : Host) (Ls : Array Ledger) : Array Issue :=
       some { loc := "", context := s!"tensor {h.tensorName L.target.t}",
              msg := s!"{dups.size} element(s) written more than once by plain stores (rows {runs (dedup (dups.map (·.2)))}); e.g. offset {o} (row {row}) {c.plain} times, by {" and ".intercalate c.writers.toList}" }
 
+/-- KIR change 48: intended elements that part stores write with a byte they never write. -/
+def partHoleIssues (h : Host) (Ls : Array Ledger) : Array Issue :=
+  Ls.filterMap fun L =>
+    let miss := L.target.elems.filter fun (o, _) =>
+      L.plain o == 0 && ((L.parts[o]?.map (·.any (· == 0))).getD false)
+    match miss[0]? with
+    | none => none
+    | some (o, row) =>
+      let bs := L.parts.getD o #[]
+      let never := ((List.range bs.size).filter fun j => bs[j]! == 0)
+      some { loc := "", context := s!"tensor {h.tensorName L.target.t}",
+             msg := s!"{miss.size} intended element(s) written in parts with byte(s) no store writes (rows {runs (dedup (miss.map (·.2)))}); e.g. offset {o} (row {row}): bytes {never} never written" }
+
+/-- KIR change 48: intended elements that part stores write and a plain store writes too, or
+one of whose bytes part stores write more than once. -/
+def partDupIssues (h : Host) (Ls : Array Ledger) : Array Issue :=
+  Ls.filterMap fun L =>
+    let dups := L.target.elems.filter fun (o, _) =>
+      match L.parts[o]? with
+      | some bs => L.plain o ≥ 1 || bs.any (· ≥ 2)
+      | none => false
+    match dups[0]? with
+    | none => none
+    | some (o, row) =>
+      let bs := L.parts.getD o #[]
+      let twice := ((List.range bs.size).filter fun j => bs[j]! ≥ 2)
+      let why := if L.plain o ≥ 1 then s!"written by {L.plain o} plain store(s) and by part stores"
+        else s!"bytes {twice} written more than once by part stores"
+      some { loc := "", context := s!"tensor {h.tensorName L.target.t}",
+             msg := s!"{dups.size} element(s) written in parts more than once (rows {runs (dedup (dups.map (·.2)))}); e.g. offset {o} (row {row}) {why}" }
+
 /-- Elements of the write event `e` outside the intended region of its tensor: plain stores
 (`plain = true`, violations) or reductions (`plain = false`, notes). An event of the other kind
 gives none (tested first: `writes` and the filter are per lane). -/
 def outsideWrites (h : Host) (tgs : Array Target) (plain : Bool) (e : TEvent) : Array String :=
   let kind := match e.ev with
-    | .gstore .. | .tmaStore .. => some true
+    | .gstore .. | .gpart .. | .tmaStore .. => some true
     | .gatomic .. | .tmaReduce .. => some false
     | _ => none
   if kind != some plain || (plain && throughUncheckedView h e) then #[] else
@@ -304,18 +397,20 @@ def outsideWrites (h : Host) (tgs : Array Target) (plain : Bool) (e : TEvent) : 
       else
         -- (a view's write names the view and the tensor it is a view of, KIR change 31)
         let own := match e.ev with
-          | .gstore v _ | .tmaStore v _ | .gatomic v _ | .tmaReduce v _ => v
+          | .gstore v _ | .gpart v _ _ | .tmaStore v _ | .gatomic v _ | .tmaReduce v _ => v
           | _ => t
         let what := if own == t then h.tensorName t else s!"{h.tensorName own} (a view of {h.tensorName t})"
-        let msg := s!"{e.ev.opName} {what}: {outside.size} element(s) outside the intended region (rows {runs (dedup (outside.map (·.2)))})"
+        -- a part store's lanes may write one element several times: its elements counted once
+        let count := if e.ev matches .gpart .. then (dedup (outside.map (·.1))).size else outside.size
+        let msg := s!"{e.ev.opName} {what}: {count} element(s) outside the intended region (rows {runs (dedup (outside.map (·.2)))})"
         #[if plain then msg else msg ++ "; harmless only if the reduction leaves the values there unchanged (e.g. it adds zero)"]
     | none => #[]
   | none => #[]
 
 /-- Why `OkWith tgs Ls r` fails (holes only if every role trace is complete). -/
 def okIssuesWith (tgs : Array Target) (Ls : Array Ledger) (r : Run) : Array Issue :=
-  intentIssues r.host ++ (if r.complete then holeIssues r.host Ls else #[]) ++ dupIssues r.host Ls ++
-    r.collect (outsideWrites r.host tgs true)
+  intentIssues r.host ++ (if r.complete then holeIssues r.host Ls ++ partHoleIssues r.host Ls else #[]) ++
+    dupIssues r.host Ls ++ partDupIssues r.host Ls ++ r.collect (outsideWrites r.host tgs true)
 
 /-- The `not decided` lines of the targets a plain store of unknown footprint writes (KIR
 change 47, `Ev.tmaWrap`), whose holes and duplicates `holeIssues` and `dupIssues` leave out. -/

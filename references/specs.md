@@ -299,7 +299,12 @@ FAIL:
 - for every output tensor with an intended region (rows of every segment / all
   rows / the listed row ranges, all other coordinates): an intended element no
   plain write writes, or that plain writes write more than once;
-- a plain write to an element outside the intended region.
+- an intended element that part stores write (kir.md change 48: a `gstore` of some
+  bytes of each element) and a plain write writes too, or one of whose bytes part
+  stores write more than once or never (`Coverage.Ledger.once`: the element is written
+  exactly once when each of its bytes is);
+- a plain write to an element outside the intended region (a part store's element
+  included).
 
 These are checked on inputs that are not elided (`Coverage.Ok`; on an elided
 input they are P0-5's). Counts are over all CTAs and roles, so two CTAs writing

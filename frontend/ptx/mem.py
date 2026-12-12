@@ -49,8 +49,9 @@ element offset = byte offset / element bytes, which must be provably exact
 (expr.div_exact), else the access is refused (a sub-element access, as the CuTe frontend
 refuses it), but for a load of a part of one element (nbytes dividing the element size, at a
 byte offset provably a multiple of nbytes: Memory._sub_element), which reads the element
-floor(offset / element size), its value Data; a vector access covers its consecutive
-elements with a `range`. A loaded
+floor(offset / element size), its value Data, and for such a plain store, a part store
+(kir.md change 48: `part` nbytes, its offsets the byte offset / nbytes); a vector access
+covers its consecutive elements with a `range`. A loaded
 value is extended to its register by the load type's signedness (ISA ld). An integer ld.global whose
 elements are the register's width also yields `load(T, [index])` as its value: a value
 the role uses only for data costs nothing, one that reaches a root makes T a metadata
@@ -148,6 +149,9 @@ class Memory:
             if v.space == "local"
         }
         self.loads: dict = {}  # id(ld.global) -> (tensor, element index), for anchors
+        # (id(st), tensor) -> the bytes of an element of that tensor it writes, a sub-element
+        # store (KIR change 48)
+        self.parts: dict = {}
         self.arrays: list = []  # barriers(): (symbol, offset, entries, count, kind)
         self.tma = tma.Tma(
             self, policy.get("records") or []
@@ -518,6 +522,13 @@ class Memory:
         eb = t["elem_bytes"]
         if nbytes % eb and _sub_element_load(i, nbytes, eb):
             q = self._sub_element(tr, i, off, nbytes, eb, name)
+        elif nbytes % eb and _sub_element_load(i, nbytes, eb, "st"):
+            # KIR change 48: offsets in units of nbytes, the bytes of an element it writes
+            q = self._sub_element(tr, i, off, nbytes, eb, name, units=True)
+            self.parts[(id(i), name)] = nbytes  # (per tensor: a select's arms differ)
+            if q is not None and t.get("elem_off"):
+                q = E.bin("add", E.const(t["elem_off"] * (eb // nbytes), 64), q)
+            return name, None if q is None else E.resize(q, 64), 1
         elif nbytes % eb:
             tr.fail(
                 i,
@@ -536,23 +547,33 @@ class Memory:
             q = E.bin("add", E.const(t["elem_off"], 64), q)
         return name, E.resize(q, 64), max(nbytes // eb, 1)
 
-    def _sub_element(self, tr: Translator, i, off, nbytes: int, eb: int, name: str):
+    def _sub_element(
+        self, tr: Translator, i, off, nbytes: int, eb: int, name: str, units=False
+    ):
         """The element a load of nbytes < eb at byte offset `off` of tensor `name` reads
         from: floor(off / eb) (an arithmetic shift: a negative offset is the element
         before the tensor, which P0-1 then reports), where `off` is provably a multiple
         of nbytes, so that the access lies inside that one element (nbytes divides eb);
         else the access is refused. Its value is Data (_load_values: the element width is
-        not the access's)."""
-        if E.div_exact(off, nbytes, tr.slot_facts) is None:
-            tr.fail(i, f"{nbytes}-byte load of {eb}-byte elements of {name} at a byte "
+        not the access's). `units` (a store, KIR change 48): off / nbytes, the store's
+        nbytes-byte unit, which names its element floor(unit * nbytes / eb) and its bytes
+        [unit * nbytes mod eb, + nbytes) there."""
+        q = E.div_exact(off, nbytes, tr.slot_facts)
+        if q is None:
+            what = "store" if units else "load"
+            tr.fail(i, f"{nbytes}-byte {what} of {eb}-byte elements of {name} at a byte "
                        f"offset not provably a multiple of {nbytes} (it may straddle "
                        "two elements)")  # fmt: skip
+        if units:
+            return q
         k = eb.bit_length() - 1
         return E.bin("ashr", E.resize(off, 64), E.const(k, 64))
 
-    def _event(self, tr: Translator, kind: str, name: str, off, n: int) -> None:
+    def _event(
+        self, tr: Translator, kind: str, name: str, off, n: int, part=None
+    ) -> None:
         self.tensors[name]["uses"].add(kind)
-        tr.mem_event(kind, name, off, n)
+        tr.mem_event(kind, name, off, n, part)
 
     def _gsync(self, tr: Translator, name: str, i=None) -> bool:
         """Policy gsync: `name` is a sync tensor (its accesses are sync events), or i is a
@@ -659,7 +680,14 @@ class Memory:
         if arms[0][1] is None:  # a generic store to shared memory: data
             self._shared_write(tr, i, i.operands[0], nbytes)
             return
+        # a sub-element store (KIR change 48), per arm: a select's tensors may have elements
+        # of different sizes
+        parts = [self.parts.get((id(i), g[0])) for _c, g in arms]
         if any(self._gsync(tr, g[0], i) for _c, g in arms):
+            for (_c, g), part in zip(arms, parts):
+                if part is not None:
+                    tr.fail(i, f"a store of {part} byte(s) of a word of the sync tensor "
+                               f"{g[0]} (a sync access is one whole word)")  # fmt: skip
             if len(arms) > 1:
                 tr.fail(
                     i,
@@ -669,8 +697,10 @@ class Memory:
 
             gsev.store(tr, i, *arms[0][1][:2])
             return
-        for c, g in arms:
-            self._under(tr, c, lambda g=g: self._event(tr, "gstore", *g))
+        for (c, g), part in zip(arms, parts):
+            self._under(
+                tr, c, lambda g=g, part=part: self._event(tr, "gstore", *g, part=part)
+            )
 
     def _shared_write(self, tr: Translator, i, op, nbytes: int) -> None:
         """A generic st/atom/red of shared memory: it closes the staging buffers it may
@@ -1064,11 +1094,11 @@ def _peel_arms(e):
     return ps[0][0], E.table(e[2], tuple(offs))
 
 
-def _sub_element_load(i, nbytes: int, eb: int) -> bool:
-    """A global ld (not a store, an atomic or a copy: P0-3 counts writes per element) of
-    nbytes < eb bytes, nbytes dividing eb, eb a power of two: a sub-element load whose
-    element Memory._sub_element names."""
-    return (ops.mnemonic(i.opcode).split(".")[0] == "ld" and nbytes < eb
+def _sub_element_load(i, nbytes: int, eb: int, op: str = "ld") -> bool:
+    """A global ld (op "st": a plain st, KIR change 48's part store; not an atomic or a
+    copy, which P0-3 counts per element) of nbytes < eb bytes, nbytes dividing eb, eb a
+    power of two: a sub-element access whose element Memory._sub_element names."""
+    return (ops.mnemonic(i.opcode).split(".")[0] == op and nbytes < eb
             and eb % nbytes == 0 and eb & (eb - 1) == 0)  # fmt: skip
 
 

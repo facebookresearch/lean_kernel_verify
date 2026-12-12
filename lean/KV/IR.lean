@@ -309,6 +309,11 @@ inductive Event where
   /-- KIR change 35: a spin that reads the issuing CTA's word of counter `ctr` until
   `word cmp bound` (w=32) no longer holds. -/
   | ctr_wait (ctr : String) (cmp : CtrCmp) (bound : Expr) (loc : Loc)
+  /-- KIR change 48: a `gstore` with `part`: each lane writes `part` bytes of one element
+  (`part` below and dividing the tensor's `elem_bytes`); `offsets` count `part`-byte units
+  from the tensor's start, so unit u is bytes [u * part mod elem_bytes, + part) of element
+  ⌊u * part / elem_bytes⌋. -/
+  | gstore_part (tensor : String) (offsets : TExpr) (mask : Option TExpr) (part : Nat) (loc : Loc)
   deriving Repr, Inhabited
 
 inductive Stmt where

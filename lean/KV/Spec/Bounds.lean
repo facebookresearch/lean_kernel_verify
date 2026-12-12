@@ -50,6 +50,9 @@ def EventOk (h : Host) (e : TEvent) : Prop :=
   | .gload t offs | .gatomic t offs => LanesInAlloc h.tensors[t]! offs
   | .gstore t offs =>
     LanesInAlloc h.tensors[t]! offs ∧ ∀ o ∈ offs, RowInSegment (h.segOf t e.work) (h.tensors[t]!.rowOf o)
+  | .gpart t us n =>
+    LanesInAlloc h.tensors[t]! (h.partOffs t us n) ∧
+      ∀ o ∈ h.partOffs t us n, RowInSegment (h.segOf t e.work) (h.tensors[t]!.rowOf o)
   | .tmaStore t cs => ∀ r ∈ h.tensors[t]!.tmaRows cs, RowInSegment (h.segOf t e.work) r
   | _ => True
 
@@ -90,6 +93,11 @@ def eventOkB (h : Host) (e : TEvent) : Bool :=
   | .gstore t offs =>
     let ti := h.tensors[t]!
     let c := h.segOf t e.work
+    lanesInAllocB ti offs && offs.all fun o => decide (RowInSegment c (ti.rowOf o))
+  | .gpart t us n =>
+    let ti := h.tensors[t]!
+    let c := h.segOf t e.work
+    let offs := h.partOffs t us n
     lanesInAllocB ti offs && offs.all fun o => decide (RowInSegment c (ti.rowOf o))
   | .tmaStore t cs =>
     let c := h.segOf t e.work
@@ -155,16 +163,18 @@ def allocIssues (h : Host) (e : TEvent) (t : Nat) (lanes : Offs) : Array String 
 
 /-- Why `EventOk h e` fails (empty iff it holds). -/
 def eventIssues (h : Host) (e : TEvent) : Array String :=
-  match e.ev with
-  | .overflow what r w true => #[s!"i{w} wrap in address arithmetic: {what} = {r}"]
-  | .gload t offs | .gatomic t offs => allocIssues h e t offs
-  | .gstore t offs =>
+  let storeIssues (t : Nat) (offs : Offs) : Array String :=
     let info := h.tensors[t]!
     let sp := info.span
     let c := h.segOf t e.work
     -- every row is in an unsegmented tensor's segment (`segIssue` finds none)
     let rows := if c matches .unsegmented then #[] else (offs.toArray.filter (info.inAllocWith sp)).map info.rowOf
     allocIssues h e t offs ++ ((segIssue c rows).map (s!"{what h e t}: " ++ ·)).toArray
+  match e.ev with
+  | .overflow what r w true => #[s!"i{w} wrap in address arithmetic: {what} = {r}"]
+  | .gload t offs | .gatomic t offs => allocIssues h e t offs
+  | .gstore t offs => storeIssues t offs
+  | .gpart t us n => storeIssues t (h.partOffs t us n)
   | .tmaStore t cs =>
     ((segIssue (h.segOf t e.work) (h.tensors[t]!.tmaRows cs)).map (s!"{boxWhat h e t cs}: " ++ ·)).toArray
   | _ => #[]

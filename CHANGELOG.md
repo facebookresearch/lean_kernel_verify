@@ -1503,3 +1503,13 @@ First public release.
   its runs re-evaluate the CTAs whose turns change from the representative run's stores, so a
   take of a store another CTA's branch makes on another schedule would read the start value
   instead (`tests/lean/p1` `ticket_take_branch`, `tests/lean/ticket_rules.py`).
+- KIR change 48, part stores: a `gstore` may carry `part`, a byte count below and dividing
+  its tensor's element size. Its offsets then count `part`-byte units, so each lane writes
+  bytes [u * part mod elem_bytes, + part) of element floor(u * part / elem_bytes). P0-1
+  checks that element. P0-3 counts the bytes of the elements part stores write
+  (`Coverage.Ledger.parts`, `once`): each byte exactly once and no plain store of the
+  element. A byte written twice or never, or a plain store as well, fails it. The PTX
+  translation emits a part store for a plain `st` of part of an element at a byte offset
+  provably a multiple of its size, which was refused before as a sub-element access
+  (`tests/lean/part_stores.kir.json`, `tests/ptx/test_mem.py`
+  `test_sub_element_stores`).

@@ -2818,9 +2818,10 @@ class Translator:
             self.fail(i, f"a timed poll's load of {name} at an address no access of the role "
                          "before the loop has: its bounds would not be checked")  # fmt: skip
 
-    def mem_event(self, kind: str, tensor: str, off, n: int) -> None:
+    def mem_event(self, kind: str, tensor: str, off, n: int, part=None) -> None:
         """A gload/gstore/gatomic of n consecutive elements of `tensor` at element offset
-        `off` (i64) by every issuing thread. Under the policy `vectorize` (Triton: the
+        `off` (i64) by every issuing thread (`part`, KIR change 48: a gstore of `part`
+        bytes of an element, `off` counting `part`-byte units). Under the policy `vectorize` (Triton: the
         TTGIR frontend's one event per tensor operation) the issuing threads are an axis
         of one event: thread t's values come from its expressions over %t = 32 WARP +
         LANE (the elected lane of an elect symbol is lane 0, which _check_elected makes
@@ -2836,7 +2837,7 @@ class Translator:
         if E.is_const(uni, 1) and self.active(var) and not E.thread_varying(off):
             self.accessed.append((self.stmts, tensor, off))
         if not self.k.vectorize:
-            self._per_thread_access(kind, tensor, off, n)
+            self._per_thread_access(kind, tensor, off, n, part)
             return
         self._check_elected(var, [off])
         act = self.active(var)
@@ -2855,7 +2856,7 @@ class Translator:
             toff, tvar, threads = E.subst(off, m), E.subst(var, m), 32 * self.nw
         toff, tvar = _lowered(toff), _lowered(tvar)
         if threads > 1 and not (_tensor_safe(toff) and _tensor_safe(tvar)):
-            self._per_thread_access(kind, tensor, off, n)
+            self._per_thread_access(kind, tensor, off, n, part)
             return
         if (
             threads > 1
@@ -2870,7 +2871,7 @@ class Translator:
         elif threads > 1 and kind == "gload":
             toff, tvar, threads = self._read_once(toff, tvar, threads)
         self._bind_deps([toff, tvar])  # in program order, as in thread_event
-        key = (kind, tensor, n, uni, self.loc(), threads, self.w0)
+        key = (kind, tensor, n, uni, self.loc(), threads, self.w0, part)
         p = self.pending
         if p is not None and not p.get("loop") and p["key"] == key \
                 and _antiunify(p["offs"] + [toff]) is not None \
@@ -2920,11 +2921,14 @@ class Translator:
         m = {"%t": rep}
         return E.subst(toff, m), E.subst(tvar, m), k
 
-    def _per_thread_access(self, kind: str, tensor: str, off, n: int) -> None:
+    def _per_thread_access(
+        self, kind: str, tensor: str, off, n: int, part=None
+    ) -> None:
         loc = self.loc()
+        extra = {} if part is None else {"part": part}
         self.thread_event([off], lambda v, j: {
             "op": "event", "ev": kind, "tensor": tensor, "mask": None,
-            "offsets": _scalar_offsets(j(v[0]), n), "loc": loc})  # fmt: skip
+            "offsets": _scalar_offsets(j(v[0]), n), **extra, "loc": loc})  # fmt: skip
 
     def flush(self) -> None:
         """Emit what is pending: memory events (mem_event) as one event, or consecutive
@@ -2935,7 +2939,7 @@ class Translator:
         if p.get("loop"):
             self.stmts_under(p["key"][0], self._thread_loop(p["items"]))
             return
-        kind, tensor, n, uni, loc, threads, _w0 = p["key"]
+        kind, tensor, n, uni, loc, threads, _w0, part = p["key"]
         sizes = {"k": len(p["offs"]), "t": threads, "j": n}
         want = tuple(a for a in _AXES if sizes[a] > 1)
         off = _vectorize(self, _antiunify(p["offs"]), sizes, want)
@@ -2948,6 +2952,8 @@ class Translator:
         self.pending = None
         stmt = {"op": "event", "ev": kind, "tensor": tensor, "mask": mask, "offsets": off,
                 "loc": loc}  # fmt: skip
+        if part is not None:
+            stmt["part"] = part
         if not E.is_const(uni, 1):
             stmt = {
                 "op": "if",

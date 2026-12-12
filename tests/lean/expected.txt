@@ -536,3 +536,12 @@ handoff_ring              wrong_element    UNDECIDED UNDECIDED UNDECIDED UNDECID
 metadata_written          disjoint         PASS PASS PASS PASS PASS
 metadata_written          same_cta         UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED
 metadata_written          other_cta        UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED
+# KIR change 48: part stores (gstores of some bytes of each element): every byte of every
+# intended element once (once); a byte twice; bytes no store writes; one element written
+# by a plain store and by part stores; an element outside the tensor.
+part_stores               once             PASS PASS PASS PASS PASS
+part_stores               byte_twice       PASS PASS FAIL PASS PASS
+part_stores               partial          PASS PASS FAIL PASS PASS
+part_stores               part_and_full    PASS PASS FAIL PASS PASS
+part_stores               oob              FAIL PASS FAIL PASS PASS
+part_stores               unchecked_part_view PASS PASS PASS PASS PASS

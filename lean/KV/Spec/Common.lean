@@ -85,9 +85,13 @@ def Host.slotName (h : Host) (s : Slot) : String :=
 def Host.slotCtx (h : Host) (cid : Nat × Nat × Nat) (s : Slot) : String :=
   s!"cta {pidStr (h.pidOf cid s.cta)} slot {h.slotName s}"
 
+/-- KIR change 48: the elements a part store's units `us` write (`partElem`), in lane order. -/
+def Host.partOffs (h : Host) (t : Nat) (us : Offs) (n : Nat) : Offs :=
+  Offs.ofArray (us.mapArray (partElem h.tensors[t]!.decl.elem_bytes n))
+
 /-- KIR name of a memory event. -/
 def Ev.opName : Ev → String
-  | .gload .. => "gload" | .gstore .. => "gstore" | .gatomic .. => "gatomic"
+  | .gload .. => "gload" | .gstore .. | .gpart .. => "gstore" | .gatomic .. => "gatomic"
   | .tmaLoad .. => "tma_load" | .tmaStore .. => "tma_store" | .tmaReduce .. => "tma_reduce"
   | _ => "event"
 

@@ -349,6 +349,9 @@ def event(s):
         return ctor(ev, lstr(s["desc"]), llist(map(expr, s["coords"])), loc)
     if ev in ("gload", "gstore", "gatomic"):
         mask = "none" if s["mask"] is None else f"(some {texpr(s['mask'])})"
+        if ev == "gstore" and s.get("part") is not None:  # KIR change 48
+            return ctor("gstore_part", lstr(s["tensor"]), texpr(s["offsets"]), mask,
+                        str(s["part"]), loc)  # fmt: skip
         return ctor(ev, lstr(s["tensor"]), texpr(s["offsets"]), mask, loc)
     if ev == "work":
         return ctor(

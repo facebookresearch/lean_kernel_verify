@@ -39,6 +39,7 @@ def dataKey (claimed : Std.HashSet Word) (e : TEvent) : Option String :=
   let k : Option String := match e.ev with
     | .gload t offs => some s!"gload {t} {offs.toList}"
     | .gstore t offs => some s!"gstore {t} {offs.toList}"
+    | .gpart t us n => some s!"gpart {t} {us.toList} {n}"
     | .gatomic t offs => some s!"gatomic {t} {offs.toList}"
     | .tmaStore t cs => some s!"tmaStore {t} {cs}"
     | .tmaReduce t cs => some s!"tmaReduce {t} {cs}"

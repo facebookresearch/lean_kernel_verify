@@ -878,7 +878,12 @@ per thread where it varies, so each thread makes the one access its address name
 for a `cp.async` or bulk copy, nor a generic access through a select between a shared
 and a global address: refused); the bases may come from `ld.param` through a select of
 two parameter addresses. The element offset is the byte offset over
-the element size, provably exact, else the access is refused. An integer global load of
+the element size, provably exact, else the access is refused, but for an access of fewer
+bytes than an element that divide it, at a byte offset provably a multiple of them
+(`mem.Memory._sub_element`): a load reads the element floor(offset / element size) (its
+value Data), and a plain `st` is a part store (kir.md change 48: `part` bytes, its
+offsets the byte offset over them; P0-3 then counts the element's bytes); an atomic stays
+refused. An integer global load of
 the register's width whose value reaches a root is a metadata read,
 KIR `load(T, [index])`, and T is a metadata tensor whose recorded contents the input
 carries (a loop slot carries every register live at the loop's header or exit, so a role's
@@ -1949,7 +1954,7 @@ parser cannot read, an internal error): ERROR. Common reasons:
 | `no op table row for ...` (error) | an instruction without a row: `ir_ops_ptx.md` and `ops.py` need one |
 | `... that several lanes of a warp may execute, compiled by ptxas X for sm_N: its issuing is measured for ...` | a multi-lane TMA or bulk copy from a compiler or target whose issuing was not measured |
 | `a global access whose address has no tensor provenance` | an address from a loaded pointer or an integer (through an unnamed pointer parameter, whose value is Data: the slice soundness message; through a parameter's own address: `a global access through the address of the parameter ... (only ld.param reads it)`; through a descriptor's or the scratch's: `a global access through ... (only TMA instructions)`) |
-| `... (sub-element access)`, `byte offset ... not provably a multiple ...` | an access that is not whole elements of its tensor |
+| `... (sub-element access)`, `byte offset ... not provably a multiple ...`, `... may straddle two elements` | an access that is not whole elements of its tensor (an atomic, or a load or store across two elements) |
 | `mbarrier address is not a shared-memory symbol plus an offset`, an unresolved array or index | a barrier the arrays cannot place |
 | `TMA load completing on an mbarrier of another CTA (a mapa result) ...`, `... in a cluster of N CTAs without .multicast::cluster::all, issued by other than one fixed CTA ...`, `a CLC query in a CTA of the cluster that a try_cancel without .multicast::cluster::all does not answer ...` | a cluster idiom outside the supported ones (a load completing on neither the issuing CTA's nor its pair leader's barrier; a CLC response that only the asking CTA receives, asked by several CTAs of a cluster or queried by another) |
 | `... with only part of warp(s) [...] active (undefined in PTX)`, `... under a condition that differs between the lanes of a warp` | a full-mask collective under a partial warp; a `.aligned` instruction under a mask that differs between the lanes of a warp (the TMEM allocation's ops: unless all their executions, on the paths regions.py emits a block on, are disjoint and together uniform per warp, which a frontend note records instead: kir.md change 27) |

@@ -211,3 +211,8 @@ shrunk_shift shrunk_shift.py:5: cta (0,0,0) role w: i32 wrap in address arithmet
 cluster_clc_local phase 1: expect_tx 16 bytes != tma_load 0 bytes landing in it
 metadata_written mw.py:5: cta (0,0,0): metadata tensor m: element 0, which the load at mw.py:3 read, is also written or synchronized on by the launch (KIR change 41)
 metadata_written mw.py:5: cta (0,0,0): metadata tensor m: element 4, which the load at mw.py:3 read, is also written or synchronized on by the launch (KIR change 41)
+part_stores tensor y: 1 element(s) written in parts more than once (rows [0, 1)); e.g. offset 0 (row 0) bytes [0] written more than once by part stores
+part_stores tensor y: 1 intended element(s) written in parts with byte(s) no store writes (rows [15, 16)); e.g. offset 15 (row 15): bytes [2, 3] never written
+part_stores tensor w: 1 element(s) written in parts more than once (rows [0, 1)); e.g. offset 0 (row 0) written by 1 plain store(s) and by part stores
+part_stores part_stores.py:5: cta (0,0,0) role default: gstore y: 4 lane(s) outside allocation [0, 15]: offsets [16, 17)
+part_stores part_stores.py:5: cta (0,0,0) role default: gstore y: 1 element(s) outside the intended region (rows [16, 17))

@@ -483,6 +483,14 @@ structure Who where
   lane : Option Int
   deriving BEq, DecidableEq, Inhabited
 
+/-- KIR change 48: the element that unit `u` of a part store writes (`n`-byte parts of
+`eb`-byte elements): ⌊u * n / eb⌋. -/
+def partElem (eb n : Nat) (u : Int) : Int := Int.ediv (u * n) eb
+
+/-- KIR change 48: the first byte that unit `u` of a part store writes in its element:
+u * n mod eb. -/
+def partLo (eb n : Nat) (u : Int) : Nat := (Int.emod (u * n) eb).toNat
+
 /-- An evaluated event. Tensors are indices into `Host.tensors`; arrivals are already
 multiplied by the issuing thread count; memory offsets keep masked-in lanes only, a global
 access's as arithmetic runs (`Offs`, KV/Offs.lean; `Offs.toList` lists them in lane order). -/
@@ -508,6 +516,9 @@ inductive Ev where
   | tmaReduce (t : Nat) (coords : Array Int)
   | gload (t : Nat) (offsets : Offs)
   | gstore (t : Nat) (offsets : Offs)
+  /-- KIR change 48: a store of `part` bytes per lane, `units` counting `part`-byte units from
+  the tensor's start (`partElem`, `partLo`). -/
+  | gpart (t : Nat) (units : Offs) (part : Nat)
   | gatomic (t : Nat) (offsets : Offs)
   | work (fields : Array (String × Int))
   /-- An `addr` node `what` (e.g. `mul(2048, 1048576)`) wrapped to `r` at width `w`; not `sure`:
@@ -1540,6 +1551,12 @@ def execEvent : Event → M Unit
     emit loc (.tmaReduce t cs)
   | .gload tensor offsets mask loc => globalOrWrap loc tensor offsets mask "gload" .gload
   | .gstore tensor offsets mask loc => globalOrWrap loc tensor offsets mask "gstore" .gstore
+  | .gstore_part tensor offsets mask part loc => do
+    let (t, units) ← globalAccess loc tensor offsets mask
+    let eb := (← read).host.tensors[t]!.decl.elem_bytes
+    unless 0 < part && part < eb && eb % part == 0 do
+      throwAt loc s!"gstore {tensor}: part {part} does not divide its {eb}-byte elements"
+    emit loc (.gpart t (Offs.ofArray units) part)
   | .gatomic tensor offsets mask loc => globalOrWrap loc tensor offsets mask "gatomic" .gatomic
   | .work fields loc => do
     let fs ← fields.toArray.mapM fun (k, e) => return (k, ← evalInt loc e)
@@ -1778,7 +1795,7 @@ def setVar (x : String) (v : Val) : M Unit :=
 def Event.locOf : Event → Loc
   | .bar_init _ _ _ l | .inval _ _ _ l | .arrive _ _ _ _ _ _ _ l | .commit_arrive _ _ _ l | .expect_tx _ _ _ _ l
   | .wait _ _ _ _ l | .wait_reach _ _ _ l | .tma_load _ _ _ _ _ _ l | .complete_tx _ _ _ _ l | .tma_store _ _ l
-  | .tma_reduce _ _ l | .gload _ _ _ l | .gstore _ _ _ l | .gatomic _ _ _ l
+  | .tma_reduce _ _ l | .gload _ _ _ l | .gstore _ _ _ l | .gstore_part _ _ _ _ l | .gatomic _ _ _ l
   | .work _ l | .tmem _ _ _ _ _ _ l | .tmem_wait _ _ l
   | .named_bar _ _ _ _ l | .nb_open _ _ l | .nb_rep _ _ l
   | .bulk_store _ _ _ _ _ _ _ _ l | .bulk_commit l | .bulk_wait _ l
@@ -2521,7 +2538,7 @@ takes (`taken`: no take can read it; a claim that reads it is `claimStoreProblem
 An arrive, transaction bytes, a barrier init or inval, a claim or atomic, a tagged store and
 every event kind not listed here (e.g. a later one) may. -/
 def mayRelease (freeBar : Int → Bool) (taken : Word → Bool) (wide : Word → Bool) : Ev → Bool
-  | .wait .. | .gload .. | .gstore .. | .tmaStore .. | .tmaReduce .. | .work .. | .overflow ..
+  | .wait .. | .gload .. | .gstore .. | .gpart .. | .tmaStore .. | .tmaReduce .. | .work .. | .overflow ..
   | .metaOob .. | .tmem .. | .tmemWait .. | .nbOpen .. | .nbRep .. | .bulkStore .. | .bulkCommit
   | .bulkWait .. | .smemWrite .. | .smemRead .. | .proxyFence .. | .tmapWrite .. | .warpSync
   | .handoffPut .. | .handoff .. | .syncOob .. | .gwait .. | .gtake .. | .gdirty .. => false
@@ -2801,6 +2818,9 @@ def checkMetaWritten (r : Run) : Except EvalError Unit := do
         let hit : Option (Nat × Option Int) := match e.ev with
           | .gstore ti offs | .gatomic ti offs =>
             (offs.toList.find? fun o => reads.contains (ti, o)).map fun o => (ti, some o)
+          | .gpart ti us n =>
+            let eb := r.host.tensors[ti]!.decl.elem_bytes
+            ((us.toList.map (partElem eb n)).find? fun o => reads.contains (ti, o)).map fun o => (ti, some o)
           | .tmaStore ti _ | .tmaReduce ti _ => if tensors.contains ti then some (ti, none) else none
           | .tmaWrap _ _ _ ti ev =>  -- (KIR change 47: a write of an unknown element)
             if ev != "gload" && tensors.contains ti then some (ti, none) else none

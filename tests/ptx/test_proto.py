@@ -488,6 +488,18 @@ class Claims(unittest.TestCase):
                 gsync=True, claims="representative")  # fmt: skip
         self.assertTrue(f.refusals)
 
+    def test_store_of_part_of_a_sync_word_is_refused(self) -> None:
+        # a byte store into the claim cursor's word (KIR change 48's part stores are for
+        # data tensors only: a sync access is one whole word)
+        body = CLAIM.replace(
+            "    bra.uni $LOOP;\n",
+            "    mov.u16 %rs1, 1;\n    @%p1 st.global.u8 [%rd1+1], %rs1;\n    bra.uni $LOOP;\n",
+        )
+        f = run(body, family="ttgir", ptrs=("ctr", "out"), scalars=(), threads=32,
+                gsync=True, claims="representative")  # fmt: skip
+        self.assertIn("a store of 1 byte(s) of a word of the sync tensor ctr",
+                      f.refusals[0]["msg"] if f.refusals else "")  # fmt: skip
+
     def test_claim_without_the_policy_is_refused(self) -> None:
         self.assertTrue(self.claim().refusals)
 

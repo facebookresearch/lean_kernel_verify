@@ -447,7 +447,7 @@ class _Nb(interp.Translator):
         return f"{self.loc(i).rsplit('/', 1)[-1]} (PTX line {i.line})" if i else "?"
 
     # ------------------------------------------------------------ no P0 events
-    def mem_event(self, kind, tensor, off, n) -> None:
+    def mem_event(self, kind, tensor, off, n, part=None) -> None:
         return
 
     def thread_event(self, operands, build, tag="event") -> None:

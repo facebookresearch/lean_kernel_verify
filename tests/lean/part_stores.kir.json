@@ -1,0 +1,382 @@
+{
+ "kir_version": 1,
+ "kernel": "part_stores",
+ "source": "tests/lean/part_stores.kir.json",
+ "ir": "ptx",
+ "grid": [
+  {
+   "e": "const",
+   "v": 1,
+   "w": 32
+  },
+  {
+   "e": "const",
+   "v": 1,
+   "w": 32
+  },
+  {
+   "e": "const",
+   "v": 1,
+   "w": 32
+  }
+ ],
+ "params": [
+  {
+   "name": "NB",
+   "type": "i32"
+  },
+  {
+   "name": "DUP",
+   "type": "i32"
+  },
+  {
+   "name": "MIX",
+   "type": "i32"
+  }
+ ],
+ "tensors": [
+  {
+   "name": "y",
+   "kind": "global",
+   "elem_bytes": 4,
+   "shape": [
+    {
+     "e": "const",
+     "v": 16,
+     "w": 32
+    }
+   ],
+   "strides": [
+    {
+     "e": "const",
+     "v": 1,
+     "w": 32
+    }
+   ],
+   "segments": null,
+   "role": "output",
+   "metadata": false
+  },
+  {
+   "name": "w",
+   "kind": "global",
+   "elem_bytes": 4,
+   "shape": [
+    {
+     "e": "const",
+     "v": 8,
+     "w": 32
+    }
+   ],
+   "strides": [
+    {
+     "e": "const",
+     "v": 1,
+     "w": 32
+    }
+   ],
+   "segments": null,
+   "role": "output",
+   "metadata": false
+  }
+ ],
+ "barriers": [],
+ "roles": [
+  {
+   "name": "default",
+   "warps": 4,
+   "threads_per_issue": 128,
+   "body": [
+    {
+     "op": "event",
+     "ev": "gstore",
+     "tensor": "y",
+     "loc": "part_stores.py:5",
+     "part": 1,
+     "offsets": {
+      "t": "range",
+      "start": 0,
+      "end": 80,
+      "shape": [
+       80
+      ],
+      "w": 32
+     },
+     "mask": {
+      "t": "cmp",
+      "o": "slt",
+      "shape": [
+       80
+      ],
+      "w": 1,
+      "a": {
+       "t": "range",
+       "start": 0,
+       "end": 80,
+       "shape": [
+        80
+       ],
+       "w": 32
+      },
+      "b": {
+       "t": "splat",
+       "shape": [
+        80
+       ],
+       "w": 32,
+       "a": {
+        "e": "var",
+        "name": "NB",
+        "w": 32
+       }
+      }
+     }
+    },
+    {
+     "op": "event",
+     "ev": "gstore",
+     "tensor": "y",
+     "loc": "part_stores.py:6",
+     "part": 1,
+     "offsets": {
+      "t": "range",
+      "start": 0,
+      "end": 4,
+      "shape": [
+       4
+      ],
+      "w": 32
+     },
+     "mask": {
+      "t": "cmp",
+      "o": "slt",
+      "shape": [
+       4
+      ],
+      "w": 1,
+      "a": {
+       "t": "range",
+       "start": 0,
+       "end": 4,
+       "shape": [
+        4
+       ],
+       "w": 32
+      },
+      "b": {
+       "t": "splat",
+       "shape": [
+        4
+       ],
+       "w": 32,
+       "a": {
+        "e": "var",
+        "name": "DUP",
+        "w": 32
+       }
+      }
+     }
+    },
+    {
+     "op": "event",
+     "ev": "gstore",
+     "tensor": "w",
+     "loc": "part_stores.py:8",
+     "part": 2,
+     "offsets": {
+      "t": "range",
+      "start": 0,
+      "end": 16,
+      "shape": [
+       16
+      ],
+      "w": 32
+     },
+     "mask": null
+    },
+    {
+     "op": "event",
+     "ev": "gstore",
+     "tensor": "w",
+     "loc": "part_stores.py:9",
+     "offsets": {
+      "t": "range",
+      "start": 0,
+      "end": 8,
+      "shape": [
+       8
+      ],
+      "w": 32
+     },
+     "mask": {
+      "t": "cmp",
+      "o": "slt",
+      "shape": [
+       8
+      ],
+      "w": 1,
+      "a": {
+       "t": "range",
+       "start": 0,
+       "end": 8,
+       "shape": [
+        8
+       ],
+       "w": 32
+      },
+      "b": {
+       "t": "splat",
+       "shape": [
+        8
+       ],
+       "w": 32,
+       "a": {
+        "e": "var",
+        "name": "MIX",
+        "w": 32
+       }
+      }
+     }
+    }
+   ]
+  }
+ ],
+ "case": {
+  "name": "part_stores",
+  "inputs": [
+   {
+    "name": "once",
+    "params": {
+     "NB": 64,
+     "DUP": 0,
+     "MIX": 0
+    },
+    "intended_writes": {
+     "y": [
+      [
+       0,
+       16
+      ]
+     ],
+     "w": [
+      [
+       0,
+       8
+      ]
+     ]
+    }
+   },
+   {
+    "name": "byte_twice",
+    "params": {
+     "NB": 64,
+     "DUP": 1,
+     "MIX": 0
+    },
+    "intended_writes": {
+     "y": [
+      [
+       0,
+       16
+      ]
+     ],
+     "w": [
+      [
+       0,
+       8
+      ]
+     ]
+    }
+   },
+   {
+    "name": "partial",
+    "params": {
+     "NB": 62,
+     "DUP": 0,
+     "MIX": 0
+    },
+    "intended_writes": {
+     "y": [
+      [
+       0,
+       16
+      ]
+     ],
+     "w": [
+      [
+       0,
+       8
+      ]
+     ]
+    }
+   },
+   {
+    "name": "part_and_full",
+    "params": {
+     "NB": 64,
+     "DUP": 0,
+     "MIX": 1
+    },
+    "intended_writes": {
+     "y": [
+      [
+       0,
+       16
+      ]
+     ],
+     "w": [
+      [
+       0,
+       8
+      ]
+     ]
+    }
+   },
+   {
+    "name": "oob",
+    "params": {
+     "NB": 68,
+     "DUP": 0,
+     "MIX": 0
+    },
+    "intended_writes": {
+     "y": [
+      [
+       0,
+       16
+      ]
+     ],
+     "w": [
+      [
+       0,
+       8
+      ]
+     ]
+    }
+   },
+   {
+    "name": "unchecked_part_view",
+    "params": {
+     "NB": 32,
+     "DUP": 0,
+     "MIX": 0
+    },
+    "intended_writes": {
+     "y": [
+      [
+       0,
+       8
+      ]
+     ]
+    },
+    "views": {
+     "w": {
+      "of": "y",
+      "offset": 8,
+      "unchecked": true
+     }
+    }
+   }
+  ]
+ }
+}

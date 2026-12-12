@@ -321,6 +321,7 @@ def event (t : Tables) : P Event := do
       | 0 => pure CtrCmp.sle | 1 => pure .slt | 2 => pure .ule | 3 => pure .ult
       | k => throw s!"LKVD: CtrCmp tag {k}"
     return .ctr_wait ctr cmp (← e) (← s)
+  | 41 => return .gstore_part (← s) (← x) (← opt x) (← nat) (← s)
   | k => throw s!"LKVD: Event tag {k}"
 
 /-- A block of statements, nested at most `fuel` deep (`kernelP` passes the data's size, which

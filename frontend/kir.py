@@ -241,7 +241,7 @@ EVENT_FIELDS = {
     "tma_store": ({"desc", "coords"}, set()),
     "tma_reduce": ({"desc", "coords"}, set()),
     "gload": ({"tensor", "offsets", "mask"}, set()),
-    "gstore": ({"tensor", "offsets", "mask"}, set()),
+    "gstore": ({"tensor", "offsets", "mask"}, {"part"}),  # part: KIR change 48
     "gatomic": ({"tensor", "offsets", "mask"}, set()),
     "work": ({"fields"}, set()),
     "tmem": ({"inst", "warp", "rects"}, {"site", "cta_mask", "maybe"}),
@@ -846,6 +846,21 @@ class _Checker:
                 self.err(
                     f"{path}.tensor",
                     f"{s['tensor']!r} is a sync tensor: only sync events access it",
+                )
+            part = s.get("part")
+            eb = t.get("elem_bytes") if t is not None else None
+            if part is not None and (
+                ev != "gstore"
+                or not isinstance(part, int)
+                or isinstance(part, bool)
+                or not isinstance(eb, int)
+                or not 1 <= part < eb
+                or eb % part
+            ):
+                self.err(
+                    f"{path}.part",
+                    "part (change 48) must be a gstore's byte count that is less than "
+                    "and divides its tensor's elem_bytes",
                 )
             off = self.texpr(f"{path}.offsets", s["offsets"], scope)
             if s["mask"] is not None:

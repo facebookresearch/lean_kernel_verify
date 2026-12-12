@@ -498,6 +498,34 @@ MUTATIONS = [
         "expected {role: a role's name",
     ),
     (
+        "part_stores",
+        "a part of the whole element (KIR change 48)",
+        lambda k: first_ev(k["roles"][0]["body"], "gstore").update(part=4),
+        "part (change 48) must be a gstore's byte count that is less than and divides",
+    ),
+    (
+        "part_stores",
+        "a part that does not divide the element",
+        lambda k: first_ev(k["roles"][0]["body"], "gstore").update(part=3),
+        "part (change 48) must be a gstore's byte count that is less than and divides",
+    ),
+    (
+        "part_stores",
+        "a part on a gload",
+        lambda k: k["roles"][0]["body"].append(
+            {
+                "op": "event",
+                "ev": "gload",
+                "tensor": "y",
+                "offsets": {"t": "range", "start": 0, "end": 4, "shape": [4], "w": 32},
+                "mask": None,
+                "part": 1,
+                "loc": "x.py:1",
+            }
+        ),
+        "unknown field 'part'",
+    ),
+    (
         "metadata_written",
         "metadata_written on a tensor that is not metadata (KIR change 41)",
         lambda k: k["tensors"][1].update(metadata_written=True),

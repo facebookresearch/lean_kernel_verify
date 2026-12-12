@@ -146,6 +146,11 @@ class _MemoryW(nbar._Memory):
         except interp.Unsupported as e:
             tr.fail(i, f"an access of sync tensor {p[0][2][3:]} the witness pass cannot map "
                        f"to its words ({e})")  # fmt: skip
+        if (
+            g is not None and (id(i), g[0]) in self.parts
+        ):  # (mem.py: a part store, KIR change 48)
+            tr.fail(i, f"an access of sync tensor {g[0]} the witness pass cannot map to its "
+                       f"words (a store of {self.parts[(id(i), g[0])]} byte(s) of a word)")  # fmt: skip
         return None if g is None else (g[0], g[1], g[2], sync[g[0]])
 
 

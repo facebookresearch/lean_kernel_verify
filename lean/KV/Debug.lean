@@ -38,6 +38,7 @@ memory event; `none` for the other events. -/
 def access (h : Host) : Ev → Option (Nat × Nat × Array (Int × Int))
   | .gload t offs => some (t, 0, offs.mapArray fun o => (o, h.tensors[t]!.rowOf o))
   | .gstore t offs => some (t, 1, offs.mapArray fun o => (o, h.tensors[t]!.rowOf o))
+  | .gpart t us n => some (t, 1, (h.partOffs t us n).mapArray fun o => (o, h.tensors[t]!.rowOf o))
   | .gatomic t offs => some (t, 2, offs.mapArray fun o => (o, h.tensors[t]!.rowOf o))
   | .tmaStore t cs => some (t, 1, h.tensors[t]!.tmaElems cs)
   | .tmaReduce t cs => some (t, 2, h.tensors[t]!.tmaElems cs)
