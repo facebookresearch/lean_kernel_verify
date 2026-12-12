@@ -16,6 +16,7 @@ one by one and `bcastData`, and boxes of lanes (`Box`, `Aff.restrict`, `monoRang
 every lane.
 The scalar arrivals of the barrier ledgers (`ArrIx`) against `RoleSlot.arrivals`' bisections and
 `creditArrivals`, and `saturate`'s closures with them against those without.
+The landers' attribution with hash maps (`SlotLedger.attributeWith`) against `attributeWithRef`.
 Also P0-3's interval helpers for the report (lean/KV/Spec/Coverage.lean), which no theorem covers,
 against the sets of integers they stand for: union, cover counts of two or more, intersection,
 difference, membership, runs and the rows of a layout (`IvLayout.rows`, also over its cap).
@@ -228,6 +229,29 @@ def arrIxAgrees (seed : Nat) : Bool :=
   entries && slots && closures
 
 #guard (List.range 40).all fun seed => arrIxAgrees (seed + 600)
+
+/-- `SlotLedger.attributeWith` (hash maps, merge sort) gives `attributeWithRef`'s attribution on
+the ledgers of `seed` with lockstep contents of several share vectors, the landings' floors
+varied, and on slots of many phases. -/
+def attributeAgrees (seed : Nat) : Bool :=
+  let (Ls, _) := slotsVaried 3 12 2 seed
+  let same (a b : SlotLedger) : Bool :=
+    a.txPhases.map (fun p => (p.phase, p.expect, p.landed, p.loc)) == b.txPhases.map (fun p => (p.phase, p.expect, p.landed, p.loc)) &&
+    a.uncovered.map (fun u => (u.role, u.phase, u.bytes, u.loc)) == b.uncovered.map (fun u => (u.role, u.phase, u.bytes, u.loc)) &&
+    a.unattributed == b.unattributed
+  Ls.all fun l0 => (List.range 4).all fun f =>
+    let roles := l0.roles.map fun rs =>
+      { rs with waits := rs.waits.map (fun w => { w with phase := w.phase + 40 }),
+                tx := rs.tx.mapIdx (fun i x => { x with floor := ((i * (f + 1)) % 7 : Nat) }) }
+    let c : Contents := { shares := l0.roles.map (fun _ => ((1 + f : Nat) : Int)), feasible := l0.roles.map (fun _ => #[1, 2]), init := none }
+    let l : SlotLedger := { l0 with roles, arrivals := l0.arrivals * 30, count := max 1 (l0.count / 2), contents := some c }
+    -- (share vectors of one entry per role, as `attribute` passes them with lockstep contents)
+    [c.shares, l.roles.map (fun _ => (1 : Int)), l.roles.map (fun rs => (((rs.role + f) % 3 : Nat) : Int))].all fun sh =>
+      same (l.attributeWith sh) (l.attributeWithRef sh) &&
+      same ({ l with contents := none }.attributeWith #[]) ({ l with contents := none }.attributeWithRef #[])
+
+#guard (List.range 60).all fun seed => attributeAgrees (seed + 900)
+
 
 /-- `TxIndex.landed` of a landing run gives, at every position, the bytes of the landings of
 the run before it: the same as the index of the expanded records (`TxRec.units`, one landing

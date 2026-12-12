@@ -6,6 +6,18 @@ All notable changes to this project are documented in this file.
 
 First public release.
 
+- Barrier ledgers: no step is quadratic in a slot's phases or in a role's events any more, which
+  decided the time of a cluster that holds most of a kernel's work (a greedy tile schedule):
+  - the landers' attribution (`SlotLedger.attributeWith`) finds each phase's entry and each
+    role's balance per phase through hash maps, where it scanned them for every transaction
+    event;
+  - an arrive event's entry is pushed in place, where a closure holding the role's arrivals
+    made every push copy them;
+  - the sorts of positions gathered slot after slot (each role's landings, waits and arrive
+    events) are merge sorts, on which `Array.qsort` degrades.
+  Verdicts and reports are unchanged. The reference ledger (`ledger` with `ref`) keeps the
+  scanning attribution (`attributeWithRef`) and `Array.qsort`, the self-check compares the two
+  ledgers, and tests/lean/fast_paths.lean the two attributions.
 - Barrier ledgers and the P1-2/P1-3 views: the arrivals of every slot's roles are also kept as flat
   arrays of scalars (`ArrIx`), which the bisections of `saturate`, `groupStep`,
   `returnCutsBelowChain`, `mayBeforeReturn`, the P1-2/P1-3 credits and P1-3's

@@ -1285,7 +1285,7 @@ def mayBeforeReturn (L : Array SlotLedger) (waits : Array (Array WaitPos)) (size
   let chains (prep : ReturnPrep) (bytes : Bool) (sel : Array (Array (Nat × Nat × Nat))) :
       Array (Array ((Nat × Nat × Nat) × Array Nat)) :=
     m.run (fun r =>
-      let xs := sel[r]!.qsort (fun a b => a.2.2 > b.2.2)
+      let xs := sel[r]!.mergeSort (fun a b => a.2.2 ≥ b.2.2)
       xs.zip (returnCutsChain L ws sizes prep rd r (xs.map (·.2.2)) bytes)) (Array.range sel.size)
   -- the cuts of each wait's own return on a lander's slot (without bytes)
   let own : Array (Array (Array (Array Nat))) := if !bytes then #[] else
@@ -1330,7 +1330,7 @@ def mayBeforeReturn (L : Array SlotLedger) (waits : Array (Array WaitPos)) (size
       if !lander[s]! then m else xs.zipIdx.foldl (init := m) fun m ((p, _), i) => m.insert (r, p) own[r]![g]![i]!
   let chainsBelow (sel : Array (Array (Nat × Nat × Nat))) : Array (Array ((Nat × Nat × Nat) × Array Nat)) :=
     m.run (fun r =>
-      let xs := sel[r]!.qsort (fun a b => a.2.2 < b.2.2)
+      let xs := sel[r]!.mergeSort (fun a b => a.2.2 ≤ b.2.2)
       xs.zip (returnCutsBelowChain L waits sizes r (xs.map (·.2.2)) bytes
         (fun r p => ownAt.getD (r, p) #[]) ix ai)) (Array.range sel.size)
   let cutsAt : Array (Std.HashMap Nat (Array Nat)) :=
@@ -1572,7 +1572,8 @@ def classify (L : Array SlotLedger) (bounds : Array (Array WaitPos)) (sizes : Ar
         else acc
   let cutsAt : Array (Std.HashMap Nat (Array Nat)) := if ref then #[] else
     m.run (fun r =>
-      let ps := repeats[r]!.qsort (· < ·)
+      -- (a role's waits slot after slot: a merge sort, which `Array.qsort` degrades on)
+      let ps := repeats[r]!.mergeSort (· ≤ ·)
       ((mayPrecedeCuts L bounds sizes r ps).zip ps).foldl (init := {}) fun m (c, p) => m.insert p c)
       (Array.range sizes.size)
   m.run (fun (l, i) => if !l.used then l else
@@ -1796,7 +1797,8 @@ def SlotLedger.landingPhase (L : SlotLedger) (x : TxRec) : Int := min (x.floor +
 /-- Attribute the slot's transaction bytes to phases under the share assignment `shares`
 (module doc, `SlotLedger.phaseOf`) and the landers' lower bounds (module doc, "Landers");
 nothing is attributed on a slot nobody waits on. -/
-def SlotLedger.attributeWith (L : SlotLedger) (shares : Array Int) : SlotLedger := Id.run do
+def SlotLedger.attributeWithRef (L : SlotLedger) (shares : Array Int) : SlotLedger := Id.run do
+  -- `attributeWith` computes the same with its phases and balances in hash maps: change both
   if L.waited ≤ 0 then return L
   let mut phases : Array TxPhase := #[]
   let mut uncovered : Array Uncovered := #[]
@@ -1826,6 +1828,50 @@ def SlotLedger.attributeWith (L : SlotLedger) (shares : Array Int) : SlotLedger 
           phases := addTx phases p x.bytes 0 x.loc
       if !x.load then cur := ph
   return { L with txPhases := phases.qsort (·.phase < ·.phase), uncovered, unattributed }
+
+/-- `SlotLedger.attributeWithRef`, the reference (KV/SelfCheck.lean compares the ledgers, and
+tests/lean/fast_paths.lean the two), with each phase's entry in `phases` and each role's balance
+per phase found through hash maps, where `addTx` and the balances' list scan them for every
+transaction event (quadratic in a slot's phases), and the phases sorted by a merge sort (their
+phases are distinct; the roles' runs of phases come one after another). -/
+def SlotLedger.attributeWith (L : SlotLedger) (shares : Array Int) : SlotLedger := Id.run do
+  if L.waited ≤ 0 then return L
+  let mut phases : Array TxPhase := #[]
+  let mut at_ : Std.HashMap Int Nat := {}
+  let mut uncovered : Array Uncovered := #[]
+  let mut unattributed : Array (Nat × Loc) := #[]
+  for rs in L.roles, i in [0:L.roles.size] do
+    if rs.lander then
+      -- a lander: the first phase its landing can complete (module doc)
+      for x in rs.tx do
+        let p := L.landingPhase x
+        match at_[p]? with
+        | some j => phases := phases.modify j fun y => { y with landed := y.landed + x.bytes * x.count }
+        | none =>
+          at_ := at_.insert p phases.size
+          phases := phases.push { phase := p, expect := 0, landed := x.bytes * x.count, loc := x.loc }
+      continue
+    -- phase of the role's latest expect_tx (`some none`: unattributed)
+    let mut cur : Option (Option Int) := none
+    -- per phase: this role's expect_tx bytes minus its tma_load bytes so far
+    let mut bal : Std.HashMap Int Int := {}
+    for x in rs.tx do
+      let ph := if x.load then cur else some (L.phaseOf shares i x.arrivedBefore)
+      match ph with
+      | none => uncovered := uncovered.push { role := rs.role, phase := none, bytes := x.bytes, loc := x.loc }
+      | some none => unattributed := unattributed.push (rs.role, x.loc)
+      | some (some p) =>
+        let b := bal.getD p 0 + (if x.load then -x.bytes else x.bytes)
+        bal := bal.insert p b
+        let (e, l) := if x.load then (0, x.bytes) else (x.bytes, 0)
+        match at_[p]? with
+        | some j => phases := phases.modify j fun y => { y with expect := y.expect + e, landed := y.landed + l }
+        | none =>
+          at_ := at_.insert p phases.size
+          phases := phases.push { phase := p, expect := e, landed := l, loc := x.loc }
+        if x.load && b < 0 then uncovered := uncovered.push { role := rs.role, phase := some p, bytes := -b, loc := x.loc }
+      if !x.load then cur := ph
+  return { L with txPhases := phases.mergeSort (·.phase ≤ ·.phase), uncovered, unattributed }
 
 /-- P0-4's transaction clauses (Barrier.lean) on the attributed bytes: in every waited phase
 the expect_tx bytes equal the TMA bytes landing in it, no TMA bytes land in a phase nobody
@@ -1973,16 +2019,18 @@ does, the slot is not decided (`txUndecided`) under the first assignment that fa
 through landers' lower bounds (`landerUnsure`), so it lists none of the transaction lines
 that some assignment does not certainly fail; failing that, the bytes stay attributed under
 the representative one (a certain failure). -/
-def SlotLedger.attribute (L : SlotLedger) : SlotLedger := Id.run do
+def SlotLedger.attribute (L : SlotLedger) (ref : Bool := false) : SlotLedger := Id.run do
   let arrivals : Array (Array Int) := match L.contents with
     | none => #[#[]]
     | some c =>
       #[c.shares] ++ (shareVectors c.feasible L.count (L.roles.map (!·.tx.isEmpty)) maxShareVectors)
-  let first := L.attributeWith (arrivals.getD 0 #[])
+  -- (`ref`: `attributeWithRef`)
+  let with_ (sh : Array Int) : SlotLedger := if ref then L.attributeWithRef sh else L.attributeWith sh
+  let first := with_ (arrivals.getD 0 #[])
   if decide first.TxOk then return first
   let mut unsure : Option SlotLedger := if first.landerUnsure then some first else none
   for sh in arrivals.extract 1 arrivals.size do
-    let x := L.attributeWith sh
+    let x := with_ sh
     if decide x.TxOk then return x
     if unsure.isNone && x.landerUnsure then unsure := some x
   return match unsure with
@@ -2188,9 +2236,14 @@ def ledger (h : Host) (c : ClusterTrace) (precise : Bool := false) (ref : Bool :
           { l with invals := l.invals.push (r, pos, e.loc), invalJoined := l.invalJoined || (l.invals.isEmpty && j) }
       | .arrive s n async _ =>
         L := bump L (slot s) e.loc r
-          (fun rs => { rs with arrivals := rs.arrivals.push (pos, rs.total + n),
-                               firstCommit := rs.firstCommit.orElse fun _ => if async then some rs.arrivals.size else none,
-                               commits := if async then rs.commits.push (rs.total + n, e.loc) else rs.commits })
+          (fun rs =>
+            -- (the arrivals' size and total read before the push, which then consumes the array:
+            -- a closure holding it would make every push copy it)
+            let k := rs.arrivals.size
+            let t := rs.total + n
+            { rs with arrivals := rs.arrivals.push (pos, t),
+                      firstCommit := if rs.firstCommit.isSome then rs.firstCommit else if async then some k else none,
+                      commits := if async then rs.commits.push (t, e.loc) else rs.commits })
           fun l => { l with arrivals := l.arrivals + n, async := l.async || async }
       | .expectTx s n =>
         L := bump L (slot s) e.loc r (tx false n e.loc pos) fun l => { l with expectBytes := l.expectBytes + n }
@@ -2272,7 +2325,9 @@ def ledger (h : Host) (c : ClusterTrace) (precise : Bool := false) (ref : Bool :
   -- prefixes that surely happened before each (sound happens-before, precise needs)
   let landings := fin.foldl (init := Array.replicate n #[]) fun acc l =>
     l.roles.foldl (init := acc) fun acc rs => if rs.lander then acc.modify rs.role (· ++ rs.tx.map (·.pos)) else acc
-  let landings := landings.map fun ps => ps.qsort (· < ·)
+  -- (each role's landings slot after slot: a merge sort, `ref`: `Array.qsort`, which degrades
+  -- on such runs; the positions are distinct)
+  let landings := landings.map fun ps => if ref then ps.qsort (· < ·) else ps.mergeSort (· ≤ ·)
   -- One closure per run of a role's landings with no wait or arrive event of the role between
   -- them, at its first landing (`ref`: one per landing): the closures before them differ only in
   -- the role's own prefix, which holds the same waits and arrivals, so every slot completed the
@@ -2313,7 +2368,8 @@ def ledger (h : Host) (c : ClusterTrace) (precise : Bool := false) (ref : Bool :
   let fin := if unsplit.isEmpty then fin else Id.run do
     let arrives := unsplit.foldl (init := Array.replicate n #[]) fun acc (l, _) =>
       l.roles.foldl (init := acc) fun acc rs => acc.modify rs.role (· ++ rs.arrivals.map (·.1))
-    let arrives := arrives.map fun ps => (ps.qsort (· < ·)).toList.eraseDups.toArray
+    let arrives := arrives.map fun ps =>
+      (if ref then ps.qsort (· < ·) else ps.mergeSort (· ≤ ·)).toList.eraseDups.toArray
     let ai := if ref then none else some (ArrIx.of fin)
     let hbA := m.run (fun r =>
       if arrives[r]!.isEmpty then #[] else surelyBeforeAll fin bounds false r arrives[r]! mayS (ai := ai)) (Array.range n)
@@ -2352,7 +2408,7 @@ def ledger (h : Host) (c : ClusterTrace) (precise : Bool := false) (ref : Bool :
                                     (skipped · l.slot.bar),
                                   initDeclared := inited[l.slot.bar]!, converged,
                                   roles := l.roles.map fun rs => if !rs.lander then rs else
-                                    { rs with tx := rs.tx.zipWith (fun x f => { x with floor := f }) (fl rs) } }
+                                    { rs with tx := rs.tx.zipWith (fun x f => { x with floor := f }) (fl rs) } } ref
   -- Phase-ordered contents through landings (module doc): the slots still without contents,
   -- with the order of the landings whose phases the landers' attribution in `out` proved (P0-2
   -- only: the P1 specs do not read `phased`)
@@ -2367,7 +2423,8 @@ def ledger (h : Host) (c : ClusterTrace) (precise : Bool := false) (ref : Bool :
     if lands.all (·.all (·.isEmpty)) then return out
     let arrives := out.foldl (init := Array.replicate n #[]) fun acc l => if !open_ l then acc else
       l.roles.foldl (init := acc) fun acc rs => acc.modify rs.role (· ++ rs.arrivals.map (·.1))
-    let arrives := arrives.map fun ps => (ps.qsort (· < ·)).toList.eraseDups.toArray
+    let arrives := arrives.map fun ps =>
+      (if ref then ps.qsort (· < ·) else ps.mergeSort (· ≤ ·)).toList.eraseDups.toArray
     let hbL := (Array.range n).map fun r =>
       if arrives[r]!.isEmpty then #[] else surelyBeforeAll fin bounds false r arrives[r]! mayS (lands := lands) (ai := aiF)
     let hbAt (r p : Nat) : Array Nat := ((hbL[r]?.bind (·[searchFirst arrives[r]! (· ≥ p)]?)).map (·.1)).getD #[]
