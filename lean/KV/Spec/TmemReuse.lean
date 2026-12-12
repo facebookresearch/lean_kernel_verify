@@ -783,6 +783,19 @@ def firstConflict (nb : Nat) (a b : Access) (skip : Rect → Rect → Bool) : Op
         best := some (match best with | some g' => min g g' | none => g)
   return best
 
+/-- `firstConflict nb a b skip == some g`, the pair search's test, without building the option:
+some conflicting rectangle pair lies in group `g` and none in a group below it (stopping at the
+first such). -/
+def firstConflictIs (nb : Nat) (a b : Access) (skip : Rect → Rect → Bool) (g : Nat) : Bool := Id.run do
+  let mut found := false
+  for x in a.rects do
+    for y in b.rects do
+      if x.conflicts y && !skip x y then
+        let g' := group nb (max x.c0 y.c0)
+        if g' < g then return false
+        if g' == g then found := true
+  return found
+
 /-- A bar.sync of the role lies strictly between positions `lo` and `hi`. -/
 def syncBetween (C : P1Cta) (r : Nat) (lo hi : Nat) : Bool :=
   C.syncs[r]!.any fun p => lo < p && p < hi
@@ -811,7 +824,9 @@ later access b:
 * those with a bar.sync of the role between their completion and b (`syncBetween`) are a
   prefix: those whose `done` lies before the role's last bar.sync before b.
 So only the accesses between the two bounds (binary search) are tried; a run of b's own warp's
-ld/st, which the ISA pipelines with b's ld/st, is skipped. -/
+ld/st, which the ISA pipelines with b's ld/st, is skipped. The column groups are searched in
+parallel tasks, each sorting its own pairs (a pair is found in one group only), and their pairs
+are concatenated in group order. -/
 def pairs (C : P1Cta) (cols : Nat) : Pairs := Id.run do
   let nb := max 1 ((cols + 31) / 32)
   -- per column group: its accesses (ascending index) and their runs (role, warp, kind, CTAs): a
@@ -836,17 +851,18 @@ def pairs (C : P1Cta) (cols : Nat) : Pairs := Id.run do
         keys := keys.modify g (·.push key)
         runs := runs.modify g (·.push #[i])
   let H := C.sound
-  -- each pair as `((g x B + i) x B + j) x 8 + kind`: sorted, by group, then i, then j
+  -- each pair of a group as `(i x B + j) x 8 + kind`, sorted: by i, then j
   let B := max 1 C.accesses.size
-  let pack (g i j : Nat) (k : PairKind) : Nat := ((g * B + i) * B + j) * 8 + k.code
-  let mut out : Array Nat := #[]
-  for g in [0:nb] do
+  let pack (i j : Nat) (k : PairKind) : Nat := (i * B + j) * 8 + k.code
+  let search (g : Nat) : Array Nat := Id.run do
+    let mut out : Array Nat := #[]
     for j in all[g]! do
       let b := C.accesses[j]!
       -- the role's last bar.sync before b (N2)
       let ss := C.syncs[b.role]!
       let k := searchFirst ss (· ≥ b.pos)
       let lastSync := if k == 0 then none else ss[k - 1]?
+      -- (a run's accesses have its CTAs: they share one with b, `Access.shareCta`)
       for ((r, w, kind, cs), run) in keys[g]!.zip runs[g]! do
         if r > b.role || !cs.any (b.ctas.contains ·) then continue
         if r < b.role then
@@ -856,10 +872,10 @@ def pairs (C : P1Cta) (cols : Nat) : Pairs := Id.run do
           for u in [lo:hi] do
             let i := run[u]!
             let a := C.accesses[i]!
-            if a.shareCta b && firstConflict nb a b (fun _ _ => false) == some g then
+            if firstConflictIs nb a b (fun _ _ => false) g then
               let ord (H : Array Hb) := completes a H[j]! || completes b H[i]!
               let ordAny := completesAny a C.lock.get[j]! || completesAny b C.lock.get[i]!
-              out := out.push (pack g i j (if ord C.lock.get then .lockOnly
+              out := out.push (pack i j (if ord C.lock.get then .lockOnly
                 else if C.afterBlocked a || C.afterBlocked b then .blocked
                 else if a.maybe || b.maybe || ordAny then .maybe else .fail))
         else
@@ -874,17 +890,18 @@ def pairs (C : P1Cta) (cols : Nat) : Pairs := Id.run do
             for u in [lo:hi] do
               let i := run[u]!
               let a := C.accesses[i]!
-              if a.shareCta b && firstConflict nb a b (fun _ _ => false) == some g then
-                out := out.push (pack g i j .crossWarp)
+              if firstConflictIs nb a b (fun _ _ => false) g then
+                out := out.push (pack i j .crossWarp)
           else
             let lo := searchFirst run fun i => !completes C.accesses[i]! H[j]!
             for u in [lo:hi] do
               let i := run[u]!
               let a := C.accesses[i]!
-              if a.shareCta b && firstConflict nb a b (pipelined a · b ·) == some g then
-                out := out.push (pack g i j .sameRole)
-  -- a pair is found once (in its first conflicting group): the packed values are distinct
-  return { base := B, data := (out.qsort (· < ·)).map (· % (B * B * 8)) }
+              if firstConflictIs nb a b (pipelined a · b ·) g then
+                out := out.push (pack i j .sameRole)
+    -- a pair is found once (in its first conflicting group): the packed values are distinct
+    return out.qsort (· < ·)
+  return { base := B, data := (parMap search (Array.range nb)).flatten }
 
 /-! ## Decision -/
 
@@ -992,6 +1009,45 @@ def pairIssues (h : Host) (C : P1Cta) (ps : Pairs) (k : PairKind) : Array Issue 
       if a.loc ≤ b.loc then (a.loc, b.loc) else (b.loc, a.loc))
     fun i j e => pairIssue h C i j k e
 
+/-- `pairIssues` of every kind and `Pairs.count` of every kind, indexed by `PairKind.code`, in one
+pass over `ps` (they make one pass each; `analyze` reads them, the reference). A pair's key is
+its two accesses' lines as ids, one per distinct line of `C`'s accesses, where `pairIssues`
+compares their text; a table holds every key when there are few lines, else a map. -/
+def pairLines (h : Host) (C : P1Cta) (ps : Pairs) : Array (Array Issue) × Array Nat := Id.run do
+  let mut ids : Std.HashMap Loc Nat := {}
+  let mut locId : Array Nat := Array.emptyWithCapacity C.accesses.size
+  for a in C.accesses do
+    match ids[a.loc]? with
+    | some k => locId := locId.push k
+    | none =>
+      locId := locId.push ids.size
+      ids := ids.insert a.loc ids.size
+  let nl := max 1 ids.size
+  let dense := nl * nl * 8 ≤ 16777216
+  -- per key, 1 + its index in `firsts` (0: not seen yet)
+  let mut table : Array Nat := if dense then Array.replicate (nl * nl * 8) 0 else #[]
+  let mut map : Std.HashMap Nat Nat := {}
+  -- per key, in the order of its first pair: (kind, that pair), and the number of the others
+  let mut firsts : Array (Nat × Nat × Nat) := #[]
+  let mut extra : Array Nat := #[]
+  let mut counts : Array Nat := Array.replicate 8 0
+  for p in ps.data do
+    let k := p % 8
+    let i := p / 8 / ps.base
+    let j := p / 8 % ps.base
+    let (x, y) := (locId[i]!, locId[j]!)
+    let key := ((min x y) * nl + max x y) * 8 + k
+    counts := counts.modify k (· + 1)
+    let t := if dense then table[key]! else map.getD key 0
+    if t == 0 then
+      if dense then table := table.set! key (firsts.size + 1) else map := map.insert key (firsts.size + 1)
+      firsts := firsts.push (k, i, j)
+      extra := extra.push 0
+    else extra := extra.modify (t - 1) (· + 1)
+  let lines := (Array.range 6).map fun k => ((firsts.zip extra).filter (·.1.1 == k)).map fun ((_, i, j), e) =>
+    pairIssue h C i j (PairKind.ofCode k) e
+  return (lines, counts)
+
 /-- F2 and F3 lines of the accesses that run (`maybe` false), or of the maybe accesses
 (`maybe`: KIR change 45, not certain). -/
 def rangeIssues (h : Host) (cols : Nat) (C : P1Cta) (maybe : Bool := false) : Array Issue :=
@@ -1031,12 +1087,15 @@ named barrier (`twoCounts`) or a ledger that does not converge, a `not decided` 
 F1 lines; then the
 U1 and U2 lines of each CTA, after a `not decided` line if nothing above is certain. -/
 def analyze (r : Run) (Ls : Ledgers) : P1Out :=
-  analyzeWith r ((p1Ctas r Ls).map fun C => (C, pairs C (cols r)))
+  analyzeWith r ((p1Ctas r Ls).map fun C => (C, pairs C (cols r))) (ref := true)
 where
   /-- `analyze` from the CTAs with their conflicting pairs (`withPairs`, shared with the
-  decision). -/
-  analyzeWith (r : Run) (cps : Array (P1Cta × Pairs)) : P1Out := Id.run do
+  decision); each CTA's pair lines by `pairLines`, the CTAs in parallel (`ref`: by `pairIssues`
+  and `Pairs.count`, the reference, which `analyze` reads). -/
+  analyzeWith (r : Run) (cps : Array (P1Cta × Pairs)) (ref : Bool := false) : P1Out := Id.run do
   let h := r.host
+  let byKind := parMap (fun ((C, ps) : P1Cta × Pairs) => if !ref then pairLines h C ps else
+    ((Array.range 6).map fun k => pairIssues h C ps (PairKind.ofCode k), (Array.range 6).map fun k => ps.count (PairKind.ofCode k))) cps
   let mut issues : Array Issue := #[]
   let mut certain := false
   let mut undec : Array Issue := #[]
@@ -1049,8 +1108,8 @@ where
   let mut nnamed := 0
   let mut incons : Array Int := #[]
   let mut nblocked := 0
-  for (C, ps) in cps do
-    let fails := pairIssues h C ps .fail
+  for ((C, ps), (ls, ns)) in cps.zip byKind do
+    let fails := ls[PairKind.fail.code]!
     let ranges := rangeIssues h (cols r) C
     -- F1 is certain only if the named barriers each have one count and the cluster's ledger
     -- converged (else the lockstep contents behind `lock` are one round's, not a fixpoint's)
@@ -1059,13 +1118,13 @@ where
     certain := certain || !ranges.isEmpty || (why.isNone && !fails.isEmpty)
     issues := issues ++ ranges ++ und ++ fails
     let mranges := rangeIssues h (cols r) C true
-    undec := undec ++ mranges ++ pairIssues h C ps .lockOnly ++ pairIssues h C ps .blocked ++
-      pairIssues h C ps .maybe
+    undec := undec ++ mranges ++ ls[PairKind.lockOnly.code]! ++ ls[PairKind.blocked.code]! ++
+      ls[PairKind.maybe.code]!
     nmaybe := nmaybe + mranges.size
-    nlock := nlock + ps.count .lockOnly
-    nafter := nafter + ps.count .blocked
-    nmaybe := nmaybe + ps.count .maybe
-    notes := notes ++ pairIssues h C ps .sameRole ++ pairIssues h C ps .crossWarp ++ blockedNote h C.pid C.blocked "P1-1"
+    nlock := nlock + ns[PairKind.lockOnly.code]!
+    nafter := nafter + ns[PairKind.blocked.code]!
+    nmaybe := nmaybe + ns[PairKind.maybe.code]!
+    notes := notes ++ ls[PairKind.sameRole.code]! ++ ls[PairKind.crossWarp.code]! ++ blockedNote h C.pid C.blocked "P1-1"
     nacc := nacc + C.accesses.size
     npairs := npairs + ps.size
     nnamed := nnamed + C.named.size
