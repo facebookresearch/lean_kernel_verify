@@ -598,7 +598,7 @@ def SlotLedger.landedBefore (L : SlotLedger) (ix : TxIndex) (cuts : Array Nat) :
     let c := cuts[rs.role]!
     acc + ix.loadPre[j]![searchFirst ix.loadPos[j]! (· ≥ c)]!
 
-/-- `L.landedBefore ix (meetCuts cuts own)` without building the met cuts (`returnCutsWith`'s
+/-- `L.landedBefore ix (meetCuts cuts own)` without building the met cuts (`groupStep`'s
 scan of a lander's slot asks it for every wait before the first one that blocks). -/
 def SlotLedger.landedBeforeMeet (L : SlotLedger) (ix : TxIndex) (cuts own : Array Nat) : Int := Id.run do
   let mut acc : Int := 0
@@ -858,7 +858,7 @@ def returnCutsBelow (L : Array SlotLedger) (waits : Array (Array WaitPos)) (size
     if !changed then break
   return cutsOf at_
 
-/-- `mayBeforeReturn` as it was computed before `returnCutsWith`, one `returnCuts` (`below`: `returnCutsBelow`) per
+/-- `mayBeforeReturn` as it was computed before `returnCutsChain`, one `returnCuts` (`below`: `returnCutsBelow`) per
 wait in sequence (KV/SelfCheck.lean compares the two). -/
 def mayBeforeReturnRef (L : Array SlotLedger) (waits : Array (Array WaitPos)) (sizes : Array Nat)
     (bytes : Bool := false) (keep : SlotLedger → Bool := fun _ => false) (below : Bool := false) :
@@ -888,6 +888,11 @@ structure ReturnPrep where
   own : Array (Array (Array (Array Nat))) := #[]
   lander : Array Bool := #[]
   ix : Array TxIndex := #[]
+  /-- Per group on a lander's slot (`groupStep`'s scan), whether every role's cut in the own
+  cuts does not decrease from wait to wait, and the waits `i` (ascending) whose phase needs more
+  bytes than land before their own cuts alone (`landedBeforeMeet` without `cuts`). -/
+  ownMono : Array (Array Bool) := #[]
+  short : Array (Array (Array Nat)) := #[]
 
 /-- First index `i < n` satisfying `p`, by `searchFirst`'s bisection (the same probes:
 `searchFirst xs q` is `searchFirstIdx xs.size (q xs[·]!)`). -/
@@ -900,52 +905,106 @@ structure ReturnPrep where
     if p mid then hi := mid else lo := mid + 1
   return lo
 
-/-- `returnCuts L ws sizes role pos bytes own ix` from what `prep` precomputed of `ws` (the same
-rounds, probes and cuts; `own r p` is `prep.own[r][g][i]` for the wait `i` of group `g`, `ix`
-is `prep.ix`): the bytes each wait's phase needs and its own return's cuts are computed once
-per wait instead of at each probe of each round, and the scan of a lander's slot reads them
-in place, without copying the waits or meeting the cuts. -/
-def returnCutsWith (L : Array SlotLedger) (ws : WaitsBySlot) (sizes : Array Nat) (prep : ReturnPrep)
-    (role pos : Nat) (bytes : Bool := false) : Array Nat := Id.run do
-  let mut cuts := sizes.modify role fun _ => pos
-  for _ in [0:ws.foldl (fun n r => r.foldl (fun n x => n + x.2.size) n) 1] do
-    let mut changed := false
-    for r in [0:ws.size] do
-      let groups := ws[r]!
-      for g in [0:groups.size] do
-        let (s, xs) := groups[g]!
-        let l := L[s]!
-        let before := l.arrivedBefore cuts
-        let landed := if bytes then l.landedBefore prep.ix[s]! cuts else 0
-        let ka := prep.arrivals[r]![g]!
-        let kb := if bytes then prep.needed[r]![g]! else #[]
-        let first := searchFirstIdx xs.size fun i => before < ka[i]! || (bytes && landed < kb[i]!)
-        let i := if !(bytes && prep.lander[s]!) then first else Id.run do
-          let own := prep.own[r]![g]!
-          for i in [0:first] do
-            if l.landedBeforeMeet prep.ix[s]! cuts own[i]! < kb[i]! then return i
-          return first
-        match xs[i]? with
-        | some (p, _) =>
-          if p < cuts[r]! then
-            cuts := cuts.modify r fun _ => p
-            changed := true
-        | none => pure ()
-    if !changed then break
-  return cuts
+/-- One step of `returnCuts` for slot group `g` of role `r` (`ws[r][g] = (s, xs)`), from what `prep`
+precomputed of `ws` (`own r p` is `prep.own[r][g][i]` for the wait `i` of the group, `ix` is
+`prep.ix`): the position of the first of the group's waits that may block under `cuts` (with
+`bytes`, the first one on a lander's slot whose bytes may be missing), if any. The bytes each
+wait's phase needs and its own return's cuts are computed once per wait instead of at each
+probe, and the scan of a lander's slot reads them in place, without meeting the cuts. -/
+def groupStep (L : Array SlotLedger) (ws : WaitsBySlot) (prep : ReturnPrep) (cuts : Array Nat) (bytes : Bool)
+    (r g : Nat) : Option Nat :=
+  let (s, xs) := ws[r]![g]!
+  let l := L[s]!
+  let before := l.arrivedBefore cuts
+  let landed := if bytes then l.landedBefore prep.ix[s]! cuts else 0
+  let ka := prep.arrivals[r]![g]!
+  let kb := if bytes then prep.needed[r]![g]! else #[]
+  let first := searchFirstIdx xs.size fun i => before < ka[i]! || (bytes && landed < kb[i]!)
+  let i := if !(bytes && prep.lander[s]!) then first else Id.run do
+    let own := prep.own[r]![g]!
+    let ix := prep.ix[s]!
+    let scan (lo hi : Nat) : Option Nat := Id.run do
+      for i in [lo:hi] do
+        if l.landedBeforeMeet ix cuts own[i]! < kb[i]! then return some i
+      return none
+    if !prep.ownMono[r]![g]! then return (scan 0 first).getD first
+    -- Per role j landing on the slot, the first wait from which its own cut is at least its cut:
+    -- before every such wait, the met cuts are the own cuts (`short` decides the wait); from the
+    -- last one on, they are `cuts`, whose landed bytes cover every wait before `first`.
+    let ts := (Array.range l.roles.size).filterMap fun j =>
+      if ix.loadPos[j]!.isEmpty then none else
+        let q := l.roles[j]!.role
+        some (searchFirstIdx first fun i => own[i]![q]! ≥ cuts[q]!)
+    let lo := ts.foldl min first
+    let hi := ts.foldl max 0
+    match prep.short[r]![g]![0]? with
+    | some i => if i < lo then return i
+    | none => pure ()
+    return (scan lo (min hi first)).getD first
+  xs[i]?.map (·.1)
 
-/-- `xs.map f`, the elements in parallel tasks of `chunk` elements each (`parMap` over the chunks:
-the same values). -/
-def parMapChunked {α β : Type} (f : α → β) (xs : Array α) (chunk : Nat := 16) : Array β :=
-  let n := max chunk 1
-  let parts := (Array.range ((xs.size + n - 1) / n)).map fun c => xs.extract (c * n) (c * n + n)
-  (parMap (fun part => part.map f) parts).flatten
+/-- Per role `q`, the slot groups `(r, g)` of `ws` whose `groupStep` reads `q`'s cut: those on a
+slot `q` has an entry of (arrivals or landings). -/
+def readers (L : Array SlotLedger) (ws : WaitsBySlot) (n : Nat) : Array (Array (Nat × Nat)) := Id.run do
+  let mut out := Array.replicate n #[]
+  for r in [0:ws.size] do
+    for g in [0:ws[r]!.size] do
+      for rs in L[ws[r]![g]!.1]!.roles do
+        out := out.modify rs.role (·.push (r, g))
+  return out
+
+/-- `returnCuts L ws sizes role p bytes own ix` (`groupStep`'s `prep`) for each position `p` of
+`ps`, the positions of some of `role`'s waits in descending order: per role, the first trace
+position from which every event surely follows the return of the wait at `p`.
+
+`returnCuts` lowers the cuts from `sizes` with `role` at `p`, `x ↦ x ⊓ G x` for the
+monotone `G` of `groupStep` (fewer events before the cuts block earlier waits), round by round
+until nothing changes: the greatest fixpoint below its start. That fixpoint grows with `p`, so
+the fixpoint for `p` is also the greatest one below the fixpoint of the position after it in
+`ps` met with `role` at `p` (which lies between them), and any order of steps that repeats a
+group's step after a cut it reads changed reaches it. So each position starts from the
+previous fixpoint and repeats only the steps of the groups that read a lowered cut
+(`readers`), where `returnCuts` repeats every group's step in every round from the start. -/
+def returnCutsChain (L : Array SlotLedger) (ws : WaitsBySlot) (sizes : Array Nat) (prep : ReturnPrep)
+    (rd : Array (Array (Nat × Nat))) (role : Nat) (ps : Array Nat) (bytes : Bool := false) :
+    Array (Array Nat) := Id.run do
+  -- flat ids of the groups, for the queue's membership
+  let base : Array Nat := ws.foldl (init := #[0]) fun acc gs => acc.push (acc.back! + gs.size)
+  let total := base.back!
+  let all : Array (Nat × Nat) := (Array.range ws.size).flatMap fun r => (Array.range ws[r]!.size).map (r, ·)
+  let mut prev := sizes
+  let mut out : Array (Array Nat) := Array.emptyWithCapacity ps.size
+  for pos in ps do
+    let mut cuts := prev.modify role fun c => min c pos
+    let mut queue : Array (Nat × Nat) :=
+      if out.isEmpty then all else if cuts[role]! < prev[role]! then rd[role]! else #[]
+    let mut queued : Array Bool := Array.replicate total false
+    for (r, g) in queue do
+      queued := queued.set! (base[r]! + g) true
+    let mut head := 0
+    -- every step lowers a cut to one of its role's wait positions or queues nothing
+    for _ in [0:total * (ws.foldl (fun n gs => gs.foldl (fun n x => n + x.2.size) n) 1) + 1] do
+      if head ≥ queue.size then break
+      let (r, g) := queue[head]!
+      head := head + 1
+      queued := queued.set! (base[r]! + g) false
+      if let some p := groupStep L ws prep cuts bytes r g then
+        if p < cuts[r]! then
+          cuts := cuts.modify r fun _ => p
+          for (r', g') in rd[r]! do
+            if !queued[base[r']! + g']! then
+              queued := queued.set! (base[r']! + g') true
+              queue := queue.push (r', g')
+    prev := cuts
+    out := out.push cuts
+  return out
 
 /-- Per wait of `waits` (indexed alike), the arrivals of each entry of its slot's `roles`
 that may precede its return (`returnCuts`), for `SlotLedger.needsWith`; empty on a slot
 with at most one arriving role, where they add nothing to `needs`, unless `keep` holds for
-the slot (P1-2's `all` credit reads them there too). Each wait's cuts are `returnCutsWith`'s,
-from one `ReturnPrep`, the waits in parallel tasks; `ref`: `mayBeforeReturnRef`; `below`: the
+the slot (P1-2's `all` credit reads them there too). Each wait's cuts are `returnCutsChain`'s,
+from one `ReturnPrep`, a chain per role (its waits in descending position), the roles in
+parallel tasks; `ref`: `mayBeforeReturnRef`; `below`: the
 cuts from below (`returnCutsBelow`, through `mayBeforeReturnRef`). -/
 def mayBeforeReturn (L : Array SlotLedger) (waits : Array (Array WaitPos)) (sizes : Array Nat)
     (bytes : Bool := false) (keep : SlotLedger → Bool := fun _ => false) (ref : Bool := false)
@@ -957,28 +1016,55 @@ def mayBeforeReturn (L : Array SlotLedger) (waits : Array (Array WaitPos)) (size
   let prep0 : ReturnPrep :=
     { arrivals := ws.map (·.map fun (s, xs) => xs.map fun (_, k) => k * L[s]!.count), lander, ix,
       needed := if !bytes then #[] else ws.map (·.map fun (s, xs) => xs.map fun (_, k) => L[s]!.bytesNeeded ix[s]! k) }
-  -- the cuts of each wait's own return on a lander's slot (without bytes), in parallel
+  let rd := readers L ws sizes.size
+  -- per role, the cuts after the given waits `(slot group, index in it, position)`, by
+  -- `returnCutsChain` in descending position, the roles in parallel
+  let chains (prep : ReturnPrep) (bytes : Bool) (sel : Array (Array (Nat × Nat × Nat))) :
+      Array (Array ((Nat × Nat × Nat) × Array Nat)) :=
+    parMap (fun r =>
+      let xs := sel[r]!.qsort (fun a b => a.2.2 > b.2.2)
+      xs.zip (returnCutsChain L ws sizes prep rd r (xs.map (·.2.2)) bytes)) (Array.range sel.size)
+  -- the cuts of each wait's own return on a lander's slot (without bytes)
   let own : Array (Array (Array (Array Nat))) := if !bytes then #[] else
-    let jobs := ws.zipIdx.flatMap fun (groups, r) => groups.zipIdx.flatMap fun ((s, xs), g) =>
-      if lander[s]! then xs.zipIdx.map fun ((p, _), i) => (r, g, i, p) else #[]
-    let cuts := parMapChunked (fun (r, _, _, p) => returnCutsWith L ws sizes prep0 r p) jobs
+    let sel := ws.map fun groups => groups.zipIdx.flatMap fun ((s, xs), g) =>
+      if lander[s]! then xs.zipIdx.map fun ((p, _), i) => (g, i, p) else #[]
     Id.run do
       let mut out := ws.map (·.map fun (s, xs) => if lander[s]! then Array.replicate xs.size #[] else #[])
-      for ((r, g, i, _), c) in jobs.zip cuts do
-        out := out.modify r (·.modify g (·.set! i c))
+      for (cs, r) in (chains prep0 false sel).zipIdx do
+        for ((g, i, _), c) in cs do
+          out := out.modify r (·.modify g (·.set! i c))
       return out
-  let prep := { prep0 with own }
-  let jobs := waits.zipIdx.flatMap fun (xs, r) => xs.map fun (p, s, _) => (r, p, s)
-  let res := parMapChunked (fun (r, p, s) =>
-    let l := L[s]!
-    if (l.roles.filter (!·.arrivals.isEmpty)).size ≤ 1 && !keep l then #[] else
-    let cuts := returnCutsWith L ws sizes prep r p bytes
-    l.roles.map fun rs => rs.arrivedBefore cuts[rs.role]!) jobs
-  Id.run do
-    let mut out : Array (Array (Array Int)) := waits.map fun xs => Array.emptyWithCapacity xs.size
-    for ((r, _, _), m) in jobs.zip res do
-      out := out.modify r (·.push m)
+  -- per lander group, whether the own cuts grow from wait to wait, and the waits whose bytes
+  -- fall short already before their own cuts
+  let ownMono := if !bytes then #[] else ws.mapIdx fun r groups => groups.mapIdx fun g (s, xs) =>
+    lander[s]! && (List.range (xs.size - 1)).all fun i =>
+      let (a, b) := (own[r]![g]![i]!, own[r]![g]![i + 1]!)
+      (List.range a.size).all fun q => a[q]! ≤ b[q]!
+  let short := if !bytes then #[] else ws.mapIdx fun r groups => groups.mapIdx fun g (s, xs) =>
+    if !lander[s]! then #[] else
+      let l := L[s]!
+      let kb := prep0.needed[r]![g]!
+      (Array.range xs.size).filter fun i =>
+        let o := own[r]![g]![i]!
+        l.landedBeforeMeet ix[s]! o o < kb[i]!
+  let prep := { prep0 with own, ownMono, short }
+  -- the waits whose slot has two arriving roles (or `keep`), by role: (group, index, position)
+  let gidx : Array (Std.HashMap Nat Nat) := ws.map fun gs => gs.zipIdx.foldl (init := {}) fun m ((s, _), g) => m.insert s g
+  let sel := waits.zipIdx.map fun (xs, r) => Id.run do
+    let mut out := #[]
+    let mut seen : Array Nat := Array.replicate ws[r]!.size 0  -- per group, waits so far
+    for (p, s, _) in xs do
+      let g := gidx[r]![s]!
+      let l := L[s]!
+      if (l.roles.filter (!·.arrivals.isEmpty)).size > 1 || keep l then out := out.push (g, seen[g]!, p)
+      seen := seen.modify g (· + 1)
     return out
+  let cutsAt : Array (Std.HashMap Nat (Array Nat)) := (chains prep bytes sel).map fun cs =>
+    cs.foldl (init := {}) fun m ((_, _, p), c) => m.insert p c
+  waits.zipIdx.map fun (xs, r) => xs.map fun (p, s, _) =>
+    match cutsAt[r]![p]? with
+    | some cuts => L[s]!.roles.map fun rs => rs.arrivedBefore cuts[rs.role]!
+    | none => #[]
 
 /-- Grow per-role trace prefixes `done` that surely happened before some event to a
 fixpoint: a wait inside them returned, so its slot completed its phase bound k, and every
@@ -1777,6 +1863,28 @@ def ledger (h : Host) (c : ClusterTrace) (precise : Bool := false) (ref : Bool :
   let landings := fin.foldl (init := Array.replicate n #[]) fun acc l =>
     l.roles.foldl (init := acc) fun acc rs => if rs.lander then acc.modify rs.role (· ++ rs.tx.map (·.pos)) else acc
   let landings := landings.map fun ps => ps.qsort (· < ·)
+  -- One closure per run of a role's landings with no wait or arrive event of the role between
+  -- them, at its first landing (`ref`: one per landing): the closures before them differ only in
+  -- the role's own prefix, which holds the same waits and arrivals, so every slot completed the
+  -- same phases before them (`completedUpTo`), and every landing of the run has the same floor.
+  let syncAt (r p : Nat) : Bool :=
+    match ((roles[r]?.bind (·.events[p]?)).map (·.ev) : Option Ev) with
+    | some (Ev.wait ..) | some (Ev.arrive ..) => true
+    | _ => false
+  let runStarts (r : Nat) (ps : Array Nat) : Array Nat := Id.run do
+    let mut out : Array Nat := Array.emptyWithCapacity ps.size
+    let mut last : Option Nat := none
+    for p in ps do
+      match last with
+      | none => out := out.push p
+      | some q =>
+        if Nat.any (p - (q + 1)) (fun d _ => syncAt r (q + 1 + d)) then out := out.push p
+      last := some p
+    return out
+  let reps : Array (Array Nat) :=
+    if ref then landings else (Array.range n).map fun r => runStarts r landings[r]!
+  -- the closure of the run of the landing at position `p` of role `r` (its last rep at or before `p`)
+  let runOf (r p : Nat) : Nat := searchFirst reps[r]! (· > p) - 1
   -- Sequential and phase-ordered contents (module doc) of the slots without lockstep contents
   let unsplit := fin.zipIdx.filter fun (l, _) => l.used && 0 < l.lockstep && l.contents.isNone
   let mayS := if unsplit.isEmpty then #[] else
@@ -1793,11 +1901,24 @@ def ledger (h : Host) (c : ClusterTrace) (precise : Bool := false) (ref : Bool :
       f.set! i { l with sequential, phased := !sequential && l.phasedWith (l.floorIn bounds i hbAt) }
   -- (the landers' floors: the cuts from below, `returnCutsBelow`)
   let mayF := if landings.all (·.isEmpty) then #[] else mayBeforeReturn fin bounds sizes (bytes := true) (below := true)
-  let hb := parMap (fun r => if landings[r]!.isEmpty then #[] else surelyBeforeAll fin bounds false r landings[r]! mayF)
+  let hb := parMap (fun r => if reps[r]!.isEmpty then #[] else surelyBeforeAll fin bounds false r reps[r]! mayF)
     (Array.range n)
-  let floor (i r p : Nat) : Int := completedUpTo bounds (hb[r]![searchFirst landings[r]! (· ≥ p)]!).1 i
+  -- `f r p` for every landing of `rs`, once per run of landings (`f` is constant on runs)
+  let perRun (f : Nat → Nat → Int) (rs : RoleSlot) : Array Int := Id.run do
+    let mut out := Array.emptyWithCapacity rs.tx.size
+    let mut last : Option (Nat × Int) := none
+    for x in rs.tx do
+      let k := runOf rs.role x.pos
+      let v := match last with
+        | some (k', v) => if k' == k then v else f rs.role x.pos
+        | none => f rs.role x.pos
+      last := some (k, v)
+      out := out.push v
+    return out
+  let floor (i r p : Nat) : Int := completedUpTo bounds (hb[r]![runOf r p]!).1 i
   let used := (fin.zipIdx.filter (·.1.used)).map (·.2)
-  let attributed (i : Nat) (fl : Nat → Nat → Int) : SlotLedger :=
+  -- slot `i` with every lander's landings given the floors `fl rs` (one per landing)
+  let attributed (i : Nat) (fl : RoleSlot → Array Int) : SlotLedger :=
     let l := fin[i]!
     SlotLedger.attribute { l with staticWaiters := ((sw[l.slot.bar]!).map (· + l.slot.cta * nr)).filter
                                     (reachOk · l.slot.bar l.slot.idx),
@@ -1805,7 +1926,7 @@ def ledger (h : Host) (c : ClusterTrace) (precise : Bool := false) (ref : Bool :
                                     (skipped · l.slot.bar),
                                   initDeclared := inited[l.slot.bar]!, converged,
                                   roles := l.roles.map fun rs => if !rs.lander then rs else
-                                    { rs with tx := rs.tx.map fun x => { x with floor := fl rs.role x.pos } } }
+                                    { rs with tx := rs.tx.zipWith (fun x f => { x with floor := f }) (fl rs) } }
   -- Phase-ordered contents through landings (module doc): the slots still without contents,
   -- with the order of the landings whose phases the landers' attribution in `out` proved (P0-2
   -- only: the P1 specs do not read `phased`)
@@ -1825,7 +1946,7 @@ def ledger (h : Host) (c : ClusterTrace) (precise : Bool := false) (ref : Bool :
       if arrives[r]!.isEmpty then #[] else surelyBeforeAll fin bounds false r arrives[r]! mayS (lands := lands)
     let hbAt (r p : Nat) : Array Nat := ((hbL[r]?.bind (·[searchFirst arrives[r]! (· ≥ p)]?)).map (·.1)).getD #[]
     return (out.zip used).map fun (l, i) => if !open_ l then l else { l with phased := l.phasedWith (l.floorIn bounds i hbAt) }
-  let first := used.map fun i => attributed i (floor i)
+  let first := used.map fun i => attributed i (perRun (floor i))
   if !first.any (·.txUndecided) then return throughLandings first
   -- Landers across rounds (module doc): candidate phases for the slots not decided, the
   -- happens-before they induce with the phases of the slots whose attribution holds, and
@@ -1854,13 +1975,13 @@ def ledger (h : Host) (c : ClusterTrace) (precise : Bool := false) (ref : Bool :
       if !rs.lander || !on.contains i then #[] else
         (rs.tx.filter (·.bytes > 0)).map fun x => (puts.getD (i, rs.role, x.pos) 0, x.pos)
     let hb2 := parMap (fun r =>
-      if landings[r]!.isEmpty then #[] else surelyBeforeAll fin bounds false r landings[r]! mayF (lands := lands))
+      if reps[r]!.isEmpty then #[] else surelyBeforeAll fin bounds false r reps[r]! mayF (lands := lands))
       (Array.range n)
-    let floor2 (i r p : Nat) : Int := completedUpTo bounds (hb2[r]![searchFirst landings[r]! (· ≥ p)]!).1 i
-    let holds (i : Nat) : Bool := fin[i]!.roles.all fun rs => !rs.lander || rs.tx.all fun x =>
-      floor2 i rs.role x.pos ≥ puts.getD (i, rs.role, x.pos) 0 - 1
+    let floor2 (i r p : Nat) : Int := completedUpTo bounds (hb2[r]![runOf r p]!).1 i
+    let holds (i : Nat) : Bool := fin[i]!.roles.all fun rs => !rs.lander ||
+      (rs.tx.zip (perRun (floor2 i) rs)).all fun (x, f) => f ≥ puts.getD (i, rs.role, x.pos) 0 - 1
     if !known.all holds then break
-    let second := cand.map fun i => (i, attributed i fun r p => puts.getD (i, r, p) 1 - 1)
+    let second := cand.map fun i => (i, attributed i fun rs => rs.tx.map fun x => puts.getD (i, rs.role, x.pos) 1 - 1)
     let bad := second.filter fun (i, a) => !holds i || !decide a.TxOk
     if bad.isEmpty then
       out := used.zipIdx.map fun (i, j) => ((second.find? (·.1 == i)).map (·.2)).getD first[j]!

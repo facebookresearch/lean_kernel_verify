@@ -312,6 +312,14 @@ First public release.
   its lanes' offsets as arithmetic runs (`lean/KV/Offs.lean`: `Offs.ofArray` cuts them
   greedily, `Offs.toList` gives them back in lane order, `toList_ofArray`; P0-1 and P0-3 read
   them through `toList`, `∈` and `Offs.all`).
+- The barrier ledger scales to clusters with hundreds of thousands of waits, with the same
+  ledgers: each role's waits get their return cuts in one chain in descending position, each
+  from the greatest fixpoint of the next one (the fixpoint grows with the position), with a
+  worklist that repeats only the steps of the slot groups whose cuts changed
+  (`returnCutsChain`); the scan of a lander's slot for missing bytes bisects for the waits
+  where the cuts bind and reads the others from a table (`groupStep`); the landings of a role
+  between which it has no wait or arrive event share one closure and one floor. The
+  self-check's reference ledger uses the plain computations (`ledger` with `ref`).
 - Lean: P0-1's decision computes a tensor's span and the work item's segment once per
   access instead of once per lane (`Bounds.eventOkB_eq`); P0-3's decision reads only the
   offsets a store writes (`Coverage.writeOkB_iff`, `Coverage.okB_eq`), and its targets and

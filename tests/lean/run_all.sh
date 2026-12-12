@@ -47,7 +47,9 @@
 #    changes 17, 22, 28, 32, 36; written by handoff/make_fixtures.py into $LKV_TEST_OUT/gen/handoff)
 #    against handoff/expected.txt (P0-1..P0-5) and handoff/expected_messages.txt.
 # 7. fast_paths.lean: the evaluator's lane loops give what the zips and lane-state loops they
-#    replace give, on synthetic operands. Self-checks (lean/KV/SelfCheck.lean, written after the
+#    replace give, on synthetic operands, and the barrier ledger's cuts (`mayBeforeReturn`: the
+#    warm-started chains and the scan of a lander's slot) and `TxIndex.landed` over landing runs
+#    give what their reference helpers give, on synthetic slot ledgers. Self-checks (lean/KV/SelfCheck.lean, written after the
 #    checks by emit_lean.py --with-selfcheck, so in the same Lean run) on every fixture of
 #    2.-6.: on every input, the evaluation (CTAs in parallel
 #    tasks, the fast lane loops) gives the same run, event by event, as the sequential one with

@@ -77,4 +77,101 @@ def maskAgrees (n seed : Nat) : Bool :=
 
 #guard (List.range 5).all fun seed => maskAgrees (20 + 37 * seed) seed
 
+/-! ## The barrier ledger's fast paths
+
+`mayBeforeReturn` (the cuts of every wait's return, by one `ReturnPrep` and a warm-started
+chain per role, with the scan of a lander's slot) against `mayBeforeReturnRef` (one
+`returnCuts` fixpoint per wait, scanning every wait of a group), on synthetic slot ledgers:
+random arrivals, waits, expectations and landing runs, which reach the cases of the scan that
+the kernels of the fixtures do not (a wait that the bytes of its own return's cuts leave short,
+a cut inside a landing run). `keep` holds, so a slot with one arriving role is compared too. -/
+
+/-- `n` pseudo-random naturals below `m`. -/
+def nats (n m seed : Nat) : Array Nat := Id.run do
+  let mut out := #[]
+  let mut s := next (seed + 1)
+  for _ in [0:n] do
+    out := out.push (if m == 0 then 0 else s % m)
+    s := next s
+  return out
+
+/-- A wait of phase `phase` at position `pos`. -/
+def wr (pos : Nat) (phase : Int) : WaitRec :=
+  { (default : WaitRec) with pos := pos, phase := phase, minPhase := phase, assumedPhase := phase, parity := (phase - 1) % 2, lockPhase := phase }
+
+/-- Two synthetic slot ledgers of `nr` roles and the waits on them, from `seed`: on the first
+slot each role either lands (runs of up to three landings at consecutive positions, before and
+after the middle of its trace: a lander, which neither arrives nor waits there) or arrives,
+expects bytes and waits of growing phase; on the second slot the landers wait in the middle of
+their trace and the other roles arrive right after each of their waits, so that a landing role's
+cut is the one its own wait on the second slot gives (the release of a waiter), and the bytes
+of its later runs lie behind the return of the waits that need them. -/
+def slotsOf (nr size count seed : Nat) : Array SlotLedger × Array (Array (Nat × Nat × Int)) := Id.run do
+  let mid := size / 2
+  let mut roles : Array RoleSlot := #[]
+  let mut rel : Array RoleSlot := #[]
+  let mut waits : Array (Array (Nat × Nat × Int)) := Array.replicate nr #[]
+  let mut arrivals : Int := 0
+  let mut relArrivals : Int := 0
+  for r in [0:nr] do
+    let pick := nats 8 size (seed + 13 * r)
+    let lander := pick[0]! % 3 == 0
+    let mut as : Array (Nat × Int) := #[]
+    let mut ws : Array WaitRec := #[]
+    let mut tx : Array TxRec := #[]
+    let mut relAs : Array (Nat × Int) := #[]
+    let mut relWs : Array WaitRec := #[]
+    let mut n : Int := 0
+    let mut rn : Int := 0
+    let mut phase : Int := 1
+    for p in [0:size] do
+      let k := pick[p % 8]! % 5
+      if lander then
+        -- a landing, none over the middle
+        if k < 2 && p + 3 < size && (p + 3 ≤ mid || mid < p) then
+          tx := tx.push { load := true, bytes := 16 * (1 + (k : Int)), loc := "f:1", arrivedBefore := 0, pos := p }
+      else if k < 2 then
+        as := as.push (p, n + 1)
+        n := n + 1
+      else if k == 2 then
+        tx := tx.push { load := false, bytes := 32 * (1 + ((p % 3 : Nat) : Int)), loc := "f:2", arrivedBefore := n, pos := p }
+      else if k == 3 && !ws.any (·.pos + 1 == p) && p + 1 < size then
+        ws := ws.push (wr p phase)
+        waits := waits.modify r (·.push (p, 0, phase))
+        phase := phase + 1
+        -- the release of the landers, right after the wait
+        relAs := relAs.push (p + 1, rn + 1)
+        rn := rn + 1
+    if lander then
+      -- the lander's wait for that release, between its runs
+      relWs := relWs.push (wr mid 1)
+      waits := waits.modify r (·.push (mid, 1, 1))
+    arrivals := arrivals + n
+    relArrivals := relArrivals + rn
+    roles := roles.push { role := r, waits := ws, arrivals := as, tx := tx, firstCommit := none }
+    rel := rel.push { role := r, waits := relWs, arrivals := relAs, tx := #[], firstCommit := none }
+  let mk (rs : Array RoleSlot) (cnt arr : Int) : SlotLedger := Id.run do
+    let expectBytes := rs.foldl (init := (0 : Int)) fun a x => a + (x.tx.filter (!·.load)).foldl (fun b y => b + y.bytes) 0
+    let tmaBytes := rs.foldl (init := (0 : Int)) fun a x => a + (x.tx.filter (·.load)).foldl (fun b y => b + y.bytes) 0
+    return { (default : SlotLedger) with count := cnt, used := true, arrivals := arr, roles := rs, expectBytes := expectBytes, tmaBytes := tmaBytes }
+  return (#[mk roles (count : Int) arrivals, mk rel 1 relArrivals], waits)
+
+/-- The fast cuts and the reference's agree on the synthetic ledger of `seed`. -/
+def cutsAgree (nr size count seed : Nat) : Bool :=
+  let (Ls, waits) := slotsOf nr size count seed
+  let sizes : Array Nat := Array.replicate nr size
+  let keep : SlotLedger → Bool := fun _ => true
+  mayBeforeReturn Ls waits sizes true keep == mayBeforeReturnRef Ls waits sizes true keep
+
+#guard (List.range 40).all fun seed => cutsAgree 3 10 2 seed
+#guard (List.range 40).all fun seed => cutsAgree 4 12 1 (seed + 100)
+#guard (List.range 20).all fun seed => cutsAgree 2 14 3 (seed + 200)
+-- counts the arrivals of every role are needed for: the waits whose phase the bytes of their
+-- own return's cuts leave short, which the scan of a lander's slot reads off `short`
+#guard (List.range 40).all fun seed => cutsAgree 3 10 6 (seed + 300)
+#guard (List.range 40).all fun seed => cutsAgree 4 12 8 (seed + 400)
+#guard (List.range 40).all fun seed => cutsAgree 2 16 4 (seed + 500)
+
+
+
 end KV.FastPaths

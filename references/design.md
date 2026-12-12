@@ -189,11 +189,15 @@ UNDECIDED; an instruction without a row of the PTX op table is an error, ERROR).
   searches in parallel Lean tasks (`parMap`, proved equal to `Array.map`;
   `scripts/run_lean_check.sh` gives lean `LKV_LEAN_THREADS` threads, which `lkv.py` sets to
   its CPUs divided by `--jobs`, at least 2). The barrier ledger (`Ledger.lean`) computes what
-  its rounds state with shortcuts the self-check compares with the plain computation: each
-  wait's return cuts from tables of what does not depend on the cuts (`returnCutsWith`), the
-  arrivals that may precede a wait that repeats a parity from least-fixpoint cuts grown
-  position by position (`mayPrecedeCuts`), completions looked up per role and slot
-  (`completedInIx`), and the waits, slots and closures of a round in parallel tasks.
+  its rounds state with shortcuts the self-check compares with the plain computation: the
+  return cuts of a role's waits in one chain in descending position, each from the greatest
+  fixpoint of the next one, repeating only the steps of the slot groups whose cuts changed
+  (`returnCutsChain`; the scan of a lander's slot for missing bytes reads tables of what does
+  not depend on the cuts, `groupStep`), the arrivals that may precede a wait that repeats a
+  parity from least-fixpoint cuts grown position by position (`mayPrecedeCuts`), completions
+  looked up per role and slot (`completedInIx`), one closure per run of a role's
+  landings with no wait or arrive event between them (the same floor), and the slots and
+  closures of a round and the roles' chains in parallel tasks.
   `lean/KV/SelfCheck.lean` (`emit_lean.py
   --selfcheck`, `tests/lean/run_all.sh` step 6) compares, on every fixture input, the
   evaluation with the sequential one that uses the reference loops (the same role order,
