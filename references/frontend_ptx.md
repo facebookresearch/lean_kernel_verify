@@ -1493,7 +1493,9 @@ that a pointer stepped beside the loop counter indexes), and the store sources a
 async-proxy landings they are checked against take them too, met with their own
 (`bulk._range_iv`: a loop counter i >= 0 makes LLVM's i srem 2^j lie in [0, 2^j), so an
 epilogue staging buffer indexed by the tile counter misses tcgen05.alloc's slot; the
-pruning keeps the sources' own bounds). Against a store source with
+pruning keeps the sources' own bounds; they only narrow static bounds: a source or
+landing without static bounds of its own stays checked per input, below, whatever its
+induction footprint). Against a store source with
 static bounds that is checked statically; one without static bounds (an offset from a loop-carried slot or a
 parameter, as in the CuTe NVFP4 backward's epilogue) is checked on each input, by P1-2
 alone: its `bulk_store` lists those bytes of its symbol in `misses` (`kir.md` change

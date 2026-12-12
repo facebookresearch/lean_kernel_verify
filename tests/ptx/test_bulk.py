@@ -411,10 +411,36 @@ LOOP:
         f = p12(self.BODY)
         self.assertEqual((f.refusals, f.p1), ([], ["P1-2"]))
         self.assertEqual(kir_errors(f), [])
-        # i taken from a parameter: no bound, the source may reach the object
+        # i taken from a parameter: no static bound, so the source is checked per input,
+        # the object in its misses (its induction footprint only narrows static bounds)
         f = p12(self.BODY.replace("shl.b32 %r41, %r40, 1;", "shl.b32 %r41, %r30, 1;"))
-        self.assertIn("P1-2: an mbarrier object may overlap a bulk store's shared-memory "
-                      "source", refusal(f))  # fmt: skip
+        self.assertEqual((f.refusals, f.p1, kir_errors(f)), ([], ["P1-2"], []))
+        (store,) = events(f, "bulk_store")
+        self.assertIn(
+            {"lo": 8, "hi": 16, "what": "an mbarrier object"}, store["misses"]
+        )
+
+    def test_induction_bounds_only_narrow(self) -> None:
+        # a source without static bounds is checked per input (its misses) even where its
+        # induction footprint is finite: that footprint (here smem [-2^29, 2^29), as the
+        # counters' types allow) may cover an object no input's bytes reach
+        class Tr:
+            iv_steps = {"i": 1}
+
+            def iv_bounds(self, e):
+                return None
+
+            def _footprint(self, a, nbytes, iv):
+                return ("%s:smem", -(1 << 29), 1 << 29)
+
+        self.assertIsNone(bulk._range_iv(Tr(), None, 2048, None))
+        # with static bounds, met with them
+        self.assertEqual(bulk._range_iv(Tr(), None, 2048, (16384, 1 << 30)),
+                         (16384, 1 << 29))  # fmt: skip
+        Tr._footprint = lambda self, a, nbytes, iv: None
+        self.assertEqual(
+            bulk._range_iv(Tr(), None, 2048, (16384, 18432)), (16384, 18432)
+        )
 
 
 class RuntimeLanes(unittest.TestCase):

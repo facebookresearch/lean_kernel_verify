@@ -506,13 +506,16 @@ def _range_iv(tr, a, nbytes: int, iv):
     """iv (_range) met with the footprint over the basic induction variables' bounds
     (interp's Translator.iv_bounds, which records the use: a loop counter i >= 0 makes
     LLVM's i srem 2^j lie in [0, 2^j)), for _check_fixed only: the bytes written outside
-    the events are checked against these finer intervals, pruning keeps _range's."""
-    if not tr.iv_steps:
+    the events are checked against these finer intervals, pruning keeps _range's. Only a
+    narrowing: without static bounds (iv None) the bytes stay checked per input (_misses),
+    whatever their induction footprint (an over-approximation, as wide as the counters'
+    types allow, that may cover an object no input's bytes reach)."""
+    if not tr.iv_steps or iv is None:
         return iv
     fp = tr._footprint(a, nbytes, tr.iv_bounds)
     r = (fp[1], fp[2]) if fp is not None and len(fp) == 3 else None
-    if r is None or iv is None:
-        return r or iv
+    if r is None:
+        return iv
     return max(iv[0], r[0]), min(iv[1], r[1])
 
 
