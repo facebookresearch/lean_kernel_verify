@@ -1,0 +1,27 @@
+{
+  "kir_version": 1,
+  "kernel": "affine_signs",
+  "source": "tests/lean/affine_signs.kir.json",
+  "ir": "ttgir",
+  "grid": [
+    {"e": "const", "v": 1, "w": 32},
+    {"e": "const", "v": 1, "w": 32},
+    {"e": "const", "v": 1, "w": 32}
+  ],
+  "params": [{"name": "N", "type": "i32"}, {"name": "S", "type": "i32"}],
+  "tensors": [
+    {"name": "inp", "kind": "global", "elem_bytes": 4, "shape": [{"e": "var", "name": "N", "w": 32}], "strides": [{"e": "const", "v": 1, "w": 32}], "segments": null, "role": "input", "metadata": false},
+    {"name": "out", "kind": "global", "elem_bytes": 4, "shape": [{"e": "var", "name": "N", "w": 32}], "strides": [{"e": "const", "v": 1, "w": 32}], "segments": null, "role": "output", "metadata": false}
+  ],
+  "barriers": [],
+  "roles": [
+    {"name": "default", "warps": 1, "threads_per_issue": 32, "body": [
+      {"op": "event", "ev": "gload", "tensor": "inp", "loc": "affine_signs.py:5", "offsets": {"t": "ext", "signed": false, "a": {"t": "bin", "o": "add", "shape": [16], "w": 32, "a": {"t": "splat", "shape": [16], "w": 32, "a": {"e": "var", "name": "S", "w": 32}}, "b": {"t": "range", "start": 0, "end": 16, "shape": [16], "w": 32}, "addr": true}, "shape": [16], "w": 64}, "mask": null},
+      {"op": "event", "ev": "gstore", "tensor": "out", "loc": "affine_signs.py:6", "offsets": {"t": "range", "start": 0, "end": 16, "shape": [16], "w": 32}, "mask": {"t": "cmp", "o": "ult", "shape": [16], "w": 1, "a": {"t": "bin", "o": "add", "shape": [16], "w": 32, "a": {"t": "splat", "shape": [16], "w": 32, "a": {"e": "var", "name": "S", "w": 32}}, "b": {"t": "range", "start": 0, "end": 16, "shape": [16], "w": 32}, "addr": true}, "b": {"t": "splat", "shape": [16], "w": 32, "a": {"e": "const", "v": 5, "w": 32}}}}
+    ]}
+  ],
+  "case": {"name": "signs", "inputs": [
+    {"name": "mixed", "params": {"N": 64, "S": -4}},
+    {"name": "nonneg", "params": {"N": 64, "S": 0}}
+  ]}
+}

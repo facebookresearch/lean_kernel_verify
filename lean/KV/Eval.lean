@@ -69,7 +69,10 @@ and returns one event trace per (CTA, role).
   (each proved equal to the core one: `binBV_eq`, `wraps_eq`, `cmpBV_eq`, `bvInt_eq`), and the
   lane loops of tensor expressions and masks build no per-lane state (`mapBin`, `cmpLanes`,
   `bcastData`, `maskedVals`; tests/lean/fast_paths.lean and KV/SelfCheck.lean compare them
-  with the loops they replace, `mapBinRef`, the zips, `bcastDataRef`).
+  with the loops they replace, `mapBinRef`, the zips, `bcastDataRef`). The offsets and mask of
+  a global access come from their affine form and a box of lanes, without a lane loop per node,
+  when they have one whose lanes stay in their widths' signed ranges (`affineOffsets`,
+  `maskBox`; KV/SelfCheck.lean compares them with the lane loops).
 * Clusters (`Kernel.cluster`): consecutive CTAs form a cluster, a CTA's rank in it is
   `x % cx + (y % cy) * cx + (z % cz) * cx * cy`. A barrier event names a slot of a CTA of its
   cluster by rank (`Slot.cta`); a rank outside the cluster is a kernel error (PTX: undefined),
@@ -876,7 +879,8 @@ structure Ctx where
   /-- Count expression nodes and statement executions (KV/Profile.lean); no verdict reads them. -/
   prof : Bool := false
   /-- Evaluate the lane loops of tensor expressions and masks with the reference loops their
-  fast versions replace (`mapBinRef`, the zipped comparison, `bcastDataRef`, the zipped filter):
+  fast versions replace (`mapBinRef`, the zipped comparison, `bcastDataRef`, the zipped filter),
+  and a global access's offsets and mask lane by lane (not `affineOffsets`, `maskBox`):
   KV/SelfCheck.lean compares the two runs; no verdict uses this. -/
   ref : Bool := false
   /-- Record no `overflow` events: the scalar operand of a `splat` none of whose lanes an
@@ -1501,6 +1505,267 @@ where
     if h : i < vals.size then go (i + 1) (if bits[i]! = 1 then acc.push vals[i] else acc) else acc
   termination_by vals.size - i
 
+/-! ## Affine offsets
+
+The offsets of a TMA footprint or a tile access are mostly an affine function of the lane's
+coordinates (a row times a stride plus a column times another), which `evalTExprC` computes node
+by node, one array of lanes per node. `affineLanes` computes them from the affine form when every
+node's lanes stay in its width's signed range, so that no lane wraps and each `BitVec` operation
+is the integer one. -/
+
+/-- An affine tensor value: the lane at coordinates `idx` (row-major in `shape`) holds
+`base + Σ d, coefs[d] * idx[d]`. -/
+structure Aff where
+  base : Int
+  coefs : Array Int
+  shape : Array Nat
+
+/-- The least and the greatest lane value of `a` (`a.shape` without a zero extent). -/
+def Aff.bounds (a : Aff) : Int × Int :=
+  (a.coefs.zip a.shape).foldl (init := (a.base, a.base)) fun (lo, hi) (c, n) =>
+    let span := c * ((n : Int) - 1)
+    if span < 0 then (lo + span, hi) else (lo, hi + span)
+
+/-- Every lane of `a` lies in the signed range of width `w` (at least 2). -/
+def Aff.fits (a : Aff) (w : Nat) : Bool :=
+  let (lo, hi) := a.bounds
+  2 ≤ w && !a.shape.contains 0 && -((BV.half w : Nat) : Int) ≤ lo && hi < ((BV.half w : Nat) : Int)
+
+/-- The lanes of `a`, row-major (the last axis fastest). -/
+def Aff.lanes (a : Aff) : Array Int := Id.run do
+  let d := a.shape.size
+  if d == 0 then return #[a.base]
+  let inner := a.shape[d - 1]!
+  let ci := a.coefs[d - 1]!
+  let rows := a.shape.foldl (· * ·) 1 / inner
+  let mut out : Array Int := Array.emptyWithCapacity (rows * inner)
+  -- the coordinates of the axes but the last, as an odometer, and the value of the row's lane 0
+  let mut idx : Array Nat := Array.replicate (d - 1) 0
+  let mut v := a.base
+  for _ in [0:rows] do
+    let mut x := v
+    for _ in [0:inner] do
+      out := out.push x
+      x := x + ci
+    let mut k := d - 1
+    let mut carry := true
+    while carry && 0 < k do
+      k := k - 1
+      if idx[k]! + 1 < a.shape[k]! then
+        idx := idx.set! k (idx[k]! + 1)
+        v := v + a.coefs[k]!
+        carry := false
+      else
+        v := v - a.coefs[k]! * ((a.shape[k]! : Int) - 1)
+        idx := idx.set! k 0
+  return out
+
+/-- `a` broadcast along `axis` (its extent there 1) to `shape`, as `bcastData` broadcasts its
+lanes. -/
+def Aff.bcast (a : Aff) (axis : Nat) (shape : List Nat) : Aff :=
+  { a with coefs := a.coefs.set! axis 0, shape := shape.toArray }
+
+/-- `a` with extents of 1 inserted or dropped (`bigExtents a.shape.toList = bigExtents shape`):
+the same lanes, row-major, in `shape`. -/
+def Aff.expand (a : Aff) (shape : List Nat) : Aff :=
+  -- the extents other than 1 keep their coefficients, in order
+  let big := (a.coefs.zip a.shape).filter (·.2 != 1) |>.map (·.1)
+  let (coefs, _) := shape.foldl (init := ((#[] : Array Int), 0)) fun (cs, k) n =>
+    if n == 1 then (cs.push 0, k) else (cs.push (big.getD k 0), k + 1)
+  { base := a.base, coefs, shape := shape.toArray }
+
+/-- No `range` in `e`: its lanes are equal. -/
+def TExpr.uniform : TExpr → Bool
+  | .range .. => false
+  | .splat .. | .full .. => true
+  | .bcast a .. | .expand a .. | .ext _ a .. | .trunc a .. => a.uniform
+  | .bin _ a b .. | .cmp _ a b .. => a.uniform && b.uniform
+  | .select c a b .. => c.uniform && a.uniform && b.uniform
+
+/-- The extents other than 1. -/
+def bigExtents (shape : List Nat) : List Nat := shape.filter (· != 1)
+
+/-- The node's shape (the shape of `evalTExprC`'s result). -/
+def TExpr.shapeOf : TExpr → List Nat
+  | .range _ _ shape _ | .splat _ shape _ | .bcast _ _ shape _ | .expand _ _ shape _ | .bin _ _ _ shape _ _
+  | .cmp _ _ _ shape _ | .select _ _ _ shape _ | .full _ shape _ | .ext _ _ shape _ | .trunc _ shape _ _ => shape
+
+/-- `e` lies in the affine fragment `affEval` evaluates, with the shapes and widths
+`evalTExprC` checks: `range` over its one axis, `splat`, `full`, `bcast`, an `expand` that only
+inserts or drops extents of 1, `add` and `sub` of two operands and `mul` of an operand by a
+uniform one (`TExpr.uniform`), each of the result's shape, `ext` and `trunc` from width at least 2
+of the same shape. Then `evalTExprC` throws no shape or width error on `e`. -/
+def TExpr.affine : TExpr → Bool
+  | .range s e shape w => 2 ≤ w && shape == [(e - s).toNat]
+  | .splat _ _ w | .full _ _ w => 2 ≤ w
+  | .bcast a axis shape w => a.affine && a.wd == w && a.shapeOf.length == shape.length &&
+      a.shapeOf.getD axis 0 == 1 && (List.range shape.length).all fun d => d == axis || a.shapeOf[d]? == shape[d]?
+  | .expand a _ shape w => a.affine && a.wd == w && bigExtents a.shapeOf == bigExtents shape
+  | .bin o a b shape w _ =>
+    (match o with | .add | .sub => true | .mul => a.uniform || b.uniform | _ => false) &&
+      a.affine && b.affine && a.wd == w && b.wd == w && a.shapeOf == shape && b.shapeOf == shape
+  | .ext _ a shape w => a.affine && 2 ≤ a.wd && a.wd < w && a.shapeOf == shape
+  | .trunc a shape w _ => a.affine && 2 ≤ w && w < a.wd && a.shapeOf == shape
+  | _ => false
+
+/-- `e` (`TExpr.affine`) as an affine tensor, its `splat` operands evaluated as `evalTExprC`
+evaluates them, in the same order (`quiet`: under no lane `evalTExprC` cares for); `none` as
+soon as a node's lanes may leave its width's signed range (`Aff.fits`), where a lane may wrap. -/
+def affEval (loc : Loc) (quiet : Bool) : TExpr → M (Option Aff)
+  | .range s _ shape w => pure (ok { base := s, coefs := #[1], shape := shape.toArray } w)
+  | .splat a shape w => do
+    let v ← if quiet then withReader (fun c => { c with quiet := true }) (evalExpr loc a) else evalExpr loc a
+    let b ← asW loc v w
+    pure (ok { base := bvInt b, coefs := Array.replicate shape.length 0, shape := shape.toArray } w)
+  | .full v shape w => pure (ok { base := v, coefs := Array.replicate shape.length 0, shape := shape.toArray } w)
+  | .bcast a axis shape w => do
+    let some x ← affEval loc quiet a | return none
+    pure (ok (x.bcast axis shape) w)
+  | .expand a _ shape w => do
+    let some x ← affEval loc quiet a | return none
+    pure (ok (x.expand shape) w)
+  | .bin o a b shape w _ => do
+    let some x ← affEval loc quiet a | return none
+    let some y ← affEval loc quiet b | return none
+    let sh := shape.toArray
+    match o with
+    | .add => pure (ok { base := x.base + y.base, coefs := (x.coefs.zip y.coefs).map fun (p, q) => p + q, shape := sh } w)
+    | .sub => pure (ok { base := x.base - y.base, coefs := (x.coefs.zip y.coefs).map fun (p, q) => p - q, shape := sh } w)
+    | .mul =>
+      let (k, z) := if x.coefs.all (· == 0) then (x.base, y) else (y.base, x)
+      pure (ok { base := k * z.base, coefs := z.coefs.map (k * ·), shape := sh } w)
+    | _ => return none
+  | .ext signed a shape w => do
+    let some x ← affEval loc quiet a | return none
+    -- a zero extension keeps the signed value of a non-negative lane only
+    if !signed && x.bounds.1 < 0 then return none
+    pure (ok { x with shape := shape.toArray } w)
+  | .trunc a shape w _ => do
+    let some x ← affEval loc quiet a | return none
+    pure (ok { x with shape := shape.toArray } w)
+  | _ => return none
+where
+  ok (a : Aff) (w : Nat) : Option Aff := if a.fits w then some a else none
+
+/-- A box of lanes of `shape`: along each axis the coordinates `[lo, hi)`. -/
+structure Box where
+  lo : Array Nat
+  hi : Array Nat
+  shape : Array Nat
+
+def Box.full (shape : Array Nat) : Box := { lo := shape.map fun _ => 0, hi := shape, shape }
+
+def Box.empty (shape : Array Nat) : Box := { lo := shape.map fun _ => 0, hi := shape.map fun _ => 0, shape }
+
+/-- No lane is in the box. -/
+def Box.isEmpty (b : Box) : Bool := (b.lo.zip b.hi).any fun (l, h) => h ≤ l
+
+/-- The lanes in both boxes. -/
+def Box.inter (a b : Box) : Box :=
+  { lo := (a.lo.zip b.lo).map fun (x, y) => max x y, hi := (a.hi.zip b.hi).map fun (x, y) => min x y, shape := a.shape }
+
+/-- The lanes of `shape`, row-major, 1 in the box and 0 outside. -/
+def Box.bits (b : Box) : Array (BitVec 1) :=
+  (Array.range (b.shape.foldl (· * ·) 1)).map fun l => Id.run do
+    let mut rem := l
+    let mut inBox := true
+    for d in (List.range b.shape.size).reverse do
+      let c := rem % b.shape[d]!
+      rem := rem / b.shape[d]!
+      if !(b.lo[d]! ≤ c && c < b.hi[d]!) then inBox := false
+    return if inBox then 1 else 0
+
+/-- The lanes of `a` in the box `b` (of `a`'s shape), row-major: the lanes of the affine tensor
+`a` restricted to `b`. -/
+def Aff.restrict (a : Aff) (b : Box) : Aff :=
+  let lo := b.lo.map (Int.ofNat ·)
+  { base := a.base + ((a.coefs.zip lo).foldl (fun s (c, l) => s + c * l) 0),
+    coefs := a.coefs, shape := (b.hi.zip b.lo).map fun (h, l) => h - l }
+
+/-- The least `i < n` with `p i` (`n` if none), `p` false then true. -/
+def firstIdx (n : Nat) (p : Nat → Bool) : Nat := Id.run do
+  let mut lo := 0
+  let mut hi := n
+  for _ in [0:n + 1] do
+    if lo ≥ hi then break
+    let mid := (lo + hi) / 2
+    if p mid then hi := mid else lo := mid + 1
+  return lo
+
+/-- The coordinates `[lo, hi)` of `[0, n)` where `p` holds, `p` monotone (true then false, or
+false then true). -/
+def monoRange (n : Nat) (p : Nat → Bool) : Nat × Nat :=
+  if n == 0 then (0, 0)
+  else if p 0 == p (n - 1) then (if p 0 then (0, n) else (0, 0))
+  else if p 0 then (0, firstIdx n fun i => !p i)
+  else (firstIdx n p, n)
+
+/-- The lanes of a mask `e` as a box (`Box`), when `e` is a conjunction (`and`) of comparisons of
+an affine operand (`TExpr.affine`) with a uniform one by an order (`slt` ... `uge`), or a `full` or
+`splat` mask, with the shapes and widths `evalTExprC` checks. -/
+def TExpr.boxed : TExpr → Bool
+  | .bin .and a b shape w _ => w == 1 && a.boxed && b.boxed && a.wd == 1 && b.wd == 1 &&
+      a.shapeOf == shape && b.shapeOf == shape
+  | .cmp o a b shape w => w == 1 && (match o with | .eq | .ne => false | _ => true) &&
+      a.affine && b.affine && (a.uniform || b.uniform) && a.wd == b.wd && a.shapeOf == shape && b.shapeOf == shape
+  | .full _ _ w | .splat _ _ w => w == 1
+  | _ => false
+
+/-- The lanes of `e` (`TExpr.boxed`) that hold 1, as `evalTExprC` evaluates `e` (its operands in
+the same order); `none` where an operand's lanes may leave their width's signed range, or an
+unsigned comparison meets a negative lane, or the operand that is not uniform varies along more
+than one axis. -/
+def boxEval (loc : Loc) : TExpr → M (Option Box)
+  | .bin .and a b _ _ _ => do
+    let some x ← boxEval loc a | return none
+    let some y ← boxEval loc b | return none
+    return some (x.inter y)
+  | .cmp o a b shape _ => do
+    let some x ← affEval loc false a | return none
+    let some y ← affEval loc false b | return none
+    let w := a.wd
+    let sh := shape.toArray
+    -- the operand that varies, along its one axis `d`, against the uniform one
+    let (z, v, swapped) := if y.coefs.all (· == 0) then (x, y.base, false) else (y, x.base, true)
+    let unsigned := match o with | .ult | .ule | .ugt | .uge => true | _ => false
+    if unsigned && (z.bounds.1 < 0 || v < 0) then return none
+    let p (i : Int) : Bool :=
+      let zi := BV.ofInt w (z.base + i)
+      if swapped then cmpBV o (BV.ofInt w v) zi else cmpBV o zi (BV.ofInt w v)
+    match (List.range z.coefs.size).filter (z.coefs[·]! != 0) with
+    | [] => return some (if p 0 then Box.full sh else Box.empty sh)
+    | [d] =>
+      let (lo, hi) := monoRange sh[d]! fun i => p (z.coefs[d]! * i)
+      return some { Box.full sh with lo := (Box.full sh).lo.set! d lo, hi := sh.set! d hi }
+    | _ => return none
+  | .full v shape _ =>
+    return some (if (BV.ofInt 1 v).toNat == 1 then Box.full shape.toArray else Box.empty shape.toArray)
+  | .splat a shape _ => do
+    let b ← asW loc (← evalExpr loc a) 1
+    return some (if b.toNat == 1 then Box.full shape.toArray else Box.empty shape.toArray)
+  | _ => return none
+
+/-- The lanes of mask `e` that hold 1, as a box (`boxEval`), when `e` is one (`TExpr.boxed`);
+else `none`, with the state as before (as `affineLanes`). Not under `Ctx.ref`. -/
+def maskBox (loc : Loc) (e : TExpr) : M (Option Box) := do
+  if (← read).ref || !e.boxed then return none
+  let s0 ← get
+  match ← boxEval loc e with
+  | some b => return some b
+  | none => set s0; return none
+
+/-- Offsets `e` as an affine tensor (`affEval`; its lanes those `evalTExprC` gives, read by
+`bvInt` as `activeOffsets` reads them), when `e` is affine (`TExpr.affine`) and no lane leaves
+its width's signed range; else `none`, with the state as before (the effects of the `splat`
+operands' evaluation undone: `evalTExprC` evaluates them again). `quiet`: under no lane the
+access runs on. Not under `Ctx.ref` (the reference lane loops). -/
+def affineOffsets (loc : Loc) (quiet : Bool) (e : TExpr) : M (Option Aff) := do
+  if (← read).ref || !e.affine then return none
+  let s0 ← get
+  match ← affEval loc quiet e with
+  | some a => return some a
+  | none => set s0; return none
+
 /-- Masked-in lanes of an offset tensor. -/
 def activeOffsets (loc : Loc) (offs : TVal) (mask : Option TVal) : M (Array Int) := do
   let vals := offs.data.map bvInt
@@ -1516,11 +1781,31 @@ def globalAccess (loc : Loc) (tensor : String) (offsets : TExpr) (mask : Option 
     M (Nat × Array Int) := do
   let (t, info) ← tensorOf loc tensor
   unless info.decl.kind = .global do throwAt loc s!"pointer access to non-global tensor {tensor}"
+  -- a mask whose lanes are a box (`maskBox`): with affine offsets, the lanes in the box
+  if let some e := mask then
+    if let some b ← maskBox loc e then
+      if let some a ← affineOffsets loc b.isEmpty offsets then
+        unless b.shape.foldl (· * ·) 1 = a.shape.foldl (· * ·) 1 do
+          throwAt loc s!"mask shape {e.shapeOf} differs from offsets shape {offsets.shapeOf}"
+        return (t, (a.restrict b).lanes)
+      let bits := b.bits
+      let offs ← evalTExprC loc (some (bits.map (· == 1))) offsets
+      return (t, ← activeOffsets loc offs (some ⟨1, e.shapeOf, bits⟩))
   let m ← match mask with
     | none => pure none
     | some e => some <$> evalTExpr loc e
   -- an address overflow counts only on the lanes the access runs on (`evalTExprC`)
   let care ← m.mapM fun v => return (← dataW loc v 1).map (· == 1)
+  if let some a ← affineOffsets loc (care.any fun c => !c.any id) offsets then
+    -- the masked-in lanes, as `activeOffsets`
+    let vals := a.lanes
+    match m with
+    | none => return (t, vals)
+    | some mv =>
+      let bits ← dataW loc mv 1
+      unless bits.size = vals.size do
+        throwAt loc s!"mask shape {mv.shape} differs from offsets shape {offsets.shapeOf}"
+      return (t, maskedVals vals bits)
   let offs ← evalTExprC loc care offsets
   return (t, ← activeOffsets loc offs m)
 

@@ -11,6 +11,9 @@ The evaluator's loops that replace a zip or a lane-state loop give what they rep
 values, shift amounts around the width), `cmpLanes` / the zipped comparison, `bcastData` /
 `bcastDataRef`, `maskedVals` / the zipped filter. Lean stops with an error at the first `#guard` that fails.
 The P1 closures `TmemReuse.closuresScc` against the reference `closuresWith` on synthetic waits.
+The affine form of offsets (`Aff`: its lanes, bounds, `expand` and `bcast`) against the lanes
+one by one and `bcastData`, and boxes of lanes (`Box`, `Aff.restrict`, `monoRange`) against
+every lane.
 Also P0-3's interval helpers for the report (lean/KV/Spec/Coverage.lean), which no theorem covers,
 against the sets of integers they stand for: union, cover counts of two or more, intersection,
 difference, membership, runs and the rows of a layout (`IvLayout.rows`, also over its cap).
@@ -325,5 +328,75 @@ def ivHelpersAgree (seed : Nat) : Bool :=
   some #[(0, 2)]
 #guard ({ others := #[(0, 4)], stride := 4, extent := 8, ordered := true } : Coverage.IvLayout).rows #[(1, 6)]
   (cap := 0) == none
+
+/-! ## Affine offsets -/
+
+/-- A pseudo-random affine tensor (`Aff`) of seed `seed`: up to 3 axes, some of extent 1,
+coefficients and base in [-20, 20). -/
+def affOf (seed : Nat) : Aff :=
+  let p := nats 8 100 seed
+  let d := p[0]! % 4
+  let shape := (Array.range d).map fun k => if p[k + 1]! % 4 == 0 then 1 else 1 + p[k + 1]! % 5
+  let coefs := (Array.range d).map fun k => ((p[k + 4]! % 40 : Nat) : Int) - 20
+  { base := ((p[7]! % 40 : Nat) : Int) - 20, coefs, shape }
+
+/-- The lanes of `a` one by one, each lane's coordinates decoded from its index. -/
+def affLanesRef (a : Aff) : Array Int :=
+  (Array.range (a.shape.foldl (· * ·) 1)).map fun l => Id.run do
+    let mut rem := l
+    let mut v := a.base
+    for k in (List.range a.shape.size).reverse do
+      v := v + a.coefs[k]! * ((rem % a.shape[k]! : Nat) : Int)
+      rem := rem / a.shape[k]!
+    return v
+
+/-- On the affine tensor of `seed`: `Aff.lanes` lists its lanes, `Aff.bounds` gives their least
+and greatest, `Aff.expand` (extents of 1 inserted around the others) keeps them, and
+`Aff.bcast` along an axis of extent 1 gives what `bcastData` makes of them. -/
+def affAgrees (seed : Nat) : Bool :=
+  let a := affOf seed
+  let ls := affLanesRef a
+  let q := nats 6 3 (seed + 7)
+  let expanded := (a.shape.toList.filter (· != 1)).zipIdx.flatMap (fun (n, k) => List.replicate q[k % 5]! 1 ++ [n]) ++
+    List.replicate q[5]! 1
+  let bcastOk := match (List.range a.shape.size).find? (a.shape[·]! == 1) with
+    | some ax =>
+      let shape := a.shape.toList.set ax (2 + seed % 3)
+      (a.bcast ax shape).lanes == bcastData ls ax shape
+    | none => true
+  a.lanes == ls && a.bounds == (ls.foldl min ls[0]!, ls.foldl max ls[0]!) &&
+    (a.expand expanded).lanes == ls && bcastOk
+
+#guard (List.range 400).all affAgrees
+
+/-- A pseudo-random box in `shape` of seed `seed`. -/
+def boxOf (shape : Array Nat) (seed : Nat) : Box :=
+  let q := nats 8 7 seed
+  let lo := (Array.range shape.size).map fun d => q[d]! % (shape[d]! + 1)
+  { lo, hi := (Array.range shape.size).map fun d => max lo[d]! (shape[d]! - q[d + 4]! % (shape[d]! + 1)), shape }
+
+/-- On the affine tensor of `seed` and two boxes in its shape: `Aff.restrict` lists the lanes
+that `Box.bits` marks, in order, and `Box.inter` marks those both mark. -/
+def boxAgrees (seed : Nat) : Bool :=
+  let a := affOf seed
+  let b := boxOf a.shape (seed + 3)
+  let b' := boxOf a.shape (seed + 4)
+  let marked := ((affLanesRef a).zip b.bits).filterMap fun (v, k) => if k == 1 then some v else none
+  (a.restrict b).lanes == marked && b.isEmpty == !b.bits.any (· == 1) &&
+    (b.inter b').bits == (b.bits.zip b'.bits).map fun (x, y) => x &&& y
+
+#guard (List.range 400).all boxAgrees
+
+/-- `monoRange` against every coordinate, on the comparisons of `base + c i` with `v`. -/
+def monoAgrees (seed : Nat) : Bool :=
+  let p := nats 4 40 (seed + 5)
+  let (base, c, v) := ((p[0]! : Int) - 20, (p[1]! % 9 : Int) - 4, (p[2]! : Int) - 20)
+  let n := p[3]! % 12
+  [CmpOp.slt, .sle, .sgt, .sge].all fun o =>
+    let q (i : Nat) : Bool := cmpBV o (BV.ofInt 32 (base + c * i)) (BV.ofInt 32 v)
+    let (lo, hi) := monoRange n q
+    (List.range n).all fun i => q i == (lo ≤ i && i < hi)
+
+#guard (List.range 400).all monoAgrees
 
 end KV.FastPaths

@@ -176,7 +176,9 @@ UNDECIDED; an instruction without a row of the PTX op table is an error, ERROR).
   `binBV_eq`, `wraps_eq`, `cmpBV_eq`, `bvInt_eq`); lane loops of tensor expressions and
   masks without per-lane state (`mapBin`, `cmpLanes`, `bcastData`, `maskedVals`, checked
   against the loops they replace by `tests/lean/fast_paths.lean` and the self-check
-  below); the analyses the report and the decisions share (the run's barrier ledgers and
+  below); a global access's offsets and mask from their affine form and box of lanes
+  (`affineOffsets`, `maskBox`: when no lane of a node leaves its width's signed range, so no
+  lane wraps; checked against the lane loops by the self-check); the analyses the report and the decisions share (the run's barrier ledgers and
   P1 ledgers, P0-1's, P0-3's and P0-5's decisions, P0-3's intervals,
   P0-6's analysis, P1-1's, P1-2's and P1-3's pair searches, P0-7's analysis) computed once per input
   (`Check.lean` `Shared`; `checkAll_snd` proves the decisions are the specs' decisions); P0-1's

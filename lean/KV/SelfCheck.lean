@@ -20,11 +20,13 @@ input:
    * `KV.eval`: the CTAs in parallel threads, each run of CTAs on its own copy of the host
      (`evalAll`, `parMapDedicated`, `Host.copy`), the lane loops of tensor
      expressions and masks without per-lane state (`mapBin`, `cmpLanes`, `bcastData`,
-     `maskedVals`);
+     `maskedVals`), a global access's affine offsets and box masks (`affineOffsets`,
+     `maskBox`);
    * `evalRef`: the CTAs one after another in a loop that stops at the first error, as `eval`
      did before (`evalAllRef`: each CTA's roles in the plan's order, its handoff records and relay
      slots carried from role to role), and the reference lane loops those replace (`Ctx.ref`:
-     `mapBinRef`, the zipped comparison, `bcastDataRef`, the zipped filter); in every pass of a
+     `mapBinRef`, the zipped comparison, `bcastDataRef`, the zipped filter, offsets and masks
+     lane by lane); in every pass of a
      run with sync tensors, with the same handoff and claim checks (`evalWith`, which `eval` is
      with `evalAll`), so the passes, their stores and claimers (`Host.puts`, `Host.claimOrder`)
      are compared too;
