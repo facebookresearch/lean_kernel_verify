@@ -361,6 +361,16 @@ cluster_dsmem_relay       negative_bytes   UNDECIDED UNDECIDED UNDECIDED UNDECID
 cluster_peer_rounds       two_buffers      PASS PASS PASS PASS PASS
 cluster_peer_rounds       one_buffer       PASS PASS PASS UNDECIDED PASS
 cluster_peer_rounds       half_rounds      PASS PASS PASS FAIL PASS
+# Three CTAs exchanging partial sums: per round each CTA's roles a (arms its own slot
+# `full` for the four peer copies) and b wait their CTA's `empty` for the peers'
+# acknowledgements of the last round, copy into both peers' `full`, wait their own and
+# acknowledge on both peers' `empty`. The acknowledgements a sender waits for follow the
+# peers' waits for the last round's bytes, so each copy lands in the phase of its round;
+# the cuts from below (`returnCutsBelow`) show it for b too (PASS). b_unacked_4: b sends
+# without waiting for the acknowledgements and may fill a phase early: not decided.
+cluster_ack_rounds        acked_2          PASS PASS PASS PASS PASS
+cluster_ack_rounds        acked_4          PASS PASS PASS PASS PASS
+cluster_ack_rounds        b_unacked_4      PASS PASS PASS UNDECIDED PASS
 # A ring slot released in turn by two roles: the consumer after most fills, a recycler after
 # every third one, which the consumer hands over through another barrier. No role has one
 # share per phase, but happens-before orders every release after the previous one (through

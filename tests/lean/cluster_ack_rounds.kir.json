@@ -1,0 +1,714 @@
+{
+ "kir_version": 1,
+ "kernel": "cluster_ack_rounds",
+ "source": "tests/lean/cluster_ack_rounds.kir.json",
+ "ir": "ptx",
+ "grid": [
+  {
+   "e": "const",
+   "v": 3,
+   "w": 32
+  },
+  {
+   "e": "const",
+   "v": 1,
+   "w": 32
+  },
+  {
+   "e": "const",
+   "v": 1,
+   "w": 32
+  }
+ ],
+ "cluster": [
+  3,
+  1,
+  1
+ ],
+ "params": [
+  {
+   "name": "MODE",
+   "type": "i32"
+  },
+  {
+   "name": "T",
+   "type": "i32"
+  }
+ ],
+ "tensors": [],
+ "barriers": [
+  {
+   "name": "full",
+   "count": {
+    "e": "const",
+    "v": 1,
+    "w": 32
+   },
+   "num": {
+    "e": "const",
+    "v": 1,
+    "w": 32
+   }
+  },
+  {
+   "name": "empty",
+   "count": {
+    "e": "const",
+    "v": 4,
+    "w": 32
+   },
+   "num": {
+    "e": "const",
+    "v": 1,
+    "w": 32
+   }
+  }
+ ],
+ "roles": [
+  {
+   "name": "a",
+   "warps": 1,
+   "threads_per_issue": 1,
+   "body": [
+    {
+     "op": "for",
+     "var": "i",
+     "lb": {
+      "e": "const",
+      "v": 0,
+      "w": 32
+     },
+     "ub": {
+      "e": "var",
+      "name": "T",
+      "w": 32
+     },
+     "step": {
+      "e": "const",
+      "v": 1,
+      "w": 32
+     },
+     "body": [
+      {
+       "op": "event",
+       "ev": "wait",
+       "loc": "ack_rounds.py:3",
+       "bar": "empty",
+       "idx": {
+        "e": "const",
+        "v": 0,
+        "w": 32
+       },
+       "parity": {
+        "e": "bin",
+        "o": "xor",
+        "a": {
+         "e": "bin",
+         "o": "and",
+         "a": {
+          "e": "var",
+          "name": "i",
+          "w": 32
+         },
+         "b": {
+          "e": "const",
+          "v": 1,
+          "w": 32
+         },
+         "w": 32
+        },
+        "b": {
+         "e": "const",
+         "v": 1,
+         "w": 32
+        },
+        "w": 32
+       }
+      },
+      {
+       "op": "event",
+       "ev": "expect_tx",
+       "loc": "ack_rounds.py:4",
+       "bar": "full",
+       "idx": {
+        "e": "const",
+        "v": 0,
+        "w": 32
+       },
+       "bytes": {
+        "e": "const",
+        "v": 512,
+        "w": 32
+       }
+      },
+      {
+       "op": "event",
+       "ev": "arrive",
+       "loc": "ack_rounds.py:4",
+       "bar": "full",
+       "idx": {
+        "e": "const",
+        "v": 0,
+        "w": 32
+       }
+      },
+      {
+       "op": "event",
+       "ev": "complete_tx",
+       "loc": "ack_rounds.py:5",
+       "bar": "full",
+       "idx": {
+        "e": "const",
+        "v": 0,
+        "w": 32
+       },
+       "bytes": {
+        "e": "const",
+        "v": 128,
+        "w": 32
+       },
+       "cta": {
+        "e": "bin",
+        "o": "urem",
+        "a": {
+         "e": "bin",
+         "o": "add",
+         "a": {
+          "e": "bin",
+          "o": "urem",
+          "a": {
+           "e": "pid",
+           "axis": 0,
+           "w": 32
+          },
+          "b": {
+           "e": "const",
+           "v": 3,
+           "w": 32
+          },
+          "w": 32
+         },
+         "b": {
+          "e": "const",
+          "v": 1,
+          "w": 32
+         },
+         "w": 32
+        },
+        "b": {
+         "e": "const",
+         "v": 3,
+         "w": 32
+        },
+        "w": 32
+       }
+      },
+      {
+       "op": "event",
+       "ev": "complete_tx",
+       "loc": "ack_rounds.py:5",
+       "bar": "full",
+       "idx": {
+        "e": "const",
+        "v": 0,
+        "w": 32
+       },
+       "bytes": {
+        "e": "const",
+        "v": 128,
+        "w": 32
+       },
+       "cta": {
+        "e": "bin",
+        "o": "urem",
+        "a": {
+         "e": "bin",
+         "o": "add",
+         "a": {
+          "e": "bin",
+          "o": "urem",
+          "a": {
+           "e": "pid",
+           "axis": 0,
+           "w": 32
+          },
+          "b": {
+           "e": "const",
+           "v": 3,
+           "w": 32
+          },
+          "w": 32
+         },
+         "b": {
+          "e": "const",
+          "v": 2,
+          "w": 32
+         },
+         "w": 32
+        },
+        "b": {
+         "e": "const",
+         "v": 3,
+         "w": 32
+        },
+        "w": 32
+       }
+      },
+      {
+       "op": "event",
+       "ev": "wait",
+       "loc": "ack_rounds.py:6",
+       "bar": "full",
+       "idx": {
+        "e": "const",
+        "v": 0,
+        "w": 32
+       },
+       "parity": {
+        "e": "bin",
+        "o": "and",
+        "a": {
+         "e": "var",
+         "name": "i",
+         "w": 32
+        },
+        "b": {
+         "e": "const",
+         "v": 1,
+         "w": 32
+        },
+        "w": 32
+       }
+      },
+      {
+       "op": "event",
+       "ev": "arrive",
+       "loc": "ack_rounds.py:7",
+       "bar": "empty",
+       "idx": {
+        "e": "const",
+        "v": 0,
+        "w": 32
+       },
+       "cta": {
+        "e": "bin",
+        "o": "urem",
+        "a": {
+         "e": "bin",
+         "o": "add",
+         "a": {
+          "e": "bin",
+          "o": "urem",
+          "a": {
+           "e": "pid",
+           "axis": 0,
+           "w": 32
+          },
+          "b": {
+           "e": "const",
+           "v": 3,
+           "w": 32
+          },
+          "w": 32
+         },
+         "b": {
+          "e": "const",
+          "v": 1,
+          "w": 32
+         },
+         "w": 32
+        },
+        "b": {
+         "e": "const",
+         "v": 3,
+         "w": 32
+        },
+        "w": 32
+       }
+      },
+      {
+       "op": "event",
+       "ev": "arrive",
+       "loc": "ack_rounds.py:7",
+       "bar": "empty",
+       "idx": {
+        "e": "const",
+        "v": 0,
+        "w": 32
+       },
+       "cta": {
+        "e": "bin",
+        "o": "urem",
+        "a": {
+         "e": "bin",
+         "o": "add",
+         "a": {
+          "e": "bin",
+          "o": "urem",
+          "a": {
+           "e": "pid",
+           "axis": 0,
+           "w": 32
+          },
+          "b": {
+           "e": "const",
+           "v": 3,
+           "w": 32
+          },
+          "w": 32
+         },
+         "b": {
+          "e": "const",
+          "v": 2,
+          "w": 32
+         },
+         "w": 32
+        },
+        "b": {
+         "e": "const",
+         "v": 3,
+         "w": 32
+        },
+        "w": 32
+       }
+      }
+     ],
+     "loc": "ack_rounds.py:2"
+    }
+   ]
+  },
+  {
+   "name": "b",
+   "warps": 1,
+   "threads_per_issue": 1,
+   "body": [
+    {
+     "op": "for",
+     "var": "i",
+     "lb": {
+      "e": "const",
+      "v": 0,
+      "w": 32
+     },
+     "ub": {
+      "e": "var",
+      "name": "T",
+      "w": 32
+     },
+     "step": {
+      "e": "const",
+      "v": 1,
+      "w": 32
+     },
+     "body": [
+      {
+       "op": "if",
+       "cond": {
+        "e": "cmp",
+        "o": "eq",
+        "a": {
+         "e": "var",
+         "name": "MODE",
+         "w": 32
+        },
+        "b": {
+         "e": "const",
+         "v": 0,
+         "w": 32
+        },
+        "w": 1
+       },
+       "then": [
+        {
+         "op": "event",
+         "ev": "wait",
+         "loc": "ack_rounds.py:12",
+         "bar": "empty",
+         "idx": {
+          "e": "const",
+          "v": 0,
+          "w": 32
+         },
+         "parity": {
+          "e": "bin",
+          "o": "xor",
+          "a": {
+           "e": "bin",
+           "o": "and",
+           "a": {
+            "e": "var",
+            "name": "i",
+            "w": 32
+           },
+           "b": {
+            "e": "const",
+            "v": 1,
+            "w": 32
+           },
+           "w": 32
+          },
+          "b": {
+           "e": "const",
+           "v": 1,
+           "w": 32
+          },
+          "w": 32
+         }
+        }
+       ],
+       "else": [],
+       "loc": "ack_rounds.py:12"
+      },
+      {
+       "op": "event",
+       "ev": "complete_tx",
+       "loc": "ack_rounds.py:13",
+       "bar": "full",
+       "idx": {
+        "e": "const",
+        "v": 0,
+        "w": 32
+       },
+       "bytes": {
+        "e": "const",
+        "v": 128,
+        "w": 32
+       },
+       "cta": {
+        "e": "bin",
+        "o": "urem",
+        "a": {
+         "e": "bin",
+         "o": "add",
+         "a": {
+          "e": "bin",
+          "o": "urem",
+          "a": {
+           "e": "pid",
+           "axis": 0,
+           "w": 32
+          },
+          "b": {
+           "e": "const",
+           "v": 3,
+           "w": 32
+          },
+          "w": 32
+         },
+         "b": {
+          "e": "const",
+          "v": 1,
+          "w": 32
+         },
+         "w": 32
+        },
+        "b": {
+         "e": "const",
+         "v": 3,
+         "w": 32
+        },
+        "w": 32
+       }
+      },
+      {
+       "op": "event",
+       "ev": "complete_tx",
+       "loc": "ack_rounds.py:13",
+       "bar": "full",
+       "idx": {
+        "e": "const",
+        "v": 0,
+        "w": 32
+       },
+       "bytes": {
+        "e": "const",
+        "v": 128,
+        "w": 32
+       },
+       "cta": {
+        "e": "bin",
+        "o": "urem",
+        "a": {
+         "e": "bin",
+         "o": "add",
+         "a": {
+          "e": "bin",
+          "o": "urem",
+          "a": {
+           "e": "pid",
+           "axis": 0,
+           "w": 32
+          },
+          "b": {
+           "e": "const",
+           "v": 3,
+           "w": 32
+          },
+          "w": 32
+         },
+         "b": {
+          "e": "const",
+          "v": 2,
+          "w": 32
+         },
+         "w": 32
+        },
+        "b": {
+         "e": "const",
+         "v": 3,
+         "w": 32
+        },
+        "w": 32
+       }
+      },
+      {
+       "op": "event",
+       "ev": "wait",
+       "loc": "ack_rounds.py:14",
+       "bar": "full",
+       "idx": {
+        "e": "const",
+        "v": 0,
+        "w": 32
+       },
+       "parity": {
+        "e": "bin",
+        "o": "and",
+        "a": {
+         "e": "var",
+         "name": "i",
+         "w": 32
+        },
+        "b": {
+         "e": "const",
+         "v": 1,
+         "w": 32
+        },
+        "w": 32
+       }
+      },
+      {
+       "op": "event",
+       "ev": "arrive",
+       "loc": "ack_rounds.py:15",
+       "bar": "empty",
+       "idx": {
+        "e": "const",
+        "v": 0,
+        "w": 32
+       },
+       "cta": {
+        "e": "bin",
+        "o": "urem",
+        "a": {
+         "e": "bin",
+         "o": "add",
+         "a": {
+          "e": "bin",
+          "o": "urem",
+          "a": {
+           "e": "pid",
+           "axis": 0,
+           "w": 32
+          },
+          "b": {
+           "e": "const",
+           "v": 3,
+           "w": 32
+          },
+          "w": 32
+         },
+         "b": {
+          "e": "const",
+          "v": 1,
+          "w": 32
+         },
+         "w": 32
+        },
+        "b": {
+         "e": "const",
+         "v": 3,
+         "w": 32
+        },
+        "w": 32
+       }
+      },
+      {
+       "op": "event",
+       "ev": "arrive",
+       "loc": "ack_rounds.py:15",
+       "bar": "empty",
+       "idx": {
+        "e": "const",
+        "v": 0,
+        "w": 32
+       },
+       "cta": {
+        "e": "bin",
+        "o": "urem",
+        "a": {
+         "e": "bin",
+         "o": "add",
+         "a": {
+          "e": "bin",
+          "o": "urem",
+          "a": {
+           "e": "pid",
+           "axis": 0,
+           "w": 32
+          },
+          "b": {
+           "e": "const",
+           "v": 3,
+           "w": 32
+          },
+          "w": 32
+         },
+         "b": {
+          "e": "const",
+          "v": 2,
+          "w": 32
+         },
+         "w": 32
+        },
+        "b": {
+         "e": "const",
+         "v": 3,
+         "w": 32
+        },
+        "w": 32
+       }
+      }
+     ],
+     "loc": "ack_rounds.py:11"
+    }
+   ]
+  }
+ ],
+ "case": {
+  "name": "cluster_ack_rounds",
+  "inputs": [
+   {
+    "name": "acked_2",
+    "params": {
+     "MODE": 0,
+     "T": 2
+    }
+   },
+   {
+    "name": "acked_4",
+    "params": {
+     "MODE": 0,
+     "T": 4
+    }
+   },
+   {
+    "name": "b_unacked_4",
+    "params": {
+     "MODE": 1,
+     "T": 4
+    }
+   }
+  ]
+ }
+}

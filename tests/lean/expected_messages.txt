@@ -143,6 +143,7 @@ cluster_dsmem_relay cluster.py:51: cta (0,0,0) slot peer_full[0]: phase 2: expec
 cluster_dsmem_relay cluster.py:53: cta (0,0,0) role relay: complete_tx: negative byte count -256 (transaction counts are unsigned)
 cluster_peer_rounds rounds.py:12: cta (1,0,0) slot red_full[0]: not decided on this input: role(s) red of cta (0,0,0), red of cta (2,0,0) land transaction bytes on the slot without arriving or expecting bytes there
 cluster_peer_rounds rounds.py:10: cta (0,0,0) slot red_full[0]: phase 2: expect_tx 1024 bytes != tma_load 0 bytes landing in it
+cluster_ack_rounds ack_rounds.py:4: cta (0,0,0) slot full[0]: not decided on this input: role(s) a of cta (1,0,0), b of cta (1,0,0), a of cta (2,0,0), b of cta (2,0,0) land transaction bytes on the slot without arriving or expecting bytes there
 alternating_release ring.py:10: cta (0,0,0) slot empty[0]: the arrivals of the 5 waited phase(s) do not split into per-role shares that sum to the count 1 and end at arrive events (role consumer: 4 arrivals, reaching [1, 2, 3, 4]; role recycler: 2 arrivals, reaching [1, 2])
 cluster_pair_prologue prologue.py:12: cta (0,0,0) slot full[0]: phase 2: expect_tx 128 bytes != tma_load 96 bytes landing in it
 cluster_pair_prologue prologue.py:12: cta (0,0,0) slot full[0]: phase 2: expect_tx 128 bytes != tma_load 192 bytes landing in it

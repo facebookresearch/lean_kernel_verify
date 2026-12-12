@@ -1142,3 +1142,12 @@ First public release.
   read assumed it stayed there, and the other putters' writes assumed they missed it, so an
   input that reached the other rings was not decided (`tests/ptx/test_handoffs.py`
   `test_rings_of_two_putters_read_as_one_array`).
+- P0-4: the landers' floors (the phase a landing of another role's slot is put in, by its issue
+  order) use happens-before cuts computed from below (`Ledger.returnCutsBelow`, a least
+  fixpoint over the arrivals and the transaction bytes before the cuts; P1-3's
+  `returnCutsLeast` is its arrivals-only instance). Computed from above, CTAs that exchange
+  partial sums each round, sending only after their empty slot collected the peers'
+  acknowledgements of the last round, had the acknowledgements credited to nobody when the
+  sender arms no slot: its copies were put a phase early and P0-4 was not decided ("phase 1
+  receives 3072 bytes for expect_tx 2048"). A sender that does not wait for the
+  acknowledgements stays not decided (`tests/lean/cluster_ack_rounds`).

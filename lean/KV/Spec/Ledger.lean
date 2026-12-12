@@ -157,7 +157,10 @@ included). (A role that arrives or expects on the slot keeps the rule above: its
 be covered by its own expect_tx.) Its bytes are attributed by its issue order: a landing belongs to phase f + 1 (at
 most K + 1), f the highest phase of the slot that surely completed before the landing is
 issued (sound happens-before with the precise needs above, whose cuts also use the bytes a
-phase needs, "Bytes carry order" below, `TxRec.floor`; e.g. the other CTA
+phase needs, "Bytes carry order" below, and are computed from below, `returnCutsBelow`:
+CTAs that exchange partial sums, each sending a round only after the peers acknowledged
+reading the last one, whose acknowledgements need the bytes of the sender's own later copies;
+`TxRec.floor`; e.g. the other CTA
 of a pair loads iteration k after its wait on its own empty slot, which the leader's MMA
 releases only after it waited for phase k - 1; in a multicast pipeline that empty slot has
 an arriving role per CTA, which the run totals never order). That is a lower bound: the
@@ -812,10 +815,54 @@ def returnCuts (L : Array SlotLedger) (ws : WaitsBySlot) (sizes : Array Nat) (ro
     if !changed then break
   return cuts
 
-/-- `mayBeforeReturn` as it was computed before `returnCutsWith`, one `returnCuts` per wait in
-sequence (KV/SelfCheck.lean compares the two). -/
+/-- `returnCuts`' cuts computed from below (a least fixpoint): the event at position `pos` of
+`role` is its own cut, and every other role's cut starts at its first wait (`waits`: per role
+its waits in program order with their phase bounds) and moves to its next wait while the
+arrivals on the wait's slot before the cuts, and (`bytes`) the bytes landing on it before them
+(module doc, "Bytes carry order"; on a lander's slot only the loads its own return does not
+surely precede, `own`), can complete the wait's phase bound, until every cut is at a wait they
+cannot complete (or at its role's end). Sound by induction over time: were the first of those
+waits to return before the event to happen, every role would still be before its cut, so its
+phase would lack arrivals or bytes. Never above `returnCuts` (the greatest fixpoint), and lower
+where roles wait on each other in a cycle: CTAs that exchange partial sums each round, each
+sending only after its own empty slot collected the others' releases, whose waits for a round
+need the bytes of the waiting role's own later copies, so `returnCuts` lets the others run
+ahead of it. Each round but the last moves some cut by one wait, so `waits + 1` rounds reach
+it. -/
+def returnCutsBelow (L : Array SlotLedger) (waits : Array (Array WaitPos)) (sizes : Array Nat) (role pos : Nat)
+    (bytes : Bool := false) (own : Nat → Nat → Array Nat := fun _ _ => #[]) (ix : Array TxIndex := #[]) :
+    Array Nat := Id.run do
+  let n := sizes.size
+  let cutsOf (at_ : Array Nat) : Array Nat := (Array.range n).map fun r =>
+    if r == role then pos else match waits[r]![at_[r]!]? with
+      | some (p, _, _) => p
+      | none => sizes[r]!
+  let mut at_ : Array Nat := Array.replicate n 0
+  for _ in [0:waits.foldl (fun k ws => k + ws.size) 1] do
+    let cuts := cutsOf at_
+    let mut changed := false
+    for r in [0:n] do
+      if r == role then continue
+      let mut i := at_[r]!
+      while i < waits[r]!.size do
+        let (p, s, k) := waits[r]![i]!
+        let l := L[s]!
+        if 0 < k && l.arrivedBefore cuts < k * l.count then break
+        if bytes && 0 < k then
+          let c := if l.roles.any (·.lander) then meetCuts cuts (own r p) else cuts
+          if l.landedBefore ix[s]! c < l.bytesNeeded ix[s]! k then break
+        i := i + 1
+      if i != at_[r]! then
+        at_ := at_.set! r i
+        changed := true
+    if !changed then break
+  return cutsOf at_
+
+/-- `mayBeforeReturn` as it was computed before `returnCutsWith`, one `returnCuts` (`below`: `returnCutsBelow`) per
+wait in sequence (KV/SelfCheck.lean compares the two). -/
 def mayBeforeReturnRef (L : Array SlotLedger) (waits : Array (Array WaitPos)) (sizes : Array Nat)
-    (bytes : Bool := false) (keep : SlotLedger → Bool := fun _ => false) : Array (Array (Array Int)) :=
+    (bytes : Bool := false) (keep : SlotLedger → Bool := fun _ => false) (below : Bool := false) :
+    Array (Array (Array Int)) :=
   let ws := WaitsBySlot.of waits
   -- with `bytes`: the cuts of each wait's own return on a lander's slot (arrivals only)
   let own : Std.HashMap (Nat × Nat) (Array Nat) := if !bytes then {} else
@@ -825,7 +872,8 @@ def mayBeforeReturnRef (L : Array SlotLedger) (waits : Array (Array WaitPos)) (s
   waits.mapIdx fun r xs => xs.map fun (p, s, _) =>
     let l := L[s]!
     if (l.roles.filter (!·.arrivals.isEmpty)).size ≤ 1 && !keep l then #[] else
-    let cuts := returnCuts L ws sizes r p bytes (fun r p => own.getD (r, p) #[]) ix
+    let cuts := if below then returnCutsBelow L waits sizes r p bytes (fun r p => own.getD (r, p) #[]) ix
+      else returnCuts L ws sizes r p bytes (fun r p => own.getD (r, p) #[]) ix
     l.roles.map fun rs => rs.arrivedBefore cuts[rs.role]!
 
 /-- What `returnCuts` reads about the waits of `WaitsBySlot` `ws` and does not depend on the
@@ -897,11 +945,12 @@ def parMapChunked {α β : Type} (f : α → β) (xs : Array α) (chunk : Nat :=
 that may precede its return (`returnCuts`), for `SlotLedger.needsWith`; empty on a slot
 with at most one arriving role, where they add nothing to `needs`, unless `keep` holds for
 the slot (P1-2's `all` credit reads them there too). Each wait's cuts are `returnCutsWith`'s,
-from one `ReturnPrep`, the waits in parallel tasks; `ref`: `mayBeforeReturnRef`. -/
+from one `ReturnPrep`, the waits in parallel tasks; `ref`: `mayBeforeReturnRef`; `below`: the
+cuts from below (`returnCutsBelow`, through `mayBeforeReturnRef`). -/
 def mayBeforeReturn (L : Array SlotLedger) (waits : Array (Array WaitPos)) (sizes : Array Nat)
-    (bytes : Bool := false) (keep : SlotLedger → Bool := fun _ => false) (ref : Bool := false) :
-    Array (Array (Array Int)) :=
-  if ref then mayBeforeReturnRef L waits sizes bytes keep else
+    (bytes : Bool := false) (keep : SlotLedger → Bool := fun _ => false) (ref : Bool := false)
+    (below : Bool := false) : Array (Array (Array Int)) :=
+  if ref || below then mayBeforeReturnRef L waits sizes bytes keep below else
   let ws := WaitsBySlot.of waits
   let lander := L.map (·.roles.any (·.lander))
   let ix := if bytes then L.map (·.txIndex) else #[]
@@ -1730,7 +1779,7 @@ def ledger (h : Host) (c : ClusterTrace) (precise : Bool := false) (ref : Bool :
   let landings := landings.map fun ps => ps.qsort (· < ·)
   -- Sequential and phase-ordered contents (module doc) of the slots without lockstep contents
   let unsplit := fin.zipIdx.filter fun (l, _) => l.used && 0 < l.lockstep && l.contents.isNone
-  let mayS := if unsplit.isEmpty && landings.all (·.isEmpty) then #[] else
+  let mayS := if unsplit.isEmpty then #[] else
     mayBeforeReturn fin bounds sizes (bytes := true) (ref := ref)
   let fin := if unsplit.isEmpty then fin else Id.run do
     let arrives := unsplit.foldl (init := Array.replicate n #[]) fun acc (l, _) =>
@@ -1742,7 +1791,8 @@ def ledger (h : Host) (c : ClusterTrace) (precise : Bool := false) (ref : Bool :
     return unsplit.foldl (init := fin) fun f (l, i) =>
       let sequential := l.sequentialWith hbAt
       f.set! i { l with sequential, phased := !sequential && l.phasedWith (l.floorIn bounds i hbAt) }
-  let mayF := if landings.all (·.isEmpty) then #[] else mayS
+  -- (the landers' floors: the cuts from below, `returnCutsBelow`)
+  let mayF := if landings.all (·.isEmpty) then #[] else mayBeforeReturn fin bounds sizes (bytes := true) (below := true)
   let hb := parMap (fun r => if landings[r]!.isEmpty then #[] else surelyBeforeAll fin bounds false r landings[r]! mayF)
     (Array.range n)
   let floor (i r p : Nat) : Int := completedUpTo bounds (hb[r]![searchFirst landings[r]! (· ≥ p)]!).1 i
