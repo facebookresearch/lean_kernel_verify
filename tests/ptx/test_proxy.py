@@ -96,14 +96,17 @@ def p13(body, threads=128, **kw):
 
 
 def _tvalues(t: dict) -> list:
-    """The per-thread values of a 1-D integer TExpr of `range`, `full` and the bit and
-    add/sub operations of 32-bit offsets."""
-    m = (1 << 32) - 1
+    """The per-thread values of a 1-D integer TExpr of `range`, `full`, the bit and
+    add/sub/mul operations of offsets, a zero extension and a truncation."""
+    m = (1 << t.get("w", 32)) - 1
     if t["t"] == "range":
         return list(range(t["start"], t["end"]))
     if t["t"] == "full":
         return [t["v"] & m] * t["shape"][0]
-    ops = {"add": lambda x, y: x + y, "sub": lambda x, y: x - y, "xor": lambda x, y: x ^ y,
+    if t["t"] in ("trunc", "ext") and not t.get("signed"):
+        return [x & m for x in _tvalues(t["a"])]
+    ops = {"add": lambda x, y: x + y, "sub": lambda x, y: x - y, "mul": lambda x, y: x * y,
+           "xor": lambda x, y: x ^ y,
            "and": lambda x, y: x & y, "or": lambda x, y: x | y, "shl": lambda x, y: x << y,
            "lshr": lambda x, y: x >> y,
            "ashr": lambda x, y: (x - (1 << 32) if x >> 31 else x) >> y}  # fmt: skip
@@ -348,6 +351,36 @@ class Events(unittest.TestCase):
         self.assertIn(no, refusal(p13_at(16)))
         elected = "    elect.sync %r51|%p21, -1;\n    shl.b32 %r77, %r51, 6;\n"
         self.assertIn(no, refusal(p13_at(1024, elected)))
+
+    def test_shared_offset_from_a_pointer_difference(self) -> None:
+        # an inline asm computes a shared offset from a global pointer: smem +
+        # trunc((x + 16 tid) - x), or ((x + 8 tid) - x) << 1 (mem.difference)
+        read = """
+    mul.wide.u32 %rd60, %r1, STEP;
+    add.s64 %rd61, %rd1, %rd60;
+    sub.s64 %rd62, %rd61, %rd1;
+    cvt.u32.u64 %r60, %rd62;
+SHIFT    add.u32 %r61, %r60, %r10;
+    ld.shared.v4.b32 {%r30, %r31, %r32, %r33}, [%r61];
+"""
+        for step, shift in (("16", ""), ("8", "    shl.b32 %r60, %r60, 1;\n")):
+            with self.subTest(step=step):
+                body = read.replace("STEP", step).replace("SHIFT", shift)
+                f = p13(LOAD + body)
+                self.assertEqual(f.refusals, [])
+                got = []
+                for r in (W0, W13):
+                    (rd,) = events(f, "smem_read", role=r)
+                    got += _tvalues(rd["offsets"])
+                self.assertEqual(got, [16 * t for t in range(128)])
+                self.assertEqual(kir_errors(f), [])
+        # a difference of two tensors' pointers stays an address (the tensors' distance
+        # is not known): refused as before
+        two = read.replace("STEP", "16").replace("SHIFT", "").replace(
+            "    sub.s64 %rd62, %rd61, %rd1;", "    ld.param.u64 %rd63, [k_param_1];\n"
+            "    sub.s64 %rd62, %rd61, %rd63;")  # fmt: skip
+        no = "ld.shared at an address that is no shared-memory symbol plus an offset"
+        self.assertIn(no, refusal(p13(LOAD + two, ptrs=("x", "y"))))
 
     def test_every_in_a_p1_2_kir(self) -> None:
         # KIR change 39: a KIR that names P1-2 but not P1-3 (a bulk store, no P1-3 event)

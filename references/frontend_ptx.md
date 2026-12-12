@@ -459,7 +459,12 @@ before an alignment mask, e.g. (sym + 184995) & -352 with sym aligned to 1024 is
 (`interp.AddrBits`): shifts, `and`/`or`/`xor`, integer `cvt` and `mov` packs carry it, and
 where the bits all come back to their places in one address (`expr.unsplit`: an i64
 address stored as two i32 halves and put together again, `(hi << 32) | lo`, an identity of
-the BitVec arithmetic) the value is that address again. Nothing is emitted for a value until
+the BitVec arithmetic) the value is that address again. A difference of two addresses of
+one base (a `sub` whose linear sum has, for each tensor or symbol, coefficients that sum to
+0: `(x + 16 tid) - x`) is the difference of their offsets, a plain integer
+(`mem.difference`): an inline asm that computes a shared offset from a global pointer,
+`smem + trunc(p - x)` (even shifted), reads an exact shared address. A difference of two
+bases' addresses stays an address (their distance is not known). Nothing is emitted for a value until
 a root needs it: an event operand, a branch condition, an address, a predicate, a barrier
 field, a work anchor (a loop slot's `let`s are bound at every back and exit edge; those
 nothing reads are dropped once the role is translated, translate.py `_drop_dead_lets`).

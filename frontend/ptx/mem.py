@@ -1027,6 +1027,30 @@ def peel(e):
     return None
 
 
+def difference(x):
+    """x without its base variables, where x is a difference of addresses of one base
+    (`sub` at its top: an address minus an address of the same tensor or symbol, a
+    pointer difference an inline asm turns into a shared offset), a linear sum (_linear)
+    whose coefficients of each base variable sum to 0 and with no other reserved term:
+    the difference of their offsets, exact in wrapping arithmetic. Else None."""
+    if x[0] != "bin" or x[2] != "sub":
+        return None
+    c, terms = _linear(x)
+    coef: dict = {}
+    rest = []
+    for k, t in terms:
+        if _is_base(t):
+            coef[t] = coef.get(t, 0) + k
+        elif E.reserved(t):
+            return None
+        else:
+            rest.append((k, t))
+    w = E.width(x)
+    if not coef or any(v % (1 << w) for v in coef.values()):
+        return None
+    return _sum(c, rest, w)
+
+
 def _peel_arms(e):
     """A select between two addresses, or a per-thread table of addresses (e.g. of a
     lane table), of one base: that base plus the select (table) of their offsets."""

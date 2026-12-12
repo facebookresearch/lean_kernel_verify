@@ -1379,3 +1379,10 @@ First public release.
   allocation, the reader's wait is its role's first, and every role's first cluster
   barrier operation is an arrive of every thread outside loops. Before, the read was data
   and its TMEM addresses refused (`tests/ptx/test_tmem.py` `PublishedByClusterBarrier`).
+- PTX translation: a difference of two addresses of one tensor or shared symbol (a `sub`
+  whose linear sum cancels each base, `(x + 16 tid) - x`) is the difference of their
+  offsets, a plain integer. An inline asm that computes a shared offset from a global
+  pointer (`smem + trunc(p - x)`, also shifted) then reads an exact shared address. Before,
+  P1-3 refused it ("an address that is no shared-memory symbol plus an offset") and the
+  P0 pass read it as data (`tests/ptx/test_proxy.py`
+  `test_shared_offset_from_a_pointer_difference`).

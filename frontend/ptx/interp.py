@@ -4768,6 +4768,10 @@ class Translator:
             w = _reg_width(self.k.fn.regs.get(reg, "b32"))
             if E.width(v) != w:
                 v = E.resize(v, w, False)
+        if not isinstance(v, Data) and E.reserved(v):
+            from .mem import difference  # (it imports this module)
+
+            v = difference(v) or v  # a pointer difference: an offset
         if not isinstance(v, Data) and E.reserved(v) and _transformed(v):
             # Bit operations on an address (a tcgen05 smem descriptor): the value depends
             # on where the buffer is, which the model does not know; but the peer-bit
