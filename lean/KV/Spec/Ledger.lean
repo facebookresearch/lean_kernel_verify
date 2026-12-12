@@ -1526,14 +1526,16 @@ def classify (L : Array SlotLedger) (bounds : Array (Array WaitPos)) (sizes : Ar
       return { rs with waits := ws } }) L.zipIdx
 
 /-- Phase bounds `bound` (`minPhase` or `assumedPhase`) of every role's waits, in program
-order. -/
+order. A role's waits arrive slot by slot, each slot's in program order: a merge sort keeps that
+O(n log n) where `Array.qsort` degrades to quadratic time on such runs (a role with 10^5 waits on
+the slots of a ring); a role's waits have distinct positions, so the order is the same. -/
 def waitBounds (L : Array SlotLedger) (roles : Nat) (bound : WaitRec → Int) : Array (Array WaitPos) := Id.run do
   let mut out := Array.replicate roles #[]
   for (l, i) in L.zipIdx do
     for rs in l.roles do
       for w in rs.waits do
         out := out.modify rs.role (·.push (w.pos, i, bound w))
-  return out.map (·.qsort (·.1 < ·.1))
+  return out.map (·.mergeSort fun a b => decide (a.1 ≤ b.1))
 
 /-! ## Lockstep contents and transaction bytes per phase -/
 

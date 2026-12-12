@@ -59,6 +59,12 @@ input:
    role by role), `thr` as a map (`StoreReuse.Hb.same`: its list order follows the order of the
    credits);
 
+6. on a run with open handoff reads, the first one the barrier ledgers do not show
+   (`Handoff.problem`: each cluster's context built once, its events indexed,
+   `arrivalsMayPrecede`'s fixpoints warm-started by `mayPrecedeCuts`) against
+   `Handoff.problemRef` (per read, a scan for its cluster, its waits again, its putters' events
+   scanned, `arrivalsMayPrecede` from the start);
+
 then prints `SELFCHECK <input> OK <counts>` (with 3., `same pairs as the reference searches:`
 and per search its clusters and pairs; with 5., `same closures as the reference in <n>
 cluster(s)`), or `SELFCHECK <input> DIFF <what>` at the first difference. tests/lean/fast_paths.lean checks the same lane loops on synthetic operands (every
@@ -349,6 +355,19 @@ def sameClosures (r : Run) (ss : List SpecId) : Except String Nat := do
       n := n + 1
   return n
 
+/-- 6.: the first open handoff read the ledgers do not show, against the reference; the number
+of open reads, or the difference. -/
+def sameHandoffs (r : Run) : Except String Nat := do
+  if r.opens.isEmpty then return 0
+  let Ls := r.ledgers
+  let same : Option EvalError → Option EvalError → Bool
+    | none, none => true
+    | some e, some e' => e.msg == e'.msg && e.loc == e'.loc && e.context == e'.context
+    | _, _ => false
+  unless same (Handoff.problem r Ls) (Handoff.problemRef r Ls) do
+    throw "the open handoff reads the barrier ledgers show differ from the reference's"
+  return r.opens.size
+
 def run (k : Kernel) (i : Input) (ss : List SpecId := SpecId.all) : IO Unit := do
   let say (s : String) : IO Unit := IO.println s!"SELFCHECK {i.name} {s}"
   match eval k i, evalRef k i with
@@ -379,9 +398,9 @@ def run (k : Kernel) (i : Input) (ss : List SpecId := SpecId.all) : IO Unit := d
     match pairSearches r sh ss with
     | .error e => say s!"DIFF {e}"
     | .ok xs =>
-      match sameLedgers r, sameClosures r ss with
-      | .error e, _ | _, .error e => say s!"DIFF {e}"
-      | .ok n, .ok m =>
+      match sameLedgers r, sameClosures r ss, sameHandoffs r with
+      | .error e, _, _ | _, .error e, _ | _, _, .error e => say s!"DIFF {e}"
+      | .ok n, .ok m, .ok _ =>
         let same := if xs.isEmpty then "" else s!"; same pairs as the reference searches: {", ".intercalate xs.toList}"
         let p1 := ss.any fun s => s matches .tmemReuse | .storeReuse | .proxyFence
         let closures := if p1 then s!"; same closures as the reference in {m} cluster(s)" else ""

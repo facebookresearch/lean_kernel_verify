@@ -1669,3 +1669,11 @@ First public release.
   KIR change 41) is a limit of the model: the claims count from 0 (KIR change 18), so such an
   input's verdicts could rest on other claim values than the launch's (`tests/lean/cursors`
   `start_value`).
+- Handoff reads the barrier ledgers show (KIR change 32) are checked with each cluster's context
+  built once (`Handoff.Ctx`): its roles' waits, the putters' arrives and puts indexed, and the
+  arrivals that may precede each read and arrive from `mayPrecedeCuts`' fixpoints, warm-started
+  over a role's positions, instead of per read a scan for its cluster, its waits again, its
+  putters' traces scanned and `arrivalsMayPrecede` from the start; `waitBounds` sorts a role's
+  waits with a merge sort (`Array.qsort` is quadratic on a role's slot-by-slot runs). Same
+  verdicts and lines; the self-check compares `Handoff.problem` with the reference
+  (`problemRef`).
