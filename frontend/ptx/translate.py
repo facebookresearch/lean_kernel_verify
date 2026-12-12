@@ -732,6 +732,8 @@ def _translate(
         if not channels or (handoffs is not None and set(channels) <= set(handoffs)):
             raise first
         raise _Handoffs(first, {**(handoffs or {}), **channels})
+    if p1 is not None:
+        p1.r10(translators)  # (before the arrivals are counted)
     facts.barriers = mem.barriers(translators)
     # KIR change 36: an asynchronous put lands on its landing's slot
     for tr in translators:

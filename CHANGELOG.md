@@ -1386,3 +1386,25 @@ First public release.
   P1-3 refused it ("an address that is no shared-memory symbol plus an offset") and the
   P0 pass read it as data (`tests/ptx/test_proxy.py`
   `test_shared_offset_from_a_pointer_difference`).
+- PTX translation: a masked arm that one thread runs keeps the elect symbols of the values it
+  specializes to that thread. Before, a value computed by an elect.sync before the arm (its
+  predicate) was taken as if lane 0 were the elected lane, so a store under it in thread 0's
+  arm was issued unconditionally. Now it stays elect-dependent and the elected lane's rules
+  refuse it (`tests/ptx/test_interp.py` `OneThreadArms.test_elected_lane_before_the_arm`).
+- P1-1 (R10): a commit by another kind of thread than its role's cp/mma (thread 0's commit
+  where the cp/mma are the elected lane's; the other lanes of an elect.sync) is a plain
+  `arrive` at the commit, with a note, instead of a refusal of the role: it covers the
+  cp/mma only if its thread is theirs, and which lane elect.sync elects is unspecified.
+  As an arrive it is what it is where the threads differ, and earlier than where they are
+  one thread, which only removes orders. Still refused: cp/mma by several kinds of thread,
+  and such a commit to another CTA or by threads that depend on runtime values
+  (`tests/ptx/test_tmem.py` `CpMma.test_commit_issuers`).
+- P1-1 (R10): the plain arrive a commit becomes is counted once per issuing thread, as the
+  commit was. The conversion ran after the role's arrivals were counted, so in a role whose
+  other arrives are by all 32 lanes (threads_per_issue 32) thread 0's arrive counted 32
+  arrivals and could complete 32 phases of a count-1 barrier: a consumer's later wait was
+  taken as satisfied early and P1-1 reported a race the hardware cannot have (a false
+  FAIL). The conversion now comes before the counting (`tmem.P1.r10`), so such a role has
+  threads_per_issue 1 and its all-lanes arrive n = 32 (`tests/ptx/test_tmem.py`
+  `CpMma.test_commit_by_another_thread_counts_once`, the Lean fixture
+  `tests/lean/p1` `r10_plain_arrive`; the refusals: `test_other_thread_commit_refusals`).

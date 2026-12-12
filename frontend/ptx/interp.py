@@ -3293,7 +3293,7 @@ class Translator:
         if act == []:
             return None
         if self.k.p1 is not None:  # P1 pass: split by issuing warps (tmem.py)
-            self.k.p1.issued(self, stmt["ev"], var, act)
+            self.k.p1.issued(self, stmt["ev"], var, act, stmt)
             self.k.p1.every(self, stmt, var, act)  # P1-3: an arrive's `every`
         if per or extra:
             if mode != "thread":

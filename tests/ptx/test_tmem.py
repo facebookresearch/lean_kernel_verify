@@ -30,9 +30,9 @@ arrive too, quack's), the allocating warp's first after its allocation too (CuTe
 TmemAllocator); refused for a smaller count, an earlier phase, a first arrive, a guard the
 reader may skip or a shared write in between. tcgen05.ld.red: the load's event, its reduction
 register data.
-Refusals R1, R2, R3, R5, R6, R7 and R10 (also an elected lane's MMA with a commit by the
-other lanes, under the negated elect symbol; their commits alone pass), and the P0 pass
-unchanged.
+Refusals R1, R2, R3, R5, R6, R7 and R10 (cp/mma by different threads); a commit by
+another thread than the role's cp/mma (thread 0, the other lanes of an elect.sync) is a
+plain arrive, noted; and the P0 pass unchanged.
 """
 
 import sys
@@ -407,15 +407,22 @@ class CpMma(unittest.TestCase):
         self.assertIn("R6: tcgen05.cp in a role of 2 warps", refusal(f))
 
     def test_commit_issuers(self):
-        # an elected lane's MMA and thread 0's commit: P1-1 needs the same thread (R10)
+        # an elected lane's MMA and thread 0's commit: the commit covers the MMA only if
+        # elect.sync elects thread 0 (unspecified), so P1-1 takes it as a plain arrive,
+        # noted (R10)
         f = p1("""
     elect.sync %r23|%p13, -1;
     mov.b32 %r46, 0x8200490;
     @%p13 tcgen05.mma.cta_group::1.kind::f16 [%r9], %rd5, %rd6, %r46, 1;
     @%p12 tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%r10];""")
-        self.assertIn("R10:", refusal(f))
+        self.assertEqual(f.refusals, [])
+        self.assertEqual([e["ev"] for e in events(f) if "bar" in e and e["ev"] != "bar_init"],
+                         ["arrive"])  # fmt: skip
+        (note,) = [n for n in f.notes if "R10" in n["msg"]]
+        self.assertIn("covering none of them", note["msg"])
+        self.assertEqual(kir_errors(f), [])
         # the commit under the negation of the elect.sync (directly, or and.pred with
-        # warp 0): the other 31 lanes, not the MMA's issuer (before, both were "elect")
+        # warp 0): the other 31 lanes, never the MMA's issuer: plain arrives too
         mma = """
     elect.sync %r23|%p13, -1;
     mov.b32 %r46, 0x8200490;
@@ -425,25 +432,93 @@ class CpMma(unittest.TestCase):
         for other in ("", "    not.pred %p17, %p13;\n    and.pred %p18, %p11, %p17;\n"):
             with self.subTest(other=other):
                 f = p1(mma + other + commit.format(p="%p18" if other else "!%p13"))
-                self.assertIn("R10: role warps0_0 issues its cp/mma and commits by different "
-                              "threads", refusal(f))  # fmt: skip
-        # by the elected lane both (another elect.sync elects the same lane): unchanged
-        self.assertEqual(
-            p1(
-                mma + "    elect.sync %r24|%p16, -1;\n" + commit.format(p="%p16")
-            ).refusals,
-            [],
-        )
+                self.assertEqual(f.refusals, [])
+                self.assertNotIn("commit_arrive", [e["ev"] for e in events(f)])
+        # by the elected lane both (another elect.sync elects the same lane): a commit
+        mine = p1(mma + "    elect.sync %r24|%p16, -1;\n" + commit.format(p="%p16"))
+        self.assertEqual(mine.refusals, [])
+        self.assertIn("commit_arrive", [e["ev"] for e in events(mine)])
+        self.assertFalse([n for n in mine.notes if "R10" in n["msg"]])
+        # both, then thread 0's commit: the elected lane's stays a commit
+        both = p1(mma + "    elect.sync %r24|%p16, -1;\n" + commit.format(p="%p16") + "\n"
+                  + commit.format(p="%p12"))  # fmt: skip
+        self.assertEqual([e["ev"] for e in events(both) if e["ev"] in ("arrive", "commit_arrive")],
+                         ["commit_arrive", "arrive"])  # fmt: skip
         # the other lanes' commit and no cp/mma: nothing for R10 to match
-        self.assertEqual(
-            p1("    elect.sync %r23|%p13, -1;\n" + commit.format(p="!%p13")).refusals,
-            [],
-        )
+        alone = p1("    elect.sync %r23|%p13, -1;\n" + commit.format(p="!%p13"))
+        self.assertEqual(alone.refusals, [])
+        self.assertIn("commit_arrive", [e["ev"] for e in events(alone)])
         f = p1("""
     mov.b32 %r46, 0x8200490;
     @%p12 tcgen05.mma.cta_group::1.kind::f16 [%r9], %rd5, %rd6, %r46, 1;
     @%p12 tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%r10];""")
         self.assertEqual(f.refusals, [])  # one fixed thread issues both
+        self.assertIn("commit_arrive", [e["ev"] for e in events(f)])
+        # MMAs by the elected lane and by thread 0: refused
+        f = p1(
+            mma
+            + "    @%p12 tcgen05.mma.cta_group::1.kind::f16 [%r9], %rd5, %rd6, %r46, 1;"
+        )
+        self.assertIn(
+            "R10: role warps0_0 issues its cp/mma by different threads", refusal(f)
+        )
+
+    def test_commit_by_another_thread_counts_once(self):
+        # R10's plain arrive arrives once per issuing thread, as the commit did, and is
+        # counted with the role's other arrives: beside an arrive by all 32 lanes the
+        # role's threads_per_issue is 1 and that arrive's n is 32 (as one issue of 32
+        # threads, thread 0's arrive would complete 32 phases of its count-1 barrier;
+        # tests/lean/p1 r10_plain_arrive)
+        every = ("    @%p12 mbarrier.init.shared::cta.b64 [%r10+8], 32;\n    bar.sync 0;\n"
+                 "    mbarrier.arrive.shared::cta.b64 %rd9, [%r10+8];\n")  # fmt: skip
+        mma = """
+    elect.sync %r23|%p13, -1;
+    mov.b32 %r46, 0x8200490;
+    @%p13 tcgen05.mma.cta_group::1.kind::f16 [%r9], %rd5, %rd6, %r46, 1;
+"""
+        commit = "    @{p} tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%r10];"
+
+        def counts(f):
+            self.assertEqual(f.refusals, [])
+            return [r["threads_per_issue"] for r in f.roles], [
+                (e["ev"], e["bar"], e.get("n")) for e in events(f)
+                if e["ev"] in ("arrive", "commit_arrive")]  # fmt: skip
+
+        f = p1(every + mma + commit.format(p="%p12"))
+        self.assertEqual(
+            counts(f), ([1], [("arrive", "mbar_8", 32), ("arrive", "mbar_0", None)])
+        )
+        self.assertEqual(kir_errors(f), [])
+        # the elected lane's commit stays a commit_arrive (one arrival, whatever the count)
+        f = p1(
+            every + mma + "    elect.sync %r24|%p16, -1;\n" + commit.format(p="%p16")
+        )
+        self.assertEqual(
+            counts(f),
+            ([32], [("arrive", "mbar_8", None), ("commit_arrive", "mbar_0", None)]),
+        )
+
+    def test_other_thread_commit_refusals(self):
+        # a commit by another thread than the cp/mma's to other CTAs (a cta_mask), or by
+        # threads that depend on runtime values: refused (R10)
+        mma = """
+    elect.sync %r23|%p13, -1;
+    mov.b32 %r46, 0x8200490;
+    @%p13 tcgen05.mma.cta_group::1.kind::f16 [%r9], %rd5, %rd6, %r46, 1;
+"""
+        multicast = ("    mov.u16 %rs1, 3;\n    @{p} tcgen05.commit.cta_group::1.mbarrier::arrive::one."
+                     "shared::cluster.multicast::cluster.b64 [%r10], %rs1;")  # fmt: skip
+        want = "R10: role warps0_0 issues its cp/mma and a commit to another CTA or by threads"
+        self.assertIn(
+            want, refusal(p1(mma + multicast.format(p="%p12"), cluster=(2, 1, 1)))
+        )
+        runtime = ("    setp.lt.u32 %p20, %r1, %r2;\n    @%p20 tcgen05.commit.cta_group::1."
+                   "mbarrier::arrive::one.shared::cluster.b64 [%r10];")  # fmt: skip
+        self.assertIn(want, refusal(p1(mma + runtime)))
+        # the elected lane's multicast commit: a commit_arrive, not refused
+        f = p1(mma + multicast.format(p="%p13"), cluster=(2, 1, 1))
+        self.assertEqual(f.refusals, [])
+        self.assertIn("commit_arrive", [e["ev"] for e in events(f)])
 
 
 class Allocation(unittest.TestCase):

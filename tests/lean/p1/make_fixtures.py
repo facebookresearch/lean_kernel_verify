@@ -1386,6 +1386,21 @@ def cross_warp_mbar():
     )
 
 
+def r10_overcount():
+    """r10_plain_arrive as the frontend wrote it when R10's conversion came after the
+    counting of the role's arrivals (mem._issue_counts): the producer's threads_per_issue
+    32 and its all-lanes arrive without n, so each thread-0 arrive counts 32 arrivals and
+    `full`'s phase 1 completes at the first one. MODE 0 FAILs (a false FAIL), MODE 1 FAILs
+    as in r10_plain_arrive."""
+    k = r10_plain_arrive()
+    k["kernel"] = k["case"]["name"] = "r10_overcount"
+    k["source"] = "tests/lean/p1/r10_overcount.kir.json"
+    prod = next(r for r in k["roles"] if r["name"] == "producer")
+    prod["threads_per_issue"] = 32
+    prod["body"][0].pop("n")  # the all-lanes arrive on `e`
+    return k
+
+
 def sync_cycle():
     """TLX's tlx.async_dot without mBarriers in a loop (kir.md changes 26 and 33): per m-block
     m, the MMA role (one warp) waits for the reader's release (from m = 1), initializes
@@ -1436,6 +1451,49 @@ def sync_cycle():
     return kernel("sync_cycle", roles, [("sync", 1), ("full", 1), ("released", 1)], ins)
 
 
+def r10_plain_arrive():
+    """R10 (frontend/ptx/tmem.py _r10): thread 0's commits, where the MMA is the elected
+    lane's, are plain arrives, each counted once like the commit it was. The producer warp
+    arrives on `e` by all 32 lanes, so its threads_per_issue is 1 and that arrive's n is
+    32; it stores cols [64, 65), waits for the store and arrives (thread 0) on the count-1
+    `full`, then stores the same columns again, waits and arrives on `full` once more. The
+    consumer warp 4 (threads_per_issue 32) waits `full` phase 0, loads those columns, waits
+    for the load and arrives on `empty`, then waits `full` phase 1 and loads them again.
+    MODE 0: the producer's second store waits `empty` phase 0 (ordered: PASS; counting a
+    thread-0 arrive as 32 would complete `full`'s phase 1 at the first one, FAIL); MODE 1:
+    without that wait (the second store races the first load: FAIL)."""
+    f = "r10_plain_arrive.py"
+    col = rect("data", True, c(0), 32, c(64), 1)
+    prod = [
+        ev("arrive", f"{f}:10", bar="e", idx=c(0), n=32),
+        mma(256, f"{f}:11"),
+        tmem("st", c(0), [col], f"{f}:12"),
+        twait(False, f"{f}:13"),
+        arrive("full", f"{f}:14"),
+        if_(mode_is(0), [wait("empty", c(0), f"{f}:15")], [], f"{f}:15"),
+        tmem("st", c(0), [col], f"{f}:16"),
+        twait(False, f"{f}:17"),
+        arrive("full", f"{f}:18"),
+    ]
+    load = rect("data", False, c(0), 32, c(64), 1)
+    cons = [
+        wait("full", c(0), f"{f}:20"),
+        tmem("ld", c(4), [load], f"{f}:21"),
+        twait(True, f"{f}:22"),
+        arrive("empty", f"{f}:23"),
+        wait("full", c(1), f"{f}:24"),
+        tmem("ld", c(4), [load], f"{f}:25"),
+        twait(True, f"{f}:26"),
+    ]
+    consumer = role("consumer", 1, cons)
+    consumer["threads_per_issue"] = 32
+    roles = [role("producer", 1, prod), consumer]
+    ins = [inp("ordered", M=0, MODE=0), inp("no_wait", M=0, MODE=1)]
+    return kernel(
+        "r10_plain_arrive", roles, [("full", 1), ("empty", 32), ("e", 32)], ins
+    )
+
+
 FIXTURES = {
     "s2t_race": lambda: s2t("s2t_race", None),
     "s2t_drain": lambda: s2t("s2t_drain", "fix"),
@@ -1466,10 +1524,12 @@ FIXTURES = {
     "tmem_reuse_tlx": tmem_reuse_tlx,
     "hang_vacuous": hang,
     "cluster_pair": cluster_pair,
+    "r10_overcount": r10_overcount,
     "ledger_cycle": ledger_cycle,
     "ldst_runs": ldst_runs,
     "cross_warp_mbar": cross_warp_mbar,
     "sync_cycle": sync_cycle,
+    "r10_plain_arrive": r10_plain_arrive,
 }
 
 

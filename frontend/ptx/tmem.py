@@ -14,6 +14,8 @@ KIR plus `tmem`, `tmem_wait` and `named_bar` events and the top-level `tmem`
       .execute(tr, i, mn)           before the P0 rule of an instruction (interp.py): adds
                                     its P1 event, if any; the P0 rule still runs
       .issued(tr, ev, var, act)     an mbarrier event about to be issued (interp._issue)
+      .r10(translators)             R10's plain arrives, before mem.barriers counts the
+                                    roles' arrivals (translate.py)
       .base_load(tr, i) -> bool     an ld.shared of tcgen05.alloc's slot: its destination
                                     is the allocation's address (interp.py)
       .top(translators) -> dict | None
@@ -142,9 +144,11 @@ not a constant (one uniform per warp splits the role) or a count that is not a p
 multiple of 32, an mbarrier wait, arrive or commit under a runtime lane condition in a
 role of several warps; for P1-2 and P1-3, an mbarrier wait under a lane condition that
 depends on runtime values or elect.sync, or a partial wait whose window (above) another
-thread's instruction or another lane's partial wait enters; R10 a role whose cp/mma and commits are not all issued alike
+thread's instruction or another lane's partial wait enters; R10 a role whose cp/mma are not all issued alike
 (elected lane, or one fixed thread; the other lanes of an elect.sync are a kind of their
-own): P1-1 takes a commit as covering the same thread's earlier cp/mma.
+own), or a commit by another kind of thread to another CTA or by threads that depend on
+runtime values: P1-1 takes a commit as covering the same thread's earlier cp/mma, and
+another commit by another kind of thread as a plain arrive (_r10).
 """
 
 import collections
@@ -192,7 +196,9 @@ class _Role:
     # whole warps each (top())
     allocs: dict = field(default_factory=dict)
     accessed: bool = False  # a tcgen05 ld/st/cp/shift/mma
-    issuers: dict = field(default_factory=dict)  # cp/mma/commit issuer -> loc
+    issuers: dict = field(default_factory=dict)  # cp/mma issuer -> loc
+    # the role's commits: (issuer (_issuer), its event statement, loc) (_r10)
+    commits: list = field(default_factory=list)
     async_ops: bool = False  # a cp, shift or mma
     bases: set = field(default_factory=set)  # TMEM address kinds: "zero", "relative"
     # id(tcgen05.alloc) -> (its slot, the named barrier sync after it on its path: the
@@ -524,13 +530,14 @@ class P1:
             dests.update(interp.R.dests(x))
         return False
 
-    def issued(self, tr: interp.Translator, ev: str, var, act) -> None:
-        """An mbarrier event under the thread-varying mask `var`, issued by the threads
-        `act` (threads() indices, None: it depends on runtime values): a commit's issuer
-        is recorded (R10); a role of several warps of which only some issue a wait,
-        arrive or commit is split (SplitWarps), refused under a runtime condition (R7)."""
+    def issued(self, tr: interp.Translator, ev: str, var, act, stmt=None) -> None:
+        """An mbarrier event `stmt` under the thread-varying mask `var`, issued by the
+        threads `act` (threads() indices, None: it depends on runtime values): a commit's
+        issuer and statement are recorded (R10); a role of several warps of which only
+        some issue a wait, arrive or commit is split (SplitWarps), refused under a runtime
+        condition (R7)."""
         if ev == "commit_arrive":
-            self._role(tr).issuers.setdefault(_issuer(var, act), tr.loc())
+            self._role(tr).commits.append((_issuer(var, act), stmt, tr.loc()))
         if ev == "wait" and self.bulk is not None:
             self._partial_wait(tr, var, act)
         if ev not in _SYNC_EVENTS or tr.nw == 1:
@@ -664,6 +671,14 @@ class P1:
             stmt["every"] = True
             if tr.loops:
                 r.grants.append((stmt, frozenset(act), list(tr.loops)))
+
+    def r10(self, translators: list) -> None:
+        """R10's plain arrives (_r10), made before mem.barriers counts each role's arrivals
+        (threads_per_issue, each arrive's `n`), as a commit counts one arrival per issuing
+        thread: where the role's other arrives are by every lane (threads_per_issue 32),
+        the arrive one thread's commit becomes must not count 32."""
+        if "P1-1" in self.specs:
+            _r10(translators, [self._role(tr) for tr in translators], convert=True)
 
     def top(self, translators: list):
         """The P1 KIR's top-level `tmem` from the final roles' allocations and accesses;
@@ -933,15 +948,66 @@ def _low32_of(x):
     return E.trunc(_low32(x), 32) if E.width(x) > 32 else _low32(x)
 
 
-def _r10(translators: list, roles: list) -> None:
-    """R10: each role issues its cp/mma and its commits by one kind of thread (the elected
-    lane, a fixed lane; _issuer)."""
+def _r10(translators: list, roles: list, convert: bool = False) -> None:
+    """R10: each role issues its cp/mma by one kind of thread K (the elected lane, the
+    other lanes of an elect.sync, a fixed lane; _issuer). P1-1 takes a commit_arrive as
+    covering its role's earlier cp/mma, which a commit by K does (ISA tcgen05.commit: the
+    mbarrier tracks the async tcgen05 operations of the executing thread). A commit by
+    another kind of thread (a fixed lane, where the cp/mma are the elected lane's: which
+    lane elect.sync elects is unspecified) covers none of them unless its thread is K's,
+    so it becomes a plain `arrive` at the commit: what it is where the threads differ
+    (nothing to track); where they are one thread it arrives later, after the MMAs, which
+    only adds orders, so a spec that holds with the arrive holds then too. Noted. Refused:
+    cp/mma by several kinds of thread, and such a commit to another CTA (a cta_mask) or
+    by threads that depend on runtime values.
+
+    `convert` (P1.r10, before mem.barriers counts each role's arrivals): only the
+    conversions, in the roles nothing here refuses; the refusals and the note come with
+    top(). A commit arrives once per issuing thread, so the arrive it becomes is counted
+    with the role's arrives (its threads_per_issue divides that count, mem._issue_counts),
+    not taken as one issue of threads_per_issue threads."""
     for tr, r in zip(translators, roles):
-        if r.async_ops and len(r.issuers) > 1:
-            raise interp.Unsupported("tcgen05.commit", ", ".join(sorted(set(r.issuers.values()))),
-                                     f"R10: role warps{tr.w0}_{tr.w0 + tr.nw - 1} issues its cp/mma and "
-                                     "commits by different threads (elected lane, the other lanes of an "
-                                     "elect.sync, fixed lane)")  # fmt: skip
+        if not r.async_ops:
+            continue
+        name = f"warps{tr.w0}_{tr.w0 + tr.nw - 1}"
+        if len(r.issuers) > 1:
+            if convert:
+                continue
+            raise interp.Unsupported("tcgen05.mma", ", ".join(sorted(set(r.issuers.values()))),
+                                     f"R10: role {name} issues its cp/mma by different threads "
+                                     "(elected lane, the other lanes of an elect.sync, fixed lane)")  # fmt: skip
+        k = next(iter(r.issuers))
+        other = [(who, st, loc) for who, st, loc in r.commits if who != k]
+        bad = [
+            (st, loc)
+            for who, st, loc in other
+            if who is None or st is None or "cta_mask" in st
+        ]
+        if bad and convert:
+            continue
+        for _st, loc in bad[:1]:
+            raise interp.Unsupported("tcgen05.commit", f"{loc}, {r.issuers[k]}",
+                                     f"R10: role {name} issues its cp/mma and a commit to "
+                                     "another CTA or by threads that depend on runtime "
+                                     "values by different threads")  # fmt: skip
+        for _who, st, _loc in other:
+            st["ev"] = "arrive"  # (refused above otherwise: st is not None)
+        if other and not convert:
+            locs = ", ".join(sorted({loc for _w, _s, loc in other}))
+            tr.k.notes.append({"loc": locs, "msg": (
+                f"R10: role {name}'s commits at {locs} are issued by another thread than its "
+                f"cp/mma ({_who_text(k)}); P1-1 takes them as covering none of them (plain "
+                "arrives): they cover them only where that thread is the cp/mma's, e.g. "
+                "where elect.sync elects it, which the PTX ISA does not specify")})  # fmt: skip
+
+
+def _who_text(who) -> str:
+    """An _issuer, in words."""
+    if who == "elect":
+        return "the elected lane of an elect.sync"
+    if who == "not elect":
+        return "the other lanes of an elect.sync"
+    return f"thread(s) {', '.join(map(str, who))} of the role"
 
 
 def _mem(i):

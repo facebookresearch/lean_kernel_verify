@@ -103,6 +103,11 @@ tmem_reuse_tlx         race_one_tile               PASS
 tmem_reuse_tlx         race_three_tiles            FAIL
 ldst_runs              one                         FAIL
 cross_warp_mbar        one                         PASS
+# r10_plain_arrive with the arrivals counted before the R10 conversion (threads_per_issue 32,
+# the all-lanes arrive without n): each thread-0 arrive counts 32, `full`'s phase 1 completes
+# at the first one, so the ordered protocol FAILs (a false FAIL); the race stays a FAIL.
+r10_overcount          ordered                     FAIL
+r10_overcount          no_wait                     FAIL
 # TLX's synchronous MMA (init, commit, wait, inval of `sync` per m-block; KIR change 33): each
 # m-block a lifetime of `sync` of its own whose landed commit completes the MMA before the
 # release PASS; without the wait FAIL; the reader using `sync` too a model limit (a second
@@ -111,3 +116,5 @@ sync_cycle             cycle                       PASS
 sync_cycle             no_wait                     FAIL
 sync_cycle             shared                      UNDECIDED
 sync_cycle             shared_once                 UNDECIDED
+r10_plain_arrive       ordered                     PASS
+r10_plain_arrive       no_wait                     FAIL
