@@ -1675,14 +1675,16 @@ class _Nb(interp.Translator):
         head = self.k.mem.first_instr(node.header)
         why = f"the loop at {self.where(head)}"
         written = sorted(self.tree.defs[node.header])
-        live = self.tree.live_in.get(node.header, frozenset()) | self.tree.live_in.get(
+        # (the registers read at the header before any write; without the header's liveness,
+        # which regions.py gives every block, every register the loop writes: entry classes)
+        at_head = self.tree.live_in.get(node.header)
+        live = (frozenset(written) if at_head is None else at_head) | self.tree.live_in.get(
             node.exit, frozenset())  # fmt: skip
         # (a register the header does not read before writing it, on every path: its value
         # at the header never reaches a read, in the loop or after its exits)
-        at_head = self.tree.live_in.get(node.header, frozenset())
         classes = {
-            r: (self.klass(self.env.get(r)) if r in at_head else _UO) if r in live
-            else _DEAD for r in written
+            r: (self.klass(self.env.get(r)) if at_head is None or r in at_head else _UO)
+            if r in live else _DEAD for r in written
         }  # fmt: skip
         # a strong load's value as loaded, or (at the entry) one value over the role: at
         # an exit, either one is what the spin accepted (_spin)

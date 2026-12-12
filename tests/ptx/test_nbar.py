@@ -67,6 +67,7 @@ import unittest
 from collections.abc import Iterable, Iterator
 from pathlib import Path
 from types import ModuleType
+from typing import Any
 from unittest import mock
 
 if __package__ in (None, ""):
@@ -956,6 +957,25 @@ $SKIP:
                            copy="    setp.eq.s32 %p3, %r40, 7;\n    @%p3 bra $C;\n"
                                 "    mov.u32 %r6, %r5;\n$C:\n")  # fmt: skip
         f = facts(some)
+        self.ok(f)
+        (s,) = [s for s in sites(f) if s["id"] == 3]
+        self.assertEqual(s["status"], "open")
+        # ... and without the header's liveness (regions.py gives every block one), every
+        # register counts as read there: the copy's entry class (undefined), open as before
+        # (the counter stored after the loop, so it stays live through its exit)
+        store = ("    ld.param.u64 %rd1, [k_param_0];\n" + body.format(
+            entry="", copy="    mov.u32 %r6, %r5;\n").replace(
+            "$SKIP:\n    ret;", "$SKIP:\n    st.global.b32 [%rd1], %r5;\n    ret;"))  # fmt: skip
+        self.assertEqual([s["status"] for s in sites(facts(store)) if s["id"] == 3],
+                         ["counted"])  # fmt: skip
+        orig = nbar._Nb._class_loop
+
+        def no_header(tr: "nbar._Nb", node: Any, bars: bool) -> None:
+            tr.tree.live_in.pop(node.header, None)
+            return orig(tr, node, bars)
+
+        with mock.patch.object(nbar._Nb, "_class_loop", no_header):
+            f = facts(store)
         self.ok(f)
         (s,) = [s for s in sites(f) if s["id"] == 3]
         self.assertEqual(s["status"], "open")
