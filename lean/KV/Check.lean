@@ -307,7 +307,9 @@ def SpecId.resultWith (s : SpecId) (r : Run) (sh : Shared) : SpecResult :=
     { spec := s, holds, issues := un ++ undec ++ own, notes := nts, certain := !own.isEmpty }
   match s with
   | .bounds =>
-    let own := Bounds.issues r.certainPart
+    -- `Bounds.issues r.certainPart`, without its event lines where the shared decision accepted
+    -- every event (`Bounds.issuesWith_eq`; `r.certainPart` is `r` without an `assume` stop)
+    let own := if r.assumeStopped then Bounds.issues r.certainPart else Bounds.issuesWith sh.eventsOk.get r
     { spec := s, holds, issues := (if r.assumeStopped || r.hangs then un else #[]) ++ Bounds.undecided r.certainPart ++ own,
       notes := Bounds.notes r, certain := !own.isEmpty }
   | .tripCount =>

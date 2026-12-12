@@ -10,7 +10,8 @@
     {"name": "ROW_STRIDE", "type": "i32"},
     {"name": "STRAY", "type": "i32"},
     {"name": "MASK_TOTAL", "type": "i32"},
-    {"name": "WRITE", "type": "i32"}
+    {"name": "WRITE", "type": "i32"},
+    {"name": "ATOMIC", "type": "i32"}
   ],
   "tensors": [
     {
@@ -123,6 +124,7 @@
           "loc": "segmented_gload.py:14",
           "fields": {"batch": {"e": "var", "name": "b", "w": 32}}
         },
+        {"op": "if", "loc": "segmented_gload.py:18", "cond": {"e": "cmp", "o": "ne", "a": {"e": "var", "name": "ATOMIC", "w": 32}, "b": {"e": "const", "v": 0, "w": 32}, "w": 1}, "then": [{"op": "event", "ev": "gatomic", "tensor": "y", "loc": "segmented_gload.py:19", "offsets": {"t": "bin", "o": "add", "shape": [64, 16], "w": 32, "addr": true, "a": {"t": "bcast", "axis": 1, "shape": [64, 16], "w": 32, "a": {"t": "bin", "o": "mul", "shape": [64, 1], "w": 32, "addr": true, "a": {"t": "expand", "axis": 1, "shape": [64, 1], "w": 32, "a": {"t": "bin", "o": "add", "shape": [64], "w": 32, "addr": true, "a": {"t": "splat", "shape": [64], "w": 32, "a": {"e": "var", "name": "row0", "w": 32}}, "b": {"t": "range", "start": 0, "end": 64, "shape": [64], "w": 32}}}, "b": {"t": "splat", "shape": [64, 1], "w": 32, "a": {"e": "var", "name": "ROW_STRIDE", "w": 32}}}}, "b": {"t": "bcast", "axis": 0, "shape": [64, 16], "w": 32, "a": {"t": "expand", "axis": 0, "shape": [1, 16], "w": 32, "a": {"t": "range", "start": 0, "end": 16, "shape": [16], "w": 32}}}}, "mask": {"t": "cmp", "o": "slt", "shape": [64, 16], "w": 1, "a": {"t": "bcast", "axis": 1, "shape": [64, 16], "w": 32, "a": {"t": "expand", "axis": 1, "shape": [64, 1], "w": 32, "a": {"t": "bin", "o": "add", "shape": [64], "w": 32, "addr": true, "a": {"t": "splat", "shape": [64], "w": 32, "a": {"e": "var", "name": "row0", "w": 32}}, "b": {"t": "range", "start": 0, "end": 64, "shape": [64], "w": 32}}}}, "b": {"t": "splat", "shape": [64, 16], "w": 32, "a": {"e": "var", "name": "limit", "w": 32}}}}], "else": []},
         {
           "op": "if",
           "loc": "segmented_gload.py:15",
@@ -364,51 +366,57 @@
     "inputs": [
       {
         "name": "ok",
-        "params": {"B": 2, "TOTAL": 164, "ROW_STRIDE": 16, "STRAY": 0, "MASK_TOTAL": 0, "WRITE": 0},
+        "params": {"B": 2, "TOTAL": 164, "ROW_STRIDE": 16, "STRAY": 0, "MASK_TOTAL": 0, "WRITE": 0, "ATOMIC": 0},
         "metadata": {"cu_seqlens": [0, 100, 164]},
         "intended_writes": {"y": "unchecked"}
       },
       {
         "name": "mask_total",
-        "params": {"B": 2, "TOTAL": 164, "ROW_STRIDE": 16, "STRAY": 0, "MASK_TOTAL": 1, "WRITE": 0},
+        "params": {"B": 2, "TOTAL": 164, "ROW_STRIDE": 16, "STRAY": 0, "MASK_TOTAL": 1, "WRITE": 0, "ATOMIC": 0},
         "metadata": {"cu_seqlens": [0, 100, 164]},
         "intended_writes": {"y": "unchecked"}
       },
       {
         "name": "stray",
-        "params": {"B": 2, "TOTAL": 164, "ROW_STRIDE": 16, "STRAY": 1, "MASK_TOTAL": 0, "WRITE": 0},
+        "params": {"B": 2, "TOTAL": 164, "ROW_STRIDE": 16, "STRAY": 1, "MASK_TOTAL": 0, "WRITE": 0, "ATOMIC": 0},
         "metadata": {"cu_seqlens": [0, 100, 164]},
         "intended_writes": {"y": "unchecked"}
       },
       {
         "name": "bad_layout",
-        "params": {"B": 2, "TOTAL": 164, "ROW_STRIDE": 8, "STRAY": 0, "MASK_TOTAL": 0, "WRITE": 0},
+        "params": {"B": 2, "TOTAL": 164, "ROW_STRIDE": 8, "STRAY": 0, "MASK_TOTAL": 0, "WRITE": 0, "ATOMIC": 0},
         "metadata": {"cu_seqlens": [0, 100, 164]},
         "intended_writes": {"y": "unchecked"}
       },
       {
         "name": "store_ok",
-        "params": {"B": 2, "TOTAL": 164, "ROW_STRIDE": 16, "STRAY": 0, "MASK_TOTAL": 0, "WRITE": 1},
+        "params": {"B": 2, "TOTAL": 164, "ROW_STRIDE": 16, "STRAY": 0, "MASK_TOTAL": 0, "WRITE": 1, "ATOMIC": 0},
         "metadata": {"cu_seqlens": [0, 100, 164]},
         "intended_writes": {"y": "all_rows_of_segments"}
       },
       {
         "name": "store_spill",
-        "params": {"B": 2, "TOTAL": 164, "ROW_STRIDE": 16, "STRAY": 0, "MASK_TOTAL": 1, "WRITE": 1},
+        "params": {"B": 2, "TOTAL": 164, "ROW_STRIDE": 16, "STRAY": 0, "MASK_TOTAL": 1, "WRITE": 1, "ATOMIC": 0},
         "metadata": {"cu_seqlens": [0, 100, 164]},
         "intended_writes": {"y": "all_rows_of_segments"}
       },
       {
         "name": "store_stray",
-        "params": {"B": 2, "TOTAL": 164, "ROW_STRIDE": 16, "STRAY": 1, "MASK_TOTAL": 0, "WRITE": 1},
+        "params": {"B": 2, "TOTAL": 164, "ROW_STRIDE": 16, "STRAY": 1, "MASK_TOTAL": 0, "WRITE": 1, "ATOMIC": 0},
         "metadata": {"cu_seqlens": [0, 100, 164]},
         "intended_writes": {"y": "unchecked"}
       },
       {
         "name": "no_intent",
-        "params": {"B": 2, "TOTAL": 164, "ROW_STRIDE": 16, "STRAY": 0, "MASK_TOTAL": 0, "WRITE": 1},
+        "params": {"B": 2, "TOTAL": 164, "ROW_STRIDE": 16, "STRAY": 0, "MASK_TOTAL": 0, "WRITE": 1, "ATOMIC": 0},
         "metadata": {"cu_seqlens": [0, 100, 164]},
         "intended_writes": {}
+      },
+      {
+        "name": "atomic_spill",
+        "params": {"B": 2, "TOTAL": 164, "ROW_STRIDE": 16, "STRAY": 0, "MASK_TOTAL": 1, "WRITE": 0, "ATOMIC": 1},
+        "metadata": {"cu_seqlens": [0, 100, 164]},
+        "intended_writes": {"y": "unchecked"}
       }
     ]
   }

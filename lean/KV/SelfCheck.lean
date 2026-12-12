@@ -35,7 +35,9 @@ input:
    the decision and the lines, the pair searches of P1-1..P1-3 for the decision and the
    report, P0-1's per-event checks, P0-7's analysis with the shared ledgers) against
    `resultRef`, which computes each from scratch with the decisions `decide (s.Holds r)`, as the
-   report did before (P0-3: per intended element, its targets and plain-store ledgers);
+   report did before (P0-3: per intended element, its targets and plain-store ledgers; P0-1 and
+   P0-5: every event's lines by `Bounds.eventIssuesRef` and `eventNotesRef`, CTA after CTA
+   (`Run.collectRef`), P0-1's event lines also where the decision accepted every event);
 3. if SPECS has P1-1, P1-2 or P1-3, the pairs of that spec's search the decision and the report
    use (`Shared`: `TmemReuse.pairs`, the window search; `StoreReuse.pairs`, the cursor search;
    `ProxyFence.pairs`, the hull search with shared landing cuts) against a search that tries
@@ -155,10 +157,10 @@ def resultRef (s : SpecId) (r : Run) : SpecResult :=
     { spec := s, holds := holds, issues := un ++ undec ++ own, notes := nts, certain := !own.isEmpty }
   match s with
   | .bounds =>
-    let own := Bounds.issues r.certainPart
+    let own := Bounds.issuesRef r.certainPart
     { spec := s, holds := r.complete && decide (Bounds.Holds r),
-      issues := (if r.assumeStopped || r.hangs then un else #[]) ++ Bounds.undecided r.certainPart ++ own,
-      notes := Bounds.notes r, certain := !own.isEmpty }
+      issues := (if r.assumeStopped || r.hangs then un else #[]) ++ Bounds.undecidedRef r.certainPart ++ own,
+      notes := Bounds.notesRef r, certain := !own.isEmpty }
   | .tripCount =>
     let o := Counters.analyze r Ls
     p0 (r.complete && decide (TripCount.HoldsWith Ls) && o.ok) (TripCount.issues r.host Ls ++ o.fails)
@@ -169,9 +171,12 @@ def resultRef (s : SpecId) (r : Run) : SpecResult :=
       (if r.elided then #[] else unknown)
   | .barrier => p0 (r.complete && decide (Barrier.HoldsWith Ls)) (Barrier.issues r.host Ls)
       (Barrier.notes r.host Ls ++ Barrier.placedNotes r) (unconverged r.host Ls ++ Barrier.undecided r.host Ls)
-  | .maskElision => p0 (r.complete && decide (MaskElision.Holds r)) (MaskElision.issues r.certainPart)
-      (MaskElision.notes r) (if r.elided then Bounds.eventsUndecided r.certainPart ++
-        Coverage.unknownUndecided r else #[])
+  | .maskElision =>
+    let c := r.certainPart
+    p0 (r.complete && decide (MaskElision.Holds r))
+      (if c.elided then Bounds.eventsIssuesRef c ++ Coverage.okIssues c else #[])
+      (if r.elided then Bounds.eventsNotesRef r ++ Coverage.okNotes r else #[])
+      (if r.elided then c.collectRef (Bounds.eventUndecided c.host) ++ Coverage.unknownUndecided r else #[])
   | .namedBarriers =>
     let o := NamedBarriers.analyze r
     { spec := s, holds := r.complete && decide (NamedBarriers.Holds r), issues := un ++ o.certain ++ o.undecided,

@@ -1716,3 +1716,10 @@ First public release.
   and made one capturing the run per event, whose reference counts, touched from every task,
   made the parallel collection several times slower than a sequential one. `Run.collect_eq`
   still equates it with `collectRef`.
+- P0-1's report: an event's counterexample and note lines (`Bounds.eventIssues`, `eventNotes`)
+  make no closure per event, and a spill note's text only for a segmented tensor. Where the
+  decision accepted every event (`eventsOkPar`), the report skips the event lines
+  (`Bounds.issuesWith`), which are then empty (`Bounds.eventsIssues_of_ok`, from
+  `eventIssues_of_ok`: an event `eventOkB` accepts has none), so a passing run's lanes are checked
+  once. The self-check compares the report with the lines computed as before (`eventIssuesRef`,
+  `eventNotesRef`, CTA after CTA).

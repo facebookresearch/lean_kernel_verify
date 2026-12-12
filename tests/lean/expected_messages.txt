@@ -72,6 +72,7 @@ atomic_outside_intended note: atomic_outside_intended.py:12: cta (0,0,0) role de
 atomic_outside_intended atomic_outside_intended.py:11: cta (0,0,0) role default: tma_store z: 512 element(s) outside the intended region (rows [32, 64))
 segmented_gload note: segmented_gload.py:15: cta (1,0,0) role worker: gload x: read spill: rows [100, 128) outside segment batch=0 is rows [0, 100); harmless only if the values are masked before use
 segmented_gload note: segmented_gload.py:31: cta (0,0,0) role stray: gload x: read spill: no current work item defines 'batch'
+segmented_gload note: segmented_gload.py:19: cta (1,0,0) role worker: gatomic y: reduce spill: rows [100, 128) outside segment batch=0 is rows [0, 100); harmless only if the reduction leaves the values there unchanged (e.g. it adds zero)
 segmented_gload segmented_gload.py:17: cta (1,0,0) role worker: gstore y: rows [100, 128) outside segment batch=0 is rows [0, 100)
 segmented_gload segmented_gload.py:33: cta (0,0,0) role stray: gstore y: no current work item defines 'batch'
 segmented_gload tensor y: output tensor without an intended_writes entry in this input

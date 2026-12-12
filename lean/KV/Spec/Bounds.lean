@@ -182,8 +182,9 @@ def allocIssues (h : Host) (e : TEvent) (t : Nat) (lanes : Offs) (read : Bool :=
     (if holes.isEmpty then #[]
      else #[s!"{what h e t}: {holes.size} lane(s) inside [{lo}, {hi}] but at no element of shape {info.shape.toList} strides {info.strides.toList} (a coordinate outside its extent): offsets {runs holes}"])
 
-/-- Why `EventOk h e` fails (empty iff it holds). -/
-def eventIssues (h : Host) (e : TEvent) : Array String :=
+/-- `eventIssues` as it was (SelfCheck.lean compares the two): its helpers closures made for every
+event. -/
+def eventIssuesRef (h : Host) (e : TEvent) : Array String :=
   let storeIssues (t : Nat) (offs : Offs) : Array String :=
     let info := h.tensors[t]!
     let sp := info.span
@@ -201,8 +202,9 @@ def eventIssues (h : Host) (e : TEvent) : Array String :=
     ((segIssue (h.segOf t e.work) (h.tensors[t]!.tmaRows cs)).map (s!"{boxWhat h e t cs}: " ++ ·)).toArray
   | _ => #[]
 
-/-- Segment spills of reads and reductions (notes; they never fail P0-1). -/
-def eventNotes (h : Host) (e : TEvent) : Array String :=
+/-- `eventNotes` as it was (SelfCheck.lean compares the two): its helpers closures made for every
+event, a spill's prefix made before the tensor is known segmented. -/
+def eventNotesRef (h : Host) (e : TEvent) : Array String :=
   -- `rows` only for a segmented tensor: every row is in an unsegmented tensor's segment
   -- (`segIssue` finds none)
   let spill (pre : String) (t : Nat) (rows : Unit → Array Int) (read : Bool) :=
@@ -228,6 +230,68 @@ def eventNotes (h : Host) (e : TEvent) : Array String :=
   | .gatomic t offs => spill (what h e t) t (laneRows t offs) false
   | .tmaLoad t cs _ _ => spill (boxWhat h e t cs) t (fun _ => h.tensors[t]!.tmaRows cs) true
   | .tmaReduce t cs => spill (boxWhat h e t cs) t (fun _ => h.tensors[t]!.tmaRows cs) false
+  | _ => #[]
+
+/-- The rows of a pointer access's lanes inside the tensor's allocation. -/
+def laneRows (ti : TensorInfo) (offs : Offs) : Array Int :=
+  let sp := ti.span
+  (offs.toArray.filter (ti.inAllocWith sp)).map ti.rowOf
+
+/-- Why a plain write's lanes (gstore, gpart) fail `EventOk`: outside the allocation, or rows outside
+the segment of the work item. -/
+def storeIssues (h : Host) (e : TEvent) (t : Nat) (offs : Offs) : Array String :=
+  let c := h.segOf t e.work
+  -- every row is in an unsegmented tensor's segment (`segIssue` finds none)
+  let rows := if c matches .unsegmented then #[] else laneRows h.tensors[t]! offs
+  allocIssues h e t offs ++ ((segIssue c rows).map (s!"{what h e t}: " ++ ·)).toArray
+
+/-- Why `EventOk h e` fails (empty iff it holds). An event of another kind makes nothing: the
+CTAs' tasks share the host, whose reference count every closure made per event would touch. -/
+def eventIssues (h : Host) (e : TEvent) : Array String :=
+  match e.ev with
+  | .overflow what r w true => #[s!"i{w} wrap in address arithmetic: {what} = {r}"]
+  | .gload t offs => allocIssues h e t offs (read := true)
+  | .gatomic t offs => allocIssues h e t offs
+  | .gstore t offs => storeIssues h e t offs
+  | .gpart t us n => storeIssues h e t (h.partOffs t us n)
+  | .tmaStore t cs =>
+    ((segIssue (h.segOf t e.work) (h.tensors[t]!.tmaRows cs)).map (s!"{boxWhat h e t cs}: " ++ ·)).toArray
+  | _ => #[]
+
+/-- The spill note (a read's or a reduction's) of `rows` outside the segment `c`, none if every row
+is in it. -/
+def spillNotes (c : SegCtx) (pre : String) (rows : Array Int) (read : Bool) : Array String :=
+  let (kind, why) := if read then ("read spill", "harmless only if the values are masked before use (value-level, not checked by P0)")
+    else ("reduce spill", "harmless only if the reduction leaves the values there unchanged (e.g. it adds zero)")
+  ((segIssue c rows).map fun m => s!"{pre}: {kind}: {m}; {why}").toArray
+
+/-- KIR change 50: a read's lanes outside the tensor but inside its recorded storage. -/
+def storageNote (h : Host) (e : TEvent) (t : Nat) (offs : Offs) : Array String :=
+  let ti := h.tensors[t]!
+  if ti.storage.isNone then #[] else
+  let sp := ti.span
+  let lanes := offs.toArray.filter fun o => !ti.inAllocWith sp o && ti.inStorage o
+  if lanes.isEmpty then #[] else
+  #[s!"{what h e t}: {lanes.size} lane(s) inside the storage, outside the view: offsets {runs lanes} (in bounds of its recorded storage, KIR change 50; another view of the storage may own them)"]
+
+/-- Segment spills of reads and reductions (notes; they never fail P0-1). The rows and the
+prefix only for a segmented tensor (every row is in an unsegmented tensor's segment, `segIssue`
+finds none); no closure per event (`eventIssues`). -/
+def eventNotes (h : Host) (e : TEvent) : Array String :=
+  match e.ev with
+  | .gload t offs =>
+    let c := h.segOf t e.work
+    storageNote h e t offs ++
+      (if c matches .unsegmented then #[] else spillNotes c (what h e t) (laneRows h.tensors[t]! offs) true)
+  | .gatomic t offs =>
+    let c := h.segOf t e.work
+    if c matches .unsegmented then #[] else spillNotes c (what h e t) (laneRows h.tensors[t]! offs) false
+  | .tmaLoad t cs _ _ =>
+    let c := h.segOf t e.work
+    if c matches .unsegmented then #[] else spillNotes c (boxWhat h e t cs) (h.tensors[t]!.tmaRows cs) true
+  | .tmaReduce t cs =>
+    let c := h.segOf t e.work
+    if c matches .unsegmented then #[] else spillNotes c (boxWhat h e t cs) (h.tensors[t]!.tmaRows cs) false
   | _ => #[]
 
 /-- Why `e.ev.isMetaOob = false` fails (empty iff it holds). -/
@@ -272,5 +336,118 @@ def undecided (r : Run) : Array Issue := if r.elided then #[] else eventsUndecid
 
 /-- Notes of P0-1. -/
 def notes (r : Run) : Array Issue := if r.elided then #[] else eventsNotes r
+
+/-- `segIssue c rows` is none where every row is in the segment. -/
+theorem segIssue_none (c : SegCtx) (rows : Array Int) (h : ∀ x ∈ rows, RowInSegment c x) :
+    segIssue c rows = none := by
+  unfold segIssue
+  have : rows.filter (fun r => !decide (RowInSegment c r)) = #[] := by
+    apply Array.filter_eq_empty_iff.mpr
+    intro x hx
+    simp [h x hx]
+  simp [this]
+
+theorem storeIssues_of_ok (h : Host) (e : TEvent) (t : Nat) (offs : Offs)
+    (ha : lanesInAllocB h.tensors[t]! offs = true)
+    (hs : (offs.all fun o => decide (RowInSegment (h.segOf t e.work) (h.tensors[t]!.rowOf o))) = true) :
+    storeIssues h e t offs = #[] := by
+  unfold storeIssues
+  have h1 : allocIssues h e t offs = #[] := by
+    unfold allocIssues; simp [ha]
+  have hl : ∀ x ∈ laneRows h.tensors[t]! offs, RowInSegment (h.segOf t e.work) x := by
+    intro x hx
+    simp only [laneRows, Array.mem_map, Array.mem_filter, Offs.mem_toArray] at hx
+    obtain ⟨o, ⟨ho, _⟩, rfl⟩ := hx
+    simpa using Offs.all_eq_true.mp hs o ho
+  dsimp only
+  rw [h1]
+  split
+  · rw [segIssue_none _ _ (by simp)]; rfl
+  · simp only [Bool.false_eq_true, ↓reduceIte]
+    rw [segIssue_none _ _ hl]; rfl
+
+/-- An event `eventOkB` accepts has no counterexample line. -/
+theorem eventIssues_of_ok (h : Host) (e : TEvent) (hok : eventOkB h e = true) : eventIssues h e = #[] := by
+  unfold eventIssues
+  cases hev : e.ev with
+  | overflow what r w sure => simp [eventOkB, hev] at hok
+  | gload t offs =>
+    simp only [eventOkB, hev] at hok
+    unfold allocIssues; simp [hok]
+  | gatomic t offs =>
+    simp only [eventOkB, hev] at hok
+    unfold allocIssues; simp [hok]
+  | gstore t offs =>
+    simp only [eventOkB, hev, Bool.and_eq_true] at hok
+    exact storeIssues_of_ok h e t offs hok.1 hok.2
+  | gpart t us n =>
+    simp only [eventOkB, hev, Bool.and_eq_true] at hok
+    exact storeIssues_of_ok h e t _ hok.1 hok.2
+  | tmaStore t cs =>
+    simp only [eventOkB, hev] at hok
+    have : segIssue (h.segOf t e.work) (h.tensors[t]!.tmaRows cs) = none := by
+      apply segIssue_none
+      intro x hx
+      have := Array.all_eq_true'.mp hok x hx
+      simpa using this
+    dsimp only
+    rw [this]; rfl
+  | _ => rfl
+
+/-- `xs.foldl f b = b` where every element leaves `b` alone. -/
+theorem foldl_fix {α β : Type} (xs : Array α) (f : β → α → β) (b : β) (h : ∀ x ∈ xs, f b x = b) :
+    xs.foldl f b = b := by
+  rw [← Array.foldl_toList]
+  have h' : ∀ x ∈ xs.toList, f b x = b := fun x hx => h x (by simpa using hx)
+  generalize xs.toList = l at h' ⊢
+  induction l with
+  | nil => rfl
+  | cons y ys ih =>
+    rw [List.foldl_cons, h' y (by simp)]
+    exact ih (fun x hx => h' x (by simp [hx]))
+
+/-- Where the decision accepts every event (`eventsOkPar`), no event has a counterexample line. -/
+theorem eventsIssues_of_ok (r : Run) (hok : eventsOkPar r = true) : eventsIssues r = #[] := by
+  have hall : EventsOk r := by
+    rw [eventsOkPar_eq] at hok; exact of_decide_eq_true hok
+  unfold eventsIssues
+  rw [Run.collect_eq]
+  unfold Run.collectRef Run.forEvents
+  apply foldl_fix
+  intro c hc
+  apply foldl_fix
+  intro t ht
+  apply foldl_fix
+  intro e he
+  show #[] ++ (eventIssues r.host e).map _ = #[]
+  rw [eventIssues_of_ok r.host e ((eventOkB_iff r.host e).mpr (hall c hc t ht e he))]
+  simp
+
+/-- `issues r`, its event lines skipped where `ok`, the decision's `eventsOkPar r` (`issuesWith_eq`). -/
+def issuesWith (ok : Bool) (r : Run) : Array Issue :=
+  (if r.elided || ok then #[] else eventsIssues r) ++ r.collect (oobIssues r.host)
+
+theorem issuesWith_eq (ok : Bool) (r : Run) (h : ok = true → eventsOkPar r = true) :
+    issuesWith ok r = issues r := by
+  unfold issuesWith issues
+  cases hok : ok
+  · simp
+  · rw [eventsIssues_of_ok r (h hok)]; simp
+
+/-- `eventsIssues` as it was (SelfCheck.lean): `eventIssuesRef` on every event, CTA after CTA. -/
+def eventsIssuesRef (r : Run) : Array Issue := r.collectRef (eventIssuesRef r.host)
+
+/-- `eventsNotes` as it was (SelfCheck.lean). -/
+def eventsNotesRef (r : Run) : Array Issue := r.collectRef (eventNotesRef r.host)
+
+/-- `issues` as it was (SelfCheck.lean). -/
+def issuesRef (r : Run) : Array Issue :=
+  (if r.elided then #[] else eventsIssuesRef r) ++ r.collectRef (oobIssues r.host)
+
+/-- `undecided` as it was (SelfCheck.lean). -/
+def undecidedRef (r : Run) : Array Issue := if r.elided then #[] else r.collectRef (eventUndecided r.host)
+
+/-- `notes` as it was (SelfCheck.lean). -/
+def notesRef (r : Run) : Array Issue := if r.elided then #[] else eventsNotesRef r
 
 end KV.Bounds

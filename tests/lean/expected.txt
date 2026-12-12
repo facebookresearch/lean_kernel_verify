@@ -133,6 +133,7 @@ segmented_gload           store_ok         PASS PASS PASS PASS PASS
 segmented_gload           store_spill      FAIL PASS FAIL PASS PASS
 segmented_gload           store_stray      FAIL PASS PASS PASS PASS
 segmented_gload           no_intent        PASS PASS FAIL PASS PASS
+segmented_gload           atomic_spill     PASS PASS PASS PASS PASS
 padded_column_overrun     masked           PASS PASS PASS PASS PASS
 padded_column_overrun     inner_overrun    FAIL PASS PASS PASS PASS
 padded_column_overrun     last_row_overrun FAIL PASS PASS PASS PASS
