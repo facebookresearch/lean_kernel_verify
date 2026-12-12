@@ -412,7 +412,15 @@ variant must have the same block and cluster.
   names the assumption. An mbarrier object changes at all its events but waits (some
   asynchronous, some from another CTA, at an index that may be loop-carried): after
   every role, each mbarrier array's bytes (a PASS needs every index in range) must miss
-  every capture a worker read, else the kernel is refused.
+  every capture a worker read, else the kernel is refused. A translation that splits the
+  default into runs of warps (an interp.SplitWarps: the P1 pass at an mbarrier event that
+  part of it issues, "P1 pass", "Roles"; policy gsync at a global synchronization event;
+  the P0-6 passes) translates each part from the top, each from the capture state the
+  abandoned translation of the whole started from, in warp order: a part's store
+  (every thread of the part) keeps a byte an earlier part stored only if it stores the
+  same value there and its own earlier asynchronous writes miss it (the earlier part's
+  later writes made the byte unknown or assume they miss it); another value, or a byte an
+  earlier part left unknown, is unknown, as the parts' stores are not ordered.
 * **CuTe DSL.** Partition refinement: a role starts as every warp of the block; a branch
   condition, mbarrier address, remote CTA rank, named-barrier id or count, or a select
   between two tensors that is uniform within each warp but differs between warps of the
@@ -1053,7 +1061,9 @@ skips the pass: it sets `LKV_P1=0` for the TTGIR `to_kir`, which reads it, and p
 Roles. A role whose warps issue an mbarrier wait, arrive or commit only in part (a
 thread-0 arrive or wait) is split into runs of issuing and non-issuing warps (a TTGIR
 partition's parts are named `<partition>_w<first>_<last>`), because the P1 specs take a
-role's mbarrier event as every warp's; the P0 KIR keeps its roles. Where the pass decides
+role's mbarrier event as every warp's; the P0 KIR keeps its roles. A split default's parts
+forward the warp-specialize captures as the whole default does where they store the same
+values ("Threads and roles"). Where the pass decides
 P1-2 (`bulk.finish`), the `let`s nothing reads are dropped from the P1 KIR (a P1 KIR of
 P1-1 alone keeps them): a part of one warp binds per-lane values of its
 lane-only loads (the thread model's tables) that only data reads, and those loads would

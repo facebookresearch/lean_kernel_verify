@@ -10,7 +10,9 @@ masks, emitters, partition refinement), driven by the region tree of regions.py 
 of scf ops. A role is a contiguous warp range [w0, w0 + nw) running the same code; it is
 translated with WARP and LANE symbolic. A branch whose condition is uniform within each
 warp but differs between warps of the range raises SplitWarps when the kernel's policy
-splits (CuTe: roles warps<a>_<b>), and the caller translates each part again; otherwise
+splits (CuTe: roles warps<a>_<b>), and the caller translates each part again, from the
+warp-specialize capture state the abandoned translation started from
+(Kernel.restore_captures, translate.split_role); otherwise
 (Triton: the roles are the warp-specialize partitions) such a branch is a mask.
 
 Registers are mutable slots, not SSA values: `env` maps each register to
@@ -85,6 +87,8 @@ _LANES = tuple(range(32))
 # Entries of a translator's substitution memos (Translator.memo) beyond which they are
 # dropped.
 _MEMO_MAX = 2_000_000
+# A capture byte no earlier part of a split role stored (Translator._capture_store).
+_ABSENT = object()
 # The op-table rows that write shared memory (re.match patterns of the mnemonic, first
 # match) and the kind of each write (shared_write), on which every model of those writes
 # dispatches: the warp-specialize captures (Translator._shared_drop and _capture_write;
@@ -362,6 +366,25 @@ class Kernel:
         """The CTAs of a cluster."""
         return math.prod(self.cluster)
 
+    def capture_state(self) -> tuple:
+        """A copy of the warp-specialize capture state: (captures, capture_dirty,
+        capture_forwarded). A translation of a role starts from it (Translator.caps0)."""
+        caps = None if self.captures is None else dict(self.captures)
+        return caps, dict(self.capture_dirty), set(self.capture_forwarded)
+
+    def restore_captures(self, state: tuple) -> None:
+        """The capture state back to `state` (capture_state), in place: a translation that
+        an interp.SplitWarps abandons (translate.split_role) leaves no capture, dirty
+        footprint or forwarded byte of its own, so the parts start where it started."""
+        caps, dirty, fwd = state
+        if self.captures is not None and caps is not None:
+            self.captures.clear()
+            self.captures.update(caps)
+        self.capture_dirty.clear()
+        self.capture_dirty.update(dirty)
+        self.capture_forwarded.clear()
+        self.capture_forwarded.update(fwd)
+
 
 # An mbarrier event awaiting its array (mem.Memory.barriers): the KIR event (bar and idx
 # filled in then), the shared-memory symbol, the constant part `const` of the slot's byte
@@ -491,6 +514,9 @@ class Translator:
         self.hname = name
         # (first warp, warps) of the role before warp splitting (translate.split_role)
         self.ow0, self.onw = orig or (w0, nw)
+        # the capture state this translation starts from (Kernel.capture_state): the
+        # captures of the earlier parts of a split role (_capture_store)
+        self.caps0 = k.capture_state()
         self.env: dict = {}
         self.stmts: list = []
         self.mask = E.TRUE
@@ -3334,7 +3360,12 @@ class Translator:
         Any other st.shared before its role's second fork barrier (an unknown address,
         under a condition, of a value of the role, a worker's, the default's after its
         first fork barrier) records no capture: a write of the bytes it may touch
-        (_capture_clobber)."""
+        (_capture_clobber).
+        A part of a split default (translate.split_role, after the parts before it,
+        caps0) keeps a byte an earlier part stored only if it stores the same value there
+        and its own asynchronous writes so far miss it (the earlier parts' later writes
+        made it unknown or assumed they miss it, _capture_assume); another value, or a byte
+        already unknown, is unknown: the parts' stores are not ordered."""
         caps = self.k.captures
         if caps is None or self.forks > 1:
             return
@@ -3359,11 +3390,20 @@ class Translator:
             a = self.k.mem.address(self, mem) if mem else None
             self._capture_clobber(i, a, access_bytes(i.opcode), checked=True)
             return
-        # Not over an earlier asynchronous write, unless it was assumed to miss the byte
-        # (_capture_assume: the KIR assume holds there or the role stops).
+        before = self.caps0[0] or {}
+        start = self.caps0[1]  # (capture_dirty when the part started)
+        own = [v for key, v in self.k.capture_dirty.items() if start.get(key) is not v]
         for k, b in enumerate(where):
+            prev = before.get(b, _ABSENT)
+            if prev is not _ABSENT and prev is not vals[k]:
+                caps[b] = None
+                continue
+            # Not over an earlier asynchronous write (the part's own, where an earlier part
+            # stored the byte), unless it was assumed to miss the byte (_capture_assume:
+            # the KIR assume holds there or the role stops).
+            fps = own if prev is not _ABSENT else list(self.k.capture_dirty.values())
             hit = any(b not in missed and _covers(fp, self._region(b[0]), b[1])
-                      for fp, missed in self.k.capture_dirty.values())  # fmt: skip
+                      for fp, missed in fps)  # fmt: skip
             caps[b] = None if hit else vals[k]
 
     def _capture_values(self, i, nb: int) -> list | None:

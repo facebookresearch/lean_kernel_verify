@@ -25,7 +25,10 @@ unless the arithmetic may wrap at its width; one through a strength-reduced loop
 offset keeps the capture under a KIR assume; one under elect.sync covers every lane that
 may be elected; a TMA landing through a packed sub-byte descriptor may touch any byte.
 Each arm of an if (on a uniform value or per warp) counts the default's fork barriers
-from the If. The op table's shared-memory writers are all covered: each has a kind of
+from the If. A P1 pass that splits the default at a thread-0 arrive: its parts forward a
+capture they store alike, also after an earlier part's write at a loop-carried offset
+(assumed to miss it), but not one they store differently; the abandoned translation of the
+whole leaves no capture state behind. The op table's shared-memory writers are all covered: each has a kind of
 interp.SHARED_WRITERS and reaches a capture hook and the shared-memory exchanges
 (xchg.py) through the dispatch of its class and a P1-2 rule (bulk.py). A pointer captured
 as two 32-bit halves (AddressHalves: the high half an address's bits, interp.AddrBits) is
@@ -157,8 +160,9 @@ def kernel(cluster: int, text: str, hooks: dict, params: list = PARAMS) -> str:
 """  # fmt: skip
 
 
-def run(cluster: int = 1, text: str = BODY, **hooks: str) -> "T.Facts":
-    return run_kernel(cluster, text, hooks)
+def run(cluster: int = 1, text: str = BODY, p1=None, **hooks: str) -> "T.Facts":
+    """The translation of the kernel; `p1`: in a P1 pass of those P1 specs."""
+    return run_kernel(cluster, text, hooks, p1=p1)
 
 
 def run_kernel(
@@ -250,6 +254,25 @@ def reaches_p1_2(mn: str) -> bool:
     with mock.patch.multiple(bulk, _write=hit, landing=hit, fixed=hit, _stmatrix=hit):
         bulk.execute(bulk.State(), cast(interp.Translator, stub), i, mn)
     return bool(hits)
+
+
+# The default's capture store and fork barriers, a thread-0 arrive of the default (a P1
+# pass splits the default there: tmem.P1.issued), a ring of bulk copies into shared memory
+# at a loop-carried offset (no static bounds: under a KIR assume), and partition1's bulk copy
+# after its second fork barrier (the P1-3 pass applies, the captures unchanged)
+CAPTURE = "    st.shared.b32 [global_smem+32], %r40;\n"
+FORKS = "{default}    barrier.sync 1;\n    barrier.sync 1;\n"
+ARRIVE = "    @%p5 mbarrier.arrive.shared::cta.b64 _, [%r30+64];\n"
+LATE_BULK = ("    @{elect} cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes "
+             "[global_smem+1024], [%rd1], 16, [global_smem+64];\n")  # fmt: skip
+
+
+def ring(pred: str) -> str:
+    return ("    mov.b32 %r70, 0;\n    mov.b32 %r71, 0;\n$RING:\n    add.s32 %r72, %r30, %r71;\n"
+            f"    @{pred} cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes "
+            "[%r72], [%rd1], 16, [global_smem+64];\n"
+            "    add.s32 %r71, %r71, 4096;\n    add.s32 %r70, %r70, 1;\n"
+            "    setp.lt.s32 %p11, %r70, %r20;\n    @%p11 bra $RING;\n")  # fmt: skip
 
 
 UNKNOWN = "reaches"  # the capture is Data: partition0's store address
@@ -602,6 +625,46 @@ class Captures(unittest.TestCase):
                 "    add.s32 %r52, %r30, %r59;\n", "    add.s32 %r52, %r30, 32;\n"
             )
             self.assertIn(OVERWRITE, refusal(run(2, **{hook: const})), hook)
+
+    def test_parts_of_a_split_default(self) -> None:
+        # A P1 pass splits the default at a thread-0 arrive into warp 0 and warps 1-3, each
+        # translated from the top (translate.split_role), so each part stores the capture.
+        # A later part keeps the byte an earlier part stored where it stores the same value
+        # there, also after that part's asynchronous write without static bounds between
+        # its fork barriers (which assumes it misses the capture, _capture_assume): forwarded,
+        # as by the unsplit default in the P0 translation
+        text = BODY.replace(FORKS, "{default}    barrier.sync 1;\n" + ring("%p8") + ARRIVE
+                            + "    barrier.sync 1;\n")  # fmt: skip
+        for p1 in (None, ["P1-3"]):
+            f = run(1, text, p1=p1)
+            self.assertEqual(f.refusals, [], p1)
+            self.assertIn("a shared write misses the warp-specialize captures [32, 36)",
+                          [s["msg"] for r in f.roles for s in _statements(r["body"])
+                           if s["op"] == "assume"])  # fmt: skip
+        self.assertEqual(
+            [r["name"] for r in f.roles][:2], ["default_w0_0", "default_w1_3"]
+        )
+        # a part that stores another value there (warp 0, after the capture: no capture of
+        # the unsplit default either) makes the byte unknown: the parts' stores are not
+        # ordered; the same value keeps it
+        for value, known in (("9", False), ("7", True)):
+            text = BODY.replace(CAPTURE, CAPTURE + f"    add.s32 %r42, %r20, {value};\n"
+                                "    @%p7 st.shared.b32 [global_smem+32], %r42;\n"
+                                ).replace(FORKS, FORKS + ARRIVE)  # fmt: skip
+            self.assertIn(UNKNOWN, refusal(run(1, text, after=LATE_BULK)), value)
+            f = run(1, text, p1=["P1-3"], after=LATE_BULK)
+            self.assertEqual(UNKNOWN in refusal(f), not known, value)
+
+    def test_abandoned_translation_leaves_no_capture_state(self) -> None:
+        # the translation a split abandons leaves no capture, dirty footprint or forwarded
+        # byte behind (Kernel.restore_captures): warp 0 alone stores the capture (none of
+        # the unsplit default) and then writes shared memory asynchronously at a
+        # loop-carried offset; its part records the capture before that write, which
+        # assumes it misses it: forwarded
+        text = BODY.replace(CAPTURE, "    @%p7 st.shared.b32 [global_smem+32], %r40;\n").replace(
+            FORKS, "{default}    barrier.sync 1;\n" + ring("%p8") + ARRIVE + "    barrier.sync 1;\n")  # fmt: skip
+        self.assertIn(UNKNOWN, refusal(run(1, text)))
+        self.assertEqual(run(1, text, p1=["P1-3"]).refusals, [])
 
     def test_fork_barriers_in_both_arms(self) -> None:
         # the default runs its two fork barriers in both arms of an if, on n (a KIR `if`)

@@ -837,9 +837,11 @@ def split_role(make, tree, w0: int, nw: int, gate=None, finish=None,
                keep_going: bool = False) -> list:  # fmt: skip
     """The translators of one role (every pass: nbar.py's too): translator `make(w0, nw)`
     runs the role's region tree from the top, again for each run of warps an
-    interp.SplitWarps splits it into, in warp order. `gate`: a worker of a dispatch that
-    may run no round, its region's first block (cfg.Role.gate, run_gated). `finish(out,
-    tr)` after each translation, `out` the translators kept so far: False leaves tr out.
+    interp.SplitWarps splits it into, in warp order, from the warp-specialize capture
+    state the abandoned translation started from (Kernel.restore_captures). `gate`: a
+    worker of a dispatch that may run no round, its region's first block (cfg.Role.gate,
+    run_gated). `finish(out, tr)` after each translation, `out` the translators kept so
+    far: False leaves tr out.
     `keep_going`: after a data value reaches a root in one run of warps, the later runs
     are translated too (their stores may put handoff channels, _channels), then the first
     such refusal is raised, also in place of any later refusal."""
@@ -855,6 +857,7 @@ def split_role(make, tree, w0: int, nw: int, gate=None, finish=None,
             tr.flush()
             tr.check_aligned_paths()
         except interp.SplitWarps as s:
+            tr.k.restore_captures(tr.caps0)  # (the parts start where tr started)
             todo = s.groups + todo
             continue
         except interp.DataRoot as e:

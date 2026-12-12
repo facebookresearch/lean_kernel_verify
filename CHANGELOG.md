@@ -1043,3 +1043,14 @@ First public release.
   translated (the barrier's syncs, each role's first of it, exactly its count of threads,
   the allocating warp's first after its allocation); it was data, R1
   (`tests/ptx/test_tmem.py` `PublishedSlot`).
+- PTX translation: a translation that splits the warp-specialize default into runs of warps
+  (the P1 pass at a thread-0 arrive, wait or commit; policy gsync; the P0-6 passes) forwards
+  its captures. Each part translates from the capture state the abandoned translation of the
+  whole started from, and a later part keeps a byte an earlier part stored where it stores
+  the same value there (the earlier part's later writes made the byte unknown or assume they
+  miss it). Before, the abandoned translation's and the earlier parts' later writes made the
+  later part's stores unknown, so a worker's read of a capture was data and the P1 pass
+  refused such a kernel ("data value from ld.shared ... reaches a branch condition"); and a
+  later part's store of another value replaced the earlier part's, a value the workers might
+  not read: now unknown, as the parts' stores are not ordered (`tests/ptx/test_captures.py`
+  `test_parts_of_a_split_default`, `test_abandoned_translation_leaves_no_capture_state`).
