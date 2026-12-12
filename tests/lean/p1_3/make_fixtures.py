@@ -279,6 +279,51 @@ def cmp_ne(k):
     return {"e": "cmp", "o": "ne", "a": var("MODE"), "b": c(k), "w": 1}
 
 
+def elected_release(warps=1):
+    """`slot_reuse` with reader fences, whose consumers release the slot through the lane
+    elect.sync picks in each warp: role cons (`warps` warps, `threads_per_issue` 1) per tile
+    waits `full`, every thread reads the slot and fences, the warp syncs (elect.sync), and
+    the elected lane of each warp arrives on `empty` (count `warps`: one arrive event of n
+    `warps`). MODE: 0 that arrive with the KIR's `every` (the PTX translation's, change 24:
+    one lane of each warp right after a warp sync), PASS; 1 without it. With one warp
+    (`elected_release`) the warp sync alone shows every lane passed its reads (P1-2's warp
+    syncs of a one-warp role): PASS too; with two (`elected_release_2w`) only the lockstep
+    reading orders the readers of the other warp (U1). MODE 2 (two warps): only warp 0's
+    elected lane arrives, with count 2 (not every warp's: no `every`): U1."""
+    name = "elected_release" if warps == 1 else f"elected_release_{warps}w"
+    f = f"{name}.py"
+    i = var("i")
+    prod_body = [
+        wait("empty", prod_parity(i), f"{f}:4"),
+        ev("expect_tx", f"{f}:6", bar="full", idx=c(0), bytes=c(1024)),
+        arrive("full", f"{f}:6"),
+        landing(c(0), 1024, f"{f}:7"),
+        tma_load(f"{f}:7"),
+    ]
+    rel = every_arrive("empty", warps, f"{f}:17")
+    plain = every_arrive("empty", warps, f"{f}:17", every=False)
+    releases = if_(mode_is(1), [plain], [rel], f"{f}:17")
+    if warps > 1:
+        one = every_arrive("empty", warps, f"{f}:18", every=False)
+        releases = if_(mode_is(2), [one], [releases], f"{f}:18")
+    cons_body = [
+        wait("full", b("and", i, c(1)), f"{f}:13"),
+        read(f"{f}:14", n=32 * warps),
+        fence(f"{f}:15"),
+        ev("warp_sync", f"{f}:16"),
+        releases,
+    ]
+    roles = [
+        role("prod", 1, [for_("i", c(0), var("T"), prod_body, f"{f}:2")]),
+        role("cons", warps, [for_("i", c(0), var("T"), cons_body, f"{f}:11")]),
+    ]
+    inputs = [inp("every_3", MODE=0, T=3), inp("not_every_3", MODE=1, T=3)]
+    if warps > 1:
+        inputs.append(inp("one_warp_3", MODE=2, T=3))
+    return kernel(name, roles, inputs, ("MODE", "T"),
+                  barriers=(("full", 1), ("empty", warps)))  # fmt: skip
+
+
 # ------------------------------------------------------------------ a staging buffer
 
 
@@ -761,7 +806,8 @@ def reinit_slot():
 
 def fixtures():
     ks = (slot_reuse(), write_store(), multicast(), remote_read(), lane_identity(), blocked(),
-          timed(), misses(), peer_copy(), peer_rounds(), block_messages(), named_release(), reinit_slot())  # fmt: skip
+          timed(), misses(), peer_copy(), peer_rounds(), block_messages(), named_release(), reinit_slot(),
+          elected_release(), elected_release(2))  # fmt: skip
     return {k["kernel"]: k for k in ks}
 
 

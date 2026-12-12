@@ -17,7 +17,8 @@ rows of the address-providing lanes); a generic ld of a shared address; the prox
 (`cluster` for no state
 space and .shared::cluster, none for .global, one thread's with `warp`); an arrive of every
 thread or of one lane per warp right after a warp sync `every` (not without the warp sync),
-also in a KIR that names P1-2 but not P1-3 (KIR change 39);
+also in a KIR that names P1-2 but not P1-3 (KIR change 39) and after the `let`s of a remote
+arrive's CTA rank (an elect.sync of a part of the full warp: refused);
 the load of a spin on shared memory (translated as nothing) as thread 0's smem_read;
 a read at an address swizzled by a term with one value per thread below the symbol's
 alignment exact (refused at a smaller alignment or through elect.sync);
@@ -368,6 +369,32 @@ class Events(unittest.TestCase):
                     [a.get("every") for a in events(f, "arrive", role=W13)], [want]
                 )
                 self.assertEqual(kir_errors(f), [])
+
+    def test_every_after_the_bindings_of_its_fields(self) -> None:
+        # the lane elect.sync picks in each warp (reached by a branch on the negated
+        # predicate) arrives on the other CTA's barrier: the `let`s of its CTA rank come
+        # between the warp sync and the arrive, and are no events
+        remote = """    mov.u32 %r60, %cluster_ctarank;
+    xor.b32 %r61, %r60, 1;
+    mapa.shared::cluster.u32 %r62, %r10, %r61;
+    elect.sync %r51|%p21, -1;
+    not.pred %p22, %p21;
+    @%p22 bra SKIP;
+    mbarrier.arrive.release.cta.shared::cluster.b64 _, [%r62+4104], 1;
+SKIP:
+"""
+        init = "    @%p3 mbarrier.init.shared::cta.b64 [%r10+4104], 4;\n"
+        f = run(PRE + LOAD + READ + init + remote + "\n    ret;\n", threads=128,
+                cluster=(2, 1, 1), **P13)  # fmt: skip
+        self.assertEqual(f.refusals, [])
+        got = [(a.get("every"), "cta" in a) for r in (W0, W13)
+               for a in events(f, "arrive", role=r) if a.get("bar") == "mbar_4104"]  # fmt: skip
+        self.assertEqual(got, [(True, True), (True, True)])
+        # a member mask other than the full warp is refused
+        f = p13(LOAD + READ + init + "    elect.sync %r51|%p21, 0xffff;\n")
+        self.assertIn(
+            "elect.sync with a member mask other than the full warp", refusal(f)
+        )
 
     def test_cp_async_is_generic(self) -> None:
         f = p13(LOAD + "    cp.async.cg.shared.global [%r6], [%rd1], 16;\n")

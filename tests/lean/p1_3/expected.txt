@@ -62,3 +62,12 @@ named_release   inexact_3                  UNDECIDED
 # landing completes on its own lifetime PASS; a read before the last tile's wait UNDECIDED (U3).
 reinit_slot     lifetimes_3                PASS
 reinit_slot     read_before_wait_3         UNDECIDED
+# The lane elect.sync picks in each warp releases the slot after its warp's reads (one arrive
+# event of n warps): one warp, the warp sync shows every lane passed its reads, with or
+# without the KIR's `every`; two warps, only `every` (one lane of each warp right after the
+# warp sync) shows it (without it, or when only one warp's lane arrives: U1)
+elected_release every_3                    PASS
+elected_release not_every_3                PASS
+elected_release_2w every_3                 PASS
+elected_release_2w not_every_3             UNDECIDED
+elected_release_2w one_warp_3              UNDECIDED

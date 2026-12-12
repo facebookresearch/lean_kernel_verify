@@ -24,6 +24,12 @@ First public release.
   pointer into the tensor points at the region holding it, a 1-D tensor of the region's
   dtype, so P0-1 checks the accesses through it against its region and the other checks
   see one tensor per region; an earlier write of any region makes all of them stale.
+- PTX translation (P1-2, P1-3): an arrive of one lane of each warp right after a warp sync
+  gets `every` also when the `let`s of its fields (e.g. a remote arrive's CTA rank) lie
+  between them: they are no events. Before, such an arrive (CUTLASS's elected release to the
+  pair leader's barrier) had no `every`, so a role of several warps released a buffer only
+  under the lockstep reading (`tests/lean/p1_3` `elected_release_2w`).
+
 - PTX translation (P1-2, P1-3): a landing whose load computes its mbarrier slot index right
   after the landing keeps its slot: when only `let`s and `gload`s lie between them, the
   landing moves past the `let`s that bind the index (no event crosses it). Before, it named

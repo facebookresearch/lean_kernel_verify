@@ -422,9 +422,11 @@ class P1:
         the thread-varying mask `var` is `every` when it shows that every thread of the role
         passed the role's events before it: every thread issues it, or one lane of each warp
         (its elected lane, or a fixed one) issues it right after a warp sync of the role (its
-        last statement a `warp_sync`, bulk.warp_sync: no lane leaves it before every lane of
-        its warp arrived, the trust item P1-2's warp syncs rest on; TLX turns an arrive of
-        every thread into one per warp so)."""
+        last statement but `let`s a `warp_sync`, bulk.warp_sync: no lane leaves it before
+        every lane of its warp arrived, the trust item P1-2's warp syncs rest on; TLX turns an
+        arrive of every thread into one per warp so). The `let`s bind its fields (e.g. the
+        CTA rank of a remote arrive) and are no events: nothing runs between the warp sync
+        and the arrive."""
         if (
             not {"P1-2", "P1-3"} & set(self.specs)
             or stmt["ev"] != "arrive"
@@ -438,7 +440,7 @@ class P1:
         if not (len(act) == tr.nw and len(warps) == tr.nw):
             return
         tr.flush()
-        last = tr.stmts[-1] if tr.stmts else None
+        last = next((s for s in reversed(tr.stmts) if s.get("op") != "let"), None)
         if (
             last is not None
             and last.get("op") == "event"
