@@ -758,7 +758,7 @@ def _translate(
             facts.__dict__.update(again.__dict__)
             return
     sync.wait_reaches(translators, facts.barriers, mem.used_params)  # KIR change 37
-    facts.clc = sync.finish(translators)
+    facts.clc = sync.finish(translators, joins=dispatch is not None)
     facts.protocols = [
         (r, k.protocol_records[r.k]) for r in regions if r.k in k.protocol_records
     ]

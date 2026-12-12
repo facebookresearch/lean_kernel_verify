@@ -224,6 +224,25 @@ role keeps one record per event (`RoleSlot.expandTx`). The self-check compares t
 expanded, and the candidate phases of every slot left not decided, landing by landing, with the
 ledger without runs (`ledger` with `ref`).
 
+Invalidation (P0-4, KIR changes 26 and 44; `invalOrderOf`, `SlotLedger.InvalOk`). An
+`mbarrier.inval` of a slot other roles use too is valid if every mbarrier operation on the slot
+is performed before it. Their events on it (waits, arrivals, transaction events: each executed
+by a thread) must happen before the inval: sound happens-before (as above, with the precise
+needs of the cuts from below, `returnCutsBelow`, without the lockstep credit), grown from the
+inval's role up to the inval and, if the inval is `joined` (change 44: the frontend shows that
+every other role of its CTA reached a CTA-wide barrier after its last mbarrier event, whose
+phase the inval's role passed before it), from every event of the other roles of its CTA. An
+asynchronous arrival (a `commit_arrive`, which arrives when its MMAs complete; an arrive of
+another CTA's role, which travels) and a landing complete after their events, so the inval also
+needs them complete: with K the highest phase that surely completed before it (a wait in that
+prefix returned for it), phase K completed with exactly the first `K x count` arrivals, so
+every arrival of the run arrived before it if they number at most `K x count`; otherwise the
+slot must have no asynchronous arrival (a synchronous arrive event before the inval arrived
+before it). Bytes land before the completion of the phase they are attributed to (`TxOk`), so
+none may land in a phase after K. An event of another role on the slot that surely follows the
+inval (the inval lies in what surely happened before it) is a certain violation; anything else
+not shown is not decided.
+
 Sequential contents (P0-2, `SlotLedger.sequentialWith`). A slot whose arrivals have no
 lockstep contents can still have certain ones: when happens-before (sound, with the precise
 needs, as for the landers' floors) orders its arrive events totally, every interleaving of the
@@ -416,6 +435,15 @@ def RoleSlot.firstParity (rs : RoleSlot) : Int := (rs.waits[0]?.map (·.parity))
 /-- This role's arrivals on the slot over the whole run. -/
 def RoleSlot.total (rs : RoleSlot) : Int := (rs.arrivals.back?.map (·.2)).getD 0
 
+/-- The trace position of this role's last wait, arrival or transaction event on the slot (of a
+landing run, `TxRec.count`, its last landing). `invalOrderOf` reads the same order from a run's
+first landing: its landings lie at consecutive positions of the role's trace, so no wait lies
+between them, and the prefix it tests against (`saturate` without landings) ends at an arrive
+event, at the inval or at the trace's end, never inside a run. -/
+def RoleSlot.lastEvent (rs : RoleSlot) : Option Nat :=
+  let ps := rs.waits.map (·.pos) ++ rs.arrivals.map (·.1) ++ rs.tx.map fun x => x.pos + x.count - 1
+  ps.foldl (fun m p => some (max p (m.getD p))) none
+
 /-- Completions this role's waits need: the phase of its last wait (stale waits and
 presumed skips counted at the phase the role presumably meant). -/
 def RoleSlot.required (rs : RoleSlot) : Int := (rs.waits.back?.map (·.phase)).getD 0
@@ -482,6 +510,18 @@ structure Contents where
 /-- Least share of `roles[i]` over the fitting assignments. -/
 def Contents.least (c : Contents) (i : Nat) : Int := c.feasible[i]!.foldl min (c.feasible[i]!.getD 0 0)
 
+/-- KIR change 44: what sound happens-before shows of a slot's first `mbarrier.inval` and the
+other roles' events on the slot (`SlotLedger.invalOthers`; `ledger`, module doc "Invalidation"). -/
+structure InvalOrder where
+  /-- The other roles' last events on the slot that are not shown to happen before the inval
+  and do not surely follow it: (role, loc). -/
+  unordered : Array (Nat × Loc) := #[]
+  /-- Their events on the slot that surely follow the inval: (role, loc). -/
+  after : Array (Nat × Loc) := #[]
+  /-- The highest phase of the slot that surely completed before the inval. -/
+  phases : Int := 0
+  deriving Inhabited, BEq
+
 structure SlotLedger where
   slot : Slot
   /-- Declared arrival count of the barrier. -/
@@ -491,6 +531,11 @@ structure SlotLedger where
   inits : Array (Int × Loc)
   /-- KIR change 26: the `mbarrier.inval`s of the slot: role, position in its trace, loc. -/
   invals : Array (Nat × Nat × Loc) := #[]
+  /-- KIR change 44: the first inval is `joined`: every event of the other roles of its CTA
+  happens before it. -/
+  invalJoined : Bool := false
+  /-- KIR change 44: the order of the first inval and the other roles' events (`ledger`). -/
+  invalOrder : InvalOrder := {}
   arrivals : Int
   /-- Some arrival is a `commit_arrive` (asynchronous). -/
   async : Bool
@@ -579,11 +624,27 @@ def SlotLedger.unobservedCommits (L : SlotLedger) : Array (Int × Loc) :=
   L.roles.foldl (init := #[]) fun acc rs =>
     acc ++ rs.commits.filter fun (c, _) => (c + L.count - 1) / L.count > L.waited
 
+/-- KIR change 44: the slot's asynchronous arrivals (a `commit_arrive`, an arrive of another CTA's
+role) and the transaction bytes landing on it complete before its first inval: phase
+`invalOrder.phases` surely completed before the inval, and the slot has no asynchronous arrival or
+no arrival beyond that phase (phase k completes with exactly the first `k x count` arrivals), and
+no bytes land in a later phase (module doc, "Invalidation"). -/
+def SlotLedger.asyncBeforeInval (L : SlotLedger) : Bool :=
+  let k := L.invalOrder.phases
+  let async := L.roles.any fun rs => !rs.commits.isEmpty || (rs.remote && 0 < rs.total)
+  (!async || L.arrivals ≤ k * L.count) && L.txPhases.all fun p => p.landed == 0 || p.phase ≤ k
+
 /-- KIR change 26: no `mbarrier.inval` ends the slot, or only the invalidating role uses it and
 each of its asynchronous arrivals is observed before the inval (its TMA bytes are by `TxOk`:
-none lands in a phase no wait observes). -/
+none lands in a phase no wait observes); KIR change 44: or other roles use it too, each of
+their events on it happens before the inval, and the slot's asynchronous arrivals and landed
+bytes complete before it (`asyncBeforeInval`). -/
 def SlotLedger.InvalOk (L : SlotLedger) : Prop :=
-  L.invals.size = 0 ∨ (L.invalOthers.size = 0 ∧ L.unobservedCommits.size = 0)
+  L.invals.size = 0 ∨ (L.invalOthers.size = 0 ∧ L.unobservedCommits.size = 0) ∨
+    (L.invalOthers.size ≠ 0 ∧ L.invalOrder.unordered.size = 0 ∧ L.invalOrder.after.size = 0 ∧
+      L.asyncBeforeInval = true)
+
+instance (L : SlotLedger) : Decidable L.InvalOk := by unfold SlotLedger.InvalOk; infer_instance
 
 /-- Arrivals on the slot at trace positions before `cuts[role]`, over all roles. -/
 def SlotLedger.arrivedBefore (L : SlotLedger) (cuts : Array Nat) : Int :=
@@ -1824,6 +1885,30 @@ def initDeclared (h : Host) : Array Bool :=
   let bars := h.kernel.roles.flatMap (barsOf true ·.body)
   h.barriers.map (bars.contains ·.decl.name)
 
+/-- KIR change 44: the `InvalOrder` of ledger slot `i` (module doc, "Invalidation"): sound
+happens-before (`saturate`, no lockstep credit; `may`: the arrivals that may precede each wait's
+return) before the slot's first inval, grown from its role's events before it and, with
+`invalJoined`, from every event of the other roles of its CTA (`nr` roles per CTA). Another role's
+last event on the slot outside that prefix surely follows the inval if the inval lies in what
+surely happened before that event; `locAt r p`: the loc of the event at position `p` of role `r`. -/
+def invalOrderOf (L : Array SlotLedger) (bounds : Array (Array WaitPos)) (sizes : Array Nat) (nr : Nat)
+    (may : Array (Array (Array Int))) (locAt : Nat → Nat → Loc) (i : Nat) : InvalOrder := Id.run do
+  let l := L[i]!
+  let some (r, q, _) := l.invals[0]? | return {}
+  let n := sizes.size
+  let done0 := (Array.range n).map fun o =>
+    if o == r then q else if l.invalJoined && o / nr == r / nr then sizes[o]! else 0
+  let (done, _, _) := saturate L bounds false done0 (Array.replicate n 0) may
+  let mut open_ : Array (Nat × Loc) := #[]
+  let mut after : Array (Nat × Loc) := #[]
+  for o in l.invalOthers do
+    let some p := (l.roles.find? (·.role == o)).bind (·.lastEvent) | continue
+    if p < done[o]! then continue
+    let hb := surelyBeforeAll L bounds false o #[p] may
+    if ((hb[0]?.map (·.1)).getD #[]).getD r 0 > q then after := after.push (o, locAt o p)
+    else open_ := open_.push (o, locAt o p)
+  return { unordered := open_, after, phases := completedUpTo bounds done i }
+
 /-- The CTAs of one cluster, by rank, as one trace (module doc, "Clusters"): role `g` of the
 cluster is role `g % n` (n: the kernel's roles) of the CTA of rank `g / n`. -/
 structure ClusterTrace where
@@ -1907,7 +1992,8 @@ def ledger (h : Host) (c : ClusterTrace) (precise : Bool := false) (ref : Bool :
         if hi < lo then leftReach := leftReach.insert (r, b)
         else reaches := reaches.insert (r, b) ((reaches.getD (r, b) #[]).push (lo, hi))
       | .barInit s n => L := bump L (slot s) e.loc r id fun l => { l with inits := l.inits.push (n, e.loc) }
-      | .inval s => L := bump L (slot s) e.loc r id fun l => { l with invals := l.invals.push (r, pos, e.loc) }
+      | .inval s j => L := bump L (slot s) e.loc r id fun l =>
+          { l with invals := l.invals.push (r, pos, e.loc), invalJoined := l.invalJoined || (l.invals.isEmpty && j) }
       | .arrive s n async _ =>
         L := bump L (slot s) e.loc r
           (fun rs => { rs with arrivals := rs.arrivals.push (pos, rs.total + n),
@@ -2090,8 +2176,16 @@ def ledger (h : Host) (c : ClusterTrace) (precise : Bool := false) (ref : Bool :
       if arrives[r]!.isEmpty then #[] else surelyBeforeAll fin bounds false r arrives[r]! mayS (lands := lands)
     let hbAt (r p : Nat) : Array Nat := ((hbL[r]?.bind (·[searchFirst arrives[r]! (· ≥ p)]?)).map (·.1)).getD #[]
     return (out.zip used).map fun (l, i) => if !open_ l then l else { l with phased := l.phasedWith (l.floorIn bounds i hbAt) }
+  -- Invalidation (module doc): the order of each slot's first inval and the other roles' events
+  let invaled := used.any fun i => !fin[i]!.invals.isEmpty && !fin[i]!.invalOthers.isEmpty
+  let mayI := if !invaled then #[] else if !mayF.isEmpty then mayF
+    else mayBeforeReturn fin bounds sizes (bytes := true) (below := true)
+  let withInvals (res : Array SlotLedger) : Array SlotLedger := if !invaled then res else
+    (res.zip used).map fun (l, i) =>
+      if l.invals.isEmpty || l.invalOthers.isEmpty then l
+      else { l with invalOrder := invalOrderOf fin bounds sizes nr mayI locAt i }
   let first := used.map fun i => attributedOf fin[i]! (perRun (floor i))
-  if !first.any (·.txUndecided) then return throughLandings first
+  if !first.any (·.txUndecided) then return withInvals (throughLandings first)
   -- Landers across rounds (module doc): candidate phases for the slots not decided, the
   -- happens-before they induce with the phases of the slots whose attribution holds, and
   -- the check that every landing's floor under it reaches the phase before its own
@@ -2143,7 +2237,7 @@ def ledger (h : Host) (c : ClusterTrace) (precise : Bool := false) (ref : Bool :
       out := used.zipIdx.map fun (i, j) => ((second.find? (·.1 == i)).map (·.2)).getD first[j]!
       break
     cand := cand.filter fun i => !bad.any (·.1 == i)
-  return throughLandings out
+  return withInvals (throughLandings out)
 
 /-- The clusters of the run whose roles all ran to their end (a trace cut short, at an
 out-of-bounds metadata load or an assumption that does not hold, has no meaningful ledger),

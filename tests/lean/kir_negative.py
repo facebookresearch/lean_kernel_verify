@@ -550,6 +550,14 @@ MUTATIONS = [
         "must have w=32",
     ),
     (
+        "inval_lifetime",
+        "an inval whose joined is no bool (KIR change 44)",
+        lambda k: next(
+            e for e in k["roles"][0]["body"] if e.get("ev") == "inval"
+        ).update(joined=1),
+        "expected a bool",
+    ),
+    (
         "barrier_place",
         "a barrier place that is no object (KIR change 25)",
         lambda k: k["barriers"][0].update(place="smem"),

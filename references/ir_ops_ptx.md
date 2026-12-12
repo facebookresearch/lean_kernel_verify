@@ -189,10 +189,11 @@ is the gcd of the role's arrive counts (in a P1 pass of their issuing threads:
 `mbarrier.inval` of a constant slot with no runtime condition is an `inval` event (kir.md
 change 26), which Lean decides (P0-4 and the evaluation: a TMA load's cycle, Triton's
 pipelined `tl.dot` loops waiting for their last MMAs after the loop, a barrier used after
-its inval); a `bar_init` of its role after it starts the slot's next lifetime, a barrier of
-its own (kir.md change 33: Triton's pipelined loops inside a persistent loop initialize and
-invalidate their barriers once per instance); a dynamic slot or a runtime condition is
-refused. The P0 pass elides a private synchronous cycle of its role on a constant slot
+its inval), `joined` (change 44) where the warp-specialize default invalidates after every
+worker's last fork barrier (`frontend_ptx.md`, "Invalidation"); a `bar_init` of its role
+after it starts the slot's next lifetime, a barrier of its own (kir.md change 33: Triton's
+pipelined loops inside a persistent loop initialize and invalidate their barriers once per
+instance); a dynamic slot or a runtime condition is refused. The P0 pass elides a private synchronous cycle of its role on a constant slot
 instead (TLX's `tlx.async_dot` without mBarriers: `init(n); tcgen05.commit; wait(parity 0);
 inval` in each iteration): since the slot's last init, of a constant count n, arrivals of the
 issuing CTA (arrive, commit_arrive, each issued once or by statically known threads)

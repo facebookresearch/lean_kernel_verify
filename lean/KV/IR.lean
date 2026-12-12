@@ -124,8 +124,9 @@ inductive Event where
   | bar_init (bar : String) (idx count : Expr) (loc : Loc)
   /-- KIR change 26: `mbarrier.inval` of the slot of the issuing CTA, once per role: the slot's
   lifetime ends (a later event of the role on it is a kernel error, a second inval too; a
-  `bar_init` of the role starts its next lifetime, KIR change 33). -/
-  | inval (bar : String) (idx : Expr) (loc : Loc)
+  `bar_init` of the role starts its next lifetime, KIR change 33). `joined` (KIR change 44):
+  every mbarrier event of the CTA's other roles happens before it. -/
+  | inval (bar : String) (idx : Expr) (joined : Bool) (loc : Loc)
   /-- `every` (KIR change 24, P1-3 only): when its arrivals happen, every thread of the role
   passed the role's events before it (every thread issues it, or one lane of each warp right
   after a warp sync of the role). `who` (KIR change 46, P1-2): the one thread, (warp, lane),

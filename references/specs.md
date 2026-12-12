@@ -39,7 +39,9 @@ reference for what each verdict means. The Lean definitions are the authority; e
   certain outside a cluster whose barrier ledger does not converge, P0-4 with
   nothing certain outside a slot whose bytes from another CTA balance only if a
   landing completes a later phase than its issue order shows (P0-4) or a slot an
-  `mbarrier.inval` ends while other roles use it (P0-4), P0-6 with
+  `mbarrier.inval` ends while other roles use it, where happens-before does not show
+  their events on it before the inval or its asynchronous arrivals and landed bytes
+  complete before it (P0-4), P0-6 with
   only `nb_open`s not marked certain or a pairing it cannot decide (one that
   depends on timing, or on repeated regions; P0-6), P1-1 with only U1 pairs, U2
   pairs (unordered, one access after a wait the P1 ledger finds blocked) or F1 pairs
@@ -352,10 +354,29 @@ Per cluster (a CTA without clusters; with complete role traces) and slot (`Barri
   the slot's next lifetime (kir.md change 33), which these clauses decide as a slot
   of its own: a commit or TMA bytes pending at the inval of any lifetime FAIL, and
   so does a wait that carries its parity over from the lifetime before (its phase
-  starts again at 0). Another role using the slot leaves P0-4 not decided there
-  (`Barrier.invalUndecided`): the order of its events and the inval is not modeled;
-  if the slot is initialized more than once, the evaluation stops at a model limit
-  instead ("Evaluation errors").
+  starts again at 0);
+- on a slot an `mbarrier.inval` ends that other roles use too (kir.md change
+  44), initialized once (a slot initialized more than once stops the evaluation
+  at a model limit instead, as does such an inval in a P1 KIR: "Evaluation
+  errors"): an event of another role on the slot that surely happens after the
+  inval (the inval lies in what sound happens-before puts before that event):
+  an mbarrier operation on an invalidated object. P0-4 holds there if every
+  event of the other roles on the slot happens before the inval by sound
+  happens-before (the ledger's, from the mbarrier waits and arrivals, without
+  the lockstep credit, grown from the inval's role up to it and, for an inval
+  marked `joined`, from every event of the other roles of its CTA: the frontend
+  shows they all reached a CTA-wide barrier after their last mbarrier event
+  whose phase the inval's role passed first), and its asynchronous arrivals (a
+  `commit_arrive`, an arrive of another CTA) and landed bytes complete before it:
+  with K the highest phase that surely completed before the inval, either the
+  slot's arrivals number at most `K x count` (phase K completed with exactly the
+  first `K x count`) or none is asynchronous, and no bytes land after phase K
+  (`Ledger.lean`, "Invalidation"). Anything else is not decided there
+  (`Barrier.invalUndecided`), never a FAIL: a commit no wait observes before the
+  inval is a FAIL only on a slot its role uses alone (above), where no other
+  role's wait can observe it; elsewhere a later commit of its role observed
+  before the inval shows its MMAs complete, but the PTX ISA does not order the
+  two commits' arrivals (`tests/lean/inval_shared`).
 
 The transaction clauses (`SlotLedger.TxOk`) are judged on the bytes of a phase
 (shared notions): they fail only if they fail under every fitting share

@@ -488,8 +488,9 @@ multiplied by the issuing thread count; memory offsets keep masked-in lanes only
 access's as arithmetic runs (`Offs`, KV/Offs.lean; `Offs.toList` lists them in lane order). -/
 inductive Ev where
   | barInit (s : Slot) (count : Int)
-  /-- KIR change 26: `mbarrier.inval` of the slot: its lifetime ends. -/
-  | inval (s : Slot)
+  /-- KIR change 26: `mbarrier.inval` of the slot: its lifetime ends; `joined` (KIR change 44):
+  every mbarrier event of the CTA's other roles happens before it. -/
+  | inval (s : Slot) (joined : Bool)
   /-- `async`: the arrival happens when the issuing role's prior async MMAs complete
   (`commit_arrive`), at some time after the event; `every` (KIR change 24, P1-3 only): every
   thread of the role issues the arrive (its KIR `every`). -/
@@ -1442,12 +1443,12 @@ def execEvent : Event → M Unit
                       if o == s.obj && r.isNone then (o, i, some loc) else (o, i, r) }
       pure (life + 1)
     emit loc (.barInit { s with life } (← evalInt loc count))
-  | .inval bar idx loc => do
+  | .inval bar idx joined loc => do
     let s ← slotAt loc bar idx (← read).rank
     let st ← get
     if let some l := st.invalid[s.obj]? then
       throwK loc .kernel s!"mbarrier.inval of {bar}[{s.idx}], already invalidated at {l} (undefined in PTX)"
-    emit loc (.inval { s with life := st.lives.getD s.obj 0 })
+    emit loc (.inval { s with life := st.lives.getD s.obj 0 } joined)
     modify fun st => { st with invalid := st.invalid.insert s.obj loc,
                                invals := if st.invals.any (·.1 == s.obj) then st.invals
                                  else st.invals.push (s.obj, loc, none) }
@@ -1742,7 +1743,7 @@ def setVar (x : String) (v : Val) : M Unit :=
 
 /-- The loc of an event (the last field of every constructor). -/
 def Event.locOf : Event → Loc
-  | .bar_init _ _ _ l | .inval _ _ l | .arrive _ _ _ _ _ _ _ l | .commit_arrive _ _ _ l | .expect_tx _ _ _ _ l
+  | .bar_init _ _ _ l | .inval _ _ _ l | .arrive _ _ _ _ _ _ _ l | .commit_arrive _ _ _ l | .expect_tx _ _ _ _ l
   | .wait _ _ _ _ l | .wait_reach _ _ _ l | .tma_load _ _ _ _ _ _ l | .complete_tx _ _ _ _ l | .tma_store _ _ l
   | .tma_reduce _ _ l | .gload _ _ _ l | .gstore _ _ _ l | .gatomic _ _ _ l
   | .work _ l | .tmem _ _ _ _ _ l | .tmem_wait _ l
@@ -2670,7 +2671,7 @@ def claimStoreProblems (r : Run) : Array (Word × String) := Id.run do
 
 /-- The mbarrier slot a barrier event acts on (`none` for every other event). -/
 def Ev.barSlot? : Ev → Option Slot
-  | .barInit s _ | .inval s | .arrive s .. | .expectTx s _ | .wait s _ | .tmaLoad _ _ s _ | .landTx s _ => some s
+  | .barInit s _ | .inval s _ | .arrive s .. | .expectTx s _ | .wait s _ | .tmaLoad _ _ s _ | .landTx s _ => some s
   | _ => none
 
 /-- KIR change 33: the first mbarrier object a role invalidated whose events (barrier events

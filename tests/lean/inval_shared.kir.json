@@ -1,0 +1,913 @@
+{
+ "kir_version": 1,
+ "kernel": "inval_shared",
+ "source": "tests/lean/inval_shared.kir.json",
+ "ir": "ptx",
+ "grid": [
+  {
+   "e": "const",
+   "v": 1,
+   "w": 32
+  },
+  {
+   "e": "const",
+   "v": 1,
+   "w": 32
+  },
+  {
+   "e": "const",
+   "v": 1,
+   "w": 32
+  }
+ ],
+ "params": [
+  {
+   "name": "MODE",
+   "type": "i32"
+  },
+  {
+   "name": "T",
+   "type": "i32"
+  }
+ ],
+ "tensors": [
+  {
+   "name": "src",
+   "kind": "desc",
+   "elem_bytes": 4,
+   "shape": [
+    {
+     "e": "const",
+     "v": 256,
+     "w": 32
+    }
+   ],
+   "strides": [
+    {
+     "e": "const",
+     "v": 1,
+     "w": 32
+    }
+   ],
+   "box": [
+    256
+   ],
+   "segments": null,
+   "role": "input",
+   "metadata": false
+  }
+ ],
+ "barriers": [
+  {
+   "name": "full",
+   "count": {
+    "e": "const",
+    "v": 1,
+    "w": 32
+   },
+   "num": {
+    "e": "const",
+    "v": 1,
+    "w": 32
+   }
+  },
+  {
+   "name": "empty",
+   "count": {
+    "e": "const",
+    "v": 1,
+    "w": 32
+   },
+   "num": {
+    "e": "const",
+    "v": 1,
+    "w": 32
+   }
+  },
+  {
+   "name": "done",
+   "count": {
+    "e": "const",
+    "v": 1,
+    "w": 32
+   },
+   "num": {
+    "e": "const",
+    "v": 1,
+    "w": 32
+   }
+  }
+ ],
+ "roles": [
+  {
+   "name": "c",
+   "warps": 1,
+   "threads_per_issue": 1,
+   "body": [
+    {
+     "op": "for",
+     "var": "i",
+     "lb": {
+      "e": "const",
+      "v": 0,
+      "w": 32
+     },
+     "ub": {
+      "e": "var",
+      "name": "T",
+      "w": 32
+     },
+     "step": {
+      "e": "const",
+      "v": 1,
+      "w": 32
+     },
+     "body": [
+      {
+       "op": "event",
+       "ev": "wait",
+       "loc": "inval_shared.py:11",
+       "bar": "full",
+       "idx": {
+        "e": "const",
+        "v": 0,
+        "w": 32
+       },
+       "parity": {
+        "e": "bin",
+        "o": "and",
+        "a": {
+         "e": "var",
+         "name": "i",
+         "w": 32
+        },
+        "b": {
+         "e": "const",
+         "v": 1,
+         "w": 32
+        },
+        "w": 32
+       }
+      },
+      {
+       "op": "event",
+       "ev": "arrive",
+       "loc": "inval_shared.py:12",
+       "bar": "empty",
+       "idx": {
+        "e": "const",
+        "v": 0,
+        "w": 32
+       }
+      },
+      {
+       "op": "if",
+       "cond": {
+        "e": "bin",
+        "o": "or",
+        "a": {
+         "e": "cmp",
+         "o": "eq",
+         "a": {
+          "e": "var",
+          "name": "MODE",
+          "w": 32
+         },
+         "b": {
+          "e": "const",
+          "v": 4,
+          "w": 32
+         },
+         "w": 1
+        },
+        "b": {
+         "e": "bin",
+         "o": "and",
+         "a": {
+          "e": "cmp",
+          "o": "eq",
+          "a": {
+           "e": "var",
+           "name": "MODE",
+           "w": 32
+          },
+          "b": {
+           "e": "const",
+           "v": 3,
+           "w": 32
+          },
+          "w": 1
+         },
+         "b": {
+          "e": "cmp",
+          "o": "slt",
+          "a": {
+           "e": "var",
+           "name": "i",
+           "w": 32
+          },
+          "b": {
+           "e": "bin",
+           "o": "sub",
+           "a": {
+            "e": "var",
+            "name": "T",
+            "w": 32
+           },
+           "b": {
+            "e": "const",
+            "v": 1,
+            "w": 32
+           },
+           "w": 32
+          },
+          "w": 1
+         },
+         "w": 1
+        },
+        "w": 1
+       },
+       "then": [
+        {
+         "op": "event",
+         "ev": "wait",
+         "loc": "inval_shared.py:13",
+         "bar": "done",
+         "idx": {
+          "e": "const",
+          "v": 0,
+          "w": 32
+         },
+         "parity": {
+          "e": "bin",
+          "o": "and",
+          "a": {
+           "e": "var",
+           "name": "i",
+           "w": 32
+          },
+          "b": {
+           "e": "const",
+           "v": 1,
+           "w": 32
+          },
+          "w": 32
+         }
+        }
+       ],
+       "else": [],
+       "loc": "inval_shared.py:13"
+      }
+     ],
+     "loc": "inval_shared.py:10"
+    },
+    {
+     "op": "if",
+     "cond": {
+      "e": "bin",
+      "o": "or",
+      "a": {
+       "e": "bin",
+       "o": "or",
+       "a": {
+        "e": "cmp",
+        "o": "eq",
+        "a": {
+         "e": "var",
+         "name": "MODE",
+         "w": 32
+        },
+        "b": {
+         "e": "const",
+         "v": 0,
+         "w": 32
+        },
+        "w": 1
+       },
+       "b": {
+        "e": "cmp",
+        "o": "eq",
+        "a": {
+         "e": "var",
+         "name": "MODE",
+         "w": 32
+        },
+        "b": {
+         "e": "const",
+         "v": 3,
+         "w": 32
+        },
+        "w": 1
+       },
+       "w": 1
+      },
+      "b": {
+       "e": "cmp",
+       "o": "eq",
+       "a": {
+        "e": "var",
+        "name": "MODE",
+        "w": 32
+       },
+       "b": {
+        "e": "const",
+        "v": 4,
+        "w": 32
+       },
+       "w": 1
+      },
+      "w": 1
+     },
+     "then": [
+      {
+       "op": "event",
+       "ev": "inval",
+       "loc": "inval_shared.py:14",
+       "bar": "full",
+       "idx": {
+        "e": "const",
+        "v": 0,
+        "w": 32
+       },
+       "joined": true
+      }
+     ],
+     "else": [
+      {
+       "op": "event",
+       "ev": "inval",
+       "loc": "inval_shared.py:14",
+       "bar": "full",
+       "idx": {
+        "e": "const",
+        "v": 0,
+        "w": 32
+       }
+      }
+     ],
+     "loc": "inval_shared.py:14"
+    },
+    {
+     "op": "if",
+     "cond": {
+      "e": "cmp",
+      "o": "eq",
+      "a": {
+       "e": "var",
+       "name": "MODE",
+       "w": 32
+      },
+      "b": {
+       "e": "const",
+       "v": 2,
+       "w": 32
+      },
+      "w": 1
+     },
+     "then": [
+      {
+       "op": "event",
+       "ev": "arrive",
+       "loc": "inval_shared.py:15",
+       "bar": "empty",
+       "idx": {
+        "e": "const",
+        "v": 0,
+        "w": 32
+       }
+      }
+     ],
+     "else": [],
+     "loc": "inval_shared.py:15"
+    },
+    {
+     "op": "if",
+     "cond": {
+      "e": "cmp",
+      "o": "eq",
+      "a": {
+       "e": "var",
+       "name": "MODE",
+       "w": 32
+      },
+      "b": {
+       "e": "const",
+       "v": 2,
+       "w": 32
+      },
+      "w": 1
+     },
+     "then": [],
+     "else": [
+      {
+       "op": "if",
+       "cond": {
+        "e": "bin",
+        "o": "or",
+        "a": {
+         "e": "bin",
+         "o": "or",
+         "a": {
+          "e": "cmp",
+          "o": "eq",
+          "a": {
+           "e": "var",
+           "name": "MODE",
+           "w": 32
+          },
+          "b": {
+           "e": "const",
+           "v": 0,
+           "w": 32
+          },
+          "w": 1
+         },
+         "b": {
+          "e": "cmp",
+          "o": "eq",
+          "a": {
+           "e": "var",
+           "name": "MODE",
+           "w": 32
+          },
+          "b": {
+           "e": "const",
+           "v": 3,
+           "w": 32
+          },
+          "w": 1
+         },
+         "w": 1
+        },
+        "b": {
+         "e": "cmp",
+         "o": "eq",
+         "a": {
+          "e": "var",
+          "name": "MODE",
+          "w": 32
+         },
+         "b": {
+          "e": "const",
+          "v": 4,
+          "w": 32
+         },
+         "w": 1
+        },
+        "w": 1
+       },
+       "then": [
+        {
+         "op": "event",
+         "ev": "inval",
+         "loc": "inval_shared.py:16",
+         "bar": "empty",
+         "idx": {
+          "e": "const",
+          "v": 0,
+          "w": 32
+         },
+         "joined": true
+        }
+       ],
+       "else": [
+        {
+         "op": "event",
+         "ev": "inval",
+         "loc": "inval_shared.py:16",
+         "bar": "empty",
+         "idx": {
+          "e": "const",
+          "v": 0,
+          "w": 32
+         }
+        }
+       ],
+       "loc": "inval_shared.py:16"
+      }
+     ],
+     "loc": "inval_shared.py:16"
+    },
+    {
+     "op": "if",
+     "cond": {
+      "e": "bin",
+      "o": "or",
+      "a": {
+       "e": "bin",
+       "o": "or",
+       "a": {
+        "e": "cmp",
+        "o": "eq",
+        "a": {
+         "e": "var",
+         "name": "MODE",
+         "w": 32
+        },
+        "b": {
+         "e": "const",
+         "v": 0,
+         "w": 32
+        },
+        "w": 1
+       },
+       "b": {
+        "e": "cmp",
+        "o": "eq",
+        "a": {
+         "e": "var",
+         "name": "MODE",
+         "w": 32
+        },
+        "b": {
+         "e": "const",
+         "v": 3,
+         "w": 32
+        },
+        "w": 1
+       },
+       "w": 1
+      },
+      "b": {
+       "e": "cmp",
+       "o": "eq",
+       "a": {
+        "e": "var",
+        "name": "MODE",
+        "w": 32
+       },
+       "b": {
+        "e": "const",
+        "v": 4,
+        "w": 32
+       },
+       "w": 1
+      },
+      "w": 1
+     },
+     "then": [
+      {
+       "op": "event",
+       "ev": "inval",
+       "loc": "inval_shared.py:17",
+       "bar": "done",
+       "idx": {
+        "e": "const",
+        "v": 0,
+        "w": 32
+       },
+       "joined": true
+      }
+     ],
+     "else": [
+      {
+       "op": "event",
+       "ev": "inval",
+       "loc": "inval_shared.py:17",
+       "bar": "done",
+       "idx": {
+        "e": "const",
+        "v": 0,
+        "w": 32
+       }
+      }
+     ],
+     "loc": "inval_shared.py:17"
+    }
+   ]
+  },
+  {
+   "name": "p",
+   "warps": 1,
+   "threads_per_issue": 1,
+   "body": [
+    {
+     "op": "for",
+     "var": "i",
+     "lb": {
+      "e": "const",
+      "v": 0,
+      "w": 32
+     },
+     "ub": {
+      "e": "var",
+      "name": "T",
+      "w": 32
+     },
+     "step": {
+      "e": "const",
+      "v": 1,
+      "w": 32
+     },
+     "body": [
+      {
+       "op": "event",
+       "ev": "wait",
+       "loc": "inval_shared.py:3",
+       "bar": "empty",
+       "idx": {
+        "e": "const",
+        "v": 0,
+        "w": 32
+       },
+       "parity": {
+        "e": "bin",
+        "o": "xor",
+        "a": {
+         "e": "bin",
+         "o": "and",
+         "a": {
+          "e": "var",
+          "name": "i",
+          "w": 32
+         },
+         "b": {
+          "e": "const",
+          "v": 1,
+          "w": 32
+         },
+         "w": 32
+        },
+        "b": {
+         "e": "const",
+         "v": 1,
+         "w": 32
+        },
+        "w": 32
+       }
+      },
+      {
+       "op": "event",
+       "ev": "expect_tx",
+       "loc": "inval_shared.py:4",
+       "bar": "full",
+       "idx": {
+        "e": "const",
+        "v": 0,
+        "w": 32
+       },
+       "bytes": {
+        "e": "const",
+        "v": 1024,
+        "w": 32
+       }
+      },
+      {
+       "op": "event",
+       "ev": "arrive",
+       "loc": "inval_shared.py:4",
+       "bar": "full",
+       "idx": {
+        "e": "const",
+        "v": 0,
+        "w": 32
+       }
+      },
+      {
+       "op": "event",
+       "ev": "tma_load",
+       "loc": "inval_shared.py:5",
+       "desc": "src",
+       "coords": [
+        {
+         "e": "const",
+         "v": 0,
+         "w": 32
+        }
+       ],
+       "bar": "full",
+       "idx": {
+        "e": "const",
+        "v": 0,
+        "w": 32
+       }
+      }
+     ],
+     "loc": "inval_shared.py:2"
+    },
+    {
+     "op": "if",
+     "cond": {
+      "e": "cmp",
+      "o": "eq",
+      "a": {
+       "e": "var",
+       "name": "MODE",
+       "w": 32
+      },
+      "b": {
+       "e": "const",
+       "v": 2,
+       "w": 32
+      },
+      "w": 1
+     },
+     "then": [
+      {
+       "op": "event",
+       "ev": "wait",
+       "loc": "inval_shared.py:6",
+       "bar": "empty",
+       "idx": {
+        "e": "const",
+        "v": 0,
+        "w": 32
+       },
+       "parity": {
+        "e": "bin",
+        "o": "xor",
+        "a": {
+         "e": "bin",
+         "o": "and",
+         "a": {
+          "e": "var",
+          "name": "T",
+          "w": 32
+         },
+         "b": {
+          "e": "const",
+          "v": 1,
+          "w": 32
+         },
+         "w": 32
+        },
+        "b": {
+         "e": "const",
+         "v": 1,
+         "w": 32
+        },
+        "w": 32
+       }
+      },
+      {
+       "op": "event",
+       "ev": "wait",
+       "loc": "inval_shared.py:6",
+       "bar": "empty",
+       "idx": {
+        "e": "const",
+        "v": 0,
+        "w": 32
+       },
+       "parity": {
+        "e": "bin",
+        "o": "and",
+        "a": {
+         "e": "var",
+         "name": "T",
+         "w": 32
+        },
+        "b": {
+         "e": "const",
+         "v": 1,
+         "w": 32
+        },
+        "w": 32
+       }
+      },
+      {
+       "op": "event",
+       "ev": "expect_tx",
+       "loc": "inval_shared.py:7",
+       "bar": "full",
+       "idx": {
+        "e": "const",
+        "v": 0,
+        "w": 32
+       },
+       "bytes": {
+        "e": "const",
+        "v": 16,
+        "w": 32
+       }
+      }
+     ],
+     "else": [],
+     "loc": "inval_shared.py:6"
+    }
+   ]
+  },
+  {
+   "name": "m",
+   "warps": 1,
+   "threads_per_issue": 1,
+   "body": [
+    {
+     "op": "if",
+     "cond": {
+      "e": "bin",
+      "o": "or",
+      "a": {
+       "e": "cmp",
+       "o": "eq",
+       "a": {
+        "e": "var",
+        "name": "MODE",
+        "w": 32
+       },
+       "b": {
+        "e": "const",
+        "v": 3,
+        "w": 32
+       },
+       "w": 1
+      },
+      "b": {
+       "e": "cmp",
+       "o": "eq",
+       "a": {
+        "e": "var",
+        "name": "MODE",
+        "w": 32
+       },
+       "b": {
+        "e": "const",
+        "v": 4,
+        "w": 32
+       },
+       "w": 1
+      },
+      "w": 1
+     },
+     "then": [
+      {
+       "op": "for",
+       "var": "i",
+       "lb": {
+        "e": "const",
+        "v": 0,
+        "w": 32
+       },
+       "ub": {
+        "e": "var",
+        "name": "T",
+        "w": 32
+       },
+       "step": {
+        "e": "const",
+        "v": 1,
+        "w": 32
+       },
+       "body": [
+        {
+         "op": "event",
+         "ev": "commit_arrive",
+         "loc": "inval_shared.py:21",
+         "bar": "done",
+         "idx": {
+          "e": "const",
+          "v": 0,
+          "w": 32
+         }
+        }
+       ],
+       "loc": "inval_shared.py:20"
+      }
+     ],
+     "else": [],
+     "loc": "inval_shared.py:20"
+    }
+   ]
+  }
+ ],
+ "case": {
+  "name": "inval_shared",
+  "inputs": [
+   {
+    "name": "joined",
+    "params": {
+     "MODE": 0,
+     "T": 3
+    }
+   },
+   {
+    "name": "not_joined",
+    "params": {
+     "MODE": 1,
+     "T": 3
+    }
+   },
+   {
+    "name": "use_after",
+    "params": {
+     "MODE": 2,
+     "T": 3
+    }
+   },
+   {
+    "name": "commit_unobserved",
+    "params": {
+     "MODE": 3,
+     "T": 3
+    }
+   },
+   {
+    "name": "commit_observed",
+    "params": {
+     "MODE": 4,
+     "T": 3
+    }
+   }
+  ]
+ }
+}

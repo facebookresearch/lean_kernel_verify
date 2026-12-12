@@ -408,7 +408,8 @@ class Kernel:
 # ((constant, rest JSON) per arm)): the offset counting the entry constants of the
 # induction variables in it (Translator.slot_iv), then the two arms of a select on a
 # thread-uniform condition in its top-level sum; `select`: (condition, the event of the
-# second arm) of a select between two arrays, wrapped in an `if` by Memory.barriers.
+# second arm) of a select between two arrays, wrapped in an `if` by Memory.barriers;
+# `forks`: the role's fork barriers before the event (sync.finish, KIR change 44).
 @dataclass
 class BarrierUse:
     event: dict
@@ -423,6 +424,7 @@ class BarrierUse:
     key: tuple = ()
     readings: tuple = ()
     select: tuple | None = None
+    forks: int = 0
 
 
 def _whole(bs: list, w: int):
@@ -3163,7 +3165,7 @@ class Translator:
             stmt, sym, c, restj, E.interval(a), issued[2], stmt["loc"], init,
             self.k.srclocs.get(id(self.cur)) if init is not None else None,
             self.k.mem.init_key(self) if init is not None else (),
-            self._readings(c, rest, a)))  # fmt: skip
+            self._readings(c, rest, a), forks=self.forks))  # fmt: skip
         self._emit_under(issued[0], issued[1])
 
     def one_issuer(self, var):

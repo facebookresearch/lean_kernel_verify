@@ -34,7 +34,9 @@ allocation), and the translations each takes. A
 dispatch that may run no round (cfg.py, item rounds): each worker's region a KIR `if` on
 the default's decision (a parameter, a metadata load), captures of the round side
 forwarded under it, refused where the decision is data or differs between the default's
-threads.
+threads. An inval of the switch-loop default after its third fork barrier (the workers'
+region ends) is `joined` (KIR change 44), not before it, nor after its fourth when a worker
+waits after its region's last fork barrier.
 """
 
 import copy
@@ -1361,6 +1363,42 @@ class Switches(unittest.TestCase):
         for f in got:
             self.assertEqual((f.roles, f.barriers, f.tensors, f.params, f.refusals),
                              (want.roles, want.barriers, want.tensors, want.params, []))  # fmt: skip
+
+
+class JoinedInval(unittest.TestCase):
+    # KIR change 44 on the switch-loop dispatch WS: the default's 3rd fork barrier is the
+    # phase of each worker's region end (its 3rd and last translated one, after which the
+    # worker returns to the header); an inval after it follows partition0's wait
+    INVAL = "    @%p7 mbarrier.inval.shared::cta.b64 [%r30+16];\n"
+    JOIN = "    barrier.sync 1;\n    st.shared.b32 [smem+24], 50529027;\n"
+    WAIT = ("    {\n    .reg .pred complete;\n    waitLoop:\n"
+            "    mbarrier.try_wait.parity.shared::cta.b64 complete, [%r8], %r10;\n"
+            "    @!complete bra.uni waitLoop;\n    }\n")  # fmt: skip
+
+    def joined(self, text: str):
+        f = ws_facts(text)
+        self.assertEqual(f.refusals, [])
+        (e,) = events(f, "inval", role="default")
+        return e.get("joined")
+
+    def test_after_the_region_ends(self) -> None:
+        self.assertIn(self.JOIN, WS)
+        self.assertIs(self.joined(WS.replace(self.JOIN, self.JOIN + self.INVAL)), True)
+        # before the 3rd fork barrier: no
+        self.assertIsNone(self.joined(WS.replace(self.JOIN, self.INVAL + self.JOIN)))
+
+    def test_worker_event_after_its_last_fork_barrier(self) -> None:
+        # partition0 waits after its region's last fork barrier, before the back edge:
+        # no translated fork barrier of the worker follows the wait, so not even an inval
+        # after the default's last (4th) fork barrier is joined
+        moved = WS.replace(self.WAIT + "    barrier.sync 1;\n    bra.uni $LOOP;",
+                           "    barrier.sync 1;\n" + self.WAIT + "    bra.uni $LOOP;")  # fmt: skip
+        self.assertNotEqual(moved, WS)
+        late = moved.replace(
+            "    barrier.sync 1;\n$RET:", "    barrier.sync 1;\n" + self.INVAL + "$RET:"
+        )
+        self.assertNotEqual(late, moved)
+        self.assertIsNone(self.joined(late))
 
 
 class ParamTable(unittest.TestCase):

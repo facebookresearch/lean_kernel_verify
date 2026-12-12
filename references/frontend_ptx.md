@@ -944,6 +944,21 @@ and in the P1 pass every one, is an `inval` event (`kir.md` change 26), decided 
 `bar_init` of the role after it starting the slot's next lifetime (change 33), and one at a
 dynamic slot or under a runtime condition is refused (`ir_ops_ptx.md`, "mbarriers").
 
+Invalidation (`kir.md` change 44; `sync._joined`). In a warp-specialized TLX/Triton kernel
+an `inval` of the default is `joined` (every mbarrier event of the other roles of the CTA
+happens before it) where the default's fork-barrier count at the inval is at least w + 1
+for every worker, w the worker's count at its last mbarrier event, and the worker's own
+count reaches w + 1 (its paths all do: the dispatch check makes the counts path
+independent, "Threads and roles"). A fork barrier is barrier 1 without a thread count, so
+every thread of the CTA arrives at it and its phase k completes only after every
+thread's k-th arrival: the default passes its (w + 1)-th fork barrier only after the
+worker's (w + 1)-th arrival, which follows the worker's last mbarrier event in its
+threads (`bar.sync` orders the memory operations of the threads it synchronizes). Triton
+invalidates its barriers after the dispatch's join (the default's third fork barrier, the
+phase of each worker's region end), so those invals are joined; a worker that returns
+without a fork barrier after its last mbarrier event (the direct dispatch's workers end at
+`ret`) makes none joined.
+
 ## TMA descriptors
 
 * **TLX host descriptor**: the jit argument; its shape and strides are the kernel's own

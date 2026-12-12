@@ -44,7 +44,7 @@ INTENDED = {"all_rows_of_segments": 0, "all": 1, "unchecked": 3}  # 2: `rows`
 # `_compound`.
 EVENTS = {
     "bar_init": [("bar", "str"), ("idx", "expr"), ("count", "expr")],
-    "inval": [("bar", "str"), ("idx", "expr")],
+    "inval": [("bar", "str"), ("idx", "expr"), ("joined", "bool", False)],
     "arrive": [("bar", "str"), ("idx", "expr"), ("n", "nat", 1), ("per_warp", "bool", False),
                ("cta", "oexpr"), ("every", "bool", False), ("who", "who")],
     "commit_arrive": [("bar", "str"), ("idx", "expr"), ("cta_mask", "oexpr")],

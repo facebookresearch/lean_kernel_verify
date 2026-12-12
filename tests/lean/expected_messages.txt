@@ -175,7 +175,6 @@ cross_role_arming cross_role_arming.py:4: cta (0,0,0) slot full[0]: not decided 
 inval_lifetime inval_lifetime.py:4: cta (0,0,0) slot done[0]: the commit_arrive arrives in phase 2 when its MMAs complete, but the waits on the slot observe phases up to 1 before its mbarrier.inval at inval_lifetime.py:8
 inval_lifetime inval_lifetime.py:9: cta (0,0,0) role mma: mbarrier event on done[0] after its mbarrier.inval at inval_lifetime.py:8 (no bar_init since; undefined in PTX)
 inval_lifetime inval_lifetime.py:10: cta (0,0,0) role mma: mbarrier.inval of done[0], already invalidated at inval_lifetime.py:8 (undefined in PTX)
-inval_lifetime inval_lifetime.py:8: cta (0,0,0) slot done[0]: not decided on this input: role mma invalidates the slot (mbarrier.inval), which role(s) other also use
 inval_reinit inval_reinit.py:12: cta (0,0,0) slot done[0] (lifetime 2): the commit_arrive arrives in phase 1 when its MMAs complete, but the waits on the slot observe phases up to 0 before its mbarrier.inval at inval_reinit.py:16
 inval_reinit note: inval_reinit.py:13: cta (0,0,0) slot done[0] (lifetime 2): role mma (producer convention, 1 waits) waits for phases up to 0 but the slot completes 1 times
 inval_reinit inval_reinit.py:17: cta (0,0,0) role mma: mbarrier event on done[0] after its mbarrier.inval at inval_reinit.py:16 (no bar_init since; undefined in PTX)
@@ -186,6 +185,9 @@ inval_reinit inval_reinit.py:3: cta (0,0,0) slot done[0] (lifetime 2): bar_init 
 inval_reinit inval_reinit.py:14: cta (0,0,0) slot done[0] (lifetime 2): role mma (consumer convention, 3 waits) needs 3 completions but the slot completes 2 times (2 arrivals / count 1): the wait hangs
 inval_reinit inval_reinit.py:15: cta (0,0,0) slot done[0] (lifetime 2): the commit_arrive arrives in phase 3 when its MMAs complete, but the waits on the slot observe phases up to 2 before its mbarrier.inval at inval_reinit.py:16
 inval_reinit inval_reinit.py:16: cta (0,0,0) role mma: mbarrier.inval of done[0], a slot initialized 2 times that role(s) other also use: which lifetime each of their events falls in is not modeled
+inval_shared inval_shared.py:14: cta (0,0,0) slot full[0]: not decided on this input: role c invalidates the slot (mbarrier.inval), which role(s) p also use: p's last event on it at inval_shared.py:5 is not shown to happen before it
+inval_shared inval_shared.py:7: cta (0,0,0) slot full[0] role p: this event on the slot surely happens after its mbarrier.inval at inval_shared.py:14 (role c): an mbarrier operation on an invalidated object (undefined in PTX)
+inval_shared inval_shared.py:17: cta (0,0,0) slot done[0]: not decided on this input: role c invalidates the slot (mbarrier.inval), which role(s) m also use: its asynchronous arrivals (a commit_arrive, an arrive of another CTA) or landed transaction bytes are not shown to complete before the inval: phases up to 2 surely completed before it, and the slot has 3 arrival(s) for a count of 1
 masked_overflow masked_overflow.py:10: cta (0,0,0) role w: i32 wrap in address arithmetic: trunc(2147483648) = -2147483648
 masked_overflow masked_overflow.py:20: cta (0,0,0) role w: not decided on this input: i32 wrap in address arithmetic: trunc(4294967294) = -2, but the truncated value adds a zero-extended i32 term
 masked_overflow masked_overflow.py:25: cta (0,0,0) role w: i32 wrap in address arithmetic: trunc(21474836478) = -2

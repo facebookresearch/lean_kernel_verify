@@ -60,3 +60,4 @@ cluster_multicast_arming !tma_load not covered by an earlier expect_tx of this r
 shrunk_shift UNDECIDED shrunk_shl P0-1
 shrunk_shift UNDECIDED lanes_shrunk P0-1
 shrunk_shift !UNDECIDED lanes_one_certain P0-1
+inval_lifetime !which role(s) other also use

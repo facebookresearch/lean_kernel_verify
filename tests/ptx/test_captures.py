@@ -37,6 +37,10 @@ descriptor's address the default wrote in its prologue too; halves that do not m
 address stay data, and the high half is a capture like any other for the writes over it.
 The default's exchange through shared memory is refused where partition1's TMA or bulk copy
 lands on its bytes.
+An inval of the default is `joined` (KIR change 44) after its second fork barrier when
+partition1's arrive precedes its own second one, not when the arrive follows it or the inval
+precedes the default's second; a second barrier 1 with a thread count is no fork barrier (the
+dispatch is refused).
 """
 
 import re
@@ -946,6 +950,42 @@ class Exchanges(unittest.TestCase):
                     self.assertIn("data value from ld.shared", refusal(f))
                 else:
                     self.assertEqual(f.refusals, [])
+
+
+class JoinedInval(unittest.TestCase):
+    """KIR change 44 (sync._joined): an inval of the dispatch's default is `joined` where
+    its fork-barrier count is at least each worker's count at its last mbarrier event plus
+    one (every thread arrives at a fork barrier: barrier 1 over the whole CTA)."""
+
+    ARRIVE = "    @{one} mbarrier.arrive.shared::cta.b64 _, [%r30+64];\n"
+    INVAL = "    @%p5 mbarrier.inval.shared::cta.b64 [%r30+64];\n"
+    FORKS = "{default}    barrier.sync 1;\n    barrier.sync 1;\n"
+
+    def inval(self, text: str, **hooks: str) -> dict:
+        f = run(1, text, **hooks)
+        self.assertEqual(f.refusals, [])
+        (e,) = [s for r in f.roles for s in _statements(r["body"])
+                if s["op"] == "event" and s["ev"] == "inval"]  # fmt: skip
+        return e
+
+    def test_after_the_join(self) -> None:
+        # partition1 arrives before its last fork barrier, the default invalidates after
+        # its second: the inval follows the arrive
+        text = BODY.replace(self.FORKS, self.FORKS + self.INVAL)
+        self.assertIs(self.inval(text, late=self.ARRIVE).get("joined"), True)
+        # the worker's arrive after its last fork barrier: no fork barrier orders it
+        self.assertNotIn("joined", self.inval(text, after=self.ARRIVE))
+        # the inval between the default's fork barriers: before the worker's last one
+        early = BODY.replace(self.FORKS, "{default}    barrier.sync 1;\n" + self.INVAL
+                             + "    barrier.sync 1;\n")  # fmt: skip
+        self.assertNotIn("joined", self.inval(early, late=self.ARRIVE))
+
+    def test_only_whole_cta_fork_barriers(self) -> None:
+        # a second barrier 1 with a thread count is no fork barrier: the dispatch is
+        # refused (the default reaches ret after one), so no inval is joined through it
+        text = BODY.replace(self.FORKS, "{default}    barrier.sync 1;\n    barrier.sync 1, 256;\n"
+                            + self.INVAL)  # fmt: skip
+        self.assertIn("fork barriers, not 2", refusal(run(1, text, late=self.ARRIVE)))
 
 
 if __name__ == "__main__":

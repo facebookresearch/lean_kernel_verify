@@ -1055,6 +1055,8 @@ class Inval(unittest.TestCase):
                     ],
                     ["inval"],
                 )
+                # one role, no warp-specialize dispatch: nothing to join (KIR change 44)
+                self.assertNotIn("joined", events(f, "inval")[-1])
                 self.assertEqual(kir_errors(f), [])
         # the trace: init, commit, wait, inval of mbar_8[0] once per trip
         f = sync(init + CYCLE.replace(init, ""))

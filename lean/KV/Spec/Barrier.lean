@@ -29,8 +29,13 @@ certain in the extracted model:
   MMAs may complete after the inval. Its TMA bytes are covered by the clauses above (none
   may land in a phase nobody waits for), and an event after the inval is a kernel error
   (Eval.lean) until a `bar_init` of the role starts the slot's next lifetime (KIR change 33),
-  a slot of its own here. A slot other roles use too is not decided (`invalUndecided`; with a
-  second lifetime the evaluation stops at a model limit instead, Eval.lean `sharedLifetime`).
+  a slot of its own here;
+* KIR change 44, on a slot an `mbarrier.inval` ends that other roles use too: an event of
+  another role on it that surely happens after the inval (Ledger.lean, "Invalidation");
+  where happens-before does not order each of their events on it before the inval, or the
+  slot's asynchronous arrivals and landed bytes are not shown complete before it, the slot
+  is not decided (`invalUndecided`; with a second lifetime, or in a P1 KIR, the evaluation
+  stops at a model limit instead, Eval.lean `sharedLifetime`).
 
 The transaction clauses (the last three, `SlotLedger.TxOk`) fail only if they fail under
 every share assignment that fits the lockstep contents (Ledger.lean; the counterexamples
@@ -126,10 +131,13 @@ def slotIssues (h : Host) (pid : Nat × Nat × Nat) (L : SlotLedger) : Array Iss
                       msg := s!"{L.tmaBytes} TMA bytes land on the slot, but nobody waits on it: no wait synchronizes with the loads" }
   for u in L.uncovered do
     out := out.push { loc := u.loc, context := ctx h pid L u.role, msg := uncoveredMsg u }
-  if let some (_, _, iloc) := L.invals[0]? then
+  if let some (r, _, iloc) := L.invals[0]? then
     for (c, loc) in L.unobservedCommits do
       out := out.push { loc, context := ctx h pid L none,
                         msg := s!"the commit_arrive arrives in phase {(c + L.count - 1) / L.count} when its MMAs complete, but the waits on the slot observe phases up to {L.waited} before its mbarrier.inval at {iloc}: the MMAs may complete after the inval (an mbarrier invalidated with a pending arrival: undefined in PTX)" }
+    for (o, loc) in L.invalOrder.after do
+      out := out.push { loc, context := ctx h pid L (some o),
+                        msg := s!"this event on the slot surely happens after its mbarrier.inval at {iloc} (role {h.gRoleName pid r}): an mbarrier operation on an invalidated object (undefined in PTX)" }
   if let some (r, loc) := L.unattributed[0]? then
     let why := if L.contents.isNone then "the arriving roles have no lockstep contents (P0-2)"
       else "the role does not arrive on the slot in every waited phase (an expect_tx and the arrive of its phase must be in the same role)"
@@ -178,15 +186,27 @@ def placedNotes (r : Run) : Array Issue := Id.run do
                             msg := s!"barrier index {what}, by its address (KIR change 25): intended where the compiler folds one barrier array's offset into another's (e.g. strength-reduced induction variables), a bug of the kernel if its source indexes the array out of range" }
   return out
 
-/-- KIR change 26: the `not decided` line of a slot an `mbarrier.inval` ends while other roles
-use it: the order of their events and the inval is not modeled. -/
+/-- KIR changes 26 and 44: the `not decided` line of a slot an `mbarrier.inval` ends while other
+roles use it, where happens-before does not show the inval after each of their events on it
+(none surely follows it: a certain counterexample, `slotIssues`) or the slot's asynchronous
+arrivals and landed bytes complete before the inval (`SlotLedger.InvalOk`). -/
 def invalUndecided (h : Host) (pid : Nat × Nat × Nat) (L : SlotLedger) : Array Issue :=
-  match L.invals[0]?, L.invalOthers.isEmpty with
-  | some (r, _, loc), false =>
+  match L.invals[0]? with
+  | some (r, _, loc) =>
+    let o := L.invalOrder
+    if L.invalOthers.isEmpty || decide L.InvalOk || !o.after.isEmpty then #[] else
     let who := ", ".intercalate (L.invalOthers.map (h.gRoleName pid ·)).toList
+    let joined := if L.invalJoined then " and the events of the CTA's other roles before it (KIR change 44)" else ""
+    let why := if !o.unordered.isEmpty then
+        let evs := o.unordered.toList.map fun (x, l) => s!"{h.gRoleName pid x}'s last event on it at {l}"
+        s!"{", ".intercalate evs} {if o.unordered.size = 1 then "is" else "are"} not shown to happen before it (happens-before from the mbarrier waits and arrivals{joined})"
+      else
+        let late := (L.txPhases.find? fun p => p.landed != 0 && p.phase > o.phases).map fun p =>
+          s!", and {p.landed} transaction bytes land in phase {p.phase}"
+        s!"its asynchronous arrivals (a commit_arrive, an arrive of another CTA) or landed transaction bytes are not shown to complete before the inval: phases up to {o.phases} surely completed before it, and the slot has {L.arrivals} arrival(s) for a count of {L.count}{late.getD ""}"
     #[{ loc, context := ctx h pid L none,
-        msg := s!"not decided on this input: role {h.gRoleName pid r} invalidates the slot (mbarrier.inval), which role(s) {who} also use: the order of their events and the inval is not modeled (KIR change 26 decides an inval of a slot only its own role uses); the lines of this spec that are not `not decided` lines are certain counterexamples" }]
-  | _, _ => #[]
+        msg := s!"not decided on this input: role {h.gRoleName pid r} invalidates the slot (mbarrier.inval), which role(s) {who} also use: {why}; the lines of this spec that are not `not decided` lines are certain counterexamples" }]
+  | none => #[]
 
 /-- `not decided` lines of P0-4 on the ledgers `Ls` (`undecidedSlot`, `invalUndecided`). -/
 def undecided (h : Host) (Ls : Ledgers) : Array Issue :=

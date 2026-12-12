@@ -543,6 +543,23 @@ follow items 1 to 3, 6 and 8.
     (`frontend_ptx.md`, "Values and slicing"). IR.lean's `Stmt.let` gained `lazy` (no
     default: a decoder that drops it does not compile), which `emit_lean.py` emits as
     `false` where absent: old KIR stays valid and is decided as before.
+44. **Invalidation of a shared slot.** `inval` gains an optional `joined` (bool, default
+    false): every mbarrier event of the other roles of the issuing CTA happens before the
+    inval. The PTX translation sets it on an inval of a TLX/Triton warp-specialize default
+    whose fork-barrier count at the inval is at least each worker's count at its last
+    mbarrier event plus one, where the worker reaches that further fork barrier (barrier 1
+    over the whole CTA: its phase k completes only after every thread's k-th arrival), so the
+    worker's events precede the default's crossing of that phase, and that crossing precedes
+    the inval (`frontend_ptx.md`, "Invalidation"); e.g. Triton's invalidation of its barriers
+    after the dispatch's join. P0-4 now decides an inval of a slot other roles use too
+    (`specs.md` P0-4, `Ledger.lean` "Invalidation"): each of their events on the slot must
+    happen before the inval by sound happens-before (from the mbarrier waits and arrivals,
+    and with `joined` from every event of the CTA's other roles), and the slot's asynchronous
+    arrivals and landed bytes must complete in phases that surely completed before it; an
+    event of another role that surely follows the inval is a FAIL; the rest is not decided,
+    as before. IR.lean's `inval` gained the field, which `emit_lean.py` emits false where
+    absent: old KIR stays valid (an inval of a slot other roles use is decided from its
+    mbarrier order alone).
 
 38. **Ticket certificate.** No new KIR field: for a KIR whose `representative` is
     `["claims"]`, `emit_lean` runs frontend/tickets.py and emits `Kernel.tickets` (the claim
@@ -794,7 +811,7 @@ Tagged by `"ev"`; all carry `loc`.
 
 | ev                             | fields                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
 | ------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `inval`                        | `bar`, `idx` (change 26: `mbarrier.inval` of the issuing CTA's slot, once per role: its lifetime ends; a `bar_init` of the role after it starts the next, change 33) |
+| `inval`                        | `bar`, `idx` (change 26: `mbarrier.inval` of the issuing CTA's slot, once per role: its lifetime ends; a `bar_init` of the role after it starts the next, change 33), `joined` (optional bool, change 44: every mbarrier event of the CTA's other roles happens before it) |
 | `bar_init`                     | `bar`, `idx`, `count`                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | `arrive`                       | `bar`, `idx`, `n` (arrivals per issuing thread, default 1), `per_warp` (default false), `cta` (optional w=32 Expr: the slot's CTA, by rank; a remote arrive), `every` (optional bool, P1-2 and P1-3, changes 24 and 39: when its arrivals happen every thread of the role passed the role's events before it), `who` (optional `{warp, lane}` w=32 Exprs, P1-2 and P1-3, change 46: the one thread issuing each of its arrivals) |
 | `commit_arrive`                | `bar`, `idx` (completion of the issuing role's prior async MMAs arrives once, asynchronously: some time after the event), `cta_mask` (optional w=32 Expr: arrives once on the slot of every CTA in the mask, bit r = rank r)                                                                                                                                                                                                                                                       |

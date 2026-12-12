@@ -316,7 +316,9 @@ def _cluster_barrier(tr: Translator, i, mn: str) -> None:
     issued = tr._issue(stmt, "count" if arrive else "once", [])
     if issued is None:
         return
-    tr.barriers.append(BarrierUse(stmt, CLUSTER_BAR, 0, None, None, issued[2], loc))
+    tr.barriers.append(
+        BarrierUse(stmt, CLUSTER_BAR, 0, None, None, issued[2], loc, forks=tr.forks)
+    )
     tr._emit_under(issued[0], issued[1])
     if not arrive:
         flip = {"e": "bin", "w": 32, "o": "xor", "a": parity, "b": {**zero, "v": 1}}

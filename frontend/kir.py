@@ -227,7 +227,7 @@ STMT_FIELDS = {
 STMT_OPTIONAL = {"let": {"lazy"}}
 EVENT_FIELDS = {
     "bar_init": ({"bar", "idx", "count"}, set()),
-    "inval": ({"bar", "idx"}, set()),
+    "inval": ({"bar", "idx"}, {"joined"}),
     "arrive": ({"bar", "idx"}, {"n", "per_warp", "cta", "every", "who"}),
     "commit_arrive": ({"bar", "idx"}, {"cta_mask"}),
     "expect_tx": ({"bar", "idx", "bytes"}, {"cta"}),
@@ -800,6 +800,8 @@ class _Checker:
         self._check_cluster_fields(path, ev, s, scope)
         if ev == "arrive":
             self._arrive_fields(path, s, scope)
+        if ev == "inval" and "joined" in s:  # (change 44)
+            self.bool_field(f"{path}.joined", s["joined"])
         if ev in WRITE_EVENTS:
             name = s.get("desc", s.get("tensor"))
             t = self.tensors.get(name) if isinstance(name, str) else None

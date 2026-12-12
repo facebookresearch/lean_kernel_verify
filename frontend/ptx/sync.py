@@ -93,7 +93,8 @@ mbarrier.inval [a] of a constant slot, with no runtime condition (a dynamic slot
 runtime condition is refused), is an `inval` event (KIR change 26, once per role): the
 slot's lifetime ends, and a bar_init of the role after it starts the slot's next lifetime,
 a barrier of its own (KIR change 33). Lean decides them (P0-4: a slot only its own role
-uses, whose asynchronous arrivals and TMA bytes its waits observe before the inval; a
+uses, whose asynchronous arrivals and TMA bytes its waits observe before the inval; a slot
+other roles use too, whose events happen before the inval (KIR change 44); a
 later event of the role on the slot before its next bar_init is a kernel error; a second
 lifetime of a slot another role also uses, and in a P1 KIR an inval of such a slot, is a
 model limit), e.g. Triton's pipelined `tl.dot` loops, which wait for their last MMAs
@@ -114,7 +115,12 @@ this role's outside such a cycle: an inval does not make a later use valid). The
 pass keeps the cycle and emits its inval: the commit and wait order the role's tcgen05
 ops before what follows (P1-1: a cp/mma completes at a landed later commit of its
 thread), and the object's bytes are shared bytes written outside the events (P1-2,
-P1-3: bulk.fixed).
+P1-3: bulk.fixed). In a warp-specialize dispatch an inval of the default is `joined` (KIR
+change 44, _joined) where its fork-barrier count is at least w + 1 for every worker, w the
+worker's count at its last mbarrier event, and the worker reaches that (w + 1)-th fork
+barrier: barrier 1 over the whole CTA, whose phase k completes after every thread's k-th
+arrival, so every worker event precedes the inval (Triton's invalidation of its barriers
+after the dispatch's join); Lean then decides an inval of a slot the workers use too.
 
 Cluster scope: barrier.cluster.*, mbarrier.arrive(.expect_tx).shared::cluster (a remote
 arrive) and mbarrier.complete_tx go to cluster.py.
@@ -850,13 +856,38 @@ def _check_invals(translators: list) -> None:
                            "private synchronous cycle use")  # fmt: skip
 
 
-def finish(translators: list) -> bool:
+def _joined(translators: list) -> None:
+    """KIR change 44 (module doc): mark `joined` each `inval` of the warp-specialize
+    default at which its fork-barrier count is at least w + 1 for every other role, w the
+    role's count at its last mbarrier event, where the role's final count reaches w + 1 too
+    (a worker that ends at `ret` without a further fork barrier marks none)."""
+    default = [tr for tr in translators if tr.name == "default"]
+    if len(default) != 1:
+        return
+    need = 0  # the fork barriers every other role passed after its last mbarrier event
+    for tr in translators:
+        if tr is default[0] or not tr.barriers:
+            continue
+        w = max(u.forks for u in tr.barriers) + 1
+        if tr.forks < w:
+            return
+        need = max(need, w)
+    for u in default[0].barriers:
+        if u.event["ev"] == "inval" and u.forks >= need:
+            u.event["joined"] = True
+
+
+def finish(translators: list, joins: bool = False) -> bool:
     """The CLC prologue of every role if some role uses CLC; whether one does. Refused:
     a queried response read from an address no try_cancel writes, or before its role
     waits on one of that address's try_cancel mbarriers; an invalidated slot used outside
     its elided cycles. A response ring (_ring_site, _ring) replaces the address check of
-    its reads by the slot assumes of its sites and a wait on its mbarrier array."""
+    its reads by the slot assumes of its sites and a wait on its mbarrier array. `joins`:
+    the roles are a warp-specialize dispatch's, whose default's invals may be `joined`
+    (_joined)."""
     _check_invals(translators)
+    if joins:
+        _joined(translators)
     if not any(tr.uses_clc for tr in translators):
         return False
     bars: dict = {}

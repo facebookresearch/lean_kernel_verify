@@ -1408,3 +1408,15 @@ First public release.
   threads_per_issue 1 and its all-lanes arrive n = 32 (`tests/ptx/test_tmem.py`
   `CpMma.test_commit_by_another_thread_counts_once`, the Lean fixture
   `tests/lean/p1` `r10_plain_arrive`; the refusals: `test_other_thread_commit_refusals`).
+- P0-4, KIR change 44: an `mbarrier.inval` of a slot other roles use too is decided. Each of
+  their events on the slot must happen before the inval by sound happens-before (the ledger's,
+  with the precise needs of the cuts from below; for an inval marked `joined`, also from every
+  event of the other roles of its CTA), and the slot's asynchronous arrivals and landed bytes
+  must complete in phases that surely completed before it (all arrivals within `K x count`, K
+  the highest such phase, or none asynchronous; no bytes landing after phase K); an event that
+  surely follows the inval is a FAIL, anything else not decided as before (with the reason). The
+  PTX translation marks `joined` an inval of the warp-specialize default that follows every
+  worker's fork barrier after its last mbarrier event (Triton invalidates its barriers after the
+  dispatch's join). Before, any such slot was not decided (`tests/lean/inval_shared`,
+  `inval_lifetime` `other_role` now PASS; `tests/ptx/test_captures.py`, `test_translate.py`
+  `JoinedInval`).
