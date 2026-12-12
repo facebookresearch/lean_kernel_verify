@@ -164,16 +164,85 @@ def potential (h : Host) (roleOf : Array Nat) (ops : Array (Array Op)) (pos : Ar
 def usesLater (ops : Array (Array Op)) (pos : Array Nat) (j : Nat) (id : Int) : Bool :=
   ((ops[j]!).extract pos[j]! (ops[j]!).size).any (·.id == id)
 
-/-- The roles other than `k` could complete `inst` without it: its arrivals and the threads
-they may still add before they block on it (`potential`) reach its count. -/
-def othersComplete (h : Host) (roleOf : Array Nat) (ops : Array (Array Op)) (pos : Array Nat) (inst : Inst)
+/-- The roles other than `k` of `n` could complete `inst` without it: its arrivals and the
+threads they may still add before they block on it (`pot`: `potential`, `Uses.potential`) reach
+its count. -/
+def othersCompleteWith (pot : Array Nat → Inst → Nat → Int) (n : Nat) (pos : Array Nat) (inst : Inst)
     (k : Nat) : Bool :=
-  inst.arrived + ((List.range ops.size).filter (· != k)).foldl (fun a j => a + potential h roleOf ops pos inst j) 0 ≥ inst.count
+  inst.arrived + ((List.range n).filter (· != k)).foldl (fun a j => a + pot pos inst j) 0 ≥ inst.count
+
+/-- First index of the ascending `xs` whose entry is at least `p` (`xs.size` if none). -/
+def firstAtLeast (xs : Array Nat) (p : Nat) : Nat := Id.run do
+  let mut lo := 0
+  let mut hi := xs.size
+  for _ in [0:xs.size + 1] do
+    if lo ≥ hi then break
+    let mid := (lo + hi) / 2
+    if xs[mid]! ≥ p then hi := mid else lo := mid + 1
+  return lo
+
+/-- Each role's operations on each barrier it uses (`ops`: the `items` of each role), for the
+pairing's questions about a role's remaining operations without scanning them (`pair`;
+`usesLater` and `potential` scan them, `pairRef`). Per role: the barriers it uses (`ids`), and
+per barrier the positions of its operations on it in ascending order (`at_`) and, per such
+operation, the index in that list of the first `sync` one at or after it, the list's size if none
+(`sync`). -/
+structure Uses where
+  ids : Array (Array Int)
+  at_ : Array (Array (Array Nat))
+  sync : Array (Array (Array Nat))
+
+def Uses.of (ops : Array (Array Op)) : Uses := Id.run do
+  let mut u : Uses := { ids := #[], at_ := #[], sync := #[] }
+  for os in ops do
+    let mut ids : Array Int := #[]
+    let mut at_ : Array (Array Nat) := #[]
+    for (o, p) in os.zipIdx do
+      match ids.findIdx? (· == o.id) with
+      | some b => at_ := at_.modify b (·.push p)
+      | none =>
+        ids := ids.push o.id
+        at_ := at_.push #[p]
+    let sync := at_.map fun ps => Id.run do
+      let mut out := Array.replicate ps.size ps.size
+      let mut nxt := ps.size
+      for i' in [0:ps.size] do
+        let i := ps.size - 1 - i'
+        if (os[ps[i]!]!).sync then nxt := i
+        out := out.set! i nxt
+      return out
+    u := { ids := u.ids.push ids, at_ := u.at_.push at_, sync := u.sync.push sync }
+  return u
+
+/-- `usesLater ops pos j id`: role `j`'s last operation on barrier `id` is at or after its
+position. -/
+def Uses.later (u : Uses) (pos : Array Nat) (j : Nat) (id : Int) : Bool :=
+  match (u.ids[j]!).findIdx? (· == id) with
+  | some b => ((u.at_[j]!)[b]!).back?.any (· ≥ pos[j]!)
+  | none => false
+
+/-- `potential h roleOf ops pos inst j`: role `j`'s operations on the instance's barrier from its
+position up to and including the first `sync` one, in threads. -/
+def Uses.potential (u : Uses) (h : Host) (roleOf : Array Nat) (pos : Array Nat) (inst : Inst)
+    (j : Nat) : Int :=
+  if inst.waiting.contains j then 0
+  else match (u.ids[j]!).findIdx? (· == inst.id) with
+    | none => 0
+    | some b =>
+      let ps := (u.at_[j]!)[b]!
+      let i0 := firstAtLeast ps pos[j]!
+      if i0 ≥ ps.size then 0
+      else
+        let s := ((u.sync[j]!)[b]!)[i0]!
+        ((min (s + 1) ps.size - i0 : Nat) : Int) * roleThreads h roleOf[j]!
 
 /-- The pairing (module doc) of the roles of CTA `c` (`ops`: the `items` of each): the finding
 that stops it, if any, with whether it is certain, and how many arrivals the warp-ahead reading
-holds or may hold. -/
-def pair (h : Host) (c : CtaTrace) (ops : Array (Array Op)) : Option (Bool × Issue) × Nat := Id.run do
+holds or may hold. `later pos j id`: role `j` has an operation on barrier `id` at or after its
+position (`usesLater`); `pot pos inst j`: the threads role `j` may still add to `inst`
+(`potential`). -/
+def pairWith (h : Host) (c : CtaTrace) (ops : Array (Array Op)) (later : Array Nat → Nat → Int → Bool)
+    (pot : Array Nat → Inst → Nat → Int) : Option (Bool × Issue) × Nat := Id.run do
   let roleOf : Array Nat := c.roles.map (·.role)
   let n := ops.size
   let ctx (k : Nat) : String := h.roleCtx c.pid roleOf[k]!
@@ -211,7 +280,7 @@ def pair (h : Host) (c : CtaTrace) (ops : Array (Array Op)) : Option (Bool × Is
           let m := s!"barrier {o.id}: role {name k} arrives with count {o.count} on an instance that roles {inst.roles.toList.map name} opened with count {inst.count} at {inst.loc}: the counts differ between warps that meet"
           let cert := certain [o.nest, inst.nest]
           return (some (cert, { loc := o.loc, context := ctx k, msg := if cert then m else undecidedMsg m }), nheld)
-        if inst.roles.contains k && othersComplete h roleOf ops pos inst k then
+        if inst.roles.contains k && othersCompleteWith pot n pos inst k then
           held := held.set! k (some o.id)  -- the warp-ahead reading (module doc)
           continue
         pos := pos.set! k (p + 1)
@@ -224,7 +293,7 @@ def pair (h : Host) (c : CtaTrace) (ops : Array (Array Op)) : Option (Bool × Is
           return (some (false, { loc := o.loc, context := ctx k, msg := undecidedMsg m }), nheld)
         if a == o.count then
           let roles := inst.roles.push k
-          if let some j := (List.range n).find? fun j => !roles.contains j && usesLater ops pos j o.id then
+          if let some j := (List.range n).find? fun j => !roles.contains j && later pos j o.id then
             let m := if inst.roles.isEmpty then s!"barrier {o.id}: role {name k} completes an instance of count {o.count} alone, and role {name j} uses the barrier too: which warps complete each instance depends on timing"
               else s!"barrier {o.id}: roles {(roles.toList.map name).eraseDups} complete an instance of count {o.count} (opened at {inst.loc}), and role {name j} uses the barrier too: which warps complete each instance depends on timing"
             return (some (false, { loc := o.loc, context := ctx k, msg := undecidedMsg m }), nheld)
@@ -243,7 +312,7 @@ def pair (h : Host) (c : CtaTrace) (ops : Array (Array Op)) : Option (Bool × Is
             blocked := blocked.set! k (some o.id)
             waitLoc := waitLoc.set! k o.loc
             waitNest := waitNest.set! k o.nest
-          else if usesLater ops pos k o.id && othersComplete h roleOf ops pos inst k then
+          else if later pos k o.id && othersCompleteWith pot n pos inst k then
             nheld := nheld + 1  -- the warp-ahead reading decides where its next operation lands
     if !progress then
       -- threads that exit release an instance whose operations all name no thread count
@@ -277,6 +346,16 @@ def pair (h : Host) (c : CtaTrace) (ops : Array (Array Op)) : Option (Bool × Is
     return (some (false, { loc := inst.loc, context := ctx inst.roles[0]!,
                            msg := undecidedMsg s!"barrier {inst.id}: an instance of count {inst.count} ends the CTA with {inst.arrived} threads arrived (an arrive no operation completes)" }), nheld)
   return (none, nheld)
+
+/-- `pairWith` with each role's operations per barrier indexed once (`Uses`). -/
+def pair (h : Host) (c : CtaTrace) (ops : Array (Array Op)) : Option (Bool × Issue) × Nat :=
+  let u := Uses.of ops
+  pairWith h c ops u.later (u.potential h (c.roles.map (·.role)))
+
+/-- `pairWith` with the scans `usesLater` and `potential`: the reference of `pair`
+(SelfCheck.lean). -/
+def pairRef (h : Host) (c : CtaTrace) (ops : Array (Array Op)) : Option (Bool × Issue) × Nat :=
+  pairWith h c ops (usesLater ops) (potential h (c.roles.map (·.role)) ops)
 
 /-! ## The witness run's schedule (KIR change 23) -/
 
@@ -463,7 +542,7 @@ a finding before the pairing decides it. `reach` (a witness run, KIR change 23):
 the position `witnessReach` gives; then a certain `nb_open` outside every repeated region is
 certain only at or before it, and every other finding is not decided (a count, the pairing:
 they rest on role traces whose takes may read stores that no execution orders before them). -/
-def ctaOut (h : Host) (c : CtaTrace) (reach : Option (Array Nat) := none) : Out := Id.run do
+def ctaOut (h : Host) (c : CtaTrace) (reach : Option (Array Nat) := none) (ref : Bool := false) : Out := Id.run do
   let mut out : Out := {}
   let threads : Int := c.roles.foldl (fun a t => a + roleThreads h t.role) 0
   for (t, ti) in c.roles.zipIdx do
@@ -498,7 +577,7 @@ def ctaOut (h : Host) (c : CtaTrace) (reach : Option (Array Nat) := none) : Out 
       | _ => pure ()
   if !c.complete then return out
   let ops := c.roles.map items
-  let (found, held) := pair h c ops
+  let (found, held) := if ref then pairRef h c ops else pair h c ops
   out := { out with held }
   if !out.ok then return out
   for (r, id, loc, s) in sharedRepeated c ops do
@@ -511,12 +590,13 @@ def ctaOut (h : Host) (c : CtaTrace) (reach : Option (Array Nat) := none) : Out 
     return out.add cert i
   | none => return out
 
-/-- P0-6 findings of a run (of a witness run: `ctaOut` with `witnessReach`). -/
-def analyze (r : Run) : Out :=
+/-- P0-6 findings of a run (of a witness run: `ctaOut` with `witnessReach`), the CTAs in
+parallel tasks (`parMap`); `ref`: with `pairRef` (SelfCheck.lean). -/
+def analyze (r : Run) (ref : Bool := false) : Out :=
   if r.host.kernel.witness then
     let reach := witnessReach r
-    r.ctas.zipIdx.foldl (fun o (c, ci) => o.append (ctaOut r.host c (some (reach.getD ci #[])))) {}
-  else r.ctas.foldl (fun o c => o.append (ctaOut r.host c)) {}
+    (parMap (fun (c, ci) => ctaOut r.host c (some (reach.getD ci #[])) ref) r.ctas.zipIdx).foldl Out.append {}
+  else (parMap (fun c => ctaOut r.host c none ref) r.ctas).foldl Out.append {}
 
 /-- P0-6 on one run. -/
 def Holds (r : Run) : Prop := (analyze r).ok = true

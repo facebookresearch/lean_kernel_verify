@@ -30,6 +30,7 @@ arrive_twice           one     UNDECIDED
 arrive_leftover        one     UNDECIDED
 arrive_double          one     PASS
 arrive_ahead           one     PASS
+arrive_waiters         one     PASS
 held_cycle             one     UNDECIDED
 rep_outside_inside     one     PASS
 rep_mixed              one     UNDECIDED

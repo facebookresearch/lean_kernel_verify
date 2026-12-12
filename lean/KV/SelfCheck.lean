@@ -69,10 +69,15 @@ input:
    `arrivalsMayPrecede`'s fixpoints warm-started by `mayPrecedeCuts`) against
    `Handoff.problemRef` (per read, a scan for its cluster, its waits again, its putters' events
    scanned, `arrivalsMayPrecede` from the start);
+7. if SPECS has P0-6, its findings in every CTA (`NamedBarriers.analyze`: the pairing with each
+   role's operations per barrier indexed once, `NamedBarriers.pair`) against the pairing that
+   scans each role's remaining operations for each question (`NamedBarriers.pairRef`:
+   `usesLater`, `potential`);
 
 then prints `SELFCHECK <input> OK <counts>` (with 3., `same pairs as the reference searches:`
 and per search its clusters and pairs; with 5., `same closures as the reference in <n>
-cluster(s)`), or `SELFCHECK <input> DIFF <what>` at the first difference. tests/lean/fast_paths.lean checks the same lane loops on synthetic operands (every
+cluster(s)`; with 7., `same P0-6 pairing as the reference in <n> CTA(s)`), or
+`SELFCHECK <input> DIFF <what>` at the first difference. tests/lean/fast_paths.lean checks the same lane loops on synthetic operands (every
 operation and width, edge values). The reference searches are quadratic in a cluster's accesses
 (P1-2: stores times writes), so tests/lean/run_all.sh runs its fixture sized for the window
 search's cost (p1/s2t_drain_scale) without self-checks.
@@ -380,6 +385,17 @@ def sameHandoffs (r : Run) : Except String Nat := do
     throw "the open handoff reads the barrier ledgers show differ from the reference's"
   return r.opens.size
 
+/-- 7.: P0-6's findings against the pairing with the reference scans; the number of CTAs, or
+the difference. -/
+def sameNamedBarriers (r : Run) (ss : List SpecId) : Except String Nat := do
+  if !ss.contains .namedBarriers then return 0
+  let a := NamedBarriers.analyze r
+  let b := NamedBarriers.analyze r (ref := true)
+  unless a.certain.map (·.render) == b.certain.map (·.render) &&
+      a.undecided.map (·.render) == b.undecided.map (·.render) && a.held == b.held do
+    throw "the P0-6 findings differ from the reference pairing's (NamedBarriers.pairRef)"
+  return r.ctas.size
+
 def run (k : Kernel) (i : Input) (ss : List SpecId := SpecId.all) : IO Unit := do
   let say (s : String) : IO Unit := IO.println s!"SELFCHECK {i.name} {s}"
   match eval k i, evalRef k i with
@@ -410,12 +426,13 @@ def run (k : Kernel) (i : Input) (ss : List SpecId := SpecId.all) : IO Unit := d
     match pairSearches r sh ss with
     | .error e => say s!"DIFF {e}"
     | .ok xs =>
-      match sameLedgers r, sameClosures r ss, sameHandoffs r with
-      | .error e, _, _ | _, .error e, _ | _, _, .error e => say s!"DIFF {e}"
-      | .ok n, .ok m, .ok _ =>
+      match sameLedgers r, sameClosures r ss, sameHandoffs r, sameNamedBarriers r ss with
+      | .error e, _, _, _ | _, .error e, _, _ | _, _, .error e, _ | _, _, _, .error e => say s!"DIFF {e}"
+      | .ok n, .ok m, .ok _, .ok c =>
         let same := if xs.isEmpty then "" else s!"; same pairs as the reference searches: {", ".intercalate xs.toList}"
         let p1 := ss.any fun s => s matches .tmemReuse | .storeReuse | .proxyFence
         let closures := if p1 then s!"; same closures as the reference in {m} cluster(s)" else ""
-        say s!"OK ({r.ctas.size} CTAs, {r.events} events, {lines} report lines{same}; same barrier ledgers as the reference helpers in {n} cluster(s){closures})"
+        let named := if ss.contains .namedBarriers then s!"; same P0-6 pairing as the reference in {c} CTA(s)" else ""
+        say s!"OK ({r.ctas.size} CTAs, {r.events} events, {lines} report lines{same}; same barrier ledgers as the reference helpers in {n} cluster(s){closures}{named})"
 
 end KV.SelfCheck

@@ -41,6 +41,11 @@ each with the verdicts nb/expected.txt lists:
                  3-warp role: PASS (nobody else can complete it in between)
   arrive_ahead   a producer arrives twice before its consumer's first sync: PASS under the
                  warp-ahead reading (the second arrival waits for the next instance)
+  arrive_waiters a 1-warp role arrives twice on each of two 128-thread instances that two
+                 1-warp roles sync on (a fourth 1-warp role makes the 128 threads): PASS, no
+                 arrival held (a waiting role adds nothing
+                 more to its instance, and a role's later operations on the barrier past its
+                 first sync count for the next one: `potential`)
   held_cycle     the same, but the consumer first waits for the producer elsewhere:
                  UNDECIDED
   rep_outside_inside  two split roles use a barrier before and inside one keyed region: PASS
@@ -744,6 +749,24 @@ FIXTURES = {
         [
             role("p", 1, [bar(1, 64, False), bar(1, 64, False, 3)]),
             role("c", 1, [bar(2, 32), bar(1, 64, line=5), bar(1, 64, line=6)]),
+        ],
+    ),  # fmt: skip
+    "arrive_waiters": kir(
+        "arrive_waiters",
+        [
+            role("c", 1, [bar(1, 128, line=3), bar(1, 128, line=4)]),
+            role(
+                "p",
+                1,
+                [
+                    bar(1, 128, False, 5),
+                    bar(1, 128, False, 6),
+                    bar(1, 128, False, 7),
+                    bar(1, 128, False, 8),
+                ],
+            ),
+            role("d", 1, [bar(1, 128, line=9), bar(1, 128, line=10)]),
+            role("e", 1, []),
         ],
     ),  # fmt: skip
     "held_cycle": kir(

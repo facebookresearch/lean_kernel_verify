@@ -6,6 +6,14 @@ All notable changes to this project are documented in this file.
 
 First public release.
 
+- P0-6: the named-barrier pairing indexes each role's operations per barrier once
+  (`NamedBarriers.Uses`). Before, every instance that completed scanned, and copied, the
+  remaining operations of every other role to ask whether it uses the barrier later, and
+  `potential` scanned them again. The pairing was therefore quadratic in a role's operations: a
+  kernel with tens of thousands of named-barrier operations per role in each of 138 CTAs took
+  most of an hour. The CTAs are now also paired in parallel tasks. The verdicts are unchanged.
+  The pairing with the scans stays as the self-check's reference (`NamedBarriers.pairRef`,
+  SelfCheck.lean 7.).
 - `lkv.py check` of P1 KIRs alone (no P0 or P0-6 KIR) has the P1 specs' outcome: their
   ERRORs count, and their FAIL and UNDECIDED count only with `--p1-strict`, as in a `run`. It
   no longer reports "ERROR: no variant reached the Lean checks: the frontend made no KIR",
