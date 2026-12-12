@@ -461,6 +461,42 @@ class Unit(unittest.TestCase):
         (inp,) = lkv_py.parse_lean(LEAN_OUT + "SCHEDULES b certified (4 runs)\n", k, 1)
         self.assertEqual(inp["specs"]["P0-1"]["outcome"], "UNDECIDED")
 
+    def test_cursor_certificate_keeps_the_passes(self):
+        # lean/KV/Cursors.lean: an input whose cursor certificate Lean proved keeps its PASSes,
+        # noted; its FAIL stays witnessed by the representative schedule (never certified); one
+        # it could not certify is undecided as before, with the reason; either certificate
+        # suffices, the ticket one read first.
+        k = {**ONE_INPUT, "representative": ["claims"]}
+        (inp,) = lkv_py.parse_lean(
+            LEAN_OUT + "CURSORS a certified (4 runs, 11 node evaluations)\n", k, 1
+        )
+        outcomes = {label: s["outcome"] for label, s in inp["specs"].items()}
+        self.assertEqual(outcomes, {"P0-1": "PASS", "P0-2": "PASS", "P0-3": "FAIL",
+                                    "P0-4": "PASS", "P0-5": "PASS"})  # fmt: skip
+        self.assertIn("cursor certificate evaluated every order of the fetch-adds (4 complete run(s))",
+                      inp["specs"]["P0-1"]["notes"][-1]["msg"])  # fmt: skip
+        self.assertIn(
+            "witnessed by a feasible schedule", inp["specs"]["P0-3"]["notes"][-1]["msg"]
+        )
+        why = "the claim orders need more than 512 runs: at least 924 orders estimated from the representative run"
+        (inp,) = lkv_py.parse_lean(LEAN_OUT + f"CURSORS a not certified: {why}\n", k, 1)
+        self.assertEqual(inp["specs"]["P0-1"]["outcome"], "UNDECIDED")
+        self.assertIn(f"cursor certificate: {why}",
+                      inp["specs"]["P0-1"]["counterexamples"][-1]["msg"])  # fmt: skip
+        both = "SCHEDULES a not certified: w: a claim value is used\nCURSORS a certified (4 runs, 11 node evaluations)\n"
+        (inp,) = lkv_py.parse_lean(LEAN_OUT + both, k, 1)
+        self.assertEqual(inp["specs"]["P0-1"]["outcome"], "PASS")
+        both = "SCHEDULES a certified (2 runs)\nCURSORS a not certified: the claimed word w is also stored to\n"
+        (inp,) = lkv_py.parse_lean(LEAN_OUT + both, k, 1)
+        self.assertEqual(inp["specs"]["P0-1"]["outcome"], "PASS")
+        self.assertIn("ticket certificate evaluated 2 run(s)",
+                      inp["specs"]["P0-1"]["notes"][-1]["msg"])  # fmt: skip
+        # another input's certificate leaves this one undecided
+        (inp,) = lkv_py.parse_lean(
+            LEAN_OUT + "CURSORS b certified (4 runs, 11 node evaluations)\n", k, 1
+        )
+        self.assertEqual(inp["specs"]["P0-1"]["outcome"], "UNDECIDED")
+
     def test_spins_leave_hangs_undecided(self):
         # kir.md change 29: on a P0 KIR with `spins` (spins on shared memory translated as
         # nothing, assumed to end) a P0-2 PASS is undecided and a P0-2 FAIL stays, noted;

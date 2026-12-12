@@ -1,0 +1,35 @@
+# Expected verdicts of every (fixture, input) of tests/lean/cursors (written by make_fixtures.py):
+# fixture, input, then the verdicts of P0-1 P0-2 P0-3 P0-4 P0-5 P0-7 on the representative claim
+# schedule (run_all.sh, as tests/lean/gsync); scripts/lkv.py reports these PASSes as UNDECIDED
+# unless the input's ticket or cursor certificate holds, whose CURSORS lines are in
+# expected_messages.txt. stops_early's claims skip values and grouped's CTAs synchronize outside
+# the model: limits of the model on the representative schedule. missing_record's role z waits on
+# a slot no role arrives on (P0-2 FAIL).
+# fixture              input                P0-1 P0-2 P0-3 P0-4 P0-5 P0-7
+cap                    every_order          PASS PASS PASS PASS PASS PASS
+cap_nodes              every_order          PASS PASS PASS PASS PASS PASS
+counts                 swapped_counts       PASS PASS PASS PASS PASS PASS
+counts                 swapped_twice        PASS PASS PASS PASS PASS PASS
+cursor                 every_order          PASS PASS PASS PASS PASS PASS
+cursor                 other_order_twice    PASS PASS PASS PASS PASS PASS
+cursor                 representative_twice PASS PASS FAIL PASS PASS PASS
+cursor                 stops_early          UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED
+cursor                 assume_other_order   PASS PASS PASS PASS PASS PASS
+cursor                 add_other_order      PASS PASS PASS PASS PASS PASS
+cursor3                every_order          PASS PASS PASS PASS PASS PASS
+refused                with_take            PASS PASS PASS PASS PASS PASS
+refused                with_reset           PASS PASS PASS PASS PASS PASS
+relay                  relayed              PASS PASS PASS PASS PASS PASS
+relay                  peer_twice           PASS PASS PASS PASS PASS PASS
+words                  two_words            PASS PASS PASS PASS PASS PASS
+words                  first_on_w           PASS PASS PASS PASS PASS PASS
+meta_written           only                 PASS PASS PASS PASS PASS PASS
+take_zero              only                 PASS PASS PASS PASS PASS PASS
+cursor                 grouped              UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED
+missing_record         read_rounds          PASS FAIL PASS PASS PASS PASS
+missing_record         one_round_more       PASS FAIL PASS PASS PASS PASS
+relay                  skip_ack             PASS PASS PASS PASS PASS PASS
+roles                  two_roles            PASS PASS PASS PASS PASS PASS
+start_value            starts_at_0          PASS PASS PASS PASS PASS PASS
+start_value            starts_at_5          PASS PASS PASS PASS PASS PASS
+leaf_reset             reset_in_other_order PASS PASS PASS PASS PASS PASS

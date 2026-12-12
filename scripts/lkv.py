@@ -654,6 +654,12 @@ THEOREM_LINE = re.compile(r"^THEOREM (\S+) (P[01]-\d) (PASS|FAIL)$", re.M)
 SCHEDULES_LINE = re.compile(
     r"^SCHEDULES (\S+) (?:certified \((\d+) runs\)|not certified: (.*))$", re.M
 )
+# the cursor certificate `#lkv_cursors` proved (`KV.CursorsCertified`, lean/KV/Cursors.lean):
+# every order of the fetch-adds of a KIR whose claims the ticket analysis refuses
+CURSORS_LINE = re.compile(
+    r"^CURSORS (\S+) (?:certified \((\d+) runs, \d+ node evaluations\)|not certified: (.*))$",
+    re.M,
+)
 # A refuted per-spec native_decide theorem (the --legacy-theorems form of emit_lean.py).
 REFUTED = re.compile(
     r"error: Tactic `native_decide` evaluated that the proposition\s+"
@@ -765,6 +771,9 @@ def parse_lean(text, k, status):
     sched = {
         n: (bool(runs), runs or why) for n, runs, why in SCHEDULES_LINE.findall(text)
     }
+    cursors = {
+        n: (bool(runs), runs or why) for n, runs, why in CURSORS_LINE.findall(text)
+    }
     for n, inp in inputs.items():
         for label in labels:
             s = inp["specs"].setdefault(label, new_spec())
@@ -787,7 +796,7 @@ def parse_lean(text, k, status):
                     f"input {n} {label}: NOTES gives {s['note_count']} notes, the "
                     f"report lists {len(s['notes']) + s['notes_more']}"
                 )
-            _representative(k, label, s, sched.get(n))
+            _representative(k, label, s, sched.get(n), cursors.get(n))
             _spins(k, label, s)
     return [inputs[n] for n in names]
 
@@ -815,11 +824,15 @@ def _spins(k, label, s):
         s["note_count"] += 1
 
 
-def _representative(k, label, s, cert=None):
+def _representative(k, label, s, cert=None, cursors=None):
     """SCHEDULE_SPECS: a PASS of a schedule-dependent spec on a representative schedule is
     UNDECIDED; a FAIL stays, noted as witnessed by that schedule. `cert`: the input's ticket
     certificate (kir.md change 38), (True, runs) when Lean proved that every schedule decides
-    as the representative one (the verdict stands, noted), (False, why) when it could not."""
+    as the representative one (the verdict stands, noted), (False, why) when it could not.
+    `cursors`: its cursor certificate (lean/KV/Cursors.lean), likewise: (True, runs) when every
+    order of the fetch-adds holds every spec the representative run holds, so its PASSes stand
+    (noted); its FAILs stay witnessed by the representative schedule. The ticket certificate
+    is read first; either one certifies the input."""
     rep = [
         r for r in k.get("representative") or () if label in SCHEDULE_SPECS.get(r, ())
     ]
@@ -831,9 +844,23 @@ def _representative(k, label, s, cert=None):
                                   "one per possible last claimer of each claimed word, each matching the representative run"})  # fmt: skip
         s["note_count"] += 1
         return
+    if (
+        cursors is not None
+        and cursors[0]
+        and rep == ["claims"]
+        and s["outcome"] != "FAIL"
+    ):
+        if s["outcome"] == "PASS":
+            s["notes"].append({"loc": "", "context": "all schedules",
+                               "msg": f"decided on every claim schedule: the cursor certificate evaluated every order of the "
+                                      f"fetch-adds ({cursors[1]} complete run(s)), each holding every spec the representative run holds"})  # fmt: skip
+            s["note_count"] += 1
+        return
     sched = "; ".join(SCHEDULE_WHY[r] for r in rep)
     if cert is not None and not cert[0]:
         sched += f"; ticket certificate: {cert[1]}"
+    if cursors is not None and not cursors[0]:
+        sched += f"; cursor certificate: {cursors[1]}"
     if s["outcome"] == "PASS":
         s["outcome"] = "UNDECIDED"
         s["counterexamples"].append({"loc": "", "context": "representative schedule",

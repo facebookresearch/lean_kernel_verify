@@ -48,3 +48,4 @@ wit_arrive_ahead nb.py:8: cta (0,0,0) role c: not decided on this input: bar.syn
 wit_bar_shared nb.py:4: cta (0,0,0) role a: not decided on this input: bar.sync 2, 64 at PTX line 4: under a lane condition (not reached in a schedule of the witness run's takes, claims and named barriers)
 wit_take_zero nb.py:6: cta (0,0,0) role c: bar.sync 2, 64 at PTX line 6: under a lane condition
 wit_take_zero nb.py:6: cta (0,0,0) role c: not decided on this input: bar.sync 2, 64 at PTX line 6: under a lane condition (not reached in a schedule of the witness run's takes, claims and named barriers)
+wit_ticket CURSORS hit not certified: a P0-6 witness KIR (its claims follow the witness run's rules)

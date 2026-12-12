@@ -35,6 +35,7 @@ import Lean.Compiler.Options
 import KV.Check
 import KV.Load
 import KV.Tickets
+import KV.Cursors
 
 namespace KV
 
@@ -218,21 +219,27 @@ every spec of `ss` decided on the representative claim schedule decides the same
 schedule. -/
 def TicketsCertified (ss : List SpecId) (k : Kernel) (i : Input) : Prop := (Tickets.certify ss k i).ok = true
 
+/-- The cursor certificate of kernel `k` on input `i` holds (`Cursors.certify`): every spec of
+`ss` that holds on the representative claim schedule holds on every order of the fetch-adds. -/
+def CursorsCertified (ss : List SpecId) (k : Kernel) (i : Input) : Prop := (Cursors.certify ss k i).ok = true
+
 unsafe def evalCertUnsafe (n : Name) : CoreM Tickets.Cert :=
   evalConst Tickets.Cert n
 
 @[implemented_by evalCertUnsafe]
 opaque evalCert (n : Name) : CoreM Tickets.Cert
 
-/-- `#lkv_schedules kernel input s₁ … sₙ` (KIR change 38): evaluates `Tickets.certify` as
-`#lkv_check` evaluates its decisions; when it certifies, adds the axiom `(certify …).ok = true`
-and the theorem `TicketsCertified …` and prints `SCHEDULES <input> certified (<runs> runs)`,
-else `SCHEDULES <input> not certified: <why>`. -/
-def lkvSchedules (kId iId : Syntax) (specIds : Array Syntax) : CommandElabM Unit := do
+/-- A certificate command (`#lkv_schedules`, `#lkv_cursors`) `cmd kernel input s₁ … sₙ`: evaluates
+`certify ss kernel input` (a `Tickets.Cert`) as `#lkv_check` evaluates its decisions; when it
+certifies, adds the axiom `(certify …).ok = true` and the theorem `prop ss kernel input`, named
+`<tag>__<input>`, and prints `<TAG> <input> certified (<runs> runs)` (with `, <why>` before the
+parenthesis when a certified `why` is not empty), else `<TAG> <input> not certified: <why>`. -/
+def lkvCertificate (cmd tag : String) (certify prop : Name) (kId iId : Syntax) (specIds : Array Syntax) :
+    CommandElabM Unit := do
   let ss ← specIds.toList.mapM fun s =>
     match SpecId.every.find? (·.ctorName == s.getId.toString) with
     | some x => pure x
-    | none => throwErrorAt s "#lkv_schedules: unknown spec {s.getId}"
+    | none => throwErrorAt s "{cmd}: unknown spec {s.getId}"
   let line ← liftTermElabM do
     let kName ← realizeGlobalConstNoOverloadWithInfo kId
     let iName ← realizeGlobalConstNoOverloadWithInfo iId
@@ -240,10 +247,10 @@ def lkvSchedules (kId iId : Syntax) (specIds : Array Syntax) : CommandElabM Unit
     let iE := mkConst iName
     let ssE := specListExpr ss
     let certE := mkConst ``Tickets.Cert
-    let e := mkApp3 (mkConst ``Tickets.certify) ssE kE iE
+    let e := mkApp3 (mkConst certify) ssE kE iE
     let noAsync (o : Options) : Options := Elab.async.set o false
     let cert ← withoutModifyingEnv do
-      let aux ← mkAuxDeclName `_lkv_schedules
+      let aux ← mkAuxDeclName (Name.mkSimple s!"_lkv_{tag}")
       let decl := Declaration.defnDecl {
         name := aux, levelParams := [], type := certE, value := e, hints := .abbrev, safety := .safe }
       modifyEnv (markMeta · aux)
@@ -252,20 +259,34 @@ def lkvSchedules (kId iId : Syntax) (specIds : Array Syntax) : CommandElabM Unit
       withOptions (Compiler.compiler.relaxedMetaCheck.set · true) do
         addAndCompile decl
       evalCert aux
+    let up := tag.toUpper
     if !cert.ok then
-      return s!"SCHEDULES {cert.input} not certified: {cert.why}"
+      return s!"{up} {cert.input} not certified: {cert.why}"
     let boolE := mkConst ``Bool
     let okE := mkApp (mkConst ``Tickets.Cert.ok) e
-    let axName := iName ++ `_lkv_schedules_ax
+    let axName := iName ++ Name.mkSimple s!"_lkv_{tag}_ax"
     withOptions noAsync <| addDecl (.axiomDecl {
       name := axName, levelParams := [], isUnsafe := false,
       type := mkApp3 (mkConst ``Eq [Level.one]) boolE okE (mkConst ``Bool.true) })
     let ns ← getCurrNamespace
     withOptions noAsync <| addDecl (.thmDecl {
-      name := ns ++ Name.mkSimple s!"schedules__{iId.getId.toString}", levelParams := [],
-      type := mkApp3 (mkConst ``TicketsCertified) ssE kE iE, value := mkConst axName })
-    return s!"SCHEDULES {cert.input} certified ({cert.runs} runs)"
+      name := ns ++ Name.mkSimple s!"{tag}__{iId.getId.toString}", levelParams := [],
+      type := mkApp3 (mkConst prop) ssE kE iE, value := mkConst axName })
+    let more := if cert.why.isEmpty then "" else s!", {cert.why}"
+    return s!"{up} {cert.input} certified ({cert.runs} runs{more})"
   logInfo m!"{line}"
+
+/-- `#lkv_schedules kernel input s₁ … sₙ` (KIR change 38): the ticket certificate
+(`Tickets.certify`, `TicketsCertified`; `lkvCertificate`): `SCHEDULES <input> certified (<runs>
+runs)`, else `SCHEDULES <input> not certified: <why>`. -/
+def lkvSchedules (kId iId : Syntax) (specIds : Array Syntax) : CommandElabM Unit :=
+  lkvCertificate "#lkv_schedules" "schedules" ``Tickets.certify ``TicketsCertified kId iId specIds
+
+/-- `#lkv_cursors kernel input s₁ … sₙ`: the cursor certificate (`Cursors.certify`,
+`CursorsCertified`; `lkvCertificate`): `CURSORS <input> certified (<runs> runs, <n> node
+evaluations)`, else `CURSORS <input> not certified: <why>`. -/
+def lkvCursors (kId iId : Syntax) (specIds : Array Syntax) : CommandElabM Unit :=
+  lkvCertificate "#lkv_cursors" "cursors" ``Cursors.certify ``CursorsCertified kId iId specIds
 
 syntax (name := lkvCheckCmd) "#lkv_check " ident ident ident* : command
 syntax (name := lkvCheckP1Cmd) "#lkv_check_p1 " ident ident ident* : command
@@ -284,5 +305,10 @@ syntax (name := lkvSchedulesCmd) "#lkv_schedules " ident ident ident* : command
 
 @[command_elab lkvSchedulesCmd] def elabLkvSchedules : CommandElab := fun stx =>
   lkvSchedules stx[1] stx[2] stx[3].getArgs
+
+syntax (name := lkvCursorsCmd) "#lkv_cursors " ident ident ident* : command
+
+@[command_elab lkvCursorsCmd] def elabLkvCursors : CommandElab := fun stx =>
+  lkvCursors stx[1] stx[2] stx[3].getArgs
 
 end KV

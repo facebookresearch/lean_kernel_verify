@@ -1,0 +1,32 @@
+# Text each fixture's report must contain: <fixture> <substring> (the fixture name is the first
+# word; the substring is the rest of the line after one space). The cursor certificate's lines
+# (lean/KV/Cursors.lean), one per input: certified with the number of complete orders of the
+# fetch-adds (enumerate.py compares them with a brute force) and of node evaluations (every
+# prefix of an order), or why not.
+cap CURSORS every_order not certified: the claim orders need more than 512 runs: at least 25200 orders estimated from the representative run
+cap_nodes CURSORS every_order not certified: the claim orders need more than 512 node evaluations (511 made, 256 more nodes found)
+counts CURSORS swapped_counts certified (4 runs, 11 node evaluations)
+counts CURSORS swapped_twice not certified: in the claim order ctr[0]: cta (1,0,0) role 0, cta (0,0,0) role 0, cta (1,0,0) role 0: P0-3 does not hold
+cursor CURSORS every_order certified (16 runs, 47 node evaluations)
+cursor CURSORS other_order_twice not certified: in the claim order ctr[0]: cta (1,0,0) role 0, cta (0,0,0) role 0, cta (0,0,0) role 0, cta (0,0,0) role 0, cta (1,0,0) role 0: P0-3 does not hold
+cursor CURSORS representative_twice certified (16 runs, 47 node evaluations)
+cursor CURSORS stops_early not certified: the representative run fails (the claim assignment is not an outcome of the fetch-adds
+cursor CURSORS assume_other_order not certified: in the claim order ctr[0]: cta (1,0,0) role 0, cta (0,0,0) role 0, cta (0,0,0) role 0, cta (0,0,0) role 0: cta (1,0,0) role 0 stops: a model assumption that does not hold (item 0 is not CTA 1's)
+cursor CURSORS add_other_order not certified: in the claim order ctr[0]: cta (1,0,0) role 0, cta (0,0,0) role 0, cta (1,0,0) role 0, cta (0,0,0) role 0: the claim assignment is not an outcome of the fetch-adds: the claims on ctr[0] add different or zero amounts
+cursor3 CURSORS every_order certified (54 runs, 148 node evaluations)
+refused CURSORS with_take not certified: a CTA reads what another stores to a sync word (takes or tagged stores)
+refused CURSORS with_reset not certified: the claimed word ctr[0] is also stored to
+relay CURSORS relayed certified (8 runs, 23 node evaluations)
+relay CURSORS peer_twice not certified: in the claim order ctr[0]: cta (2,0,0) role 0, cta (0,0,0) role 0, cta (0,0,0) role 0, cta (2,0,0) role 0: P0-3 does not hold
+words CURSORS two_words certified (2 runs, 7 node evaluations)
+words CURSORS first_on_w not certified: in the claim order w2[0]: cta (1,0,0) role 0; w[0]: cta (1,0,0) role 0, cta (0,0,0) role 0: P0-3 does not hold
+meta_written CURSORS only not certified: in the claim order ctr[0]: cta (1,0,0) role 0, cta (0,0,0) role 0, cta (0,0,0) role 0, cta (1,0,0) role 0: metadata tensor meta: element 0, which the load at mw.py:12 read, is also written or synchronized on by the launch (KIR change 41)
+take_zero CURSORS only not certified: in the claim order ctr[0]: cta (0,0,0) role 0, cta (0,0,0) role 0, cta (0,0,0) role 0, cta (1,0,0) role 0: a CTA reads what another stores to a sync word (takes or tagged stores)
+cursor CURSORS grouped not certified: the representative run fails (the representative claim order: CTA 0 reaches CTA 1 (tagged words, cluster or protocol region), but claims on ctr[0] 3 time(s) in turn 0 against turn 1: the turns may contradict that order)
+missing_record CURSORS read_rounds certified (8 runs, 23 node evaluations)
+missing_record CURSORS one_round_more not certified: in the claim order ctr[0]: cta (1,0,0) role 0, cta (0,0,0) role 0, cta (0,0,0) role 0, cta (1,0,0) role 0: cta (1,0,0) role 1: the handoff read at mr.py:19 has no record
+relay CURSORS skip_ack not certified: in the claim order ctr[0]: cta (2,0,0) role 0, cta (0,0,0) role 0, cta (0,0,0) role 0, cta (2,0,0) role 0: an open handoff read
+roles CURSORS two_roles certified (17 runs, 55 node evaluations)
+start_value CURSORS starts_at_0 certified (8 runs, 23 node evaluations)
+start_value CURSORS starts_at_5 not certified: the claimed word ctr[0] starts at 5, not 0 (the input's metadata contents)
+leaf_reset CURSORS reset_in_other_order not certified: in the claim order ctr[0]: cta (1,0,0) role 0, cta (0,0,0) role 0, cta (0,0,0) role 0, cta (1,0,0) role 0: the claimed word ctr[0] is also stored to

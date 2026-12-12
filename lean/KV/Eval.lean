@@ -471,6 +471,15 @@ structure Host where
   of the ticket certificate pins (CTA linear index -> turn; `pinTurns`). -/
   ticketAlias : Std.HashMap String String := {}
   turnPins : Std.HashMap Word (Std.HashMap Nat Nat) := {}
+  /-- The cursor certificate's claim pins (KV/Cursors.lean): (word, CTA linear index, role
+  index, k) -> the position p of that role's k-th claim on the word in the word's fetch-add
+  order, which reads p x add (the word starts at 0, KIR change 18). With `some`, every claim
+  reads its pin, an unpinned claim stops its role there (`RoleTrace.pendingClaim`), and a
+  value no role made yet stops the role that uses it (a poisoned variable, as in a witness
+  run; a handoff read with no record, `RoleTrace.missing`), so every event of the run is a
+  function of the pins alone; `claimOrder` gives no claim its value. `none`: every claim
+  reads its representative turn. -/
+  cursor : Option (Std.HashMap (Word × Nat × Nat × Nat) Nat) := none
 
 /-- The kernel has sync tensors (global synchronization events, KIR change 18). -/
 def Host.hasSync (h : Host) : Bool := h.tensors.any (·.decl.sync.isSome)
@@ -738,6 +747,10 @@ structure RoleTrace where
   /-- KIR change 38: the other operand of each ticket comparison the role evaluated, with the
   word of the compared claim (St). -/
   ticketBounds : Array (Word × Int) := #[]
+  /-- The cursor certificate (`Host.cursor`): the claim the role stopped at, not pinned (word,
+  the role's claim number on it), and the locs of its handoff reads that found no record. -/
+  pendingClaim : Option (Word × Nat) := none
+  missing : Array Loc := #[]
 
 /-- Where a stopped trace stopped: the `assume`'s or the blocked take's loc, else its last
 event's (the `metaOob` event). -/
@@ -845,6 +858,8 @@ structure Ctx where
   device : Bool
   /-- Linear index of the CTA (x fastest). -/
   cta : Nat := 0
+  /-- Index of the role in the kernel (the cursor certificate's claim pins, `Host.cursor`). -/
+  ri : Nat := 0
   /-- Count expression nodes and statement executions (KV/Profile.lean); no verdict reads them. -/
   prof : Bool := false
   /-- Evaluate the lane loops of tensor expressions and masks with the reference loops their
@@ -932,6 +947,10 @@ structure St where
   comparisons' other operands per word (`RoleTrace.ticketBounds`). -/
   claimWordOf : Std.HashMap String Word := {}
   ticketBounds : Array (Word × Int) := #[]
+  /-- The cursor certificate (`Host.cursor`, `RoleTrace`): the unpinned claim the role stopped
+  at and its handoff reads that found no record. -/
+  pending : Option (Word × Nat) := none
+  missing : Array Loc := #[]
   /-- KIR change 42: the lazy `let`s whose variable has not been read since (`forceLazy`). -/
   lazy : Std.HashMap String Lazy := {}
   /-- Under `Ctx.prof`: expression nodes evaluated, and per statement loc (executions, nodes). -/
@@ -1077,7 +1096,9 @@ def evalExpr (loc : Loc) : Expr → M Val
         if why.startsWith blockedPrefix then  -- its putter is blocked: so is this role
           throw { msg := why, loc, context := "", stop := true, why := .blocked loc, blocked := true,
                   kind := .limit }
-        if (← read).host.kernel.witness then  -- the witness run fixes no value here: the role stops
+        -- the witness run fixes no value here, nor does a cursor run whose producer stopped at a
+        -- claim it does not pin (`Host.cursor`): the role stops
+        if (← read).host.kernel.witness || (← read).host.cursor.isSome then
           throw { msg := why, loc, context := "", stop := true, why := .assume why loc, poisoned := true }
         throwK loc .limit why
       | none =>
@@ -1691,6 +1712,12 @@ def execEvent : Event → M Unit
       emit loc (.handoff chan i s' k')
     | none =>
       let h := (← read).host
+      if h.cursor.isSome then
+        -- a cursor run: the putter may not have reached the put (it stopped at a claim the run
+        -- does not pin): no value, so a use stops the role (`Host.cursor`), noted for the run
+        let why := s!"handoff {elemName (chan, i)}: no record for this read (its putter stopped before the put)"
+        set { st with env := st.env.erase var, poison := st.poison.insert var why, missing := st.missing.push loc }
+        return
       let bar := ((h.barriers[s.bar]?).map (·.decl.name)).getD "?"
       if h.kernel.roles.any fun r => (stmtsAsyncChans r.body).contains chan then
         throwK loc .limit s!"handoff {elemName (chan, i)}: no asynchronous put into {bar}[{s.idx}] of this CTA is recorded for this role's wait {k + 1} on that slot (KIR change 36)"
@@ -1734,6 +1761,24 @@ def execEvent : Event → M Unit
     let w ← wordOf loc tensor (← evalInt loc idx)
     let add ← evalInt loc v
     let c ← read
+    if let some pins := c.host.cursor then
+      -- the cursor certificate: the role's k-th claim on the word reads its pinned position;
+      -- an unpinned one stops the role there (the certificate's frontier, KV/Cursors.lean)
+      let st ← get
+      let k := st.claims.getD w 0
+      let claimWords := if st.claimWords.contains w then st.claimWords else st.claimWords.push w
+      match pins[(w, c.cta, c.ri, k)]? with
+      | some p =>
+        let old := ((BitVec.ofInt wd ((p : Int) * add)).toNat : Int)
+        set { st with claims := st.claims.insert w (k + 1), claimed := st.claimed.push (w, old, add),
+                      claimWords, env := st.env.insert var ⟨wd, BitVec.ofInt wd old⟩,
+                      poison := st.poison.erase var, claimWordOf := st.claimWordOf.insert var w }
+        emit loc (.gclaim w add (some old))
+      | none =>
+        set { st with pending := some (w, k), claimWords }
+        let why := s!"claim {k} of this role on {tensor}[{w.e}] is not pinned (the cursor certificate's frontier)"
+        throw { msg := why, loc, context := "", stop := true, why := .assume why loc }
+      return
     -- KIR change 23: in a witness KIR, a claim of a word left out of the representative
     -- schedule (`evalWitness`) or reached by a write the model does not fix reads no value
     if c.host.kernel.witness && (c.host.excluded.contains w || c.host.dirty.contains w) then
@@ -1875,7 +1920,7 @@ def execStmt : Stmt → M Unit
                  lazy := s.lazy.insert x ⟨r, s.trace.extract n s.trace.size, reads⟩ }
     -- KIR change 23: in a witness KIR a value made from one the run does not fix has none
     -- either; the role stops only where such a value is used (a condition, an event)
-    else if (← read).host.kernel.witness then
+    else if (← read).host.kernel.witness || (← read).host.cursor.isSome then
       tryCatch (do setVar x (← evalExpr loc e)) fun err => do
         unless err.poisoned do throw err
         modify fun st => { st with env := st.env.erase x, poison := st.poison.insert x err.msg }
@@ -1928,8 +1973,8 @@ abbrev Relay := Std.HashMap (String × Int × Nat) Int
 
 def runM {α : Type} (h : Host) (pid : Nat × Nat × Nat) (role : Role) (device : Bool) (act : M α)
     (rank : Nat := 0) (records : Handoffs := {}) (cta : Nat := 0) (relay : Relay := {})
-    (prof : Bool := false) (ref : Bool := false) : EStateM.Result EvalError St α :=
-  (act.run { host := h, pid, role, device, rank, cta, prof, ref }).run
+    (prof : Bool := false) (ref : Bool := false) (ri : Nat := 0) : EStateM.Result EvalError St α :=
+  (act.run { host := h, pid, role, device, rank, cta, prof, ref, ri }).run
     { env := h.params, trace := #[], work := #[], records, relay }
 
 /-- Values of host-side Exprs (params only). -/
@@ -1967,8 +2012,9 @@ def runRoleRun (h : Host) (pid : Nat × Nat × Nat) (ri : Nat) (role : Role) (ra
     { role := ri, events := s.trace, stopped, why, claimed := s.claimed, puts := s.puts,
       claimWords := s.claimWords, blocked, stores := s.stores, dirty := s.dirty, placed := s.placed,
       invals := s.invals, metaReads := s.metaReads, ticketBounds := s.ticketBounds,
-      exact := !s.imported && s.metaReads.isEmpty }
-  match runM h pid role true (execBlock role.body) rank records cta relay prof ref with
+      exact := !s.imported && s.metaReads.isEmpty, pendingClaim := s.pending,
+      missing := s.missing }
+  match runM h pid role true (execBlock role.body) rank records cta relay prof ref ri with
   | .ok () s => { trace := .ok (trace s false .metaOob false), records := s.records, relay := s.relay,
                   evals := s.evals, profLoc := s.profLoc }
   | .error e s =>
@@ -2893,15 +2939,17 @@ def sharedLifetime (r : Run) (p1 : Bool) : Option (Loc × String × String) := I
 /-- The checks of a whole run `r` (`eval`): its mbarrier lifetimes (`sharedLifetime`, with
 `Kernel.p1`), its handoffs (`checkHandoffs`; `putters` from `handoffPlan`) and its claims
 (`claimsFeasible`, `claimTurnsFeasible`, `claimStoreProblems`). -/
-def checkRun (k : Kernel) (r : Run) (putters : Std.HashMap String (List Nat)) : Except EvalError Run := do
+def checkRun (k : Kernel) (r : Run) (putters : Std.HashMap String (List Nat)) (turns : Bool := true) :
+    Except EvalError Run := do
   if let some (loc, context, msg) := sharedLifetime r k.p1 then
     throw { msg, loc, context, kind := .limit }
   let r := if putters.isEmpty then r else { r with opens := checkHandoffs k r putters }
   if let some why := claimsFeasible r then
     throw { msg := s!"the claim assignment is not an outcome of the fetch-adds: {why}",
             loc := "", context := "run", kind := .limit }
-  if let some why := claimTurnsFeasible r then
-    throw { msg := s!"the representative claim order: {why}", loc := "", context := "run", kind := .limit }
+  if turns then
+    if let some why := claimTurnsFeasible r then
+      throw { msg := s!"the representative claim order: {why}", loc := "", context := "run", kind := .limit }
   if let some why := (claimStoreProblems r)[0]?.map (·.2) then
     throw { msg := s!"the representative claim order: {why}", loc := "", context := "run", kind := .limit }
   pure r
@@ -3005,5 +3053,26 @@ def evalWith (all : Host → List Nat → Except EvalError (Array CtaTrace)) (k 
 /-- Evaluate every role of every CTA of `k` on `inp` (`evalAll`; a kernel with sync tensors in
 passes, `evalSyncPasses`). -/
 def eval (k : Kernel) (inp : Input) : Except EvalError Run := evalWith evalAll k inp
+
+/-- The host, role order and handoff putters of `k` on `inp` for the runs under claim pins of
+the cursor certificate (`evalCursor`), made once for all of them. -/
+def cursorSetup (k : Kernel) (inp : Input) :
+    Except EvalError (Host × List Nat × Std.HashMap String (List Nat)) := do
+  let h ← setupHost k inp
+  let (putters, order) ← handoffPlan k
+  let order ← roleOrder k putters order
+  return (h, order, putters)
+
+/-- The run under the cursor certificate's claim pins `pins` (`Host.cursor`) on the host and role
+order of `cursorSetup`, with `eval`'s evaluator (`evalAll`: a kernel with asynchronous handoff
+puts a cluster at a time, its putters first), not checked (`checkRun`). One pass: the passes of
+a run with sync tensors (`evalSyncPasses`) carry the stores of tagged words to the takes, which
+no certified run has (a take here reads no store and blocks its role), and the claim turns,
+which pinned claims do not read. -/
+def evalCursor (h : Host) (order : List Nat) (pins : Std.HashMap (Word × Nat × Nat × Nat) Nat) :
+    Except EvalError Run := do
+  let h := { h with cursor := some pins }
+  let ctas ← evalAll h order
+  return { host := { h with claimOrder := claimOrderOf ctas }, ctas }
 
 end KV

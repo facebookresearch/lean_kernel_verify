@@ -703,6 +703,9 @@ def emit(
             k.get("representative") or ()
         ):  # change 38: the ticket certificate
             out += [f"#lkv_schedules kernel {name} {names}" for name in inputs]
+            # the cursor certificate (lean/KV/Cursors.lean), for claims the ticket analysis refuses
+            if tickets.analyze(k)[0] is None:
+                out += [f"#lkv_cursors kernel {name} {names}" for name in inputs]
         if with_selfcheck:
             out += debug_evals(inputs, kind, spec_list, None, True)
     out += ["", f"end KIR.«{ident(k['kernel'])}»", ""]

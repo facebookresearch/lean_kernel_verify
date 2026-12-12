@@ -727,7 +727,8 @@ follow items 1 to 3, 6 and 8.
 - `representative` (optional, change 18): `["claims"]` when the KIR's claims take the
   representative schedule (the claiming CTAs claim in turn, specs.md "P0-7"); required
   with `gclaim` events. `scripts/lkv.py` reports every PASS of such a KIR UNDECIDED, except
-  on an input with the ticket certificate (change 38).
+  on an input with the ticket certificate (change 38) or the cursor certificate (specs.md
+  "P0-7", `lean/KV/Cursors.lean`).
 - `counters` (optional, change 35, a P0 KIR only): the names of its counter words, which its
   `ctr_init`, `ctr_add` and `ctr_wait` events name.
 - `spins` (optional, change 29, a P0 KIR only): the spins on shared memory the translation

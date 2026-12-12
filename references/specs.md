@@ -1538,7 +1538,43 @@ remote arrives before and after it another CTA's events, a combination of two CT
 the per-CTA runs do not evaluate), for every CTA and every subset S of the words it claims other
 than the representative run's, a run in which that CTA holds the compared value of exactly the
 words of S must hold every P1 spec the representative run holds (at most `p1Cap` runs, else no
-certificate). Trusted: a tagged word's store of a tag is the one store of that tag, read by
+certificate). An input whose claims the ticket analysis refuses may have the cursor certificate
+instead (`lean/KV/Cursors.lean`; `#lkv_cursors` proves `KV.CursorsCertified`), made for
+work-index claims (a cursor: the claimed value picks the next work item, and a claimer stops
+claiming once its item is past the end, so which CTA makes how many claims depends on the
+order): Lean evaluates the run under claim pins (`Host.cursor`: the k-th claim of a role
+instance on a word reads its pinned position times the add; a claim with no pin stops its role
+there, and a value no role made yet stops the role that uses it, a poisoned variable or a
+handoff read with no record, so every event of the run is a function of the pins alone),
+starting with no pin; every role a run stops at an unpinned claim gives a run with that claim
+pinned to the next position of its word (any word, the pins on it so far), deduplicated by pin
+map (two orders of pinning that give the same map evaluate the same), until a run has no
+unpinned claim (a complete run). The fetch-adds on one word are totally ordered consistently
+with happens-before, and the i-th reads i times the add: taking an execution's claims in a
+topological order of happens-before (it is acyclic), everything a claim's role read before it
+was made by earlier events, so the claim is on the frontier of the run with the claims before
+it pinned, and every execution's claim values are one complete run's (the complete runs may
+also include orders no execution has, which only costs runs). The input has the certificate
+when every complete run completes (no role stops, every handoff read finds its record), its
+claims read their pins and exactly 0, v, ..., (N - 1) v on each claimed word, no claimed word
+is written otherwise, it passes the checks above but the representative turn order (which it
+does not follow), and it holds every spec that holds on the representative run, each checked
+on it; a representative run that fails or has an open handoff read (its UNDECIDEDs stay), a
+P0-6 witness KIR, takes or tagged stores, a claimed word that is also stored to or whose start
+value the input gives as other than 0, no spec holding on the representative run (nothing to
+keep), a failing complete run (not a FAIL: the run need not be feasible), more claim orders than `cap` (512)
+estimated from the representative run (per word the multinomial of its claimers' claim counts,
+before any run is evaluated: a heuristic, as the counts depend on the order, but refusing is
+always sound) and more than `cap` evaluated runs (one per prefix of a claim order, each about
+the cost of a full evaluation) give no certificate. A FAIL stays, witnessed by
+the representative schedule. Trusted, as for the ticket certificate: the evaluation behind the
+axiom `#lkv_cursors` adds (deterministic given the claim values), the enumeration and its cap;
+and that a role reads another role's value only after its own synchronization with the writer
+(a `handoff_get` is a load of the whole role after its own wait, an `rget` follows a barrier of
+the whole role, as the frontends translate them): a KIR whose role read with one warp what
+another warp's synchronization ordered, and claimed with the other, could make the enumeration
+miss orders.
+Trusted: a tagged word's store of a tag is the one store of that tag, read by
 every take of the tag (two stores of one tag with different values are a limit); a take
 of tag 0 reads the start value.
 

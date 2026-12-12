@@ -1620,3 +1620,17 @@ First public release.
   never recorded) keeps P0-1's FAIL with that access as its counterexample; the other specs
   stay undecided as before (`references/specs.md` "Evaluation errors";
   `tests/lean/handoff` `putter_oob`, `putter_oob_get`).
+- The cursor certificate (`lean/KV/Cursors.lean`): on a KIR with representative claims that
+  the ticket analysis refuses, as work-index claims whose value picks the next work item (a
+  persistent scheduler's cursor), `#lkv_cursors` evaluates every order of the fetch-adds:
+  each run pins the claims made so far to positions in their word's order, a claim with no pin
+  stops its role, and each role stopped so gives a run with its claim pinned to its word's next
+  position, deduplicated by pin map, under a cap of 512 runs (one per prefix of an order; an
+  input whose representative claim counts already give more orders than that is refused before
+  any run). It certifies the input when every complete run reads exactly 0..N-1 per word and
+  holds every spec the representative run holds;
+  `scripts/lkv.py` then keeps its PASSes (the ticket certificate is read first; a FAIL stays
+  witnessed by the representative schedule). A representative run that fails, e.g. a claimer
+  stopping before its turn runs past the work, still gives no certificate (`tests/lean/cursors`;
+  `tests/lean/cursors/enumerate.py` against a brute force; `tests/e2e/test_e2e.py`
+  `test_cursor_certificate_keeps_the_passes`).
