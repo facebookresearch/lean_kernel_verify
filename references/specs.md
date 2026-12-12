@@ -76,7 +76,7 @@ reference for what each verdict means. The Lean definitions are the authority; e
   `native_decide` adds `e = true` the same way) and proves, per spec, the theorem
   `KV.Holds .<spec> kernel input` (PASS) or its negation (FAIL, UNDECIDED) from it:
   one evaluation per input whatever the number of specs, its analyses (barrier and P1
-  ledgers, P0-1's, P0-3's and P0-5's decisions, P0-3's targets and ledgers, P0-6's
+  ledgers, P0-1's, P0-3's and P0-5's decisions, P0-3's targets, ledgers and intervals, P0-6's
   analysis, P1-1's, P1-2's and P1-3's pair searches, P0-7's analysis) computed once for the report and every
   decision (`Check.lean` `Shared`; `checkAll_snd` proves the decisions computed from them
   are the specs' decisions) (the form with one
@@ -308,12 +308,24 @@ FAIL:
 
 These are checked on inputs that are not elided (`Coverage.Ok`; on an elided
 input they are P0-5's). Counts are over all CTAs and roles, so two CTAs writing
-one element is a violation. Writes outside the segment of their work item are
+one element is a violation. `Coverage.Ok` counts the plain writes of every intended
+element; the decision works on intervals of offsets instead (`Coverage.okIv`, proved
+to decide `Coverage.Ok`: `okIv_eq`): the intended region as canonical intervals, built
+per dim from runs of coordinates, and the offsets the plain writes reach as intervals
+(a pointer store's lane runs, a TMA store's box), which, sorted, must merge into the
+intended intervals with no two overlapping (lean/KV/Ivs.lean `exactlyOnce`). Its
+cost grows with the intervals (lane runs, boxes, runs of intended rows), not with the
+elements; a tensor that part stores write (kir.md change 48) is decided per element, on
+its own (`Coverage.targetOkElems`). Writes outside the segment of their work item are
 P0-1. Two written tensors whose memory overlaps on an input are counted in one: the
 input's `views` (kir.md change 31) make one a view of the other, its element o the
 other's element o + offset (`Coverage.viewOf`), so an element written once through
 each counts twice, and the view needs no intended region of its own (the tensor's
-covers both).
+covers both). A view the input names unchecked (its `"unchecked": true`,
+`Input.uncheckedViews`) counts the same way where it writes the tensor's intended region;
+its plain stores elsewhere are no violation (`Coverage.throughUncheckedView`). The interval
+decision adds only the parts of such a store's intervals inside the intended intervals
+(`clipIv`).
 
 Intended rows are taken as given, not clipped to the tensor's row extent
 (`Coverage.intendedRows`; `frontend/kir.py` checks a listed range only for

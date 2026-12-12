@@ -410,12 +410,17 @@ First public release.
   form none (alternating slots or sizes, a predicated half of the threads) and a run the
   candidate phases split.
 - Lean: P0-1's decision computes a tensor's span and the work item's segment once per
-  access instead of once per lane (`Bounds.eventOkB_eq`); P0-3's decision reads only the
-  offsets a store writes (`Coverage.writeOkB_iff`, `Coverage.okB_eq`), and its targets and
-  plain-store ledgers serve the decision and the report lines alike; P1-1's and P1-2's pair
+  access instead of once per lane (`Bounds.eventOkB_eq`); P1-1's and P1-2's pair
   searches run per CTA or cluster in parallel and serve the decision and the report alike
   (`TmemReuse.holdsB_eq`, `StoreReuse.holdsOnB_eq`). The self-check also compares every
   spec's report lines with the ones computed from scratch. Same verdicts and reports.
+- Lean: P0-3 is decided over intervals of offsets (`Coverage.okIv`, lean/KV/Ivs.lean), proved
+  to decide the per-element definition `Coverage.Ok`, which stays the spec (`okIv_eq`): each
+  output's intended region as canonical intervals, the offsets its plain stores write as
+  intervals (lane runs, TMA boxes), which, sorted, must merge into the intended ones with no
+  two overlapping; an output that part stores write (KIR change 48) per element, on its own.
+  Its cost grows with the intervals, not with the elements of an output. Same verdicts and
+  reports.
 - Lean: P1-1's pair search (`TmemReuse.pairs`) tries, per column group, only the accesses of
   each run of one role, warp and kind that lie between two bounds found by binary search
   (those completing before the later access, those before which it completes, and for two
@@ -1433,7 +1438,8 @@ First public release.
   and base offset); where such a node wraps on a used lane, the global access's footprint is
   unknown (`Ev.tmaWrap`: a `not decided` P0-1 line, and its tensor's P0-3 coverage not
   decided), a model limit, instead of a certain P0-1 FAIL; the role goes on (`Eval.lean`
-  `tmaWrap`, `globalOrWrap`; `Coverage.lean` `Ledger.unknown`; IR.lean's `addr` is `Addr`).
+  `tmaWrap`, `globalOrWrap`; `Coverage.lean` `unknownStore`, `unknownTensors`,
+  `unknownUndecided`; IR.lean's `addr` is `Addr`).
   CuTe's ragged descriptors shift the base back by 2^30 rows, so a coordinate times a large
   stride wraps modulo 2^64. `tests/ptx/test_gpu_tma_wrap.py` measured that the unit
   addresses the wrapped byte on a GB200 (sm_100a) and a GB300 (sm_103a); there the PTX

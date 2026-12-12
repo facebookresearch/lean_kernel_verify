@@ -58,8 +58,8 @@ search's cost (p1/s2t_drain_scale) without self-checks.
 
 The `BitVec` operations (KV/BV.lean), `binBV`, `wraps`, `cmpBV`, `select3`, the parallel maps
 (`parMap_eq`, `Run.ledgersPar_eq`, `Run.ledgersP1Par_eq`, `Run.collect_eq`), the fast decisions
-(`Bounds.eventOkB_eq`, `Bounds.holdsPar_eq`, `Coverage.writeOkB_iff`, `Coverage.okB_eq`,
-`TmemReuse.holdsB_eq`, `StoreReuse.holdsOnB_eq`, `ProxyFence.holdsOnB_eq`) and the decisions
+(`Bounds.eventOkB_eq`, `Bounds.holdsPar_eq`, `Coverage.okIv_eq`, `TmemReuse.holdsB_eq`,
+`StoreReuse.holdsOnB_eq`, `ProxyFence.holdsOnB_eq`) and the decisions
 from the shared analyses (`holdsWith_of`, `checkAll_snd`) are proved equal to what they replace;
 2. checks the report lines, which no theorem covers, and 3. the pair searches:
 `TmemReuse.Holds`, `StoreReuse.Holds` and `ProxyFence.Holds` are stated over them, and that
@@ -134,14 +134,14 @@ def resultRef (s : SpecId) (r : Run) : SpecResult :=
     p0 (r.complete && decide (TripCount.HoldsWith Ls) && o.ok) (TripCount.issues r.host Ls ++ o.fails)
       (TripCount.notes r.host Ls ++ o.notes) (unconverged r.host Ls ++ TripCount.undecided r.host Ls ++ o.undec)
   | .coverage =>
-    let unknown := Coverage.unknownUndecided r.host (Coverage.ledgers r (Coverage.targets r.host))
+    let unknown := Coverage.unknownUndecided r
     p0 (r.complete && decide (Coverage.Holds r)) (Coverage.issues r.certainPart) (Coverage.notes r)
       (if r.elided then #[] else unknown)
   | .barrier => p0 (r.complete && decide (Barrier.HoldsWith Ls)) (Barrier.issues r.host Ls)
       (Barrier.notes r.host Ls ++ Barrier.placedNotes r) (unconverged r.host Ls ++ Barrier.undecided r.host Ls)
   | .maskElision => p0 (r.complete && decide (MaskElision.Holds r)) (MaskElision.issues r.certainPart)
       (MaskElision.notes r) (if r.elided then Bounds.eventsUndecided r.certainPart ++
-        Coverage.unknownUndecided r.host (Coverage.ledgers r (Coverage.targets r.host)) else #[])
+        Coverage.unknownUndecided r else #[])
   | .namedBarriers =>
     let o := NamedBarriers.analyze r
     { spec := s, holds := r.complete && decide (NamedBarriers.Holds r), issues := un ++ o.certain ++ o.undecided,

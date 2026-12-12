@@ -531,9 +531,9 @@ inductive Ev where
   /-- KIR change 47: a global access to tensor `t` (`ev`: its KIR event, `gload`, `gstore` or
   `gatomic`) whose footprint wrapped in the TMA unit's address arithmetic (a `tma` node: `what`
   = `r` in i`w`): LKV does not model the wrapped address, so the access's footprint is unknown
-  (P0-1: not decided; P0-3: `t`'s coverage not decided for a `gstore`; KIR change 41: a write of
-  any element of `t`). It replaces the access's event, which every other analysis reads as
-  the access of an unknown element of `t`. -/
+  (P0-1: not decided; P0-3: not decided for a `gstore`; KIR change 41: a write of any element
+  of `t`). It replaces the access's event, which every other analysis reads as the access of
+  an unknown element of `t`. -/
   | tmaWrap (what : String) (r : Int) (w : Nat) (t : Nat) (ev : String)
   /-- A TMEM access (P1-1): instruction, issuing warp, the ranks of the CTAs whose TMEM it
   accesses, rectangles `(use, write, l0, l1, c0, c1)` with half-open lanes `[l0, l1)` and

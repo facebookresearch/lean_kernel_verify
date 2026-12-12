@@ -455,8 +455,8 @@ follow items 1 to 3, 6 and 8.
     (`frontend_cute.md`). A view may carry
     `"unchecked": true` (the case names X `unchecked` beside a checked Y): X's writes
     still count in Y's coverage where they land in Y's intended region (so a row both
-    write is written twice), and X's plain stores elsewhere are no violation (Lean
-    `Input.uncheckedViews`).
+    write is written twice), and X's plain stores elsewhere, part stores included, are no
+    violation (Lean `Input.uncheckedViews`).
 37. **Wait reach (P0-2).** A new event `wait_reach` {`bar`, `lo`, `hi`} (w=32 Exprs): the
     role's `wait` events on barrier array `bar` take indices in `[lo, hi]` in this CTA
     (several events: the union of their ranges), and a role runs one on every path to
@@ -645,14 +645,15 @@ follow items 1 to 3, 6 and 8.
     while a global access's offsets or mask are evaluated, the access's footprint is
     unknown: an `Ev.tmaWrap` of its tensor replaces its event (Eval.lean `tmaWrap`,
     `globalOrWrap`), a model limit, since LKV does not model how the TMA unit computes a
-    wrapped address there. P0-1 reports it as a `not decided` line; a plain store's leaves
-    its tensor's P0-3 coverage not decided (Coverage.lean `Ledger.unknown`: no holes or
-    duplicates listed for it). The role goes on, so the other specs, and the certain
-    violations elsewhere, are decided as before; every other analysis reads the event as the
-    access of an unknown element of its tensor (`Ev.tmaWrap`'s `ev`: change 41's metadata
-    check counts a write of any element, the claims and the P1 landing searches its kind).
-    An `addr: true` wrap stays an overflow event (a P0-1 FAIL unless not certain).
-    IR.lean's `bin`/`trunc` `addr` field is `Addr` (`no`,
+    wrapped address there. P0-1 reports it as a `not decided` line; a plain store's refutes
+    P0-3 with no certain counterexample of its own (Coverage.lean `unknownStore`, a conjunct
+    of `OkWith`): its tensor's holes and duplicates are left out (`unknownTensors`), with a
+    `not decided` line (`unknownUndecided`). The role goes on, so the other specs, and the
+    certain violations elsewhere, are decided as before; every other analysis reads the
+    event as the access of an unknown element of its tensor (`Ev.tmaWrap`'s `ev`: change
+    41's metadata check counts a write of any element, the claims and the P1 landing
+    searches its kind). An `addr: true` wrap stays an overflow event (a P0-1 FAIL unless not
+    certain). IR.lean's `bin`/`trunc` `addr` field is `Addr` (`no`,
     `yes`, `tma`); `emit_lean.py` and `emit_data.py` emit it, `frontend/kir.py` accepts a
     boolean or `"tma"`. Old KIR stays valid and is decided as before. The PTX translation
     models the wrapped address exactly on the targets where the unit's wrap was measured

@@ -123,9 +123,14 @@ structure Shared where
   /-- `decide (Bounds.EventsOk r)` and `decide (Bounds.NoMetaOob r)` (P0-1, P0-5). -/
   eventsOk : Thunk Bool
   noMetaOob : Thunk Bool
-  /-- P0-3's targets and their plain-store ledgers, and `decide (Coverage.Ok r)` (P0-3, P0-5). -/
+  /-- P0-3's targets and their plain-store ledgers (the report's lines), its targets' intervals and
+  the sorted intervals the plain stores write in each, and `decide (Coverage.Ok r)` from them
+  (`Coverage.okIv_eq`; P0-3, P0-5). -/
   covTargets : Thunk (Array Coverage.Target)
   covLedgers : Thunk (Array Coverage.Ledger)
+  covIvs : Thunk (Array Coverage.ITarget)
+  covWritten : Thunk (Array (Array Iv))
+  covPartFree : Thunk (Array Bool)
   covOk : Thunk Bool
   named : Thunk NamedBarriers.Out
   /-- The P1 CTAs (P1-1) and contexts (P1-2) with their conflicting pairs (P1-2: and the
@@ -145,11 +150,14 @@ def Shared.ofLedgers (r : Run) (Ls : Thunk Ledgers) (L1 : Thunk Ledgers := Thunk
     Shared :=
   let tg : Thunk (Array Coverage.Target) := Thunk.mk fun _ => Coverage.targets r.host
   let cl : Thunk (Array Coverage.Ledger) := Thunk.mk fun _ => Coverage.ledgers r tg.get
+  let ti : Thunk (Array Coverage.ITarget) := Thunk.mk fun _ => Coverage.itargets r.host
+  let tw : Thunk (Array (Array Iv)) := Thunk.mk fun _ => Coverage.sortedWs r ti.get
+  let tp : Thunk (Array Bool) := Thunk.mk fun _ => Coverage.partFrees r ti.get
   { ledgers := Ls, ledgersP1 := L1,
     eventsOk := Thunk.mk fun _ => Bounds.eventsOkPar r,
     noMetaOob := Thunk.mk fun _ => Bounds.noMetaOobPar r,
-    covTargets := tg, covLedgers := cl,
-    covOk := Thunk.mk fun _ => Coverage.okWithB tg.get cl.get r,
+    covTargets := tg, covLedgers := cl, covIvs := ti, covWritten := tw, covPartFree := tp,
+    covOk := Thunk.mk fun _ => Coverage.okIvWith ti.get tw.get tp.get r,
     named := Thunk.mk fun _ => NamedBarriers.analyze r,
     tmem := Thunk.mk fun _ => TmemReuse.withPairs (TmemReuse.cols r) (TmemReuse.p1Ctas r L1.get),
     store := Thunk.mk fun _ => StoreReuse.withPairs (StoreReuse.ctxs r L1.get),
@@ -189,9 +197,9 @@ theorem holdsWith_of (s : SpecId) (r : Run) : s.holdsWith r (Shared.of r) = s.ho
   have hb : (Shared.of r).bounds r = decide (Bounds.Holds r) := by
     rw [← Bounds.holdsPar_eq]; rfl
   have hc : (Shared.of r).coverage r = decide (Coverage.Holds r) := by
-    rw [Coverage.decide_holds, ← Coverage.okB_eq]; rfl
+    rw [Coverage.decide_holds, ← Coverage.okIv_eq]; rfl
   have hm : (Shared.of r).maskElision r = decide (MaskElision.Holds r) := by
-    rw [MaskElision.decide_holds, ← Coverage.okB_eq, ← Bounds.eventsOkPar_eq]; rfl
+    rw [MaskElision.decide_holds, ← Coverage.okIv_eq, ← Bounds.eventsOkPar_eq]; rfl
   have ht : TmemReuse.holdsB (TmemReuse.cols r) (Shared.of r).tmem.get = decide (TmemReuse.Holds r) := by
     show TmemReuse.holdsB (TmemReuse.cols r)
       (TmemReuse.withPairs (TmemReuse.cols r) (TmemReuse.p1Ctas r r.ledgersP1Par)) = _
@@ -320,7 +328,7 @@ def SpecId.resultWith (s : SpecId) (r : Run) (sh : Shared) : SpecResult :=
       else if r.assumeStopped then Coverage.okIssues r.certainPart
       else Coverage.okIssuesWith sh.covTargets.get sh.covLedgers.get r
     let notes := if r.elided then #[] else Coverage.okNotesWith sh.covTargets.get r
-    p0 issues notes (if r.elided then #[] else Coverage.unknownUndecided r.host sh.covLedgers.get)
+    p0 issues notes (if r.elided then #[] else Coverage.unknownUndecided r)
   | .barrier =>
     let Ls := sh.ledgers.get
     p0 (Barrier.issues r.host Ls) (Barrier.notes r.host Ls ++ Barrier.placedNotes r)
@@ -333,7 +341,7 @@ def SpecId.resultWith (s : SpecId) (r : Run) (sh : Shared) : SpecResult :=
       else Bounds.eventsIssues r ++ Coverage.okIssuesWith sh.covTargets.get sh.covLedgers.get r
     let notes := if !r.elided then #[] else Bounds.eventsNotes r ++ Coverage.okNotesWith sh.covTargets.get r
     p0 issues notes (if !r.elided then #[] else
-      Bounds.eventsUndecided r.certainPart ++ Coverage.unknownUndecided r.host sh.covLedgers.get)
+      Bounds.eventsUndecided r.certainPart ++ Coverage.unknownUndecided r)
   | .namedBarriers =>
     let o := sh.named.get
     { spec := s, holds, issues := un ++ o.certain ++ o.undecided, notes := #[], certain := !o.certain.isEmpty }

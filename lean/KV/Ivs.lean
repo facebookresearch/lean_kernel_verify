@@ -829,4 +829,55 @@ theorem perm_runIvs (acc : Array Iv) (start step : Int) (len : Nat) (k : Int) :
       apply List.map_congr_left; intro j _
       simp only [Function.comp_def]; omega
 
+
+/-! ## Clipping to canonical intervals -/
+
+theorem count_pts (v : Iv) (x : Int) : v.pts.count x = if v.1 ≤ x ∧ x < v.2 then 1 else 0 := by
+  rw [List.Nodup.count (List.Pairwise.imp (fun h => Int.ne_of_lt h) (Iv.pairwise_pts v))]
+  simp only [Iv.mem_pts]
+
+/-- The parts of `w` inside the intervals `I` (`count_clipIv`). -/
+def clipIv (I : List Iv) (w : Iv) : List Iv :=
+  I.filterMap fun v => if max w.1 v.1 < min w.2 v.2 then some (max w.1 v.1, min w.2 v.2) else none
+
+/-- Clipped to canonical intervals `I`, `w` holds its integers that lie in `I`, each once. -/
+theorem count_clipIv : ∀ (I : List Iv), Canon I → ∀ (w : Iv) (x : Int),
+    (ivsPts (clipIv I w)).count x = if w.1 ≤ x ∧ x < w.2 ∧ x ∈ ivsPts I then 1 else 0
+  | [], _, w, x => by simp [clipIv, ivsPts]
+  | v :: I, hI, w, x => by
+    have ih := count_clipIv I hI.tail w x
+    have hdis : x ∈ ivsPts I → ¬(v.1 ≤ x ∧ x < v.2) := fun hx => by
+      have := hI.lt_of_mem hx; omega
+    have hhead : (ivsPts (if max w.1 v.1 < min w.2 v.2 then [(max w.1 v.1, min w.2 v.2)] else [])).count x =
+        if w.1 ≤ x ∧ x < w.2 ∧ v.1 ≤ x ∧ x < v.2 then 1 else 0 := by
+      split
+      · simp only [ivsPts, List.flatMap_cons, List.flatMap_nil, List.append_nil, count_pts]
+        split <;> split <;> omega
+      · simp only [ivsPts, List.flatMap_nil, List.count_nil]
+        split <;> omega
+    have hsplit : ivsPts (clipIv (v :: I) w) =
+        ivsPts (if max w.1 v.1 < min w.2 v.2 then [(max w.1 v.1, min w.2 v.2)] else []) ++ ivsPts (clipIv I w) := by
+      by_cases hc : max w.1 v.1 < min w.2 v.2 <;> simp [clipIv, hc, ivsPts]
+    rw [hsplit, List.count_append, hhead, ih]
+    have hmem : x ∈ ivsPts (v :: I) ↔ (v.1 ≤ x ∧ x < v.2) ∨ x ∈ ivsPts I := by
+      simp only [ivsPts, List.flatMap_cons, List.mem_append, Iv.mem_pts]
+    simp only [hmem]
+    by_cases h1 : x ∈ ivsPts I
+    · have h2 := hdis h1
+      simp only [h1, or_true, and_true]
+      split <;> split <;> omega
+    · simp only [h1, or_false, and_false, ↓reduceIte, Nat.add_zero]
+
+/-- Intervals clipped to canonical intervals `I`: the integers of `U` in `I`, as often as in `U`. -/
+theorem count_flatMap_clipIv (I : List Iv) (hI : Canon I) (x : Int) : ∀ U : List Iv,
+    (ivsPts (U.flatMap (clipIv I))).count x = if x ∈ ivsPts I then (ivsPts U).count x else 0
+  | [] => by simp only [ivsPts, List.flatMap_nil, List.count_nil, ite_self]
+  | u :: U => by
+    have ih := count_flatMap_clipIv I hI x U
+    have e1 : ivsPts ((u :: U).flatMap (clipIv I)) = ivsPts (clipIv I u) ++ ivsPts (U.flatMap (clipIv I)) := by
+      simp [ivsPts, List.flatMap_append]
+    have e2 : ivsPts (u :: U) = u.pts ++ ivsPts U := by simp [ivsPts]
+    rw [e1, e2, List.count_append, List.count_append, count_clipIv I hI u x, ih, count_pts]
+    by_cases hx : x ∈ ivsPts I <;> simp [hx]
+
 end KV
