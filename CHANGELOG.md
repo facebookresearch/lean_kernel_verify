@@ -1634,3 +1634,11 @@ First public release.
   stopping before its turn runs past the work, still gives no certificate (`tests/lean/cursors`;
   `tests/lean/cursors/enumerate.py` against a brute force; `tests/e2e/test_e2e.py`
   `test_cursor_certificate_keeps_the_passes`).
+- `scripts/lkv.py` runs the certificate commands of a KIR with representative claims (the
+  ticket certificate's `#lkv_schedules`, the cursor certificate's `#lkv_cursors`) in a Lean
+  file of their own, `<variant>.cert.lean`, beside the checks' files: a certificate may
+  evaluate hundreds of runs, and a timeout or failure of its file now only leaves the inputs
+  not certified (their PASSes UNDECIDED, with the reason) instead of turning every verdict of
+  the checks' file into an ERROR. `emit_lean.py` keeps them inline by default (`certs`)
+  (`tests/e2e/test_e2e.py` `test_certificate_file_failure_leaves_inputs_uncertified`,
+  `EndToEnd.test_certificate_file_timeout`).

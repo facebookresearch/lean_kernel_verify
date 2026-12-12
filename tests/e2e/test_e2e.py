@@ -497,6 +497,37 @@ class Unit(unittest.TestCase):
         )
         self.assertEqual(inp["specs"]["P0-1"]["outcome"], "UNDECIDED")
 
+    def test_certificate_file_failure_leaves_inputs_uncertified(self):
+        # lkv.py runs the certificate commands in a Lean file of their own (`run_certs`): its
+        # timeout or failure gives each certificate of each input without a line a "not
+        # certified" one (`certificate_text`), so the input's PASSes are UNDECIDED with the
+        # reason and its FAILs stay; the lines the file did print are kept.
+        k = {**ONE_INPUT, "representative": ["claims"]}
+
+        def kinds(k):
+            return ["SCHEDULES", "CURSORS"]
+
+        with mock.patch.object(lkv_py.emit_lean, "certificate_kinds", kinds):
+            late = lkv_py.certificate_text(
+                k, "", "the certificate file timed out after 5 s"
+            )
+            kept = lkv_py.certificate_text(
+                k, "CURSORS a certified (4 runs, 11 node evaluations)\n", "it failed"
+            )
+        self.assertEqual(
+            late,
+            "SCHEDULES a not certified: the certificate file timed out after 5 s\n"
+            "CURSORS a not certified: the certificate file timed out after 5 s\n",
+        )
+        (inp,) = lkv_py.parse_lean(LEAN_OUT + late, k, 1)
+        self.assertEqual(inp["specs"]["P0-1"]["outcome"], "UNDECIDED")
+        self.assertEqual(inp["specs"]["P0-1"]["verdict"], "PASS")
+        self.assertIn("cursor certificate: the certificate file timed out after 5 s",
+                      inp["specs"]["P0-1"]["counterexamples"][-1]["msg"])  # fmt: skip
+        self.assertEqual(inp["specs"]["P0-3"]["outcome"], "FAIL")
+        (inp,) = lkv_py.parse_lean(LEAN_OUT + kept, k, 1)
+        self.assertEqual(inp["specs"]["P0-1"]["outcome"], "PASS")
+
     def test_spins_leave_hangs_undecided(self):
         # kir.md change 29: on a P0 KIR with `spins` (spins on shared memory translated as
         # nothing, assumed to end) a P0-2 PASS is undecided and a P0-2 FAIL stays, noted;
@@ -1627,6 +1658,39 @@ class Unit(unittest.TestCase):
 
 
 class EndToEnd(unittest.TestCase):
+    def test_certificate_file_timeout(self):
+        # The certificate commands of a KIR with representative claims run in a Lean file of
+        # their own (`<variant>.cert.lean`, lkv.py `run_certs`), not in the checks' file: its
+        # timeout leaves the inputs not certified (PASS outcomes UNDECIDED, with the reason)
+        # and keeps the checks' verdicts.
+        spec = importlib.util.spec_from_file_location(
+            "cursor_fixtures", SKILL / "tests/lean/cursors/make_fixtures.py"
+        )
+        fixtures = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(fixtures)
+        real = subprocess.run
+
+        def cert_times_out(cmd, *args, **kw):
+            if str(cmd[-1]).endswith(".cert.lean"):
+                raise subprocess.TimeoutExpired(cmd, kw.get("timeout"))
+            return real(cmd, *args, **kw)
+
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "words.kir.json"
+            path.write_text(json.dumps(fixtures.fixtures()["words"]))
+            ok = lkv_py.check_kir(path, Path(d), lkv_py.Sources(None), 600)
+            with mock.patch.object(lkv_py.subprocess, "run", cert_times_out):
+                late = lkv_py.check_kir(path, Path(d), lkv_py.Sources(None), 600)
+            self.assertNotIn("#lkv_cursors", (Path(d) / "words.lean").read_text())
+            self.assertIn("#lkv_cursors", (Path(d) / "words.cert.lean").read_text())
+        self.assertEqual((ok["status"], late["status"]), ("checked", "checked"))
+        p01 = ok["inputs"][0]["specs"]["P0-1"]
+        self.assertEqual((p01["verdict"], p01["outcome"]), ("PASS", "PASS"))
+        for s in late["inputs"][0]["specs"].values():
+            self.assertEqual((s["verdict"], s["outcome"]), ("PASS", "UNDECIDED"))
+        self.assertIn("cursor certificate: the certificate file timed out after 600 s",
+                      late["inputs"][0]["specs"]["P0-1"]["counterexamples"][-1]["msg"])  # fmt: skip
+
     def test_lean_fixtures(self):
         fixtures = sorted(str(p) for p in (SKILL / "tests/lean").glob("*.kir.json"))
         report = lkv("check", "lean_fixtures", *fixtures, "--name", "lean_fixtures")

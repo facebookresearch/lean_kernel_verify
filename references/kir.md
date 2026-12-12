@@ -531,7 +531,8 @@ follow items 1 to 3, 6 and 8.
     claimed or copied earlier in that block, and each such `if` follows its claim in that
     block, holds no claim, ticket comparison or value put (`handoff_put`, `rput`) and defines
     no variable read outside it), else
-    `Kernel.ticketsWhy`, and one `#lkv_schedules` per input. Lean (`KV/Tickets.lean`)
+    `Kernel.ticketsWhy`, and one `#lkv_schedules` per input (`scripts/lkv.py` runs these in
+    a Lean file of their own, `<variant>.cert.lean`). Lean (`KV/Tickets.lean`)
     evaluates the run again per other claimer of each claimed word, that claimer pinned to the
     compared value, and prints `SCHEDULES <input> certified (<n> runs)` once it has proved
     `KV.TicketsCertified` (every run matches the representative run: specs.md "P0-7"), else

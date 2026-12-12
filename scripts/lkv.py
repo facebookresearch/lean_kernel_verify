@@ -42,7 +42,11 @@ check  the Layer-2 half of `run` on existing KIR files (e.g. tests/lean fixtures
        input (--lean-files input|kir: per input or per KIR for all), all reading the KIR's
        data files, and run --jobs Lean files at a time (default min(8, CPUs)), over the
        inputs of every KIR; a variant's Lean seconds are its files' sum, and a Lean error or
-       timeout of one of its files is the variant's. Each Lean process
+       timeout of one of its files is the variant's. A KIR with representative claims also
+       gets `<variant>.cert.lean`, its certificate commands (ticket, cursor) for all inputs,
+       run beside the others: a timeout or failure of that file leaves the inputs not
+       certified (their PASSes UNDECIDED, as on any uncertified input) and never touches
+       the verdicts. Each Lean process
        evaluates independent parts of an input (CTAs, cluster ledgers) in parallel tasks on
        LKV_LEAN_THREADS threads, default max(2, CPUs // jobs): the CPUs shared among the
        files, and at least two, as lean's elaboration uses a second thread.
@@ -890,13 +894,66 @@ def lean_groups(n, mode, size):
     return [[i] for i in range(n)] if split and n > 1 else [list(range(n))]
 
 
-def run_lean(k, src, lean_dir, stem, group, split, timeout, threads, slots):
+def certificate_text(k, text, failure=None):
+    """The certificate lines (SCHEDULES_LINE, CURSORS_LINE) of KIR `k`'s certificate file
+    output `text`, and for each certificate (`emit_lean.certificate_kinds`) and input with no
+    line there, one that says it is not certified because of `failure` (the file timed out or
+    failed), so that its verdicts are downgraded as for any certificate that does not hold."""
+    lines = [m[0] for m in re.finditer(r"^(?:SCHEDULES|CURSORS) \S+ .*$", text, re.M)]
+    got = {tuple(ln.split(" ", 2)[:2]) for ln in lines}
+    for kind in emit_lean.certificate_kinds(k):
+        for inp in k["case"]["inputs"]:
+            if (kind, inp["name"]) not in got:
+                lines.append(
+                    f"{kind} {inp['name']} not certified: {failure or 'no line in the certificate file'}"
+                )
+    return "".join(ln + "\n" for ln in lines)
+
+
+def run_certs(k, src, lean_dir, stem, timeout, threads, slots):
+    """Write and check the certificate file of KIR `k` (`<stem>.cert.lean`: the certificate
+    commands of all its inputs, `emit_lean.emit` with `certs="only"`; the data files are
+    written already) as `run_lean` checks a Lean file, apart from the verdicts: a timeout or a
+    failure of this file only leaves the inputs not certified (`certificate_text`). Returns
+    the certificate lines, the file, its output and its seconds."""
+    lean = lean_dir / f"{stem}.cert.lean"
+    lean.write_text(emit_lean.emit(k, src, data=stem, certs="only"))
+    res = {"lean": lean}
+    with slots:
+        start = time.time()
+        try:
+            r = subprocess.run(
+                [SKILL / "scripts/run_lean_check.sh", lean],
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                env=dict(os.environ, LKV_LEAN_THREADS=str(threads)),
+            )
+        except subprocess.TimeoutExpired:
+            res["text"] = certificate_text(
+                k, "", f"the certificate file timed out after {timeout} s"
+            )
+            return res
+        res["seconds"] = time.time() - start
+    out = lean.with_suffix(".out")
+    out.write_text(r.stdout + r.stderr)
+    failure = (
+        None
+        if r.returncode == 0
+        else f"the certificate file failed (exit status {r.returncode}; see {out})"
+    )
+    res.update(out=out, text=certificate_text(k, r.stdout + r.stderr, failure))
+    return res
+
+
+def run_lean(k, src, lean_dir, stem, group, split, timeout, threads, slots, cert=None):
     """Write and check the Lean file of KIR `k`'s inputs `group` (`<stem>.lean`, with `split`
     `<stem>.in<i>.lean`; the data files `<stem>.*.lkvd` are written already), lean with `threads`
-    threads once one of `slots` is free. Returns its inputs' results (`parse_lean`) or the
-    error, its output, its seconds and its Lean file."""
+    threads once one of `slots` is free. Returns its inputs' results (`parse_lean`, with the
+    certificate lines of `cert`, the future of `run_certs`, if any) or the error, its output,
+    its seconds and its Lean file."""
     lean = lean_dir / (f"{stem}.in{group[0]}.lean" if split else f"{stem}.lean")
-    lean.write_text(emit_lean.emit(k, src, data=stem, inputs=group))
+    lean.write_text(emit_lean.emit(k, src, data=stem, inputs=group, certs="none"))
     sub = {
         **k,
         "case": {**k["case"], "inputs": [k["case"]["inputs"][i] for i in group]},
@@ -917,8 +974,12 @@ def run_lean(k, src, lean_dir, stem, group, split, timeout, threads, slots):
     out = lean.with_suffix(".out")
     out.write_text(r.stdout + r.stderr)
     res = {"lean": lean, "out": out, "seconds": seconds, "stdout": r.stdout}
+    certs = ""
+    if cert is not None:
+        res["cert"] = cert.result()
+        certs = res["cert"]["text"]
     try:
-        res["inputs"] = parse_lean(r.stdout + r.stderr, sub, r.returncode)
+        res["inputs"] = parse_lean(r.stdout + r.stderr + certs, sub, r.returncode)
     except RuntimeError as e:
         res["error"] = f"{e}; see {out}"
     return res
@@ -933,10 +994,19 @@ def run_inputs(k, path, lean_dir, lean_files, timeout, threads, slots):
     # the kernel's and the inputs' data files (lean/KV/Load.lean), which every Lean file reads
     emit_lean.write_data(k, lean_dir, stem)
     groups = lean_groups(len(k["case"]["inputs"]), lean_files, path.stat().st_size)
-    slots = slots or threading.Semaphore(len(groups))
-    with concurrent.futures.ThreadPoolExecutor(max_workers=len(groups)) as pool:
+    # the certificate commands (`run_certs`) run in a Lean file of their own, beside the checks
+    certs = bool(emit_lean.certificate_kinds(k))
+    slots = slots or threading.Semaphore(len(groups) + certs)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(groups) + certs) as pool:
+        cert = (
+            pool.submit(
+                run_certs, k, path.name, lean_dir, stem, timeout, threads, slots
+            )
+            if certs
+            else None
+        )
         return list(pool.map(lambda g: run_lean(k, path.name, lean_dir, stem, g, len(groups) > 1,
-                                                timeout, threads, slots), groups))  # fmt: skip
+                                                timeout, threads, slots, cert), groups))  # fmt: skip
 
 
 def resolve_locs(inputs, sources):
@@ -987,6 +1057,9 @@ def check_kir(
                      seconds=round(sum(x["seconds"] for x in ran), 1))  # fmt: skip
     if len(runs) > 1:
         entry.update(lean_files=[str(x["lean"]) for x in runs])
+    if cert := next((x["cert"] for x in runs if "cert" in x), None):
+        entry.update(cert_lean=str(cert["lean"]), cert_seconds=round(cert.get("seconds", 0.0), 1),
+                     **({"cert_output": str(cert["out"])} if "out" in cert else {}))  # fmt: skip
     if failed := next((x for x in runs if "error" in x), None):
         return dict(entry, status="lean_error", error=failed["error"])
     inputs = [inp for x in runs for inp in x["inputs"]]

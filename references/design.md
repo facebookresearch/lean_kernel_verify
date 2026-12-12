@@ -228,7 +228,12 @@ UNDECIDED; an instruction without a row of the PTX op table is an error, ERROR).
   (`<variant>.in<i>.lean`, all reading the KIR's data files; `--lean-files input|kir`: per
   input or per KIR for all), so the inputs of a large KIR are checked in parallel processes,
   each holding one input's evaluation, under `--jobs` processes in all; a smaller KIR keeps one
-  file, as a Lean process costs about 0.4 s to start.
+  file, as a Lean process costs about 0.4 s to start. The certificate commands of a KIR with
+  representative claims (`#lkv_schedules`, `#lkv_cursors`; `emit_lean.certificate_kinds`) go
+  to one more file, `<variant>.cert.lean`, run beside those: a certificate may evaluate
+  hundreds of runs, and its timeout or failure only leaves the inputs not certified (lkv.py
+  `run_certs`, `certificate_text`), never the verdicts' file. `emit_lean.py` itself keeps them
+  after the checks in one file (`certs` "inline", as tests/lean/run_all.sh reads them).
 - Verdicts are theorems for each concrete input in the case file (T1: trusts the Lean
   compiler). `#lkv_check` (lean/KV/Command.lean) evaluates the kernel on the input once,
   compiled as `native_decide` compiles its decision, adds the axiom that the evaluation's
