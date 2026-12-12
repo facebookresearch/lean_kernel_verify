@@ -731,6 +731,10 @@ structure RoleTrace where
   invals : Array ((Nat × Nat × Nat) × Loc × Option Loc) := #[]
   /-- KIR change 41: the elements of `metadata_written` tensors its `load`s read (St). -/
   metaReads : Std.HashMap (Nat × Int) Loc := {}
+  /-- Every value the role bound is one the input fixes: no handoff or relay get, take, wait or
+  claim of a sync word (`St.imported`), no load of a `metadata_written` tensor; its events are
+  then certain whatever the other roles do (`withCertainStop`). -/
+  exact : Bool := false
   /-- KIR change 38: the other operand of each ticket comparison the role evaluated, with the
   word of the compared claim (St). -/
   ticketBounds : Array (Word × Int) := #[]
@@ -825,6 +829,9 @@ structure EvalError where
   /-- Raised by a read of a value the witness run does not fix (KIR change 23; `stop` too): a
   `let` binds its variable to no value instead (the role stops where such a value is used). -/
   poisoned : Bool := false
+  /-- A model limit raised after a role stopped at a certain out-of-bounds access: that access
+  and the role's context (`withCertainStop`), P0-1's certain counterexample (Check.lean). -/
+  certainStop : Option (TEvent × String) := none
 
 /-! ## Evaluation monad -/
 
@@ -902,6 +909,9 @@ structure St where
   /-- KIR change 41: the (tensor, element offset) pairs the role's `load`s of
   `metadata_written` tensors read, with the loc of the first such read of each (`RoleTrace`). -/
   metaReads : Std.HashMap (Nat × Int) Loc := {}
+  /-- The role bound a value the input alone does not fix: a handoff get, a relay get, a take or
+  wait of a sync word, a claim (`RoleTrace.exact`). -/
+  imported : Bool := false
   /-- KIR change 26: the mbarrier objects of the issuing CTA (`Slot.obj`) the role invalidated
   (`mbarrier.inval`) and has not initialized again since, with the loc of the inval. -/
   invalid : Std.HashMap (Nat × Nat × Nat) Loc := {}
@@ -1677,7 +1687,7 @@ def execEvent : Event → M Unit
       (st.records[((chan, i), s'.key, k')]?).map fun v => (s', k', v)
     match got with
     | some (s', k', v) =>
-      set { st with env := st.env.insert var ⟨32, BitVec.ofInt 32 v⟩ }
+      set { st with env := st.env.insert var ⟨32, BitVec.ofInt 32 v⟩, imported := true }
       emit loc (.handoff chan i s' k')
     | none =>
       let h := (← read).host
@@ -1712,7 +1722,7 @@ def execEvent : Event → M Unit
     if ((← read).host.puts[(w, t)]?).isSome && start.isSome && known.isNone then
       throwK loc .limit s!"tagged word {tensor}[{w.e}]: its start value and a store both carry tag {t}, with different values"
     match known, var with
-    | some (some v), some (x, wd) => modify fun st => { st with env := st.env.insert x ⟨wd, BitVec.ofInt wd v⟩ }
+    | some (some v), some (x, wd) => modify fun st => { st with env := st.env.insert x ⟨wd, BitVec.ofInt wd v⟩, imported := true }
     | some none, some (x, _) =>
       let why := s!"tagged word {tensor}[{w.e}]: the store of tag {t} carries data, not the integer this take's value is used as"
       modify fun st => { st with env := st.env.erase x, poison := st.poison.insert x why }
@@ -1751,7 +1761,7 @@ def execEvent : Event → M Unit
     set { st with claims := st.claims.insert w (k + 1), claimed := st.claimed.push (w, old, add),
                   claimWords := if st.claimWords.contains w then st.claimWords else st.claimWords.push w,
                   env := st.env.insert var ⟨wd, BitVec.ofInt wd old⟩, poison := st.poison.erase var,
-                  claimWordOf := st.claimWordOf.insert var w }
+                  claimWordOf := st.claimWordOf.insert var w, imported := true }
     emit loc (.gclaim w add (some old))
   | .rput chan ord field v loc => do
     let o ← evalInt loc ord
@@ -1766,7 +1776,8 @@ def execEvent : Event → M Unit
     let o ← evalInt loc ord
     let st ← get
     match st.relay[(chan, o, field)]? with
-    | some x => set { st with env := st.env.insert var ⟨wd, BitVec.ofInt wd x⟩, poison := st.poison.erase var }
+    | some x => set { st with env := st.env.insert var ⟨wd, BitVec.ofInt wd x⟩, poison := st.poison.erase var,
+                              imported := true }
     | none =>
       -- unwritten: an error only where the value is used (a speculated load's is not); a
       -- putter of the channel blocked at a take never writes it: the use blocks this role too
@@ -1803,7 +1814,8 @@ def execEvent : Event → M Unit
               stop := true, why := .blocked loc, blocked := true, kind := .limit }
     | [x] =>
       emit loc (.gtake w (some x))
-      modify fun st => { st with env := st.env.insert var ⟨wd, BitVec.ofInt wd x⟩, poison := st.poison.erase var }
+      modify fun st => { st with env := st.env.insert var ⟨wd, BitVec.ofInt wd x⟩, poison := st.poison.erase var,
+                                 imported := true }
     | _ => unknown "several values pass the spin's test: which one it reads depends on the schedule"
   | .gdirty tensor idx loc => do
     let w ← wordOf loc tensor (← evalInt loc idx)
@@ -1954,7 +1966,8 @@ def runRoleRun (h : Host) (pid : Nat × Nat × Nat) (ri : Nat) (role : Role) (ra
   let trace (s : St) (stopped : Bool) (why : StopWhy) (blocked : Bool) : RoleTrace :=
     { role := ri, events := s.trace, stopped, why, claimed := s.claimed, puts := s.puts,
       claimWords := s.claimWords, blocked, stores := s.stores, dirty := s.dirty, placed := s.placed,
-      invals := s.invals, metaReads := s.metaReads, ticketBounds := s.ticketBounds }
+      invals := s.invals, metaReads := s.metaReads, ticketBounds := s.ticketBounds,
+      exact := !s.imported && s.metaReads.isEmpty }
   match runM h pid role true (execBlock role.body) rank records cta relay prof ref with
   | .ok () s => { trace := .ok (trace s false .metaOob false), records := s.records, relay := s.relay,
                   evals := s.evals, profLoc := s.profLoc }
@@ -2324,6 +2337,25 @@ def Host.pidAt (h : Host) (ci : Nat) : Nat × Nat × Nat :=
   let (gx, gy, _) := h.grid
   (ci % gx, (ci / gx) % gy, ci / (gx * gy))
 
+/-- A role that stopped at a certain out-of-bounds access: a `metaOob` or `syncOob` event ends
+its trace and every value it bound is one the input fixes (`RoleTrace.exact`), so that access
+happens whatever the other roles do. -/
+def RoleTrace.certainOob (t : RoleTrace) : Option TEvent :=
+  if !(t.stopped && t.exact && t.why == .metaOob) then none else
+  t.events.back?.filter fun x => match x.ev with
+    | .metaOob .. | .syncOob .. => true
+    | _ => false
+
+/-- The model limit `e` raised in a CTA after a role of `traces` (`ctx`: its context) stopped at
+a certain out-of-bounds access (`RoleTrace.certainOob`): `e` carrying that access
+(`EvalError.certainStop`), which stays P0-1's certain counterexample while the limit leaves the
+other specs undecided (Check.lean `report`); any other error as it is. -/
+def withCertainStop (traces : Array (RoleTrace × String)) (e : EvalError) : EvalError :=
+  if e.kind != .limit || e.certainStop.isSome then e else
+  match traces.findSome? fun (t, ctx) => (t.certainOob).map (·, ctx) with
+  | some c => { e with certainStop := some c }
+  | none => e
+
 /-- Evaluate every role of CTA number `ci` (linear, x fastest), its roles in `order` with the
 CTA's handoff records and relay slots carried from role to role, each run made by `run` (role
 index, role, the records and relay slots at its start; `runRoleRun` for `evalCta`, a timed one in
@@ -2339,7 +2371,8 @@ def evalCtaWith {m : Type → Type} [Monad m] (h : Host) (order : List Nat) (ci 
     if let some role := roles[ri]? then
       let rr ← (run ri role records relay : m RoleRun)
       match rr.trace with
-      | .error e => throw e
+      | .error e =>
+        throw (withCertainStop (traces.map fun t => (t, s!"cta {pidStr pid} role {(roles[t.role]?.map (·.name)).getD "?"}")) e)
       | .ok t =>
         traces := traces.set! ri t
         records := rr.records
@@ -2396,7 +2429,10 @@ def evalAllAsync (h : Host) (order : List Nat) (isPutter : Nat → Bool) (ref : 
           if let some role := roles[ri]? then
             let rr := runRoleRun h pid ri role (h.rankOf pid) records ci relays[j]! (ref := ref)
             match rr.trace with
-            | .error e => throw e
+            | .error e =>
+              let named := (traces.zip cs).flatMap fun (ts, c) => ts.map fun t =>
+                (t, s!"cta {pidStr (h.pidAt c)} role {(roles[t.role]?.map (·.name)).getD "?"}")
+              throw (withCertainStop named e)
             | .ok t =>
               traces := traces.modify j (·.set! ri t)
               records := rr.records

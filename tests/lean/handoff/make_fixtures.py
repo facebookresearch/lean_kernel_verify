@@ -101,6 +101,54 @@ FIX["chain"] = kernel(
     [inp("ordered", N=4, MODE=0), inp("value_oob", N=4, MODE=1)],
 )  # fmt: skip
 
+
+# A putter that stops at a certain out-of-bounds read: prod loads m[i] (4 elements; i = 4 with
+# MODE 1, 0 otherwise) before its put of A, then arrives; cons reads A after its wait and
+# stores x at it. MODE 1: prod stops at the read, so cons's read has no record (a limit), but
+# the read is certain (prod bound only values the input fixes): P0-1 FAIL, the other specs
+# undecided. putter_oob_get: prod first reads B, which feed puts (a value of another role), and
+# loads m[4 + B - B]: the same read, no longer certain (a limit, every spec undecided).
+def putter_oob(name, oob, imported):
+    i = (
+        {"e": "select", "c": mode(1), "a": c(4), "b": c(0), "w": 32}
+        if not imported
+        else b("add", c(4), b("sub", var("z"), var("z")))
+    )
+    feed = [role("feed", 1, [put("B", c(3), "po.py:2"), arrive("full_b", "po.py:3")])]
+    first = (
+        [wait("full_b", c(0), "po.py:9"), get("B", "z", "po.py:9")] if imported else []
+    )
+    k = kernel(
+        name, ["MODE"], [("full", 1), ("full_b", 1)],
+        [*(feed if imported else []),
+         role("prod", 1, [*first,
+                          {"op": "let", "var": "y", "expr": {"e": "load", "tensor": "m", "index": [i], "w": 32},
+                           "loc": "po.py:10"},
+                          put("A", b("add", var("y"), c(1)), "po.py:11"),
+                          arrive("full", "po.py:12")]),
+         role("cons", 1, [wait("full", c(0), "po.py:20"), get("A", "v", "po.py:21"),
+                          gstore("x", var("v"), "po.py:22")])],
+        [{**inp(n, MODE=m), "metadata": {"m": [0, 1, 2, 3]}, "intended_writes": {"x": "unchecked"}}
+         for m, n in oob])  # fmt: skip
+    k["tensors"].append(
+        {
+            "name": "m",
+            "kind": "global",
+            "elem_bytes": 4,
+            "shape": [c(4)],
+            "strides": [c(1)],
+            "segments": None,
+            "role": "input",
+            "metadata": True,
+        }
+    )
+    k["tensors"][0].update(shape=[c(4)], role="output")
+    return k
+
+
+FIX["putter_oob"] = putter_oob("putter_oob", [(0, "in_bounds"), (1, "oob")], False)
+FIX["putter_oob_get"] = putter_oob("putter_oob_get", [(0, "oob_after_get")], True)
+
 # A role that reads its own channel: sched puts C, arrives on full (count 1, its own arrive
 # completes the phase), waits on it and reads C, as cons does; cons releases empty, which sched
 # waits on before its next put. own_after_put: sched puts C again before its own read, which

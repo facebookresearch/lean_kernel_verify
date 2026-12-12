@@ -1236,6 +1236,12 @@ def tally(variants):
         for inp in v.get("inputs", []):
             if inp["eval_error"]:
                 evals[inp["eval_kind"]] += 1
+                # a model limit after a role's certain out-of-bounds access keeps that
+                # access as P0-1's certain violation (Lean `EvalError.certainStop`)
+                if inp["eval_kind"] == "limit":
+                    for label, s in inp["specs"].items():
+                        if s["outcome"] == "FAIL":
+                            fails[label] += 1
                 continue
             for label, s in inp["specs"].items():
                 if s["verdict"] == "INCONSISTENT":
@@ -1511,7 +1517,9 @@ def md_findings(variants, kind, title, intro, labels=None, keep=None, level="###
 
 
 def failing(inp, s):
-    return s["outcome"] == "FAIL" and not inp["eval_error"]
+    """A certain violation: a FAIL with no evaluation error, or with a model limit after a
+    role's certain out-of-bounds access (P0-1, Lean `EvalError.certainStop`)."""
+    return s["outcome"] == "FAIL" and inp["eval_kind"] in (None, "limit")
 
 
 def refuted_open(inp, s):
@@ -1625,7 +1633,8 @@ def md_gaps(variants, no_verdicts, labels=None, title="## UNDECIDED", sub="###")
             f"{sub} Evaluation stopped at a limit of the model",
             "",
             "No spec of the input is decided (e.g. a division by zero: the GPU computes an",
-            "unspecified value, which the kernel may never use).",
+            "unspecified value, which the kernel may never use), but P0-1 where a role stopped",
+            "at a certain out-of-bounds access before the limit (listed under FAIL).",
             "",
             *limit,
             "",

@@ -1614,3 +1614,9 @@ First public release.
   constant chunk of whole elements (the rows a tile holds times its row bytes), is that
   many copies of the chunk in a KIR loop; beside handoff channels it misses them under a
   KIR assume. It was refused (`tests/ptx/test_tma.py` `Bulk.test_g2s_of_chunks`).
+- Lean: a model limit no longer hides a certain out-of-bounds access. When a role stopped at
+  an out-of-bounds metadata load or sync access, having bound only values the input fixes
+  (`RoleTrace.exact`), a later limit in its CTA (a reader's handoff get the stopped putter
+  never recorded) keeps P0-1's FAIL with that access as its counterexample; the other specs
+  stay undecided as before (`references/specs.md` "Evaluation errors";
+  `tests/lean/handoff` `putter_oob`, `putter_oob_get`).

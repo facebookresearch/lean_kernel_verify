@@ -89,7 +89,10 @@ def evalAllRef (h : Host) (order : List Nat) : Except EvalError (Array CtaTrace)
         for ri in order do
           if let some role := roles[ri]? then
             let rr := runRoleRun h (x, y, z) ri role rank records cta relay (ref := true)
-            let t ← rr.trace
+            let t ← match rr.trace with
+              | .ok t => pure t
+              | .error e => throw (withCertainStop (traces.map fun t =>
+                  (t, s!"cta {pidStr (x, y, z)} role {(roles[t.role]?.map (·.name)).getD "?"}")) e)
             traces := traces.set! ri t
             records := rr.records
             -- a putter blocked at a take never writes its later slots
@@ -114,7 +117,8 @@ def sameCta (a b : CtaTrace) : Bool :=
 
 def sameError (x y : EvalError) : Bool :=
   x.msg == y.msg && x.loc == y.loc && x.context == y.context && x.kind == y.kind &&
-  x.stop == y.stop && x.why == y.why && x.blocked == y.blocked
+  x.stop == y.stop && x.why == y.why && x.blocked == y.blocked &&
+  (x.certainStop.map fun (e, c) => (e.loc, c)) == (y.certainStop.map fun (e, c) => (e.loc, c))
 
 /-- Spec `s`'s result on `r` as the report computed it before the shared analyses: every
 analysis from scratch, the verdict by `decide (s.Holds r)`. -/

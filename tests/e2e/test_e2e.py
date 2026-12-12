@@ -303,6 +303,26 @@ EVAL_ERRORS = {
         "the case or LKV needs a fix: no spec is decided on this input",
     ),
 }
+# A model limit after a role's certain out-of-bounds load (Lean `EvalError.certainStop`):
+# P0-1 FAILs with the load, the other specs are undecided.
+CERTAIN_STOP = (
+    "== k / input a\nevaluation error (model limit): k.py:9: cta (0,0,0) role c: handoff A: its "
+    "putter role recorded no value at its arrive 1 on full[0] (a limit of the model: no spec but "
+    "P0-1 is decided on this input, whose certain counterexample an earlier role's out-of-bounds "
+    "access gives)\n"
+    + "".join(f"{label} {lkv_py.TITLES[label]}: FAIL\n" for label in SPECS).replace(
+        "in bounds: FAIL\n",
+        "in bounds: FAIL\n  k.py:5: cta (0,0,0) role p: load m[4] outside the metadata tensor "
+        "(shape [4]): an out-of-bounds global read, by a role whose values the input fixes, "
+        "so certain\n",
+    )
+    + "".join(f"VERDICT a {label} FAIL\n" for label in SPECS)
+    + "".join(f"UNDECIDED a {label}\n" for label in SPECS if label != "P0-1")
+    + "".join(
+        REFUTATION.replace("coverage", spec)
+        for spec in ("bounds", "tripCount", "coverage", "barrier", "maskElision")
+    )
+)
 # LEAN_OUT as `#lkv_check` prints it (lean/KV/Command.lean): no refuted theorem, one THEOREM
 # line per spec (the negation of P0-3's `KV.Holds` is proved), exit status 0.
 THEOREMS = "".join(
@@ -761,6 +781,22 @@ class Unit(unittest.TestCase):
                 "case or LKV needs a fix)"
             ],
         )
+
+    def test_certain_access_before_a_limit_fails_p0_1(self):
+        # a model limit whose input keeps P0-1's certain counterexample: P0-1 FAIL (counted
+        # and listed as a certain violation), the other specs UNDECIDED, exit status 1
+        (inp,) = lkv_py.parse_lean(CERTAIN_STOP, ONE_INPUT, 1)
+        self.assertEqual(inp["eval_kind"], "limit")
+        self.assertEqual({k: s["outcome"] for k, s in inp["specs"].items()},
+                         {"P0-1": "FAIL", **{k: "UNDECIDED" for k in SPECS if k != "P0-1"}})  # fmt: skip
+        report = self.report(CERTAIN_STOP, 1)
+        self.assertEqual(lkv_py.exit_status(report), 1)
+        res = lkv_py.result(report)
+        self.assertEqual(res["fail"], ["2 certain violation(s) (P0-1: 2)"])
+        md = markdown(report)
+        self.assertIn("## Result: FAIL (exit status 1)", md)
+        fail = md.split("## FAIL\n")[1].split("\n## ")[0]
+        self.assertIn("load m[4] outside the metadata tensor", fail)
 
     def test_report_shows_the_frontend_environment(self):
         env = env_section(markdown(self.report(LEAN_OUT, 1, env=ENV)))

@@ -55,3 +55,10 @@ async_relay_own           own_late         UNDECIDED UNDECIDED UNDECIDED UNDECID
 async_relay_ring          ring             PASS PASS PASS PASS PASS
 async_relay_ring          wrong_elem       UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED
 async_relay_ring          put_first        UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED
+# putter_oob: prod stops at a certain out-of-bounds load (oob), before its put: cons's read has
+# no record (a limit) but P0-1 FAILs with the load, the other specs stay undecided; in_bounds is
+# the control. putter_oob_get: the same load after prod read another role's value: not certain,
+# every spec undecided.
+putter_oob                in_bounds        PASS PASS PASS PASS PASS
+putter_oob                oob              FAIL UNDECIDED UNDECIDED UNDECIDED UNDECIDED
+putter_oob_get            oob_after_get    UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED

@@ -383,7 +383,22 @@ where
   failed (ss : List SpecId) (k : Kernel) (i : Input) (e : EvalError) : Report :=
     { kernel := k.kernel, input := i, error := some e, summary := "",
       results := ss.map fun s =>
-        { spec := s, holds := false, issues := #[], notes := #[], certain := e.kind == .kernel } }
+        match s, e.certainStop with
+        | .bounds, some (ev, ctx) =>
+          -- a role's certain out-of-bounds access before the limit (`withCertainStop`)
+          { spec := s, holds := false, issues := #[stopIssue k ev ctx], notes := #[], certain := true }
+        | _, _ => { spec := s, holds := false, issues := #[], notes := #[], certain := e.kind == .kernel } }
+  /-- The P0-1 counterexample of a certain out-of-bounds access `ev` that stopped a role
+  (`EvalError.certainStop`), as `Bounds.oobIssues` words it. -/
+  stopIssue (k : Kernel) (ev : TEvent) (ctx : String) : Issue :=
+    let name (t : Nat) : String := ((k.tensors[t]?).map (·.name)).getD "?"
+    let msg := match ev.ev with
+      | .metaOob t idx shape =>
+        s!"load {name t}{idx.toList} outside the metadata tensor (shape {shape.toList}): an out-of-bounds global read, by a role whose values the input fixes, so certain; the role stops there, so a later limit of the model leaves the other specs undecided"
+      | .syncOob t idx =>
+        s!"sync access {name t}[{idx}] outside the sync tensor: an out-of-bounds global access, by a role whose values the input fixes, so certain; the role stops there, so a later limit of the model leaves the other specs undecided"
+      | _ => "an out-of-bounds access"
+    { loc := ev.loc, context := ctx, msg }
   /-- The report of a run from the shared analyses `sh` (`Shared.of r`). -/
   reportRun (kind : Nat) (specs : List SpecId) (k : Kernel) (i : Input) (r : Run) (sh : Shared) : Report :=
     let stops := r.stops
@@ -450,7 +465,10 @@ def Report.render (rep : Report) : String := Id.run do
     (if flags.isEmpty then "" else s!" (flags {", ".intercalate flags})")]
   match rep.error with
   | some e =>
-    out := out.push s!"evaluation error ({e.kind.label}): {if e.loc.isEmpty then "?" else e.loc}: {e.context}: {e.msg} ({e.kind.consequence})"
+    let consequence := if e.kind == .limit && e.certainStop.isSome
+      then "a limit of the model: no spec but P0-1 is decided on this input, whose certain counterexample an earlier role's out-of-bounds access gives"
+      else e.kind.consequence
+    out := out.push s!"evaluation error ({e.kind.label}): {if e.loc.isEmpty then "?" else e.loc}: {e.context}: {e.msg} ({consequence})"
   | none => out := out.push rep.summary
   let mut verdicts := #[]
   let mut noteCounts := #[]

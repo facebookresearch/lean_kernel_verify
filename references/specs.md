@@ -1676,7 +1676,14 @@ no counterexample is listed. The error's kind (`Eval.lean` `ErrKind`, printed as
   putter's next put not ordered after the get; for a ring, change 22, of the element
   the get reads); an element of a `metadata_written` tensor that a `load` read and that
   a write or sync event of the launch names (kir.md change 41: its contents need not be
-  what the kernel read).
+  what the kernel read). One exception to "no spec is decided": a role of the same CTA
+  (of the cluster, with asynchronous handoff puts) evaluated before the limit stopped at
+  an out-of-bounds metadata `load` or sync access, and every value it bound is one the
+  input fixes (no handoff or relay get, no take, wait or claim of a sync word, no load of a
+  `metadata_written` tensor: `RoleTrace.exact`). That access happens whatever the other
+  roles do, so P0-1 FAILs with it as its counterexample (`EvalError.certainStop`,
+  `withCertainStop`; e.g. the reader's limit is the record the stopped putter never made)
+  and the other specs stay undecided.
 - `unexpected`: the case or LKV must be fixed, so no spec is decided and it is
   an ERROR: a `while` exceeding `max_iters` (a hang of the kernel, or a budget
   too small for the input), an in-extent metadata `load` at a negative offset
