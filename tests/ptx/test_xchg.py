@@ -356,6 +356,83 @@ $L:
         self.check(go(body), [META[(t + 1) % 64] for t in range(64)])
 
 
+# smem word tid = meta[tid]; bar.sync; ldmatrix .m8n8.{num} with the row address of lane r
+# smem + 16 * ((r + 1) % 8) + 128 * (r / 8 % 2) + 256 * (warp % 2): lane l of warp w gets
+# in destination j the word 64 (w % 2) + 32 (j % 2) + 4 ((l / 4 + 1) % 8) + l % 4 (row
+# l / 4 of matrix j, addressed by lane 8 j + l / 4)
+MATRIX = """
+    shl.b32 %r3, %r1, 2;
+    add.s32 %r4, %r30, %r3;
+    st.shared.b32 [%r4], %r2;
+    bar.sync 0;
+    and.b32 %r10, %r1, 31;
+    shr.u32 %r11, %r1, 5;
+    and.b32 %r25, %r11, 1;
+    add.s32 %r12, %r10, 1;
+    and.b32 %r13, %r12, 7;
+    shl.b32 %r14, %r13, 4;
+    shr.u32 %r15, %r10, 3;
+    and.b32 %r16, %r15, 1;
+    shl.b32 %r17, %r16, 7;
+    add.s32 %r18, %r14, %r17;
+    shl.b32 %r19, %r25, 8;
+    add.s32 %r20, %r18, %r19;
+    add.s32 %r21, %r30, %r20{off};
+    {pred}ldmatrix.sync.aligned.m8n8.{num}.shared.b16 {dst}, [%r21];
+"""
+
+
+def matrix_word(t, j):
+    w, ln = divmod(t, 32)
+    return 64 * (w % 2) + 32 * (j % 2) + 4 * ((ln // 4 + 1) % 8) + ln % 4
+
+
+def matrix(num="x1", dst="{%r9}", off="", pred=""):
+    return MATRIX.format(num=num, dst=dst, off=off, pred=pred)
+
+
+class Matrices(unittest.TestCase):
+    # ldmatrix reads of exchanged words (xchg.load_matrix): lane l of each warp receives
+    # word l % 4 of the row lane 8 j + l / 4 addresses, for each matrix j
+    def test_rows_of_other_lanes(self):
+        meta = [(5 * n + 3) % 128 for n in range(128)]
+        f = go(LOAD + matrix() + SCATTER, threads=128)
+        self.assertEqual(f.refusals, [])
+        self.assertEqual(kir_errors(f), [])
+        got = sorted(flat(stores(f, meta=meta)))
+        self.assertEqual(got, sorted(meta[matrix_word(t, 0)] for t in range(128)))
+
+    def test_two_and_four_matrices(self):
+        meta = [(5 * n + 3) % 128 for n in range(128)]
+        for num, regs in (("x2", 2), ("x4", 4)):
+            dst = "{" + ", ".join(f"%r{40 + j}" for j in range(regs)) + "}"
+            last = f"%r{40 + regs - 1}"
+            f = go(LOAD + matrix(num, dst) + f"    mov.b32 %r9, {last};\n" + SCATTER,
+                   threads=128)  # fmt: skip
+            self.assertEqual(f.refusals, [], num)
+            got = sorted(flat(stores(f, meta=meta)))
+            want = sorted(meta[matrix_word(t, regs - 1)] for t in range(128))
+            self.assertEqual(got, want, num)
+
+    def test_refusals(self):
+        # transposed (no exchange read in the kernel: no retry), some lanes of a warp only,
+        # a row address off 16 bytes, a write of a read word by another thread before a
+        # barrier: data, as before
+        for body, why in (
+            (matrix().replace(".m8n8.x1.", ".m8n8.x1.trans."), "data value from ldmatrix"),
+            (matrix(pred="@%p9 ").replace(
+                "    bar.sync 0;", "    bar.sync 0;\n    mov.b32 %r9, 0;\n    setp.lt.u32 %p9, %r1, 16;"),
+             NOT_CARRIED),
+            (matrix(off=", 4").replace("add.s32 %r21, %r30, %r20, 4;",
+                                       "add.s32 %r22, %r30, %r20;\n    add.s32 %r21, %r22, 4;"),
+             NOT_CARRIED),
+            (matrix() + "    st.shared.b32 [%r30+4], %r2;\n", "may race a read by another thread"),
+        ):  # fmt: skip
+            f = go(LOAD + body + SCATTER, threads=128)
+            self.assertEqual(len(f.refusals), 1, (body, f.refusals))
+            self.assertIn(why, f.refusals[0]["msg"])
+
+
 class Refusals(unittest.TestCase):
     def refused(self, body, why=NOT_CARRIED, threads=64, **pol):
         f = go(body, threads=threads, **pol)

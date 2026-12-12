@@ -51,6 +51,12 @@ by thread (State, one per role translation):
   written by that thread or before a barrier of the role: then its destination holds
   the recorded value in each thread (one expression if all threads read the same, else a
   table over the lanes or threads, as a shuffle's result), else it is data as before;
+  an `ldmatrix .m8n8.x{1,2,4}.shared.b16` (not `.trans`) reads in each lane, for each
+  matrix j, the 32-bit word 4 (l % 4) bytes into the 16-byte row that lane 8j + l / 4 of
+  its warp addresses (PTX ISA: lane l holds elements 2 (l % 4) and 2 (l % 4) + 1 of row
+  l / 4), the same way, when every lane of each warp runs it or none does (an .aligned
+  instruction) and every such row address is a constant 16-byte-aligned offset per thread
+  (load_matrix);
 * a write of an element that another thread read since the last barrier (a
   write-after-read race: the read may see the new value) refuses the variant;
 * a uniform `if` (and a warp-specialize worker's gated region) runs each arm on its own
@@ -1083,6 +1089,70 @@ def load(tr, i) -> bool:
         v = _table(tr, vals)
         rw = _reg_width(tr.k.fn.regs.get(reg, "b32"))
         tr.write(reg, E.ext(v, rw, signed) if rw > bits else v)
+    return True
+
+
+_LDMATRIX = re.compile(r"ldmatrix\.sync\.aligned\.m8n8\.x([124])\.shared\.b16")
+
+
+def load_matrix(tr, i) -> bool:
+    """An ldmatrix .m8n8.x{1,2,4}.shared.b16, not .trans (Translator.execute): each of a
+    warp's first 8, 16 or 32 lanes gives the address of one 16-byte row, 8 per matrix, and
+    lane l receives in destination j the 32-bit word at offset 4 * (l % 4) of row l // 4 of
+    matrix j, the row lane 8j + l // 4 addresses (PTX ISA, ldmatrix: elements 2(l % 4) and
+    2(l % 4) + 1 of that row, the lower in the lower half). An .aligned instruction: every
+    lane of a warp runs it or none does, which every thread's run must show; every row
+    address must be a constant 16-byte-aligned offset per thread. Its destinations then hold
+    the values the exchanges give each lane for those words, as a ld.shared.b32 of them by
+    the lane (load: recorded for the races and the check after all roles), else (and for a
+    word one role part took over at a split point: seed) False, nothing set."""
+    st = tr.xs
+    m = _LDMATRIX.fullmatch(i.opcode)
+    mem = next((x for x in i.operands if x[0] == "mem"), None)
+    if tr.xs_trial or m is None or mem is None:
+        return False
+    dst = i.operands[0]
+    regs = [
+        x[1] if x[0] == "reg" else None for x in (dst[1] if dst[0] == "vec" else (dst,))
+    ]
+    place = _place(tr, mem)
+    runs = _runs(tr)
+    if len(regs) != int(m[1]) or None in regs or place is None:
+        return False
+    if any(set(runs[w : w + 32]) not in ({0}, {1}) for w in range(0, len(runs), 32)):
+        return False
+    region, offs = place
+    words: list = []  # per destination, the offset each thread reads (None: it does not run)
+    for j in range(len(regs)):
+        at = []
+        for t, r in enumerate(runs):
+            row = offs[t - t % 32 + 8 * j + t % 32 // 4] if r else 0
+            if row is None or row % 16:
+                return False
+            at.append(row + 4 * (t % 4) if r else None)
+        words.append(at)
+    got = []
+    for reg, at in zip(regs, words):
+        vals = [
+            E.const(0, 32) if x is None else st.read(region, x, 32, t)
+            for t, x in enumerate(at)
+        ]
+        if any(v is None for v in vals) or any(
+            (region, x + b) in st.seeded for x in at if x is not None for b in range(4)
+        ):
+            return False
+        got.append((reg, vals))
+    fence = None if tr.loops else st.fence  # (the barrier before the read: _aligned)
+    for at in words:
+        xs = [x for x in at if x is not None]
+        for t, x in enumerate(at):
+            if x is not None:
+                st.note(region, x, 32, t)  # (later writes race it)
+        first = min((st.stored.get((region, x + b), 0) for x in xs for b in range(4)),
+                    default=0)  # fmt: skip
+        st.used.update((region, x, 4, first, tr.forks, fence) for x in xs)
+    for reg, vals in got:
+        tr.write(reg, _table(tr, vals))
     return True
 
 

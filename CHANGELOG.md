@@ -6,6 +6,13 @@ All notable changes to this project are documented in this file.
 
 First public release.
 
+- PTX translation: an `ldmatrix .m8n8.x{1,2,4}.shared.b16` read of exchanged shared memory
+  gives each lane its words, as a `ld.shared` of them would (frontend_ptx.md, "Exchanges"):
+  lane l of each warp gets, for each matrix j, word l % 4 of the row lane 8j + l / 4
+  addresses. Before, its result was data, so a predicate or address computed from it
+  refused the variant; a kernel whose only shared-memory reads are `ldmatrix` is now also
+  translated again with the exchanges. A `.trans` form, a warp that runs it in part and a
+  row address that is not a constant 16-byte-aligned offset per thread stay data.
 - PTX translation: a shared-memory address swizzled by a term with one value per thread
   (read through the thread's warp and lane only, e.g. a tile row from the warp index through
   LLVM's `x srem 8` idiom) is exact when every thread's value has no bit at or above the

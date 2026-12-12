@@ -3524,6 +3524,11 @@ class Translator:
 
                 if xchg.load(self, i):
                     return
+            if mn.startswith("ldmatrix") and self.xs is not None:
+                from . import xchg  # (it imports this module)
+
+                if xchg.load_matrix(self, i):
+                    return
             if mn == "setp.f" and self._float_compare(i):
                 return
             kind = (

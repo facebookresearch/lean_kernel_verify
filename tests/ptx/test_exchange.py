@@ -722,6 +722,29 @@ class OtherRoles(unittest.TestCase):
         near = SPLIT.format(write="    st.shared.b32 [%r5+8], %r1;\n")
         self.assertIn(REFUSED, refusal(run(near, family="cute", threads=64)))
 
+    def test_another_part_writes_matrix_rows(self) -> None:
+        # the same with the reads an ldmatrix (rows of 16 bytes at smem + 16 r + 128 w:
+        # lane l of warp w reads word 32 w + l, its own): warp 1's write of smem + 512
+        # misses every row; one of smem + 8 meets warp 0's row 0, read through an exchange
+        mat = ("    and.b32 %r60, %r1, 7;\n    shl.b32 %r61, %r60, 4;\n"
+               "    shr.u32 %r62, %r1, 5;\n    shl.b32 %r63, %r62, 7;\n"
+               "    add.s32 %r64, %r61, %r63;\n    add.s32 %r65, %r5, %r64;\n"
+               "    ldmatrix.sync.aligned.m8n8.x1.shared.b16 {{%r10}}, [%r65];\n")  # fmt: skip
+        text = SPLIT.replace(LOAD, mat)
+        far = text.format(write="    st.shared.b32 [%r5+512], %r1;\n")
+        f = run(far, family="cute", threads=64)
+        self.assertEqual((f.refusals, kir_errors(f)), ([], []))
+        for role in (0, 1):
+            got = sorted(o for t in evaluate(f, {"n": N}, role=role) if t[0] == "gstore"
+                         for o in t[2] if o < 1024)  # fmt: skip
+            self.assertEqual(
+                got, sorted(t + N for t in range(32 * role, 32 * role + 32))
+            )
+        near = text.format(write="    st.shared.b32 [%r5+8], %r1;\n")
+        self.assertIn(
+            "data value from ldmatrix", refusal(run(near, family="cute", threads=64))
+        )
+
     def test_a_write_without_static_bounds(self) -> None:
         # warp 1 writes at an offset carried through a loop (no static bounds): the
         # exchange stays, warp 1's write under a KIR assume that it misses its bytes

@@ -343,13 +343,18 @@ def _relayed(ptx_text, entry, launch_records, pol, module) -> Facts:
 
 
 def _exchanges(module, entry: str) -> bool:
-    """The entry has a ld.shared some exchange may give (xchg.py): an integer one."""
+    """The entry has a shared-memory read some exchange may give (xchg.py): an integer
+    ld.shared or an ldmatrix .m8n8.x{1,2,4}.shared.b16."""
     try:
         fn = module.function(entry)
     except KeyError:
         return False
-    return any(re.fullmatch(r"ld\.shared(\.v[24])?\.[bsu](8|16|32|64)", i.opcode)
-               for i in fn.instructions())  # fmt: skip
+    return any(_EXCHANGE_READ.fullmatch(i.opcode) for i in fn.instructions())
+
+
+_EXCHANGE_READ = re.compile(
+    r"ld\.shared(\.v[24])?\.[bsu](8|16|32|64)|ldmatrix\.sync\.aligned\.m8n8\.x[124]\.shared\.b16"
+)
 
 
 # A refusal of a data value at a root (interp.DataRoot's message, slice soundness).

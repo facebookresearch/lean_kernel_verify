@@ -750,7 +750,12 @@ memory thread by thread (`xchg.py`):
   width, part of a wider one, or narrower ones in a row: little-endian), written by that
   thread or before a barrier of the role: one expression if every thread reads the same,
   else a table over the lanes or threads (a shuffle's form). Else its destination is
-  data, as before;
+  data, as before. An `ldmatrix.sync.aligned.m8n8.x{1,2,4}.shared.b16` (not `.trans`)
+  reads the same way in lane l of each warp, for matrix j, the 32-bit word 4 (l % 4)
+  bytes into the 16-byte row lane 8j + l / 4 of the warp addresses (PTX ISA, ldmatrix:
+  lane l holds elements 2 (l % 4) and 2 (l % 4) + 1 of row l / 4), provided every lane of
+  each warp runs it or none does (it is .aligned; a warp that runs it in part is undefined)
+  and every such row address is a constant 16-byte-aligned offset per thread;
 * a write of an element another thread read since the last barrier (a write-after-read
   race) refuses the variant; only a read the exchanges gave a value counts (a racing
   write cannot make data wrong);
