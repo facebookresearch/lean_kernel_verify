@@ -2076,16 +2076,30 @@ partial def relayChans (get : Bool) (ss : List Stmt) : List String :=
     | .«if» _ t e _ => relayChans get t ++ relayChans get e
     | _ => []) []
 
-/-- The order the roles of a CTA run in: the handoff plan's (`handoffPlan`: handoff putters
-first), the roles that put relay slots moved before the others; malformed if that breaks the
-plan. -/
+/-- The order the roles of a CTA run in: the handoff plan's (`handoffPlan`), each role moved
+after the roles whose channels it gets, a putter of a relay channel before the roles that get
+it and a putter of a handoff channel before the roles that get that (a relay passed on through
+a role: the CLC producer's tile ids, read by the consumers, which put their tiles into a
+staging channel of the store role); each time the first role in the plan's order all of whose
+putters ran, so an order already right is kept. Roles that get each other's channels in a
+cycle are a limit (no role can run first). -/
 def roleOrder (k : Kernel) (putters : Std.HashMap String (List Nat)) (order : List Nat) :
     Except EvalError (List Nat) := do
-  let relayPut (ri : Nat) : Bool := !(relayChans false ((k.roles[ri]?.map (·.body)).getD [])).isEmpty
-  let out := order.filter relayPut ++ order.filter (!relayPut ·)
-  let isPutter (ri : Nat) : Bool := putters.toList.any (·.2.contains ri)
-  if out.dropWhile isPutter |>.any isPutter then
-    hostErr "a role that puts handoff channels after a role that puts relay slots"
+  let body (ri : Nat) : List Stmt := (k.roles[ri]?.map (·.body)).getD []
+  let hgets (ri : Nat) : List String :=
+    (stmtsHandoffs (body ri)).filterMap fun (put, c) => if put then none else some c
+  -- a runs before b: b gets a relay or handoff channel a puts
+  let dep (a b : Nat) : Bool := a != b &&
+    ((relayChans false (body a)).any (relayChans true (body b)).contains ||
+     (hgets b).any fun c => (putters.getD c []).contains a)
+  let mut rest := order
+  let mut out : List Nat := []
+  for _ in order do
+    match rest.find? fun b => rest.all fun a => !dep a b with
+    | some b => out := out ++ [b]; rest := rest.erase b
+    | none => break
+  unless rest.isEmpty do
+    hostErr s!"roles {rest} get relay or handoff channels each other puts (a cycle: no role runs first)" .limit
   pure out
 
 /-- Program id of CTA number `ci` (linear, x fastest). -/

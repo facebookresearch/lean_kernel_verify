@@ -39,6 +39,9 @@ tickets                   early_reset      UNDECIDED UNDECIDED UNDECIDED UNDECID
 # used: a limit of the model (unwritten).
 relay                     written          PASS PASS PASS PASS PASS PASS
 relay                     unwritten        UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED
+# A relay chained through a role that runs before the putter in role order: the putter runs
+# first (roleOrder), so every slot read is written.
+relay_chain               chained          PASS PASS PASS PASS PASS PASS
 # A chain of 200 takes between two CTAs: every take returns.
 pingpong                  long             PASS PASS PASS PASS PASS PASS
 # A take of a store that carries data unbinds its variable: its use is a limit of the model.

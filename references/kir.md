@@ -201,7 +201,10 @@ follow items 1 to 3, 6 and 8.
     is a *take*: a spin until a 64-bit word carries the tag `target`, binding its low half
     to `var`. `gclaim` is a claim of a work item from a cursor word (a fetch-add whose old
     value the role uses). `rput` / `rget` write and read field `field` of slot `ord` of a
-    shared-memory relay channel `chan` (one write per slot and CTA). A KIR with sync
+    shared-memory relay channel `chan` (one write per slot and CTA; Lean runs a CTA's roles
+    in an order where every putter of a relay or handoff channel precedes the roles that get
+    it, so a relay passed on through a role, a CLC producer's tile ids that consumers read
+    and hand to a store role, is seen: `roleOrder`). A KIR with sync
     tensors may carry `named_bar` events without a top-level `tmem`; inputs may give
     `capacity` and `sync_groups`, the top level `representative`. Decided by P0-7
     (specs.md); IR.lean's `Event` gained the five events, `Tensor` the field `sync`,

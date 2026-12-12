@@ -434,7 +434,8 @@ ledger_confirm            one_more         PASS FAIL PASS PASS PASS
 # the full slot from another role (other_arrival), a read before any wait (read_before_wait),
 # a wait that pairs with an arrive before the first put (no_value) and waits out of parity
 # order (parity_order) are limits of the model. handoff_group: the putter split into two parts of one group (parts); parts that
-# record different values (parts_differ) are a limit.
+# record different values (parts_differ) are a limit. handoff_relay: the putter puts the values
+# it reads from relay slots a later role puts: that role runs first (roleOrder), as in paired.
 handoff                   paired           PASS PASS PASS PASS PASS
 handoff                   value_oob        FAIL PASS PASS PASS PASS
 handoff                   overwritten      UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED
@@ -442,6 +443,8 @@ handoff                   other_arrival    UNDECIDED UNDECIDED UNDECIDED UNDECID
 handoff                   read_before_wait UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED
 handoff                   no_value         UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED
 handoff                   parity_order     UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED
+handoff_relay             paired           PASS PASS PASS PASS PASS
+handoff_relay             value_oob        FAIL PASS PASS PASS PASS
 handoff_group             parts            PASS PASS PASS PASS PASS
 handoff_group             parts_differ     UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED
 # double_wait: a consumer that waits twice on one phase of `full` (the second a re-check)

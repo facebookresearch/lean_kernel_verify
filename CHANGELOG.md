@@ -1068,3 +1068,11 @@ First public release.
   elements into a longer storage, whose data pointer is misaligned (a caller's slice), so the
   host's alignment checks and Triton's `tt.divisibility` specialization take that path
   (`tests/ttgir/test_translate.py` `CaseArgsTest`).
+- Lean, relay and handoff channels: a CTA's roles run in an order where every putter of a relay
+  or handoff channel precedes the roles that get it (`roleOrder`, a stable topological sort of
+  the handoff plan's order). A relay passed on through a role (a CLC producer's tile ids, which
+  the consumers read and hand on to a store role, through relay slots or a handoff channel)
+  was read before its put whenever the consumers came first in role order, and every input was
+  not decided, or, where the consumers put a handoff channel, the KIR was refused as "a role
+  that puts handoff channels after a role that puts relay slots" (`tests/lean/gsync`
+  `relay_chain`, `tests/lean/handoff_relay`).

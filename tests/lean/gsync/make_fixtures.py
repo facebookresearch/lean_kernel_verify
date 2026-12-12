@@ -212,6 +212,25 @@ FIX["relay"] = kernel(
 )  # fmt: skip
 FIX["relay"]["representative"] = ["claims"]
 
+# A relay chained through a role: role m reads slot j of ring and puts it into slot j of stage,
+# role p (after m in role order) claims 3 items and puts them into ring, role c reads stage and
+# stores out at the value. p must run before m (roleOrder): PASS.
+FIX["relay_chain"] = kernel(
+    "relay_chain", 1, [], [tensor("ctr", 1, sync=32), tensor("out", 4, role="output")],
+    [role("m", 1, [{"op": "for", "var": "j", "lb": c(0), "ub": c(3), "step": c(1), "loc": "rc.py:10",
+                 "body": [ev("rget", "rc.py:11", chan="ring", ord=var("j"), field=0, var="v", w=32),
+                          ev("rput", "rc.py:12", chan="stage", ord=var("j"), field=0,
+                             value=var("v"))]}]),
+     role("p", 1, [{"op": "for", "var": "j", "lb": c(0), "ub": c(3), "step": c(1), "loc": "rc.py:20",
+                 "body": [claim("ctr", "k", "rc.py:21"),
+                          ev("rput", "rc.py:22", chan="ring", ord=var("j"), field=0, value=var("k"))]}]),
+     role("c", 1, [{"op": "for", "var": "j", "lb": c(0), "ub": c(3), "step": c(1), "loc": "rc.py:30",
+                 "body": [ev("rget", "rc.py:31", chan="stage", ord=var("j"), field=0, var="w", w=32),
+                          gstore("out", var("w"), "rc.py:32")]}])],
+    [inp("chained", intended_writes={"out": [[0, 3]]}, capacity={"ctas": 1})],
+)  # fmt: skip
+FIX["relay_chain"]["representative"] = ["claims"]
+
 # A take chain longer than a fixed round bound: two CTAs pass tags 1..100 back and forth
 # (PASS: every take returns).
 K = 100
