@@ -1025,8 +1025,10 @@ a remainder into unbounded terms is bounded whole. Where an index lies in its ar
 for nonnegative values of variables without a range (a remainder of a counter of a loop
 whose trips are not bounded: in (-d, d), in [0, d) for x >= 0), or lies in a narrower
 range for them, the bound takes those
-variables in [0, 2^30], and a KIR `assume` right before the wait checks it (an input where
-one of them is outside is undecided, never bounded wrongly).
+variables in [0, 2^30], n of them each in [0, 2^30 / n] (`sync._counter_cap`: their sum stays
+at most 2^30, where two counters taken in [0, 2^30] add up to 2^31 and wrap), and a KIR
+`assume` right before the wait checks it (an input where one of them is outside is undecided,
+never bounded wrongly).
 
 Counts must be host values. A private synchronous cycle that `mbarrier.inval` ends (TLX's `tlx.async_dot`
 without mBarriers) is removed from the P0 KIR (the P1 pass keeps it: its commit and wait

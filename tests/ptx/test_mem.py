@@ -62,6 +62,15 @@ PRE = """
 """
 
 
+def _vars(e):
+    """The `var` nodes of a KIR Expr."""
+    if e.get("e") == "var":
+        yield e
+    for v in e.values():
+        if isinstance(v, dict):
+            yield from _vars(v)
+
+
 def offset_text(ev):
     return str(ev["offsets"])
 
@@ -1319,6 +1328,40 @@ WAIT:
         got = [t[0] for t in evaluate(f, {"n": 4}, pid=(0, 0, 0), reach=True)
                if t[0] in ("wait_reach", "wait")]  # fmt: skip
         self.assertEqual(got, ["wait_reach"] + ["wait"] * 4)
+
+    def test_wait_reach_through_a_remainder_of_two_counters(self):
+        # slot (t + i) srem 2 of 4: t a running count (each trip adds a loaded value, as a
+        # persistent kernel adds each work item's tiles) and i the loop's counter, neither
+        # bounded. Each taken in [0, 2^30], t + i reaches 2^31, where the 32-bit sum wraps
+        # and its remainder may be -1: no bound. The bound takes each in [0, 2^29] instead
+        # (their sum at most 2^30, sync._counter_cap) and the assume checks both
+        body = self._wait_slot(
+            "    add.s32 %r45, %r50, %r21;\n    shr.u32 %r40, %r45, 31;\n"
+            "    add.s32 %r41, %r45, %r40;\n    and.b32 %r42, %r41, -2;\n"
+            "    sub.s32 %r44, %r45, %r42;\n"
+        )
+        body = body.replace(
+            "    mov.b32 %r21, 0;\n", "    mov.b32 %r21, 0;\n    mov.b32 %r50, 0;\n"
+        )
+        body = body.replace("    add.s32 %r21, %r21, 1;\n", "    ld.global.u32 %r51, [%rd1];\n"
+                            "    add.s32 %r50, %r50, %r51;\n    add.s32 %r21, %r21, 1;\n")  # fmt: skip
+        f = bars(body)
+        self.assertEqual((f.refusals, kir_errors(f)), ([], []))
+        (reach,) = events(f, "wait_reach")
+        self.assertEqual((reach["lo"]["v"], reach["hi"]["v"]), (0, 1))
+        (assume,) = [s for s in statements(f.roles[0]["body"]) if s["op"] == "assume"]
+        self.assertIn("in [0, 536870912]", assume["msg"])
+        names = sorted({e["name"] for e in _vars(assume["cond"])})
+        self.assertEqual(len(names), 2)
+        facts = SimpleNamespace(roles=[{"body": [assume]}])
+        cap = 1 << 29
+        for values, holds in (((0, 0), True), ((cap, cap), True), ((cap + 1, 0), False),
+                              ((0, cap + 1), False), ((-1, 0), False), ((0, -1), False),
+                              ((1 << 30, 1 << 30), False)):  # fmt: skip
+            got = not [
+                t for t in evaluate(facts, dict(zip(names, values))) if t[0] == "assume"
+            ]
+            self.assertEqual(got, holds, values)
 
     def test_wait_reach_through_a_counting_while(self):
         # stages c = 1 .. 5 (the latch c + 1 != 6: a KIR `while`) wait on slot umin(c, c -

@@ -1770,6 +1770,25 @@ class Remainders(unittest.TestCase):
         a = S._assume_counters(["c", "d"], "k.py:3")
         self.assertEqual((a["op"], a["loc"], a["cond"]["w"]), ("assume", "k.py:3", 1))
         self.assertEqual(S._var_names(a["cond"]), {"c", "d"})
+        # each counter up to the cap of their number, as the bound took them (_reach)
+        self.assertIn("in [0, 536870912]", a["msg"])
+        self.assertIn("in [0, 1073741824]", S._assume_counters(["c"], "k.py:3")["msg"])
+
+    def test_remainder_of_a_sum_of_counters(self):
+        # (c + d) srem 2, c and d without ranges: [-1, 1], not in the array. Each taken in
+        # [0, 2^30], c + d may reach 2^31 and wrap; each in [0, 2^29] (sync._counter_cap),
+        # their sum stays at most 2^30: [0, 1], and +2 of 4 slots: [2, 3]
+        x = _b("add", _v("c"), _v("d"))
+        rem = _b("sub", x, _b("and", _b("add", x, _b("lshr", x, _c(31))), _c(-2)))
+        idx = _b("sdiv", _b("shl", rem, _c(3)), _c(8))
+        env = {"c": None, "d": None}
+        self.assertIsNone(S._reach(idx, env, {}, set(), 4))
+        for k, want in ((0, [0, 1]), (2, [2, 3])):
+            assumed = []
+            got = S._reach(_b("add", _c(k), idx), env, {}, set(), 4, assumed)
+            self.assertEqual(([b["v"] for b in got], assumed), (want, ["c", "d"]), k)
+        self.assertEqual([S._counter_cap(n) for n in (1, 2, 3)],
+                         [1 << 30, 1 << 29, (1 << 30) // 3])  # fmt: skip
 
 
 def _counting(

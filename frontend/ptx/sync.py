@@ -1384,16 +1384,17 @@ def wait_reaches(translators: list, arrays: list, params) -> None:
 
 
 def _assume_counters(names: list, loc: str) -> dict:
-    """The KIR `assume` that each variable of `names` lies in [0, _COUNTER_CAP], which a
-    wait's bound took them in (_reach)."""
+    """The KIR `assume` that each variable of `names` lies in [0, _counter_cap(n)] (n names),
+    which a wait's bound took them in (_reach)."""
+    cap = _counter_cap(len(names))
     cond = None
     for n in names:
         v = _j("var", name=n)
         c = _j("bin", w=1, o="and", a=_j("cmp", w=1, o="sge", a=v, b=_c(0)),
-               b=_j("cmp", w=1, o="sle", a=v, b=_c(_COUNTER_CAP)))  # fmt: skip
+               b=_j("cmp", w=1, o="sle", a=v, b=_c(cap)))  # fmt: skip
         cond = c if cond is None else _j("bin", w=1, o="and", a=cond, b=c)
     msg = (f"a wait's slot bound (KIR change 37) takes {', '.join(names)} in "
-           f"[0, {_COUNTER_CAP}]")  # fmt: skip
+           f"[0, {cap}]")  # fmt: skip
     return {"op": "assume", "cond": cond, "msg": msg, "loc": loc}
 
 
@@ -1442,8 +1443,17 @@ def _events(stmts: list):
 
 # A variable of a wait's index without a range (a counter of a loop whose trips the
 # translation does not bound) is taken in [0, _COUNTER_CAP] where that bounds the index, and
-# a KIR `assume` before the wait checks it (_reach, wait_reaches).
+# a KIR `assume` before the wait checks it (_reach, wait_reaches); n such variables of one
+# index each in [0, _counter_cap(n)].
 _COUNTER_CAP = 1 << 30
+
+
+def _counter_cap(n: int) -> int:
+    """The bound each of n variables without a range of one wait's index is taken up to:
+    their sum stays at most _COUNTER_CAP, below 2^31 (two counters at _COUNTER_CAP each add
+    up to 2^31, where a 32-bit sum wraps: LLVM's running count, a loop's counter plus the
+    trips of the loops before it, whose signed remainder gives the slot)."""
+    return _COUNTER_CAP // max(n, 1)
 
 
 def _reach(idx: dict, env: dict, defs: dict, params, num: int,
@@ -1454,8 +1464,8 @@ def _reach(idx: dict, env: dict, defs: dict, params, num: int,
     other terms over the role's variables' ranges (sync's, and the translation's,
     _e_bounds). None unless the index lies in its array in every CTA (its own bounds, the
     array's `num` slots). Where that leaves it unbounded or wider, a list `assumed` takes
-    the index's variables without a range in [0, _COUNTER_CAP] (LLVM's signed remainder of
-    a counter: its sign) and gets their names when that bounds it narrower. `links`: the
+    the index's variables without a range in [0, _counter_cap(n)] (n of them; LLVM's signed
+    remainder of a counter: its sign) and gets their names when that bounds it narrower. `links`: the
     variables the index reads as multiples of others there (_linked_whiles), put in after
     the lets; the index is bounded with and without them and the narrowest bound kept, one
     without an assume on a tie (a link can also widen it: c = 2 c' + 1 with c' taken in
@@ -1474,7 +1484,8 @@ def _reach(idx: dict, env: dict, defs: dict, params, num: int,
             free = sorted(n for n, w in _var_widths(ex).items()
                           if w == 32 and n not in params and env.get(n) is None)  # fmt: skip
             if free:
-                nonneg = {**env, **{n: (0, _COUNTER_CAP) for n in free}}
+                cap = _counter_cap(len(free))
+                nonneg = {**env, **{n: (0, cap) for n in free}}
                 taken.append((_reach_in(ix, ex, nonneg, defs, params, num), free))
     best, names = None, []
     for got, free in plain + taken:

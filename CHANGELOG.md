@@ -6,6 +6,13 @@ All notable changes to this project are documented in this file.
 
 First public release.
 
+- PTX translation: a wait whose slot is the signed remainder of a sum of two loop counters
+  without bounds (LLVM's running count: a loop's counter plus the trips of the loops before
+  it) now gets its `wait_reach` bound (`kir.md` change 37). The bound took each counter in
+  [0, 2^30], so the sum could reach 2^31, wrap, and give a remainder of -1 outside the array:
+  no bound, and P0-2 counted the role as a waiter of every slot of the array. n counters of
+  one index are now each taken in [0, 2^30 / n] (`sync._counter_cap`), checked by the same
+  `assume` before the wait.
 - PTX translation: an `ldmatrix .m8n8.x{1,2,4}.shared.b16` read of exchanged shared memory
   gives each lane its words, as a `ld.shared` of them would (frontend_ptx.md, "Exchanges"):
   lane l of each warp gets, for each matrix j, word l % 4 of the row lane 8j + l / 4
