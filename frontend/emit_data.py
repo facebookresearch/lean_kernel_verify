@@ -327,6 +327,7 @@ def _block(d: Data, stmts):
         if op == "let":
             d.string(s["var"])
             d.expr(s["expr"])
+            d.put(_b(s.get("lazy") is True))  # change 42
         elif op == "for":
             d.string(s["var"])
             for key in ("lb", "ub", "step"):

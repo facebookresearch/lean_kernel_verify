@@ -169,6 +169,9 @@ Rules of kir.md beyond its field tables, which lean/KV relies on:
   value a spin accepts: "w" the word's width, "accept" a w=1 condition read with "var" bound,
   which the take then binds), `gdirty` {"tensor", "index"} (a write the run does not fix) and
   `unknown` {"var", "w" (1, 32 or 64), "why"} (a value the run does not fix, bound to none).
+* Lazy lets (kir.md, change 42): a `let` may carry "lazy" (a boolean): with true, nothing
+  happens at the `let`, and the first read of its variable evaluates its expression with the
+  values its variables had at the `let` (its events and failure happen at that read).
 """
 
 import json
@@ -212,13 +215,14 @@ TEXPR_FIELDS = {
     "trunc": {"a"},
 }
 STMT_FIELDS = {
-    "let": {"var", "expr"},
+    "let": {"var", "expr"},  # optional "lazy" (STMT_OPTIONAL, change 42)
     "for": {"var", "lb", "ub", "step", "body"},
     "while": {"cond", "body", "max_iters"},
     "if": {"cond", "then", "else"},
     "assert": {"cond", "msg"},
     "assume": {"cond", "msg"},
 }
+STMT_OPTIONAL = {"let": {"lazy"}}
 EVENT_FIELDS = {
     "bar_init": ({"bar", "idx", "count"}, set()),
     "inval": ({"bar", "idx"}, set()),
@@ -717,11 +721,15 @@ class _Checker:
                 f"expected a statement with 'op' in {sorted(STMT_FIELDS) + ['event']}",
             )
             return
-        if not self.keys(path, s, {"op"} | STMT_FIELDS[op], {"loc"}):
+        if not self.keys(
+            path, s, {"op"} | STMT_FIELDS[op], {"loc"} | STMT_OPTIONAL.get(op, set())
+        ):
             return
         if "loc" in s:
             self.string(f"{path}.loc", s["loc"])
         if op == "let":
+            if "lazy" in s and not isinstance(s["lazy"], bool):  # change 42
+                self.err(f"{path}.lazy", "expected a boolean")
             w = self.expr(f"{path}.expr", s["expr"], scope)
             self.bind(f"{path}.var", s["var"], w, scope)
         elif op == "for":

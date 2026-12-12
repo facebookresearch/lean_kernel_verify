@@ -150,13 +150,16 @@ with frontend/kir.py.
 
 import argparse
 import bisect
+import copy
 import importlib.util
 import itertools
 import json
 import re
 import sys
+from collections import Counter
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
+from typing import NoReturn
 
 if __package__ in (None, ""):  # python3 -I path/to/translate.py
     sys.dont_write_bytecode = True
@@ -1195,12 +1198,42 @@ def _sext_operand(e):
 def mark_addr(kir: dict) -> None:
     """Set "addr" on every add/sub/mul/shl and trunc whose value reaches a global-memory
     offset, a TMA coordinate or a metadata load index, through any chain of `let`s (Lean
-    reports their wraps and lossy truncations as P0-1 violations)."""
-    stmts = [s for r in kir["roles"] for s in _statements(r["body"])]
+    reports their wraps and lossy truncations as P0-1 violations). A lazy `let` (KIR change
+    42) that such a value reads is copied into one named `<var>_a`, which those reads name
+    and which alone is marked: its other reads record no wrap, as the expression inlined
+    there (where it is evaluated only) would not (_address_copies). Each role on its own:
+    roles number their variables apart, so one name in two roles is two variables, and a
+    read names its own role's `let`s only (_mark_role)."""
+    owner: dict = {}  # id(lazy let, or a read renamed to its copy) -> its role's index
+    for k, r in enumerate(kir["roles"]):
+        _mark_role(r, k, owner)
+
+
+def _mark_role(r: dict, k: int, owner: dict) -> None:
+    """mark_addr for role r (index k). A lazy `let` whose name the role binds twice, or a
+    lazy `let` or renamed read that another role's body shares (owner), would make a copy
+    name the wrong expression: refused (the translation makes neither)."""
+    stmts = list(_statements(r["body"]))
+
+    def shared(what: str, name: str) -> NoReturn:
+        raise interp.Unsupported("let", r["name"], f"the lazy let {name} {what} (mark_addr: "
+                                 "its address copy would be ambiguous)", "error")  # fmt: skip
+
     lets: dict = {}
+    lazy: dict = {}  # the lazy lets but the address copies: var -> statement
+    copies: dict = {}  # var -> its address copy
+    renamed: dict = {}  # var -> the reads that name its copy
     seeds: list = []
     for s in stmts:
-        if s["op"] == "let":
+        if s["op"] == "let" and s.get("lazy") and not s["var"].endswith("_a"):
+            if s["var"] in lazy or s["var"] in lets:
+                shared("is bound twice in its role", s["var"])
+            if owner.setdefault(id(s), k) != k:
+                shared("is in the body of two roles", s["var"])
+            lazy[s["var"]] = s
+        elif s["op"] == "let":
+            if s["var"] in lazy:
+                shared("is bound twice in its role", s["var"])
             lets.setdefault(s["var"], []).append(s["expr"])
         if s["op"] == "event" and s["ev"] in _MEM_EVENTS:
             seeds.append(s["offsets"])  # the TExpr arithmetic and the Exprs it splats
@@ -1208,13 +1241,13 @@ def mark_addr(kir: dict) -> None:
             seeds += s["coords"]
         if s["op"] == "event" and s["ev"] in _SYNC_EVENTS:  # a sync word's index
             seeds.append(s["index"])
-        roots = [v for k, v in s.items() if isinstance(v, dict) and "e" in v] + s.get(
+        roots = [v for key, v in s.items() if isinstance(v, dict) and "e" in v] + s.get(
             "coords", []
         )
         seeds += [
             i
-            for r in roots
-            for n in _nodes(r)
+            for root in roots
+            for n in _nodes(root)
             if n.get("e") == "load"
             for i in n["index"]
         ]
@@ -1231,9 +1264,54 @@ def mark_addr(kir: dict) -> None:
             seeds += follow
             continue
         _mark(e)
-        if e.get("e") == "var":
+        if e.get("e") == "var" and e["name"] in lazy:  # read by an address: the copy
+            if owner.setdefault(id(e), k) != k:
+                shared("has a read in the body of two roles", e["name"])
+            c = copies.get(e["name"])
+            if c is None:
+                c = copies[e["name"]] = dict(lazy[e["name"]], var=e["name"] + "_a",
+                                             expr=copy.deepcopy(lazy[e["name"]]["expr"]))  # fmt: skip
+                # a read in the expression renamed before the copy (a node it shares with
+                # an address path): the copy's is renamed too, and renamed back with it
+                for n in _nodes(c["expr"]):
+                    if (n.get("e") == "var" and n["name"].endswith("_a")
+                            and n["name"][:-2] in renamed):  # fmt: skip
+                        renamed[n["name"][:-2]].append(n)
+                seeds.append(c["expr"])
+            renamed.setdefault(e["name"], []).append(e)
+            e["name"] = c["var"]
+        elif e.get("e") == "var":
             seeds += lets.get(e["name"], [])
         seeds += _children(e)
+    refs = Counter(n["name"] for n in _expr_nodes(stmts) if n.get("e") == "var")
+    work = [v for v in copies if not refs[v]]
+    while work:  # only addresses read it: the let itself is marked, no copy
+        v = work.pop()
+        old = lazy[v]["expr"]
+        lazy[v]["expr"] = copies.pop(v)["expr"]
+        for e in renamed[v]:
+            e["name"] = v
+        for n in _nodes(old):
+            if n.get("e") == "var" and n["name"] in copies:
+                refs[n["name"]] -= 1
+                if not refs[n["name"]]:
+                    work.append(n["name"])
+    if copies:
+        _address_copies(r["body"], copies)
+
+
+def _address_copies(stmts: list, copies: dict) -> None:
+    """Each lazy `let` of `copies` followed by its address copy (mark_addr), in place."""
+    i = 0
+    while i < len(stmts):
+        s = stmts[i]
+        for k in ("then", "else", "body"):
+            if isinstance(s.get(k), list):
+                _address_copies(s[k], copies)
+        if s["op"] == "let" and s.get("lazy") and s["var"] in copies:
+            stmts.insert(i + 1, copies[s["var"]])
+            i += 1
+        i += 1
 
 
 def _expr_nodes(stmts):

@@ -971,7 +971,7 @@ def _per_warp(tr: interp.Translator, operands: list, build, what: str) -> None:
     m = {"%warp": warp, "%lane": E.const(0, 32)}
     vals = [interp._lowered(E.subst(interp._lowered(e), m)) for e in operands]
     names = dict(tr.names)
-    order, shared = interp._hoistable(vals, names)
+    order, shared, _arms, _count = interp._hoistable(vals, names, True)
     body = []
     for x in order:
         if x in shared:

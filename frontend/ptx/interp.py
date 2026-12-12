@@ -679,7 +679,7 @@ class Translator:
         """Bind the hoistable subexpressions of roots that an instruction computed (or that
         they share), in program order: a metadata load that fails stops the role where
         the kernel's first failing load would."""
-        order, shared = _hoistable(roots, self.names)
+        order, shared, arms, count = _hoistable(roots, self.names, True)
         keys: dict = {}
         for x in order:  # children first: an unmarked node runs after its last child
             o = self.origins(x).get(x)
@@ -688,25 +688,32 @@ class Translator:
             )
         for x in sorted(order, key=keys.__getitem__):
             o = self.origins(x).get(x)
-            if (o is not None or x in shared) and _bindable(x):
+            if not _bindable(x) or o is None and count[x] < 2:
+                continue
+            if x in arms:  # evaluated only inside select arms: lazily
+                self._let(x, o[0] if o is not None else self.loc(), lazy=True)
+            elif o is not None or x in shared:
                 self._let(x, o[0] if o is not None else self.loc())
 
-    def _let(self, x, loc: str) -> str:
+    def _let(self, x, loc: str, lazy: bool = False) -> str:
         """Bind x where it is used, or, if the innermost open loop cannot change it (its
         variables are params or defined before the loop), it cannot stop the run and it is
         used in the loop body's own statement list, right before that loop (a while body
         runs at least once): legacy KIR computes such values outside the loop too, and Lean
         evaluates the body on every trip. Not from an `if` arm, which runs only when taken:
-        before the loop its wraps (addr marks) would be unconditional (R1)."""
+        before the loop its wraps (addr marks) would be unconditional (R1). A `lazy` one
+        (KIR change 42: nothing happens until a read of its variable) is bound where used."""
         stmts, scope = self.stmts, self.scopes[-1]
-        if (self.hoist and self.stmts is self.hoist[-1][3]
+        if lazy:
+            pass
+        elif (self.hoist and self.stmts is self.hoist[-1][3]
                 and self._invariant(x, self.hoist[-1][1])):  # fmt: skip
             stmts, scope = self.hoist[-1][0], self.scopes[self.hoist[-1][2]]
         elif E.unsafe(x):  # it may stop the run: not ahead of a pending event
             self.flush()
         if E.has_undef(x):
             self.undefined()
-        name = self.fresh("v")
+        name = self.fresh(LAZY if lazy else "v")
         stmts.append(
             {
                 "op": "let",
@@ -715,6 +722,8 @@ class Translator:
                 "loc": loc,
             }
         )
+        if lazy:
+            stmts[-1]["lazy"] = True
         if stmts is not self.stmts:
             self.hoist[-1][1].add(name)
         self.names[x] = name
@@ -2340,8 +2349,9 @@ class Translator:
         thread-major order of consecutive memory events (and asserts), which no spec
         sees. Uniform parts are bound before the loop; the subexpressions the body uses
         twice become lets at its top, as frontend/cute/interp.py's thread loops (address
-        arithmetic is evaluated on every thread, as it executes on every thread), but a
-        node that may fail stays inside the select arm that guards it (_hoistable)."""
+        arithmetic is evaluated on every thread, as it executes on every thread), but one
+        evaluated only inside a select arm becomes a lazy let (KIR change 42: evaluated at a
+        read, so only where the arm is chosen, as before; _hoistable)."""
         for cond, operands, _b, _l in items:
             self._bind_deps([_lowered(x) for x in operands] + [_lowered(cond)])
         t = self.fresh("t")
@@ -2369,15 +2379,17 @@ class Translator:
                 (_lowered(E.subst(_lowered(cond), m, cache)), vals, build, loc)
             )
         names = dict(self.names)
-        order, shared = _hoistable(
-            [x for c, vals, _b, _l in parts for x in [c, *vals]], names
+        order, shared, arms, count = _hoistable(
+            [x for c, vals, _b, _l in parts for x in [c, *vals]], names, True
         )
         body = []
-        for x in order:
-            if x in shared:
+        for x in order:  # arms: the nodes evaluated only in select arms, lazily
+            if x in shared or x in arms and count[x] > 1:
                 n = f"{t}_{len(names) - len(self.names)}"
                 body.append({"op": "let", "var": n, "expr": E.to_json(x, names, n),
                              "loc": items[0][3]})  # fmt: skip
+                if x not in shared:
+                    body[-1]["lazy"] = True  # KIR change 42
                 names[x] = n
         for c, vals, build, loc in parts:
             inner = build(vals, lambda e: E.to_json(_lowered(e), names))
@@ -5952,17 +5964,26 @@ def _bare_elect(c) -> bool:
     return c[0] == "bin" and c[2] == "xor" and E.is_elect(c[3]) and E.is_const(c[4], 1)
 
 
+LAZY = "lz"  # the name of a lazy let's variable: LAZY and a number (Translator._let)
+
+
 def _bindable(x) -> bool:
     return not (E.thread_varying(x) or E.reserved(x) or E.has_narrow(x))
 
 
-def _hoistable(roots: list, names: dict):
-    """(order, shared): the non-trivial nodes of `roots` a `let` may compute ahead of
-    them, children first, and those of them reached more than once. Only a node every
-    evaluation of the roots evaluates is hoistable: KIR evaluates a select's arm only when
-    chosen, so the wraps (addr marks) and failing loads or divisions of the other arm are
-    dead (lean/KV/Eval.lean), and a `let` ahead of the select would make them
-    unconditional (R1: a predicated instruction's or a branch's value is such an arm)."""
+def _hoistable(roots: list, names: dict, unlazy: bool = False):
+    """(order, shared, arms, count): the non-trivial nodes of `roots`, children first, those
+    a `let` may compute ahead of them reached more than once, those evaluated only inside
+    select arms, and how often each node is reached. Only a node every evaluation of the roots
+    evaluates is hoistable: KIR evaluates a select's arm only when chosen, so the wraps (addr
+    marks) and failing loads or divisions of the other arm are dead (lean/KV/Eval.lean), and a
+    `let` ahead of the select would make them unconditional (R1: a predicated instruction's or
+    a branch's value is such an arm); a node of the arms may be bound by a lazy `let` (KIR
+    change 42), which evaluates nothing until a read of its variable, so only where its arm
+    is chosen. The arm nodes come right before the select whose arm first reaches them. With
+    `unlazy`, a node a lazy `let` binds (its variable named LAZY...) counts as unbound where the
+    roots reach it unconditionally, so that a plain `let` (of that variable) binds it there as
+    without the lazy `let`."""
     reached: set = set()
     count: dict = {}
     order: list = []
@@ -5972,7 +5993,8 @@ def _hoistable(roots: list, names: dict):
         if done:
             order.append(x)
             continue
-        if x[0] in ("const", "var", "pid", "nprog") or x in names:
+        if x[0] in ("const", "var", "pid", "nprog") or x in names and not (
+                unlazy and names[x].startswith(LAZY)):  # fmt: skip
             continue
         count[x] = count.get(x, 0) + 1
         if arm or x in reached:
@@ -5989,7 +6011,36 @@ def _hoistable(roots: list, names: dict):
         else:
             stack += [(c, False, False) for c in reversed(kids)]
     shared = {x for x, n in count.items() if n > 1 and x in reached}
-    return order, shared
+    arms: set = set()
+    out: list = []
+    for x in order:
+        stack2 = (
+            [(a, False) for a in reversed(E.children(x)[1:])]
+            if x[0] == "select"
+            else []
+        )
+        while stack2:
+            y, done = stack2.pop()
+            if done:
+                out.append(y)
+                continue
+            if (
+                y[0] in ("const", "var", "pid", "nprog")
+                or y in names
+                or y in reached
+                or y in arms
+            ):
+                continue
+            arms.add(y)
+            stack2.append((y, True))
+            stack2 += [(c, False) for c in reversed(E.children(y))]
+        out.append(x)
+    for y in out:  # the arm nodes' own parents
+        if y in arms:
+            for c in E.children(y):
+                if c in arms:
+                    count[c] = count.get(c, 0) + 1
+    return out, shared, arms, count
 
 
 _CMP = {

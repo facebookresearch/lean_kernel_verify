@@ -186,13 +186,27 @@ def evaluate(facts, params, metadata=None, pid=(0, 0, 0), role=0, reach=False): 
     hi)]. A metadata tensor
     read with several indices has contents {(i0, i1, ...): value}."""
     env, trace, metadata = dict(params), [], metadata or {}
+    lazy, spec = (
+        {},
+        [0],
+    )  # KIR change 42: unread lazy lets; depth of their evaluations at the let
+
+    def force(name):  # the first read of a lazy let's variable
+        (kind, v), evs = lazy[name]
+        trace.extend(evs)
+        if kind == "err":
+            raise v
+        if not spec[0]:
+            env[name] = v
+            del lazy[name]
+        return v
 
     def ex(e):  # scalar Expr
         k, w = e["e"], e["w"]
         if k == "const":
             return e["v"]
         if k == "var":
-            return env[e["name"]]
+            return env[e["name"]] if e["name"] in env else force(e["name"])
         if k in ("pid", "nprog"):
             return pid[e["axis"]] if k == "pid" else 1
         if k == "select":
@@ -276,7 +290,21 @@ def evaluate(facts, params, metadata=None, pid=(0, 0, 0), role=0, reach=False): 
     def run_(stmts):
         for s in stmts:
             op = s["op"]
-            if op == "let":
+            if op == "let" and s.get("lazy"):  # KIR change 42: as Eval.lean's forceLazy
+                n, spec[0] = len(trace), spec[0] + 1
+                try:
+                    got = ("ok", ex(s["expr"]))
+                except (
+                    _Stop,
+                    ZeroDivisionError,
+                ) as err:  # raised again at the first read
+                    got = ("err", err)
+                finally:
+                    spec[0] -= 1
+                lazy[s["var"]] = (got, trace[n:])
+                del trace[n:]
+                env.pop(s["var"], None)
+            elif op == "let":
                 env[s["var"]] = ex(s["expr"])
             elif op == "if":
                 run_(s["then"] if ex(s["cond"]) else s["else"])

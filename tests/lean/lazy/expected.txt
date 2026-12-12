@@ -1,0 +1,23 @@
+# Lazy-let fixtures (kir.md change 42; written by make_fixtures.py): fixture, input, then the
+# verdicts of P0-1 P0-2 P0-3 P0-4 P0-5 (run_all.sh, section 5).
+#
+# A lazy let never read has no effect: meta[5] (out of bounds), an address wrap and a division
+# by zero in its expression are no finding (unread_*); read, its value is the expression's
+# (read, read_div: the store's offset) and its wrap is the P0-1 violation an inline expression
+# gives (read_wrap). The out-of-bounds gload of a value never read still fails (oob_access).
+# The read sees the variables as they were at the let (let_time: K + 1, not 0 + 1). A lazy let
+# read only in the evaluation of another one never read keeps its events for a read of its own
+# (nested_unread: the wrap of `a` at the store), and so does one read first where no lane of
+# the access runs, whose wraps are not recorded there (quiet_only: none; quiet_then_read: the
+# wrap at the next read).
+lazy                      read             PASS PASS PASS PASS PASS
+lazy                      unread_oob_load  PASS PASS PASS PASS PASS
+lazy                      unread_wrap      PASS PASS PASS PASS PASS
+lazy                      read_wrap        FAIL PASS PASS PASS PASS
+lazy                      unread_div0      PASS PASS PASS PASS PASS
+lazy                      read_div         PASS PASS PASS PASS PASS
+lazy                      oob_access       FAIL PASS PASS PASS PASS
+lazy                      let_time         PASS PASS PASS PASS PASS
+lazy                      nested_unread    FAIL PASS PASS PASS PASS
+lazy                      quiet_then_read  FAIL PASS PASS PASS PASS
+lazy                      quiet_only       PASS PASS PASS PASS PASS

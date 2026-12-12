@@ -1,0 +1,4 @@
+# fixture, then a line its report must contain (run_all.sh, section 5).
+lazy i32 wrap in address arithmetic: add(200, 2147483645) = -2147483451
+lazy i32 wrap in address arithmetic: add(5, 2147483645) = -2147483646
+lazy gload meta: 1 lane(s) outside allocation [0, 3]: offsets [6, 7)

@@ -37,6 +37,7 @@ forwarded under it, refused where the decision is data or differs between the de
 threads.
 """
 
+import copy
 import json
 import sys
 import tempfile
@@ -585,6 +586,276 @@ CAP = WS.replace("    st.shared.b32 [smem+24], 33554689;\n",
                  "    st.shared.b32 [smem+24], 33554689;\n" + CAP_STORE).replace(
     "$P0:\n    barrier.sync 1;\n", "$P0:\n" + CAP_LOAD + "    barrier.sync 1;\n").replace(
     "    and.b32 %r10, %r9, 1;\n", "    and.b32 %r10, %r41, 1;\n")  # fmt: skip
+
+
+def _c(v, w=32):
+    return {"e": "const", "w": w, "v": v}
+
+
+def _v(name, w=32):
+    return {"e": "var", "w": w, "name": name}
+
+
+def _bin(o, a, b, w=32):
+    return {"e": "bin", "w": w, "o": o, "a": a, "b": b}
+
+
+class MarkAddrPerRole(unittest.TestCase):
+    # translate.mark_addr on several roles: roles number their variables apart, so one name
+    # in two roles is two variables (KIR change 42: the address copy of a lazy let is its
+    # own role's)
+
+    @staticmethod
+    def role(name, var, expr, lazy=True, other_read=True):
+        """var := expr (lazy or not), read by a gload's offset (an address) and, with
+        other_read, by an assert (not an address)."""
+        body = [{"op": "let", "var": var, "expr": expr, "loc": "k.py:1"},
+                {"op": "event", "ev": "gload", "tensor": "x", "mask": None, "loc": "k.py:2",
+                 "offsets": {"t": "splat", "shape": [1], "w": 32, "a": _bin("mul", _v(var), _c(4))}}]  # fmt: skip
+        if lazy:
+            body[0]["lazy"] = True
+        if other_read:
+            body.append({"op": "assert", "cond": {"e": "cmp", "w": 1, "o": "ne", "a": _v(var), "b": _c(0)},
+                         "msg": "m", "loc": "k.py:3"})  # fmt: skip
+        return {"name": name, "warps": 1, "threads_per_issue": 1, "body": body}
+
+    @staticmethod
+    def lets(r):
+        return {s["var"]: s["expr"] for s in r["body"] if s["op"] == "let"}
+
+    def test_same_lazy_name_in_two_roles(self):
+        # role a: lz1 := p + 1, role b: lz1 := p * 3, each read by an address and an assert:
+        # each role's address copy computes its own role's expression, and only its address
+        # read names it
+        p = _v("p")
+        a, b = (
+            self.role("a", "lz1", _bin("add", p, _c(1))),
+            self.role("b", "lz1", _bin("mul", p, _c(3))),
+        )
+        T.mark_addr({"roles": [a, b]})
+        for r, op in ((a, "add"), (b, "mul")):
+            lets = self.lets(r)
+            self.assertEqual(
+                (lets["lz1"]["o"], lets["lz1_a"]["o"]), (op, op), r["name"]
+            )
+            self.assertTrue(lets["lz1_a"].get("addr") and not lets["lz1"].get("addr"))
+            ev, check = r["body"][-2], r["body"][-1]
+            self.assertEqual(ev["offsets"]["a"]["a"]["name"], "lz1_a")
+            self.assertEqual(check["cond"]["a"]["name"], "lz1")
+
+    def test_address_reads_only_mark_each_role(self):
+        # read by addresses only: every role's own let is marked, the first role's too, so a
+        # wrap of p + 1 in role a (p = 2^31 - 1) is still reported there
+        p = _v("p")
+        a = self.role("a", "lz1", _bin("add", p, _c(1)), other_read=False)
+        b = self.role("b", "lz1", _bin("mul", p, _c(3)), other_read=False)
+        T.mark_addr({"roles": [a, b]})
+        self.assertTrue(
+            self.lets(a)["lz1"].get("addr") and self.lets(b)["lz1"].get("addr")
+        )
+        self.assertNotIn("lz1_a", self.lets(a) | self.lets(b))
+        facts = mock.Mock(roles=[a, b])
+        self.assertIn(("overflow", "add"), evaluate(facts, {"p": 2**31 - 1}, role=0))
+        self.assertIn(("overflow", "mul"), evaluate(facts, {"p": 2**30}, role=1))
+
+    def test_lazy_and_plain_let_of_one_name(self):
+        # role a: lazy v88 := p + 1, role b: plain v88 := p * 3, both read by addresses (and
+        # a's by an assert): a gets its copy, b reads its own v88, marked, and has no copy
+        p = _v("p")
+        a = self.role("a", "v88", _bin("add", p, _c(1)))
+        b = self.role("b", "v88", _bin("mul", p, _c(3)), lazy=False, other_read=False)
+        T.mark_addr({"roles": [a, b]})
+        self.assertEqual(self.lets(a)["v88_a"]["o"], "add")
+        self.assertEqual(set(self.lets(b)), {"v88"})
+        self.assertTrue(self.lets(b)["v88"].get("addr"))
+        self.assertEqual(b["body"][1]["offsets"]["a"]["a"]["name"], "v88")
+
+    def test_translation_marks_addresses(self):
+        # translate calls mark_addr on every role: a st.global's address arithmetic is marked
+        # (without the call no wrap would be reported)
+        f = run("""
+    mov.u32 %r1, %tid.x;
+    ld.param.u64 %rd1, [k_param_0];
+    ld.param.b32 %r2, [k_param_1];
+    add.s32 %r3, %r1, %r2;
+    mul.wide.s32 %rd2, %r3, 4;
+    add.s64 %rd3, %rd1, %rd2;
+    st.global.b32 [%rd3], %r1;
+    ret;
+""")
+        self.assertEqual(f.refusals, [])
+        marked = [
+            n.get("o")
+            for r in f.roles
+            for n in T._expr_nodes(r["body"])
+            if n.get("addr")
+        ]
+        self.assertIn("add", marked)
+
+    def test_ambiguous_lazy_lets_refused(self):
+        # a lazy name bound twice in one role, or a lazy let in two roles' bodies (one
+        # statement): its copy would be ambiguous, which the translation never makes
+        p = _v("p")
+        twice = self.role("a", "lz1", _bin("add", p, _c(1)))
+        twice["body"].insert(1, dict(twice["body"][0]))
+        with self.assertRaisesRegex(T.interp.Unsupported, "bound twice"):
+            T.mark_addr({"roles": [twice]})
+        a = self.role("a", "lz1", _bin("add", p, _c(1)))
+        b = {**a, "name": "b", "body": list(a["body"])}
+        with self.assertRaisesRegex(T.interp.Unsupported, "two roles"):
+            T.mark_addr({"roles": [a, b]})
+
+
+class MarkAddrLazyChains(unittest.TestCase):
+    # translate.mark_addr on chains of lazy lets whose reads share nodes with address paths
+    # (the translation reuses JSON subtrees): an address copy made after a read in its
+    # expression was renamed must still name a copy that exists, whatever the traversal order
+
+    @staticmethod
+    def chain(order):
+        """lz1 := p + 1, lz2 := lz1 * 3, lz3 := V + 5 with V the read of lz2, all lazy; one
+        gload reads V itself (the shared node: an address read of lz2), one reads lz3; their
+        order (the seeds' order) given."""
+        p = _v("p")
+        v = _v("lz2")
+        lets = [{"op": "let", "var": "lz1", "expr": _bin("add", p, _c(1)), "lazy": True, "loc": "k.py:1"},
+                {"op": "let", "var": "lz2", "expr": _bin("mul", _v("lz1"), _c(3)), "lazy": True, "loc": "k.py:2"},
+                {"op": "let", "var": "lz3", "expr": _bin("add", v, _c(5)), "lazy": True, "loc": "k.py:3"}]  # fmt: skip
+        loads = [{"op": "event", "ev": "gload", "tensor": "x", "mask": None, "loc": "k.py:4",
+                  "offsets": {"t": "splat", "shape": [1], "w": 32, "a": a}} for a in (v, _v("lz3"))]  # fmt: skip
+        return {
+            "name": "a",
+            "warps": 1,
+            "threads_per_issue": 1,
+            "body": lets + [loads[i] for i in order],
+        }
+
+    @staticmethod
+    def bound(body) -> list:
+        """The variables read before (or without) a let in scope (the KIR is invalid)."""
+        out, seen = [], set()
+
+        def walk(e):
+            if isinstance(e, dict):
+                if e.get("e") == "var" and e["name"] not in seen and e["name"] != "p":
+                    out.append(e["name"])
+                for x in e.values():
+                    walk(x)
+            elif isinstance(e, list):
+                for x in e:
+                    walk(x)
+
+        for st in body:
+            walk({k: v for k, v in st.items() if k not in ("var",)})
+            if st["op"] == "let":
+                seen.add(st["var"])
+        return out
+
+    def test_copy_after_a_renamed_read(self):
+        for order in ((0, 1), (1, 0)):
+            with self.subTest(order=order):
+                r = self.chain(order)
+                T.mark_addr({"roles": [r]})
+                self.assertEqual(self.bound(r["body"]), [])
+                # values and wraps as the inlined expressions: p = 2^31 - 1 wraps lz1
+                facts = mock.Mock(roles=[r])
+                trace = evaluate(facts, {"p": 2**31 - 1})
+                self.assertIn(("overflow", "add"), trace)
+                trace = evaluate(facts, {"p": 4})
+                self.assertEqual(
+                    sorted(t[2][0] for t in trace if t[0] == "gload"), [15, 20]
+                )
+                self.assertNotIn("overflow", [t[0] for t in trace])
+
+    def test_random_chains(self):
+        # random lazy chains with shared read nodes and address / assert reads in random
+        # orders: mark_addr's KIR binds every variable it reads, and gives the same values
+        # and the same wraps as marking the KIR with every lazy let inlined
+        import random
+
+        rng = random.Random(42)
+        ops = ("add", "sub", "mul", "shl")
+        for case in range(300):
+            n = rng.randint(1, 6)
+            nodes = []  # read nodes of lazy lets, shared at random
+            body = []
+            for j in range(1, n + 1):
+                pick = [_v("p")] + [rng.choice(nodes) if nodes and rng.random() < 0.5 else _v(f"lz{k}")
+                                    for k in range(1, j)]  # fmt: skip
+                a = rng.choice(pick)
+                if a.get("name", "p") != "p":
+                    nodes.append(a)
+                o = rng.choice(ops)
+                e = _bin(
+                    o,
+                    a,
+                    _c(rng.choice((1, 3, 2**30)) if o != "shl" else rng.choice((1, 2))),
+                )
+                if rng.random() < 0.3:  # a select: its arms are lazy too
+                    e = {"e": "select", "w": 32, "c": {"e": "cmp", "w": 1, "o": "slt", "a": _v("p"), "b": _c(0)},
+                         "a": e, "b": _c(7)}  # fmt: skip
+                body.append(
+                    {
+                        "op": "let",
+                        "var": f"lz{j}",
+                        "expr": e,
+                        "lazy": True,
+                        "loc": f"k.py:{j}",
+                    }
+                )
+            reads = []
+            for _ in range(rng.randint(1, 4)):
+                k = rng.randint(1, n)
+                node = (
+                    rng.choice(nodes) if nodes and rng.random() < 0.4 else _v(f"lz{k}")
+                )
+                if rng.random() < 0.7:
+                    reads.append({"op": "event", "ev": "gload", "tensor": "x", "mask": None, "loc": "k.py:9",
+                                  "offsets": {"t": "splat", "shape": [1], "w": 32, "a": _bin("add", node, _c(0))}})  # fmt: skip
+                else:
+                    reads.append({"op": "assert", "msg": "m", "loc": "k.py:9",
+                                  "cond": {"e": "cmp", "w": 1, "o": "ne", "a": node, "b": _c(0)}})  # fmt: skip
+            rng.shuffle(reads)
+            role = {
+                "name": "a",
+                "warps": 1,
+                "threads_per_issue": 1,
+                "body": body + reads,
+            }
+            # the reference: every lazy let inlined (fresh copies), then marked
+            defs = {}
+
+            def inline(e, defs=defs):
+                if isinstance(e, dict):
+                    if e.get("e") == "var" and e["name"] in defs:
+                        return inline(copy.deepcopy(defs[e["name"]]))
+                    return {k: inline(x) for k, x in e.items()}
+                return e
+
+            for st in body:
+                defs[st["var"]] = st["expr"]
+            ref = {
+                "name": "a",
+                "warps": 1,
+                "threads_per_issue": 1,
+                "body": [inline(copy.deepcopy(st)) for st in reads],
+            }
+            T.mark_addr({"roles": [role]})
+            T.mark_addr({"roles": [ref]})
+            self.assertEqual(self.bound(role["body"]), [], case)
+            for pv in (2**31 - 1, 2**30, -5, 3):
+                got = evaluate(mock.Mock(roles=[role]), {"p": pv})
+                want = evaluate(mock.Mock(roles=[ref]), {"p": pv})
+                self.assertEqual(
+                    [t for t in got if t[0] != "overflow"],
+                    [t for t in want if t[0] != "overflow"],
+                    (case, pv),
+                )
+                self.assertEqual(
+                    {t for t in got if t[0] == "overflow"},
+                    {t for t in want if t[0] == "overflow"},
+                    (case, pv),
+                )
 
 
 class Captures(unittest.TestCase):

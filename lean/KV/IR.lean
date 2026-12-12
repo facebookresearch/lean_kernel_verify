@@ -291,7 +291,10 @@ inductive Event where
   deriving Repr, Inhabited
 
 inductive Stmt where
-  | «let» (var : String) (expr : Expr) (loc : Loc)
+  /-- `var := expr`. A lazy one (KIR change 42) has no effect at the `let`: the first read of
+  `var` evaluates `expr` with the values its variables had at the `let`, its events and its
+  failure happen at that read, and later reads see its value (Eval.lean `forceLazy`). -/
+  | «let» (var : String) (expr : Expr) (lazy : Bool) (loc : Loc)
   | «for» (var : String) (lb ub step : Expr) (body : List Stmt) (loc : Loc)
   | «while» (cond : Expr) (body : List Stmt) (max_iters : Nat) (loc : Loc)
   | «if» (cond : Expr) («then» «else» : List Stmt) (loc : Loc)

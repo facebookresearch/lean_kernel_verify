@@ -448,13 +448,21 @@ Then each thread-uniform subexpression is bound by a `let` at its instruction's 
 Data that reaches a root refuses the variant (`data value from <origin> reaches <use>
 (slice soundness)`): the frontend never guesses a dropped value (a value handed off
 through shared memory: "Handoffs"; one exchanged between the threads of a role:
-"Exchanges"). A node that can stop
-the evaluation (a metadata load, a division) is never bound ahead of the `select` arm
-that guards it.
+"Exchanges"). A node evaluated only inside a `select` arm (a
+predicated instruction's result, a `selp` operand: where the arm is not chosen, its
+metadata load or division must not stop the evaluation, nor its wrap be reported) is never
+bound ahead of that arm by a plain `let`; one that an instruction computed, or that the
+roots use twice, is bound by a lazy `let` (`kir.md` change 42), evaluated at the first read
+of its variable, so only where its arm is chosen.
 
 `addr` (P0-1's wrap check): after translation every add, sub, mul, shl and trunc whose
 value reaches a global offset, a TMA coordinate or a metadata-load index through any
-chain of `let`s (loop-carried induction variables included) is marked. Not marked: the
+chain of `let`s (loop-carried induction variables included) is marked. A lazy `let`
+such a value reads is copied into one named `<var>_a`, which those reads name and which
+alone is marked (unless only they read it: then the `let` itself is), so that its other
+reads record no wrap, as the expression inlined there would not. Each role is marked on
+its own: roles number their variables apart, so one name in two roles is two variables (a
+lazy `let` bound twice in a role, or in two roles' bodies, is refused as an error). Not marked: the
 nodes of a `mul.hi` expansion (magic-number division) and of a sign extension or signed
 bit field. The other expansions are built so that no marked node wraps where the
 instruction does not: bits that `brev`, `bfi`, `prmt`, `shf`, `vote.ballot`,

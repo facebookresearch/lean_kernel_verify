@@ -109,6 +109,13 @@ First public release.
   `assume`, a model assumption: false on an input, its role stops there and the input
   is undecided) and 19 (`bulk_store` `misses`: the byte runs a store source without
   static bounds must miss on each input, checked by P1-2 alone, U5 where it meets one).
+- Lazy lets (KIR change 42): a `let` with `"lazy": true` takes effect at the first read of
+  its variable, evaluated with the values its variables had at the `let`; its events and
+  failures happen at that read, and one never read has no effect. The PTX translation binds
+  a value evaluated only inside select arms (a predicated result, a `selp` operand) that an
+  instruction computed, or that its roots share, once by such a `let`, instead of copying
+  it into every expression that reads it. `addr` marks and the address copies of lazy
+  `let`s are made per role (one name in two roles is two variables).
 - P0-6 witness run (KIR change 23): where an `nb_open` is certain but for a repeated
   region around it, the barrier pass also writes a witness KIR (`.nbw.json`), one
   execution of the model in which claims take their turn in the representative

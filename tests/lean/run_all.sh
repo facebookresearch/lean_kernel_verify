@@ -47,7 +47,9 @@
 # 6. The same for every tests/lean/handoff fixture (handoffs through shared memory, kir.md
 #    changes 17, 22, 28, 32, 36; written by handoff/make_fixtures.py into $LKV_TEST_OUT/gen/handoff)
 #    against handoff/expected.txt (P0-1..P0-5) and handoff/expected_messages.txt.
-# 7. fast_paths.lean: the evaluator's lane loops give what the zips and lane-state loops they
+# 7. The same for every tests/lean/lazy fixture (lazy lets, kir.md change 42;
+#    lazy/make_fixtures.py) against lazy/expected.txt (P0-1..P0-5) and lazy/expected_messages.txt.
+# 8. fast_paths.lean: the evaluator's lane loops give what the zips and lane-state loops they
 #    replace give, on synthetic operands, and the barrier ledger's cuts (`mayBeforeReturn`: the
 #    warm-started chains and the scan of a lander's slot) and `TxIndex.landed` over landing runs
 #    give what their reference helpers give, on synthetic slot ledgers. Self-checks (lean/KV/SelfCheck.lean, written after the
@@ -64,10 +66,10 @@
 #    line per input. The fixtures of NO_SELFCHECK below have none. emit_shared.py: the
 #    emitted Lean's shared terms (`sx<n>`, emit_lean.py --text) are defined before their uses
 #    and emits from several threads equal the serial ones.
-# 8. rand_ledger.py: random cluster kernels of landings, arrivals and waits, each checked with
+# 9. rand_ledger.py: random cluster kernels of landings, arrivals and waits, each checked with
 #    the self-checks on, so that every cluster's barrier ledger is the one the reference helpers
 #    give (no expected verdicts: the reference ledger is the oracle).
-# 9. load_roundtrip.py: the Lean files above read each fixture's kernel and inputs from data
+# 10. load_roundtrip.py: the Lean files above read each fixture's kernel and inputs from data
 #    files (frontend/emit_data.py, lean/KV/Load.lean); for every fixture (tests/lean and every
 #    generated set) the data files read every KIR key the fixture's Lean terms read
 #    (emit_lean.py --text), and the values decoded from them equal the values Lean elaborates
@@ -232,7 +234,7 @@ check_fixtures() {
   done
 }
 
-for sub in p0_2 p1 p1_2 p1_3 nb gsync handoff counters; do
+for sub in p0_2 p1 p1_2 p1_3 nb gsync handoff counters lazy; do
   python3 -I "$T/$sub/make_fixtures.py" "$OUT/gen/$sub" || bad "$sub/make_fixtures.py"
 done
 check_fixtures "" "$T" P0-1 P0-2 P0-3 P0-4 P0-5
@@ -256,19 +258,22 @@ check_fixtures gsync "$OUT/gen/gsync" P0-1 P0-2 P0-3 P0-4 P0-5 P0-7
 # Counter fixtures (kir.md change 35; written by counters/make_fixtures.py): the five P0
 # verdicts per input against counters/expected.txt.
 check_fixtures counters "$OUT/gen/counters" P0-1 P0-2 P0-3 P0-4 P0-5
+# Lazy-let fixtures (kir.md change 42; written by lazy/make_fixtures.py): the five P0
+# verdicts per input against lazy/expected.txt.
+check_fixtures lazy "$OUT/gen/lazy" P0-1 P0-2 P0-3 P0-4 P0-5
 
 # Handoff fixtures (kir.md changes 17, 22, 28, 32, 36; written by handoff/make_fixtures.py): the five P0
 # verdicts per input against handoff/expected.txt.
 check_fixtures handoff "$OUT/gen/handoff" P0-1 P0-2 P0-3 P0-4 P0-5
 
-# 7. self-checks
+# 8. self-checks
 "$S/scripts/run_lean_check.sh" "$T/fast_paths.lean" >"$OUT/fast_paths.out" 2>&1 || bad "fast_paths.lean (output in $OUT/fast_paths.out)"
 grep -q "error" "$OUT/fast_paths.out" && bad "fast_paths.lean: errors (output in $OUT/fast_paths.out)"
 
-# 8. random cluster kernels
+# 9. random cluster kernels
 python3 -I "$T/rand_ledger.py" "$OUT/rand" || bad "rand_ledger.py"
 
-# 9. KIR data files
+# 10. KIR data files
 python3 -I "$T/load_roundtrip.py" "$OUT/roundtrip" "$T" "$OUT"/gen/*/ || bad "load_roundtrip.py"
 
 if (( failures )); then

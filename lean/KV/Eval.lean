@@ -44,7 +44,10 @@ and returns one event trace per (CTA, role).
   setup a negative barrier `num` and a segmented global tensor whose strides overlap
   (rows of offsets undefined); and IR inconsistencies (width mismatch, unbound variable,
   unknown tensor/barrier) that `frontend/kir.py` should already have rejected.
-* Variables: one environment per role, params pre-bound; `let` assigns. Host-side Exprs
+* Variables: one environment per role, params pre-bound; `let` assigns. A lazy `let` (KIR
+  change 42) assigns at the first read of its variable instead: the expression evaluated
+  with the values its variables had at the `let` (`forceLazy`), its events (their loc the
+  `let`'s) and its failure raised at that read; never read, it has no effect. Host-side Exprs
   (grid, extents, strides, barrier sizes) see only params and record no events (an `addr`
   wrap in them is dropped: `hostInts` keeps only the values).
 * Integer readings of event fields, offsets and coordinates are signed for wide values
@@ -204,7 +207,7 @@ several `let`s bind). -/
 partial def letDefs (ss : List Stmt) (m : Std.HashMap String (List Expr) := {}) :
     Std.HashMap String (List Expr) :=
   ss.foldl (fun m s => match s with
-    | .«let» x e _ => m.insert x (e :: m.getD x [])
+    | .«let» x e _ _ => m.insert x (e :: m.getD x [])
     | .«for» _ _ _ _ body _ | .«while» _ body _ _ => letDefs body m
     | .«if» _ t e _ => letDefs e (letDefs t m)
     | _ => m) m
@@ -796,6 +799,9 @@ structure Ctx where
   /-- Record no `overflow` events: the scalar operand of a `splat` none of whose lanes an
   access uses (`evalTExprC`). -/
   quiet : Bool := false
+  /-- Evaluating a lazy `let`'s expression at the `let` (KIR change 42): a read of another lazy
+  variable takes its result and events without forcing it (`forceLazy`). -/
+  spec : Bool := false
 
 /-- The handoff records of a CTA (KIR changes 17, 22): ((channel, element), slot key, k) ->
 the element's value at its putter role's k-th `arrive` on the slot (counting from 0). -/
@@ -803,6 +809,12 @@ abbrev Handoffs := Std.HashMap ((String × Int) × SlotKey × Nat) Int
 
 /-- A channel element's name in messages: the channel's, with `[index]` but for element 0. -/
 def elemName (c : String × Int) : String := if c.2 == 0 then c.1 else s!"{c.1}[{c.2}]"
+
+/-- A lazy `let` (KIR change 42) not read yet: its expression's value, or the failure its
+evaluation at the `let` raised, and the events it recorded there (`forceLazy`). -/
+structure Lazy where
+  result : Except EvalError Val
+  events : Array TEvent
 
 structure St where
   env : Std.HashMap String Val
@@ -856,6 +868,8 @@ structure St where
   comparisons' other operands per word (`RoleTrace.ticketBounds`). -/
   claimWordOf : Std.HashMap String Word := {}
   ticketBounds : Array (Word × Int) := #[]
+  /-- KIR change 42: the lazy `let`s whose variable has not been read since (`forceLazy`). -/
+  lazy : Std.HashMap String Lazy := {}
   /-- Under `Ctx.prof`: expression nodes evaluated, and per statement loc (executions, nodes). -/
   evals : Nat := 0
   profLoc : Std.HashMap String (Nat × Nat) := {}
@@ -875,6 +889,8 @@ def blockedKey (chan : String) : String × Int × Nat := (chan, -1, 1048576)
 
 /-- The poison of a relay value its blocked putter never writes. -/
 def blockedPrefix : String := "relay (blocked putter) "
+
+
 
 /-- Under `Ctx.prof`: one more expression node. -/
 @[inline] def tick : M Unit := do
@@ -941,6 +957,26 @@ def wordOf (loc : Loc) (name : String) (off : Int) : M Word := do
     throw { msg := s!"sync access {name}[{off}] outside the tensor", loc, context := "", stop := true }
   pure { t := ti, e := off }
 
+/-- KIR change 42: the value of lazy variable `x` at a read: the events its expression recorded
+at the `let` (with the `let`'s loc and work item), then its failure, or its value, which later
+reads see without the events. Under `Ctx.quiet` (an operand no access lane uses) its wraps are
+not recorded, as an inline expression's, and its value leaves `x` unread, so that a later read
+records them; so does a read in the evaluation of another lazy `let` (`Ctx.spec`), which takes
+the events with the value: a lazy `let` never read has no effect. -/
+def forceLazy (loc : Loc) (x : String) (w : Nat) (lz : Lazy) : M Val := do
+  let c ← read
+  match lz.result with
+  | .error err =>
+    let keep (e : TEvent) : Bool := !c.quiet || !(e.ev matches .overflow ..)
+    modify fun s => { s with trace := s.trace ++ lz.events.filter keep }
+    throw err
+  | .ok v =>
+    unless c.quiet do  -- (its events are wraps: a failure comes with an error)
+      modify fun s => { s with trace := s.trace ++ lz.events }
+      unless c.spec do
+        modify fun s => { s with env := s.env.insert x v, lazy := s.lazy.erase x }
+    if v.w = w then pure v else throwAt loc s!"variable {x} is i{v.w}, used as i{w}"
+
 /-! ## Expressions -/
 
 /-- KIR change 38: the claim variable a ticket comparison's operand copies (a variable or an
@@ -967,7 +1003,10 @@ def evalExpr (loc : Loc) : Expr → M Val
         if (← read).host.kernel.witness then  -- the witness run fixes no value here: the role stops
           throw { msg := why, loc, context := "", stop := true, why := .assume why loc, poisoned := true }
         throwK loc .limit why
-      | none => throwAt loc s!"unbound variable {x}"
+      | none =>
+        match st.lazy[x]? with
+        | some lz => forceLazy loc x w lz
+        | none => throwAt loc s!"unbound variable {x}"
   | .pid a w => do
     tick
     let c ← read
@@ -1710,10 +1749,19 @@ def Event.locOf : Event → Loc
 
 mutual
 def execStmt : Stmt → M Unit
-  | .«let» x e loc => profiled loc do
+  | .«let» x e lazy loc => profiled loc do
+    if lazy then
+      -- KIR change 42: evaluated here, with the values its variables have here, but its events
+      -- and failure wait for the first read of `x` (forceLazy): nothing happens here
+      let n := (← get).trace.size
+      let r ← tryCatch (Except.ok <$> withReader (fun c => { c with spec := true }) (evalExpr loc e))
+        fun err => pure (Except.error err)
+      modify fun s => { s with trace := s.trace.extract 0 n, env := s.env.erase x,
+                               poison := s.poison.erase x,
+                               lazy := s.lazy.insert x ⟨r, s.trace.extract n s.trace.size⟩ }
     -- KIR change 23: in a witness KIR a value made from one the run does not fix has none
     -- either; the role stops only where such a value is used (a condition, an event)
-    if (← read).host.kernel.witness then
+    else if (← read).host.kernel.witness then
       tryCatch (do setVar x (← evalExpr loc e)) fun err => do
         unless err.poisoned do throw err
         modify fun st => { st with env := st.env.erase x, poison := st.poison.insert x err.msg }

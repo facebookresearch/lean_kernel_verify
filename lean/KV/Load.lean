@@ -326,7 +326,7 @@ def block (t : Tables) : Nat → P (List Stmt)
       let tag ← nat
       let st ← (do
         match tag with
-        | 0 => return Stmt.«let» (← t.str) (← t.expr) (← t.str)
+        | 0 => return Stmt.«let» (← t.str) (← t.expr) (← bool) (← t.str)
         | 1 => return Stmt.«for» (← t.str) (← t.expr) (← t.expr) (← t.expr) (← block t f) (← t.str)
         | 2 => return Stmt.«while» (← t.expr) (← block t f) (← nat) (← t.str)
         | 3 => return Stmt.«if» (← t.expr) (← block t f) (← block t f) (← t.str)

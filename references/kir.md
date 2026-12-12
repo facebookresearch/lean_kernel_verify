@@ -513,6 +513,19 @@ follow items 1 to 3, 6 and 8.
     A read neither shows is a limit of the model (no spec holds: `Run.handoffsShown` in
     `Check.lean`), as is one whose cluster has a stopped role trace or whose ledger did not
     converge; a read of the getter's own value (change 28) is ordered in its trace only.
+42. **Lazy lets.** A `let` may carry `"lazy": true`: nothing happens at the `let`; the first
+    read of `var` evaluates `expr` with the values its variables had at the `let`, and its
+    events (an `addr` wrap) and failures (a metadata load out of bounds, a division by zero, a
+    poisoned value) happen at that read, with the `let`'s loc; later reads see its value. A
+    lazy `let` never read has no effect, so a read behaves as the expression inlined there.
+    A memory access is an event of its own and does not move: the PTX translation's `gload`
+    of a metadata load stays at the instruction, whether or not its value is read. The PTX
+    translation binds a value evaluated only inside select arms (a predicated instruction's
+    result, a `selp` operand) that an instruction computed, or that its roots use twice, by
+    such a `let`, instead of copying it into every expression that reads it
+    (`frontend_ptx.md`, "Values and slicing"). IR.lean's `Stmt.let` gained `lazy` (no
+    default: a decoder that drops it does not compile), which `emit_lean.py` emits as
+    `false` where absent: old KIR stays valid and is decided as before.
 
 38. **Ticket certificate.** No new KIR field: for a KIR whose `representative` is
     `["claims"]`, `emit_lean` runs frontend/tickets.py and emits `Kernel.tickets` (the claim
@@ -698,7 +711,7 @@ it is 1 (an arrive's `n` is its arrivals), so P1-2 takes no arrive as every thre
 
 | op       | fields                                                                                                        |
 | -------- | ------------------------------------------------------------------------------------------------------------- |
-| `let`    | `var`, `expr`                                                                                                 |
+| `let`    | `var`, `expr`; optional `lazy` (change 42: evaluated at the first read of `var`)                              |
 | `for`    | `var`, `lb`, `ub`, `step`, `body` (signed i32 semantics; `ub` exclusive)                                      |
 | `while`  | `cond`, `body`, `max_iters` (frontend-proven bound; exceeding it is a verdict error)                          |
 | `if`     | `cond`, `then`, `else`                                                                                        |
@@ -712,8 +725,9 @@ Variables: one mutable environment per role, with the params pre-bound. `let`
 assigns: it creates a variable or overwrites a visible one of the same width
 (loop-carried values, `scf.if` results). A variable is readable after a `let` in
 its block or an enclosing block (a name first assigned inside a branch or loop
-body is not readable after it). Params and `for` variables are read-only.
-Conditions are `w`=1 Exprs.
+body is not readable after it). Params and `for` variables are read-only. A lazy
+`let` (change 42) takes effect at the first read of its variable. Conditions are `w`=1
+Exprs.
 
 ## Expressions
 

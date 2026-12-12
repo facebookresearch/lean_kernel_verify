@@ -473,8 +473,9 @@ def stmt(s, indent, chunks):
     op, loc = s["op"], lstr(s.get("loc", ""))
     if op == "event":
         return ctor("event", event(s))
-    if op == "let":
-        return ctor("let", lstr(s["var"]), expr(s["expr"]), loc)
+    if op == "let":  # lazy: KIR change 42
+        lazy = "true" if s.get("lazy") else "false"
+        return ctor("let", lstr(s["var"]), expr(s["expr"]), lazy, loc)
     if op == "for":
         body = block(s["body"], indent, chunks)
         return ctor(

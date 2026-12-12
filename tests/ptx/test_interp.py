@@ -1663,6 +1663,157 @@ DONE:
         self.assertLessEqual({"ctr_init", "ctr_add", "ctr_wait"}, interp._SYNC_EVENTS)
 
 
+_META = """
+    mov.u32 %r1, %tid.x;
+    ld.param.b32 %r2, [k_param_2];
+    ld.param.u64 %rd1, [k_param_0];
+    ld.param.u64 %rd4, [k_param_1];
+    mov.b32 %r4, 0;
+"""
+
+
+class LazyLets(unittest.TestCase):
+    # KIR change 42: a value evaluated only inside select arms (a predicated instruction's
+    # result, a selp operand) that an instruction computed, or that the roots share, is bound
+    # by a lazy let: evaluated at a read, so only where its arm is chosen, as inline
+
+    def lazy(self, f):
+        return [
+            s
+            for r in f.roles
+            for s in statements(r["body"])
+            if s["op"] == "let" and s.get("lazy")
+        ]
+
+    def selp(self, body):
+        return run(
+            _META + body + "    ret;\n", family="cute", ptrs=("x", "meta"), threads=32
+        )
+
+    def test_predicated_value(self):
+        # r4 = n > 5 ? n + 2147483645 : 0, stored at x[r4] and x[r4 + 1]: one lazy let
+        # computes the add, read by both; it wraps only where n > 5
+        f = self.selp("""
+    setp.gt.s32 %p1, %r2, 5;
+    @%p1 add.s32 %r4, %r2, 2147483645;
+    setp.eq.s32 %p2, %r1, 0;
+    mul.wide.s32 %rd5, %r4, 4;
+    add.s64 %rd6, %rd1, %rd5;
+    @%p2 st.global.b32 [%rd6], %r2;
+    add.s32 %r5, %r4, 1;
+    mul.wide.s32 %rd7, %r5, 4;
+    add.s64 %rd8, %rd1, %rd7;
+    @%p2 st.global.b32 [%rd8], %r2;
+""")
+        self.assertEqual(kir_errors(f), [])
+        (g,) = self.lazy(f)
+        self.assertEqual((g["expr"]["e"], g["expr"]["o"]), ("bin", "add"))
+        var = json.dumps({"e": "var", "w": 32, "name": g["var"]})
+        reads = [s for s in statements(f.roles[0]["body"]) if var in json.dumps(s)]
+        self.assertEqual(
+            [s.get("ev") or s["op"] for s in reads], ["gstore", "let"]
+        )  # r4, r5
+        trace = evaluate(f, {"n": 3})
+        self.assertNotIn(("overflow", "add"), trace)
+        self.assertEqual([t[2] for t in trace if t[0] == "gstore"], [[0], [1]])
+        self.assertIn(("overflow", "add"), evaluate(f, {"n": 6}))
+
+    def test_selp_operands(self):
+        # selp's operands, computed before it: n + 2147483645 (wraps for n > 2), meta[n] (an
+        # unpredicated load), 7 / n; each read only where its selp chooses it (n > 5, n < 0,
+        # n != 0), as inline: no wrap, no division by zero where not chosen, but the load's
+        # access is an event of its own at the instruction (P0-1 checks it)
+        f = self.selp("""
+    add.s32 %r6, %r2, 2147483645;
+    setp.gt.s32 %p1, %r2, 5;
+    selp.b32 %r4, %r6, 0, %p1;
+    mul.wide.s32 %rd2, %r2, 4;
+    add.s64 %rd3, %rd4, %rd2;
+    ld.global.u32 %r7, [%rd3];
+    setp.lt.s32 %p3, %r2, 0;
+    selp.b32 %r5, %r7, %r4, %p3;
+    div.s32 %r8, 7, %r2;
+    setp.ne.s32 %p4, %r2, 0;
+    selp.b32 %r9, %r8, 1, %p4;
+    add.s32 %r10, %r5, %r9;
+    setp.eq.s32 %p2, %r1, 0;
+    mul.wide.s32 %rd5, %r10, 4;
+    add.s64 %rd6, %rd1, %rd5;
+    @%p2 st.global.b32 [%rd6], %r2;
+""")
+        self.assertEqual(kir_errors(f), [])
+        # n + 2147483645, n > 5 and the selp of them (an operand of another selp), meta[n], 7 / n
+        self.assertEqual(sorted(g["expr"]["e"] for g in self.lazy(f)),
+                         ["bin", "bin", "cmp", "load", "select"])  # fmt: skip
+        meta = {"meta": [9, 9]}
+        trace = evaluate(f, {"n": 0}, metadata=meta)  # 7 / 0 and the wrap: not chosen
+        self.assertEqual([t for t in trace if t[0] != "gload"], [("gstore", "x", [1])])
+        trace = evaluate(f, {"n": 3}, metadata=meta)  # meta[3]: accessed, never read
+        self.assertIn(("gload", "meta", [3]), trace)
+        self.assertNotIn("meta_oob", [t[0] for t in trace])
+        self.assertEqual([t for t in trace if t[0] == "gstore"], [("gstore", "x", [2])])
+        trace = evaluate(f, {"n": 6}, metadata=meta)  # chosen: the wrap, as inline
+        self.assertIn(("overflow", "add"), trace)
+
+    def test_address_copy(self):
+        # n + 2147483645 (wraps for n > 2) is a selp operand twice: in r4 (n > 5), an address,
+        # and in r7 (n > 3), only a store's predicate. The address reads the lazy let's copy,
+        # the one marked (translate.mark_addr): its wrap counts only where r4 reads it
+        f = self.selp("""
+    add.s32 %r6, %r2, 2147483645;
+    setp.gt.s32 %p1, %r2, 5;
+    selp.b32 %r4, %r6, 0, %p1;
+    setp.gt.s32 %p4, %r2, 3;
+    selp.b32 %r7, %r6, 0, %p4;
+    setp.eq.s32 %p2, %r1, 0;
+    setp.ne.s32 %p5, %r7, 0;
+    and.pred %p6, %p2, %p5;
+    @%p6 st.global.b32 [%rd1], %r2;
+    mul.wide.s32 %rd5, %r4, 4;
+    add.s64 %rd6, %rd1, %rd5;
+    @%p2 st.global.b32 [%rd6], %r2;
+""")
+        self.assertEqual(kir_errors(f), [])
+        lazy = {g["var"]: g for g in self.lazy(f)}
+        (a,) = [v for v in lazy if v.endswith("_a")]
+        self.assertTrue(lazy[a]["expr"].get("addr"))
+        self.assertFalse(lazy[a[:-2]]["expr"].get("addr"))
+        trace = evaluate(f, {"n": 4})  # r7 reads it, r4 does not: no wrap
+        self.assertNotIn(("overflow", "add"), trace)
+        self.assertEqual(
+            [t for t in trace if t[0] == "gstore"], [("gstore", "x", [0])] * 2
+        )
+        self.assertIn(("overflow", "add"), evaluate(f, {"n": 6}))
+
+    def test_plain_let_after_lazy(self):
+        # x = n + 2147483645 is first a selp operand (a lazy let), then read unconditionally
+        # by an address whose store needs x > 0: a plain let binds it there, as without the
+        # lazy let, and its wrap counts where that let is evaluated, though the store does not
+        # run (x < 0 once it wraps)
+        f = self.selp("""
+    add.s32 %r6, %r2, 2147483645;
+    setp.gt.s32 %p1, %r2, 5;
+    selp.b32 %r4, %r6, 0, %p1;
+    setp.eq.s32 %p2, %r1, 0;
+    mul.wide.s32 %rd5, %r4, 4;
+    add.s64 %rd6, %rd1, %rd5;
+    @%p2 st.global.b32 [%rd6], %r2;
+    setp.gt.s32 %p5, %r6, 0;
+    mul.wide.s32 %rd7, %r6, 4;
+    add.s64 %rd8, %rd1, %rd7;
+    and.pred %p6, %p2, %p5;
+    @%p6 st.global.b32 [%rd8], %r2;
+""")
+        self.assertEqual(kir_errors(f), [])
+        lazy = {g["var"] for g in self.lazy(f)}
+        plain = [s for s in statements(f.roles[0]["body"]) if s["op"] == "let" and not s.get("lazy")
+                 and s["expr"].get("e") == "var" and s["expr"]["name"] in lazy]  # fmt: skip
+        self.assertEqual(len(plain), 1)
+        trace = evaluate(f, {"n": 3})
+        self.assertIn(("overflow", "add"), trace)
+        self.assertEqual([t for t in trace if t[0] == "gstore"], [("gstore", "x", [0])])
+
+
 class Review(unittest.TestCase):
     """Regressions found by adversarial reviews (values checked with evaluate())."""
 

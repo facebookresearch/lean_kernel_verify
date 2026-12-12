@@ -38,8 +38,8 @@ def generated(sub):
 
 
 def load(sub, name):
-    """Fixture `name` of tests/lean/`sub` ("": tests/lean; p1, p1_2, p1_3, nb, gsync, counters:
-    as its make_fixtures.py writes it)."""
+    """Fixture `name` of tests/lean/`sub` ("": tests/lean; p1, p1_2, p1_3, nb, gsync, counters,
+    lazy: as its make_fixtures.py writes it)."""
     if sub:
         return generated(sub)[name]
     with open(os.path.join(HERE, f"{name}.kir.json")) as f:
@@ -1027,6 +1027,11 @@ ACCEPTED = [
         "spins (KIR change 29)",
         lambda k: k.update(spins=[{"role": "consumer", "loc": "k.py:1", "line": 3}]),
     ),
+    (
+        "lazy/lazy",
+        "a let that says it is not lazy (KIR change 42)",
+        lambda k: lz_mode(k, 0)[0].update(lazy=False),
+    ),  # fmt: skip
     ("pipeline_ok", "target sm_103", lambda k: k.update(target="sm_103")),
     (
         "pipeline_ok",
@@ -1491,6 +1496,38 @@ P1_ACCEPTED = [
 ]
 
 
+def lz_mode(k, m):  # lazy/lazy: the statements of MODE m
+    return k["roles"][0]["body"][m]["then"]
+
+
+LAZY_MUTATIONS = [
+    (
+        "lazy",
+        "a lazy flag on an if (KIR change 42)",
+        lambda k: k["roles"][0]["body"][0].update(lazy=True),
+        "unknown field 'lazy'",
+    ),
+    (
+        "lazy",
+        "a lazy flag on an event",
+        lambda k: lz_mode(k, 3)[0].update(lazy=True),
+        "unknown field 'lazy'",
+    ),
+    (
+        "lazy",
+        "a lazy flag that is no boolean",
+        lambda k: lz_mode(k, 0)[0].update(lazy=1),
+        "expected a boolean",
+    ),
+    (
+        "lazy",
+        "a read of a lazy let's variable before the let",
+        lambda k: lz_mode(k, 2).reverse(),
+        "unbound variable 'd'",
+    ),
+]
+
+
 # The mutation tables, with the directory of their fixtures
 TABLES = (
     ("", MUTATIONS),
@@ -1508,6 +1545,8 @@ TABLES = (
     ("nb", WITNESS_MUTATIONS),
     # Counter fixtures (tests/lean/counters, references/kir.md change 35)
     ("counters", COUNTER_MUTATIONS),
+    # Lazy-let fixtures (tests/lean/lazy, references/kir.md change 42)
+    ("lazy", LAZY_MUTATIONS),
 )
 
 
@@ -1534,7 +1573,9 @@ def main():
         )
     accepted = [("", *a) for a in ACCEPTED] + [("p1", *a) for a in P1_ACCEPTED]
     for sub, name, what, mutate in accepted:
-        k = copy.deepcopy(load(sub, name))
+        gen, _, base = name.rpartition("/")  # a generated fixture: <sub>/<name>
+        sub = gen or sub
+        k = copy.deepcopy(load(sub, base))
         mutate(k)
         errors = kir.validate(k)
         if errors:
