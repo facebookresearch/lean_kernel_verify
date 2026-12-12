@@ -11,3 +11,5 @@ async_relay nor do the barrier ledgers show it: another role arrives or moves by
 async_relay nor do the barrier ledgers show it: an arrive of the async putter does not bring the slot's count
 async_relay nor do the barrier ledgers show it: the async putter's landing of the put's round is not the put's
 async_relay_own nor do the barrier ledgers show it: the async putter's next round on its slot (ao.py:6) follows no wait whose phase cannot complete before the read
+async_relay_ring role sched: handoff tile: an async put into full[0] of CTA rank 0 before any landing of its role there (KIR change 36)
+async_relay_ring role cons: handoff tile[1]: no asynchronous put into full[0] of this CTA is recorded for this role's wait 1 on that slot (KIR change 36)

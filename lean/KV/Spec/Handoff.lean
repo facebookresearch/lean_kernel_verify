@@ -36,8 +36,9 @@ namespace KV
 namespace Handoff
 
 /-- KIR change 36: why the ledger `L` does not show the open read `o` (its wait `w` on slot
-ledger `sw`, of cluster role `g`) of the `o.k`-th asynchronous put into its slot, made at trace
-position `a` of cluster role `gp` (a putter role of any CTA of the cluster), or none:
+ledger `sw`, of cluster role `g`) of the asynchronous put of the putter's round `o.k` into its
+slot (after its landing number `o.k + 1` there), made at trace position `a` of cluster role
+`gp` (a putter role of any CTA of the cluster), or none:
 
 1. the put landed before the read: the wait's phase lower bound L is at least `o.k + 1`, and
    the slot's phases are the putter's alone, one round each: no other role arrives or moves
@@ -112,15 +113,21 @@ def unshown (L : Array SlotLedger) (bounds : Array (Array WaitPos)) (sizes : Arr
   if w.minPhase ≤ 0 then
     return some "the phase its wait synchronizes with may complete with no arrival"
   for q in o.putters do
-    -- KIR change 36: the o.k-th asynchronous put into the read's slot, by putter role q of
-    -- any CTA of the cluster (also the reading role itself: it lands through the slot)
+    -- KIR change 36: the asynchronous put of the element into the read's slot in round o.k
+    -- (after the putter's landing number o.k + 1 there: a ring's elements share the slot's
+    -- rounds, Eval.lean `asyncLand`), by putter role q of any CTA of the cluster (also the
+    -- reading role itself: it lands through the slot)
     let async := Id.run do
       for (P, gp) in roles.zipIdx do
         if gp % n != q then continue
-        let ps := P.events.zipIdx.filterMap fun (e, p) => match e.ev with
-          | .handoffPut ch j (some d) => if ch == o.chan.1 && j == o.chan.2 && d.key == o.slot.key then some p else none
-          | _ => none
-        if let some a := ps[o.k]? then return some (gp, a)
+        let mut land := 0
+        for (e, p) in P.events.zipIdx do
+          match e.ev with
+          | .landTx s _ => if s.key == o.slot.key then land := land + 1
+          | .handoffPut ch j (some d) =>
+            if ch == o.chan.1 && j == o.chan.2 && d.key == o.slot.key && land == o.k + 1 then
+              return some (gp, p)
+          | _ => pure ()
       return none
     if let some (gp, a) := async then
       if let some why := asyncUnshown L bounds sizes roles g sw w o gp a then return some why

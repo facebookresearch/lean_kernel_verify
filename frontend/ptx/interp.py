@@ -4170,7 +4170,7 @@ class Translator:
             runs.add((region, lo, lo + 16 * len(rows)))
         return runs.pop() if len(runs) == 1 else None
 
-    def _put_mask(self, uniform: bool = False) -> bool:
+    def _put_mask(self, uniform: bool = False, elect: bool = False) -> bool:
         """The mask of a handoff put allows it: none, or a condition on the thread index
         alone (no elect symbol, no data or parameter) that holds for some thread of the role
         (a one-lane store, CuTe's `if lane == 0`): some thread stores the value, which
@@ -4179,7 +4179,11 @@ class Translator:
         own destination CTA instead, which no other issuing thread names (_distinct_ctas);
         `uniform`: its mask may also have a thread-uniform part without an elect symbol (the
         put of the CTAs where it holds, a CuTe scheduler's `if cta_rank == 0`: its events
-        are emitted under that part, Translator.barrier_event)."""
+        are emitted under that part, Translator.barrier_event); `elect`: its thread-varying
+        part may also hold one bare elect.sync conjunct (one lane of the warp, instantiated
+        as lane 0 as everywhere, _check_elected; async_handoff allows it in a role of one
+        warp, with operands the same in every lane), its other conjuncts then the same in
+        every lane of a warp, as _check_elected requires of an event's."""
         mask = self.mask
         if uniform:
             uni, mask = self.split_mask()
@@ -4187,7 +4191,19 @@ class Translator:
                 return False
         if E.is_const(mask, 1):
             return True
-        if _has_elect(mask) or not all(map(E.is_thread_var, E.free_vars(mask))):
+        if _has_elect(mask):
+            el = [c for c in _conjuncts(mask) if _has_elect(c)]
+            if not elect or len(el) != 1 or not _bare_elect(el[0]):
+                return False
+            if any(
+                c is not el[0] and self.per_warp(c) is None for c in _conjuncts(mask)
+            ):
+                return False  # (the elected lane unspecified: lane 0's guard may not be its)
+        ok = (
+            E.is_thread_var(v) or (elect and v.startswith("%elect"))
+            for v in E.free_vars(mask)
+        )
+        if not all(ok):
             return False
         some = False
         for w in range(self.w0, self.w0 + self.nw):
@@ -4234,8 +4250,11 @@ class Translator:
         remainder's dividend being >= 0), Kernel.handoff_rings) if each issuing thread
         puts one value of the model per word,
         at an offset the same in every thread, under a mask on the thread index alone
-        (_put_mask): each thread puts its words into its own destination CTA, a constant no
-        other issuing thread names (_distinct_ctas). In the
+        (_put_mask; in a role of one warp, also its elected lane, with values and
+        destination the same in every lane: FlashAttention's ClusterSeqScheduler relays each
+        claimed item under `elect_one`, once per destination CTA): each thread puts its words
+        into its own destination CTA, a constant no other issuing thread names
+        (_distinct_ctas). In the
         translation with channels, such a store of exactly a channel's bytes by its putter
         gives the events [(operands, build)] the store's landing (barrier_event `extra`)
         adds to its thread loop: one asynchronous `handoff_put` per word, with the thread's
@@ -4262,13 +4281,22 @@ class Translator:
                 if b is not None:
                     rows, ring = (self._region(p[0][2][3:]), b[0], b[1]), (u, b[2])
         vals = None
+        elected = _has_elect(
+            self.mask
+        )  # one elected lane of a one-warp role (_put_mask)
         if (
             rows is not None
-            and self._put_mask(uniform=True)
+            and self._put_mask(uniform=True, elect=self.nw == 1)
             and self._distinct_ctas(cta)
         ):
             vals = [self.operand_value(op, 32) for op in elems]
-            if any(v is None or isinstance(v, Data) or _has_elect(v) for v in vals):
+            if elected:  # the elected lane's values: its elect conjunct holds there (a
+                # masked load's index `select(elect, i, 0)` reads i)
+                (el,) = [c for c in _conjuncts(self.mask) if _has_elect(c)]
+                vals = [v if v is None or isinstance(v, Data)
+                        else E.subst_node(v, el, E.const(1, 1)) for v in vals]  # fmt: skip
+            if any(v is None or isinstance(v, Data) or _has_elect(v)
+                   or (elected and self.per_warp(v) is None) for v in vals):  # fmt: skip
                 vals = None
         if vals is not None:
             self.k.handoff_cands.setdefault(rows, set()).add(self.hname)
@@ -4302,8 +4330,11 @@ class Translator:
     def _distinct_ctas(self, cta) -> bool:
         """The threads that issue the current instruction (under the mask, known from the
         thread index) each name another destination CTA, a constant: no two threads' puts
-        land in one CTA's channel at once (async_handoff)."""
-        if _has_elect(cta) or _has_elect(self.mask):
+        land in one CTA's channel at once (async_handoff). Under elect.sync only in a role of
+        one warp (one issuing lane), and with a destination the same in every lane."""
+        if _has_elect(cta):
+            return False
+        if _has_elect(self.mask) and (self.nw != 1 or self.per_warp(cta) is None):
             return False
         act = self.active(self.split_mask()[1])
         if not act:

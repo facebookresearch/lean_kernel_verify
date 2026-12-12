@@ -48,3 +48,10 @@ async_relay               two_words        PASS PASS PASS PASS PASS
 # round r - 1's tile only after round r's puts is a limit (own_late).
 async_relay_own           own              PASS PASS PASS PASS PASS
 async_relay_own           own_late         UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED
+# async_relay_ring (change 36): the tiles go into a two-element ring in each CTA, all on one
+# `full` slot: a put belongs to the round of the putter's landing right before it (ring);
+# reading the element no put of that round wrote is a limit (wrong_elem), and so is a put
+# before any landing of its putter on the slot (put_first).
+async_relay_ring          ring             PASS PASS PASS PASS PASS
+async_relay_ring          wrong_elem       UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED
+async_relay_ring          put_first        UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED

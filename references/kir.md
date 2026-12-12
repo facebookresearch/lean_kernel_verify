@@ -610,9 +610,11 @@ follow items 1 to 3, 6 and 8.
     of rank `cta` of the cluster, whose bytes complete on slot (`bar`, `idx`) of that CTA
     (the KIR has that landing as a `complete_tx` of the putter role next to the put, or
     next to the puts of the instruction's words). Lean records the value for the put's
-    number on that slot (the putter role's asynchronous puts of the element on it so far,
-    from 0), in the destination CTA; a `handoff_get` whose most recent recorded wait (change
-    32) is the reader's k-th on that slot reads the k-th put. The
+    round on that slot (the putter role's landings on it so far, the put's own included,
+    minus one: the elements of a ring share the slot's rounds; a put before any landing of
+    its role on the slot is a limit), in the destination CTA; a `handoff_get` whose most
+    recent recorded wait (change 32) is the reader's k-th on that slot reads the put of round
+    k. The
     putter role's own value of the element does not change. A kernel with asynchronous
     puts is evaluated a cluster at a time, the putter roles of every CTA of the cluster
     before its other roles. The read is shown from the cluster's barrier ledger

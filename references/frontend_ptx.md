@@ -653,7 +653,14 @@ bytes on, and `st.async ... mbarrier::complete_tx::bytes` it into, the CTA of th
 32-bit word or a vector of them, at an offset the same in every thread, under a condition on
 the thread index alone (and a thread-uniform one without an elect symbol: the put of the
 CTAs where it holds, a scheduler's `if cta_rank == 0`; its events are emitted under it),
-whose words are values of the model (no Data, no elect symbol), is a candidate as well
+whose words are values of the model (no Data, no elect symbol), is a candidate as well; so
+is one by the lane `elect.sync` picks in a role of one warp (one bare elect conjunct in its
+condition: one issuer, which puts to constant CTAs values the same in every lane of the
+warp, e.g. a CuTe scheduler's relay unrolled over the cluster's CTAs; its other conjuncts
+the same in every lane of the warp, as `_check_elected` requires of any event under
+elect.sync: the elected lane is unspecified, so a guard on the lane might not hold for it;
+in a role of several warps, or with a destination, a value or another conjunct that
+depends on the lane, it is no put)
 (`Translator.async_handoff`; a vector's bytes a ring of its words, as a record's; a word at
 a dynamic offset with bounds the ring they bound, `_ring_bounds`, put at element
 (offset - lo) / 4, under a KIR assume that it is one of the ring's where the bounds rest on
@@ -666,8 +673,9 @@ thread's asynchronous `handoff_put`s (`cta`, `bar`, `idx`: the landing's slot, w
 translate.py copies once the barriers are resolved; a ring's word w as element w) follow
 its landing in that loop. Any other st.async or red.async that may touch a channel is a
 shared write of its role (`_handoff_clobber`). Lean records each put in its destination CTA
-and decides from the cluster's barrier ledger that it landed before the read and that the
-putter's next round follows it (kir.md change 36).
+for the round of the putter's landing right before it (a ring's elements share their slot's
+rounds) and decides from the cluster's barrier ledger that it landed before the read and that
+the putter's next round follows it (kir.md change 36).
 
 A variant the translations with channels refuse too keeps the first refusal, with the last
 one's reason. Whether the value was handed off is decided per input in Lean (kir.md changes 17, 32):

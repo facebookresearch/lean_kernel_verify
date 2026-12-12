@@ -1585,3 +1585,11 @@ First public release.
   the kernel computes is still refused (`tests/ptx/test_mem.py`
   `Barriers.test_init_counts_of_the_launch`; `tests/lean/p0_2` `cta_counts`,
   `cta_counts_decl`, `cta_counts_tx`).
+- KIR change 36, asynchronous puts into a ring and by an elected lane: Lean records an
+  asynchronous put for the round of its role's landing on the slot right before it, not for
+  its number among the puts of its element, so the elements of a ring that share one slot are
+  read in the round they were put (they were a limit: `tests/lean/handoff` `async_relay_ring`).
+  The PTX translation takes an st.async by the lane `elect.sync` picks in a role of one warp
+  as a put (one issuer, constant destination CTAs, values the same in every lane, read with
+  its elect predicate true), as a CuTe scheduler relays its work item to each CTA of the
+  cluster; it was a write of the channel (`tests/ptx/test_handoffs.py` `AsyncPuts`).

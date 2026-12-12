@@ -878,9 +878,9 @@ structure St where
   /-- KIR change 32: the slots the role waited on, the most recently waited first. -/
   waitOrder : List Slot := []
   records : Handoffs := {}
-  /-- KIR change 36: the role's asynchronous puts so far per channel element and destination
-  slot. -/
-  asyncPuts : Std.HashMap ((String × Int) × SlotKey) Nat := {}
+  /-- KIR change 36: the role's landings (`complete_tx`) so far per destination slot: an
+  asynchronous put belongs to the round of the landing right before it. -/
+  asyncLand : Std.HashMap SlotKey Nat := {}
   /-- KIR change 18: claims made so far per word (the role instance's claim number), the
   role's claims, tagged stores and claimed words (`RoleTrace`), and the CTA's relay slots
   (carried from role to role, `evalCta`). -/
@@ -1575,7 +1575,9 @@ def execEvent : Event → M Unit
       let s ← slotOf loc bar idx (if leader then d - d % 2 else d)
       emit loc (if k == 0 then .tmaLoad t cs s bytes else .landTx s bytes)
   | .complete_tx bar idx bytes cta loc => do
-    emit loc (.landTx (← slotOf loc bar idx (← ctaOf loc "complete_tx" cta)) (← txBytes loc "complete_tx" bytes))
+    let s ← slotOf loc bar idx (← ctaOf loc "complete_tx" cta)
+    modify fun st => { st with asyncLand := st.asyncLand.insert s.key (st.asyncLand.getD s.key 0 + 1) }
+    emit loc (.landTx s (← txBytes loc "complete_tx" bytes))
   | .tma_store desc coords loc => do
     let (t, _, cs) ← tmaAccess loc desc coords
     emit loc (.tmaStore t cs)
@@ -1648,15 +1650,17 @@ def execEvent : Event → M Unit
       modify fun st => { st with chans := st.chans.insert (chan, i) v }
       emit loc (.handoffPut chan i none)
     | some (cta, bar, idx) =>
-      -- KIR change 36: recorded where it lands, for its number among this role's async puts
-      -- of the element on that slot (the reader's wait of that number on the slot reads it)
+      -- KIR change 36: recorded where it lands, for the round of the role's landing on that
+      -- slot right before it (the reader's wait of that number on the slot reads it; a ring's
+      -- elements share the slot's rounds)
       let s ← slotOf loc bar idx (← ctaOf loc "handoff_put" (some cta))
       let st ← get
-      let k := st.asyncPuts.getD ((chan, i), s.key) 0
+      let some n := st.asyncLand[s.key]?
+        | throwK loc .limit s!"handoff {elemName (chan, i)}: an async put into {bar}[{s.idx}] of CTA rank {s.cta} before any landing of its role there (KIR change 36)"
+      let k := n - 1
       if st.records[((chan, i), s.key, k)]?.any (· != v) then
-        throwK loc .limit s!"handoff {elemName (chan, i)}: its putter roles put different values with their async put {k + 1} into {bar}[{s.idx}] of CTA rank {s.cta} (KIR change 36)"
-      set { st with asyncPuts := st.asyncPuts.insert ((chan, i), s.key) (k + 1),
-                    records := st.records.insert ((chan, i), s.key, k) v }
+        throwK loc .limit s!"handoff {elemName (chan, i)}: its putter roles put different values with their async put of round {k + 1} into {bar}[{s.idx}] of CTA rank {s.cta} (KIR change 36)"
+      set { st with records := st.records.insert ((chan, i), s.key, k) v }
       emit loc (.handoffPut chan i (some s))
   | .handoff_get chan var index loc => do
     let i := (← (index.mapM (evalInt loc) : M (Option Int))).getD 0
