@@ -1710,3 +1710,9 @@ First public release.
   by a uniform amount below the width, where no lane wraps. Raw-PTX tile loads whose address
   ends in such a mask (`& 0x7fffffffffffffff`) took the lane-by-lane evaluation before. The
   traces are the same (the self-check compares the lane-by-lane run, `Ctx.ref`).
+- `Run.collect` (a spec's lines about every event, the CTAs in parallel) is specialized at each
+  call site (`@[specialize]`: there the per-event function is a direct call) and makes no closure
+  for an event without lines (`pushLines`). The CTAs' tasks called one shared closure per event
+  and made one capturing the run per event, whose reference counts, touched from every task,
+  made the parallel collection several times slower than a sequential one. `Run.collect_eq`
+  still equates it with `collectRef`.

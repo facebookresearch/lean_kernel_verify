@@ -252,13 +252,26 @@ def Run.collectRef (r : Run) (f : TEvent → Array String) : Array Issue :=
   r.forEvents #[] fun acc pid role e =>
     acc ++ (f e).map fun m => { loc := e.loc, context := r.host.roleCtx pid role, msg := m }
 
-/-- `collectRef`'s lines of one CTA. -/
-def Run.collectCta (r : Run) (f : TEvent → Array String) (c : CtaTrace) : Array Issue :=
+/-- `acc ++ ms.map g`, without making `g` where `ms` is empty (`pushLines_eq`). -/
+@[inline] def pushLines {α β : Type} (acc : Array β) (ms : Array α) (g : α → β) : Array β :=
+  if ms.isEmpty then acc else acc ++ ms.map g
+
+theorem pushLines_eq {α β : Type} (acc : Array β) (ms : Array α) (g : α → β) :
+    pushLines acc ms g = acc ++ ms.map g := by
+  unfold pushLines
+  split
+  · rename_i h
+    rw [Array.isEmpty_iff.mp h]; simp
+  · rfl
+
+/-- `collectRef`'s lines of one CTA. Specialized at each call site (`f` a direct call there): the
+CTAs' tasks share `f` and the run, and an event whose `f` has no message makes no closure. -/
+@[specialize] def Run.collectCta (r : Run) (f : TEvent → Array String) (c : CtaTrace) : Array Issue :=
   c.roles.foldl (init := #[]) fun acc t => acc ++ t.events.foldl (init := #[]) fun acc e =>
-    acc ++ (f e).map fun m => { loc := e.loc, context := r.host.roleCtx c.pid t.role, msg := m }
+    pushLines acc (f e) fun m => { loc := e.loc, context := r.host.roleCtx c.pid t.role, msg := m }
 
 /-- `collectRef`, the CTAs in parallel (`collect_eq`). -/
-def Run.collect (r : Run) (f : TEvent → Array String) : Array Issue :=
+@[specialize] def Run.collect (r : Run) (f : TEvent → Array String) : Array Issue :=
   (parMap (r.collectCta f) r.ctas).foldl (· ++ ·) #[]
 
 theorem Run.collect_eq (r : Run) (f : TEvent → Array String) : r.collect f = r.collectRef f := by
@@ -271,6 +284,7 @@ theorem Run.collect_eq (r : Run) (f : TEvent → Array String) : r.collect f = r
       acc ++ r.collectCta f c := by
     intro acc c
     unfold Run.collectCta
+    simp only [pushLines_eq]
     have inner : (fun (acc : Array Issue) (t : RoleTrace) => t.events.foldl (init := acc) fun acc e =>
           acc ++ (f e).map fun m => { loc := e.loc, context := r.host.roleCtx c.pid t.role, msg := m }) =
         (fun acc t => acc ++ t.events.foldl (init := #[]) fun acc e =>
