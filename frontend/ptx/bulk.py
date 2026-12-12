@@ -344,7 +344,8 @@ def _below(tr, g, k: int) -> bool:
     from the address, e.g. a loop counter's bits `c << 5`): its bits that may be one
     (expr._ones), each basic induction variable of the role's loops (Translator.iv_steps)
     masked to the bits its bounds leave (iv_range: over its loop's trips, which a latch
-    test `c != 4` may bound; it records the use)."""
+    test `c != 4` may bound; it records the use); or every thread's value of it is such a
+    constant (_per_thread_below)."""
     if E.reserved(g):  # (an address base or another value the frontend resolves)
         return False
     mapping = {}
@@ -357,7 +358,22 @@ def _below(tr, g, k: int) -> bool:
             mapping[n] = E.bin(
                 "and", E.var(n, w), E.const((1 << b[1].bit_length()) - 1, w)
             )
-    return E._ones(E.subst(g, mapping) if mapping else g) >> k == 0
+    if E._ones(E.subst(g, mapping) if mapping else g) >> k == 0:
+        return True
+    return _per_thread_below(tr, g, k)
+
+
+def _per_thread_below(tr, g, k: int) -> bool:
+    """g reads only its thread's warp and lane, and every thread's value of it is a constant
+    without a bit at k or above (Translator.instances: e.g. a row from the warp index
+    through LLVM's `x srem 8` idiom, whose bits _ones cannot bound). Not an elect.sync
+    symbol: instances() takes the elected lane for lane 0."""
+    if not E.free_vars(g) <= {"%warp", "%lane"}:
+        return False
+    return all(
+        E.is_const(x) and E._unsigned(x[2], E.width(x)) >> k == 0
+        for x in tr.instances(g)
+    )
 
 
 def _low(g, a, off, mask: int):

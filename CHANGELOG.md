@@ -6,6 +6,12 @@ All notable changes to this project are documented in this file.
 
 First public release.
 
+- PTX translation: a shared-memory address swizzled by a term with one value per thread
+  (read through the thread's warp and lane only, e.g. a tile row from the warp index through
+  LLVM's `x srem 8` idiom) is exact when every thread's value has no bit at or above the
+  symbol's alignment (`bulk._per_thread_below`). Before, such an address was data, so a P1-3
+  read through it was refused.
+
 - Six P0 safety specs, decided in Lean 4.34.0 by `native_decide` on the concrete inputs
   of a case file: global accesses in bounds (P0-1), role trip-count agreement (P0-2),
   output coverage exactly once (P0-3), mbarrier protocol (P0-4), mask-elision

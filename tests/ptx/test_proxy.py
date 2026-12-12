@@ -18,6 +18,8 @@ rows of the address-providing lanes); a generic ld of a shared address; the prox
 space and .shared::cluster, none for .global, one thread's with `warp`); an arrive of every
 thread or of one lane per warp right after a warp sync `every` (not without the warp sync);
 the load of a spin on shared memory (translated as nothing) as thread 0's smem_read;
+a read at an address swizzled by a term with one value per thread below the symbol's
+alignment exact (refused at a smaller alignment or through elect.sync);
 a cp.async landing without `proxy`; a CLC response as an async-proxy landing naming its
 mbarrier, in a 2-CTA cluster one per CTA naming that CTA's (`cta`, KIR change 24); the
 top-level `p1` and `cta_threads`; a read disjoint from every landing pruned; P1-3's events
@@ -89,6 +91,22 @@ DATA = "    ld.shared.u32 %r50, [%r10+8000];\n    setp.ne.s32 %p20, %r50, 0;\n"
 
 def p13(body, threads=128, **kw):
     return run(PRE + body + "\n    ret;\n", threads=threads, **{**P13, **kw})
+
+
+def _tvalues(t: dict) -> list:
+    """The per-thread values of a 1-D integer TExpr of `range`, `full` and the bit and
+    add/sub operations of 32-bit offsets."""
+    m = (1 << 32) - 1
+    if t["t"] == "range":
+        return list(range(t["start"], t["end"]))
+    if t["t"] == "full":
+        return [t["v"] & m] * t["shape"][0]
+    ops = {"add": lambda x, y: x + y, "sub": lambda x, y: x - y, "xor": lambda x, y: x ^ y,
+           "and": lambda x, y: x & y, "or": lambda x, y: x | y, "shl": lambda x, y: x << y,
+           "lshr": lambda x, y: x >> y,
+           "ashr": lambda x, y: (x - (1 << 32) if x >> 31 else x) >> y}  # fmt: skip
+    op = ops[t["o"]]
+    return [op(x, y) & m for x, y in zip(_tvalues(t["a"]), _tvalues(t["b"]))]
 
 
 def refusal(f: "T.Facts") -> str:
@@ -289,6 +307,45 @@ class Events(unittest.TestCase):
             [a.get("every") for a in events(f, "arrive", role=W13)], [None]
         )
         self.assertEqual(kir_errors(f), [])
+
+    def test_swizzle_by_a_value_per_thread(self) -> None:
+        # the xor term (w srem 8) << 4, w the warp index through LLVM's srem idiom, has one
+        # value per thread, all below smem2's 1024-byte alignment: the read's address is
+        # exact (a CuTe epilogue's swizzled tile row); at 16-byte alignment, or with a term
+        # from the lane elect.sync picks, it stays refused
+        term = """    shr.s32 %r72, %r3, 31;
+    shr.u32 %r73, %r72, 29;
+    add.s32 %r74, %r3, %r73;
+    and.b32 %r75, %r74, 268435448;
+    sub.s32 %r76, %r3, %r75;
+    shl.b32 %r77, %r76, 4;
+"""
+        read = """    mov.u32 %r70, smem2;
+    @%p3 cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [%r70+2048], [%rd1], 1024, [%r10+4096];
+{term}    add.s32 %r78, %r70, 2048;
+    shl.b32 %r79, %r4, 4;
+    add.s32 %r80, %r78, %r79;
+    xor.b32 %r81, %r80, %r77;
+    ld.shared.v4.u32 {{%r30, %r31, %r32, %r33}}, [%r81];
+"""
+
+        def p13_at(align, t=term):
+            return run(PRE + LOAD + read.format(term=t) + "\n    ret;\n", threads=128,
+                       extra=f".shared .align {align} .b8 smem2[8192];", **P13)  # fmt: skip
+
+        f = p13_at(1024)
+        self.assertEqual(f.refusals, [])
+        got = []
+        for r in (W0, W13):
+            (rd,) = [e for e in events(f, "smem_read", role=r) if e["sym"] == "smem2"]
+            got += _tvalues(rd["offsets"])
+        want = [(2048 + 16 * (t % 32)) ^ (16 * (t // 32 % 8)) for t in range(128)]
+        self.assertEqual(got, want)
+        self.assertEqual(kir_errors(f), [])
+        no = "ld.shared at an address that is no shared-memory symbol plus an offset"
+        self.assertIn(no, refusal(p13_at(16)))
+        elected = "    elect.sync %r51|%p21, -1;\n    shl.b32 %r77, %r51, 6;\n"
+        self.assertIn(no, refusal(p13_at(1024, elected)))
 
     def test_cp_async_is_generic(self) -> None:
         f = p13(LOAD + "    cp.async.cg.shared.global [%r6], [%rd1], 16;\n")
