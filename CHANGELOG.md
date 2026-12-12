@@ -11,6 +11,11 @@ First public release.
   LLVM's `x srem 8` idiom) is exact when every thread's value has no bit at or above the
   symbol's alignment (`bulk._per_thread_below`). Before, such an address was data, so a P1-3
   read through it was refused.
+- Raw-PTX frontend: a case's `regions` lays out byte ranges of one tensor (a scratch buffer
+  holding counts, prefix sums and records) as tensors of their own, `<tensor>_<name>`: each
+  pointer into the tensor points at the region holding it, a 1-D tensor of the region's
+  dtype, so P0-1 checks the accesses through it against its region and the other checks
+  see one tensor per region; an earlier write of any region makes all of them stale.
 
 - Six P0 safety specs, decided in Lean 4.34.0 by `native_decide` on the concrete inputs
   of a case file: global accesses in bounds (P0-1), role trip-count agreement (P0-2),

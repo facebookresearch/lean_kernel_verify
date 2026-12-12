@@ -101,7 +101,7 @@ def run(case: dict, out: Path, wanted: set | None = None) -> dict:  # noqa: C901
     restores = [driver.install_bindings(model), driver.install_ctypes(model),
                 ptxas.install(stand_in)]  # fmt: skip
     reads = host.RawReads(root)
-    rec = Recorder(model, reads, case.get("family"))
+    rec = Recorder(model, reads, case.get("family"), regions_of(case))
     model.on_launch = rec.on_launch
     try:
         module, entry = tdump.load_entry(case, mode)
@@ -169,11 +169,125 @@ def _torch_extras(torch) -> None:
     torch._C._cuda_getCurrentRawStream = raw_stream
 
 
+_REGION_DTYPES = {"int8": 1, "uint8": 1, "int16": 2, "uint16": 2, "int32": 4, "uint32": 4,
+                  "int64": 8, "uint64": 8, "float32": 4, "bfloat16": 2, "float16": 2}  # fmt: skip
+
+
+def regions_of(case: dict) -> dict:
+    """The case's `regions` checked: {tensor: [{name, lo, hi, dtype}, ...]} by `lo`, byte
+    ranges [lo, hi) from the tensor's data pointer, disjoint, each a whole number of its
+    dtype's elements at an offset that is a multiple of that size (SystemExit otherwise)."""
+    out = {}
+    for tensor, regs in (case.get("regions") or {}).items():
+        if not isinstance(regs, list) or not regs:
+            raise SystemExit(f"case regions of {tensor}: expected a non-empty list")
+        names, at = set(), -1
+        for r in sorted(regs, key=lambda r: r.get("lo", -1)):
+            if set(r) != {"name", "lo", "hi", "dtype"} or not re.fullmatch(
+                r"[A-Za-z_]\w*", str(r["name"])
+            ):
+                raise SystemExit(
+                    f"case regions of {tensor}: {r} (expected name, lo, hi, dtype)"
+                )
+            eb = _REGION_DTYPES.get(r["dtype"])
+            if eb is None:
+                raise SystemExit(f"case regions of {tensor}: dtype {r['dtype']!r}")
+            lo, hi = r["lo"], r["hi"]
+            if not (isinstance(lo, int) and isinstance(hi, int) and 0 <= lo < hi):
+                raise SystemExit(
+                    f"case regions of {tensor}: {r['name']} needs 0 <= lo < hi"
+                )
+            if lo % eb or (hi - lo) % eb:
+                raise SystemExit(f"case regions of {tensor}: {r['name']} is not a whole "
+                                 f"number of {r['dtype']} elements at a multiple of {eb}")  # fmt: skip
+            if lo < at or r["name"] in names:
+                raise SystemExit(f"case regions of {tensor}: {r['name']} overlaps another "
+                                 "region or repeats a name")  # fmt: skip
+            names.add(r["name"])
+            at = hi
+        out[tensor] = sorted(regs, key=lambda r: r["lo"])
+    return out
+
+
+def region_name(tensor: str, region: dict) -> str:
+    """The KIR tensor of a region (references/frontend_rawptx.md, "Regions")."""
+    return f"{tensor}_{region['name']}"
+
+
+def split_regions(record: dict, named: dict, regions: dict) -> dict:
+    """Point the record's pointer parameters and pointer fields into a tensor with
+    `regions` at the region that holds their byte offset (in place: `resolved`, `tensor`,
+    a pointer parameter's `name`; the element offset in the region's elements) and return
+    {region tensor: (tensor, region)} for the regions the launch points into. A pointer
+    into such a tensor outside every region, at an offset inside a region that is no
+    multiple of its element size, or a tensormap over it fails the dump (SystemExit)."""
+    out = {}
+    for p in record["params"]:
+        for x in [p, *p.get("fields", ())]:
+            r = x.get("resolved")
+            if not r or r["tensor"] not in regions:
+                continue
+            name = r["tensor"]
+            if p.get("kind") == "tensormap":
+                raise SystemExit(f"{record['entry']}: param {p['i']} is a tensormap over "
+                                 f"{name}, which the case splits into regions")  # fmt: skip
+            t = named[name]
+            byte = r["elem_off"] * t.element_size()
+            reg = next((g for g in regions[name] if g["lo"] <= byte < g["hi"]), None)
+            if reg is None:
+                raise SystemExit(f"{record['entry']}: param {p['i']} points into {name} at "
+                                 f"byte {byte}, in none of the case's regions of it")  # fmt: skip
+            eb = _REGION_DTYPES[reg["dtype"]]
+            if (byte - reg["lo"]) % eb:
+                raise SystemExit(f"{record['entry']}: param {p['i']} points into region "
+                                 f"{reg['name']} of {name} at byte {byte}, not at a "
+                                 f"{reg['dtype']} element")  # fmt: skip
+            rn = region_name(name, reg)
+            base = t.data_ptr()
+            off = (byte - reg["lo"]) // eb
+            x["resolved"] = {**r, "tensor": rn, "elem_off": off,
+                             "rule": f"{r['rule']}, in region {reg['name']}"}  # fmt: skip
+            x["tensor"] = [{"tensor": rn, "storage": [base + reg["lo"], base + reg["hi"]],
+                            "elem_off": off, "match": "exact" if off == 0 else "inside"}]  # fmt: skip
+            if x is p:
+                p["name"] = rn
+            out[rn] = (name, reg)
+    return out
+
+
+def region_snapshot(t, reg: dict, max_values: int) -> dict:
+    """The argument snapshot of region `reg` of tensor `t` (split_regions): an allocation
+    of its own, the bytes [lo, hi) from t's data pointer as a 1-D tensor of the region's
+    dtype, its contents recorded as the other snapshots' are (integer, at most
+    `max_values` elements); `region_of` names the tensor and its storage."""
+    import torch  # noqa: PLC0415
+
+    eb = _REGION_DTYPES[reg["dtype"]]
+    base = t.data_ptr()
+    s = t.untyped_storage()
+    lo_s, hi_s = s.data_ptr(), s.data_ptr() + s.nbytes()
+    if base + reg["hi"] > hi_s:
+        raise SystemExit(f"region {reg['name']} [{reg['lo']}, {reg['hi']}) ends past the "
+                         f"storage of its tensor ({hi_s - base} bytes from its data pointer)")  # fmt: skip
+    n = (reg["hi"] - reg["lo"]) // eb
+    snap = {"kind": "tensor", "dtype": reg["dtype"], "elem_bytes": eb, "shape": [n],
+            "strides": [1], "storage_offset": 0, "storage": [base + reg["lo"], base + reg["hi"]],
+            "data_ptr": base + reg["lo"],
+            "region_of": {"tensor": reg.get("tensor"), "region": reg["name"], "lo": reg["lo"],
+                          "hi": reg["hi"], "storage": [lo_s, hi_s]}}  # fmt: skip
+    dt = getattr(torch, reg["dtype"])
+    if not dt.is_floating_point and n <= max_values and t.is_contiguous():
+        raw = t.reshape(-1).view(torch.uint8)[reg["lo"] : reg["hi"]]
+        snap["values"] = raw.view(dt).tolist()
+    return snap
+
+
 class Recorder:
     """The launches of the run as the driver stand-in sees them (Model.on_launch)."""
 
-    def __init__(self, model, reads, families=None):
+    def __init__(self, model, reads, families=None, regions=None):
         self.model, self.reads, self.families = model, reads, families or {}
+        self.regions = regions or {}
         self.records: list = []  # every launch of the run: {input, record, named, sources, hinted}
         self.current = None
 
@@ -186,6 +300,7 @@ class Recorder:
 
         with self.reads.paused():
             record, named, scalars = host.complete(raw, self.model, self.reads)
+            split = split_regions(record, named, self.regions) if self.regions else {}
             mod = self.model.modules[record["module"]]
             fn = mod.entries[record["entry"]]
             if family_of(mod.ptx, fn, self.families, record["entry"]) == "ttgir" and (
@@ -201,6 +316,20 @@ class Recorder:
             addressed = self.reads.pointees(hints)
             sources = self.reads.launch(tensors, addressed)
             args = {n: host.snapshot(t) for n, t in zip(names, tensors)}
+            by_name = dict(zip(names, sources))
+            for rn, (name, reg) in split.items():
+                # a region: an allocation of its own whose data come from where its
+                # tensor's may (stale as the whole storage: any earlier write of it)
+                from ..ttgir.capture import MAX_RECORDED_INTS  # noqa: PLC0415
+
+                args[rn] = region_snapshot(
+                    named[name], {**reg, "tensor": name}, MAX_RECORDED_INTS
+                )
+                by_name[rn] = by_name[name]
+            for name in {n for n, _reg in split.values()}:
+                if not any((x.get("resolved") or {}).get("tensor") == name
+                           for p in record["params"] for x in [p, *p.get("fields", ())]):  # fmt: skip
+                    del args[name], by_name[name]
             for n, v, size in scalars:
                 w = max(32, 8 * size)
                 args[n] = {
@@ -218,7 +347,7 @@ class Recorder:
                             "value": r["elem_off"],
                         }
         entry = {"index": len(self.records), "input": self.current["name"], "record": record,
-                 "args": args, "sources": dict(zip(names, sources)),
+                 "args": args, "sources": by_name,
                  "hinted": {f"param{p['i']}": addressed for p in record["params"] if addressed}}  # fmt: skip
         self.records.append(entry)
         self.current["launches"].append(entry)
@@ -370,7 +499,9 @@ def write(
         for name, snap in e["args"].items():
             if snap["kind"] != "tensor" or (w is not None and name not in w):
                 continue
-            by_storage.setdefault(snap["storage"][0], []).append(
+            # a region's writes are its tensor's (the storage the sources name)
+            storage = (snap.get("region_of") or snap)["storage"]
+            by_storage.setdefault(storage[0], []).append(
                 {"kernel": e["record"]["entry"], "param": name}
             )
         if w is None:

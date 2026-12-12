@@ -63,6 +63,9 @@ A TLX case (`cases.md`) plus the device the PTX targets:
   `analyze: [entry prefixes]` restricts the KIR translation to those kernels.
 * `work` anchors are load anchors on PTX lines only: `{"field": [{"load": "<tensor>",
   "where": "<text of the PTX line, or <spec>.ptx:<line>>"}]}`.
+* `regions` (case level): `{"<tensor>": [{"name", "lo", "hi", "dtype"}, ...]}`, byte ranges
+  `[lo, hi)` from the tensor's data pointer into which the host lays out data of its own
+  kind, e.g. one scratch buffer holding counts, prefix sums and records ("Regions" below).
 
 ### Parameter names
 
@@ -150,6 +153,18 @@ bundled `ptxas` and `cuobjdump`). Around it:
   tensor's storage; an address in none is a scalar (`declared_ptr`). Triton's two
   trailing scratch pointers are marked (global scratch: in-kernel descriptors). Integer
   tensor contents are recorded as the other dumps record them.
+* **Regions** (`dump.split_regions`): a pointer parameter or pointer field into a tensor the
+  case's `regions` lays out points at the region holding its byte offset, as the tensor
+  `<tensor>_<name>` (its element offset in the region's elements). A region is an
+  allocation of its own: a 1-D tensor of its dtype over bytes `[lo, hi)` (its contents
+  recorded as any snapshot's), so P0-1 checks every access through such a pointer against
+  its region, two regions never share storage, and a region is named in `intended_writes`,
+  `sync_tensors` and the other per-tensor keys like any tensor. Its data come from where
+  its tensor's may: an earlier launch's write of any region of the storage makes every
+  region of it stale (`dump.write`'s write sets name the region's tensor storage). The
+  dump fails for a pointer into the tensor outside every region, at an offset inside one
+  that is not at an element, a tensormap over it, regions that overlap or are not whole
+  elements of their dtype, and a region that ends past the storage.
 * **Per-kernel TLX-format dumps** (one spec per distinct PTX of an entry), with write sets
   (`translate.writes`) and stale-data records.
 * **Translation** (`assemble.py`): `frontend/ttgir/to_kir.translate_all` with rawptx's
