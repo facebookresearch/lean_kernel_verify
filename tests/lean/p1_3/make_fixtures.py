@@ -37,7 +37,9 @@ a copy into the peer CTA (`peer_copy`); three CTAs exchanging partial sums throu
 two receive slots, whose reuse only the landings' phases order (`peer_rounds`: fenced,
 unfenced, all copies issued ahead of the waits); a peer's copies that only their phases show
 complete before the reads, as a lander attribution proves them (`phase_landing`: by the phase,
-a read of the next round's bytes, the copies issued ahead).
+a read of the next round's bytes, the copies issued ahead); plain accesses classified once per
+class, which accesses of two threads, of the async access's own role, of a role with a fence of
+one thread or across a fence are not (`classes`).
 """
 
 import sys
@@ -121,11 +123,13 @@ def fence(loc, warp=None, lane=None, cluster=False):
     return e
 
 
-def landing(off, nbytes, loc, bar="full", cta=None, warp=0, idx=None):
-    """The async-proxy landing of a copy issued by the elected lane of `warp`, completing on
-    `bar`[idx] (idx 0 by default; with `cta`: that CTA's)."""
+def landing(off, nbytes, loc, bar="full", cta=None, warp=0, idx=None, lane=None):
+    """The async-proxy landing of a copy issued by the elected lane of `warp` (with `lane`: by
+    that lane), completing on `bar`[idx] (idx 0 by default; with `cta`: that CTA's)."""
     e = ev("smem_write", loc, sym=SYM, offsets=splat(off), mask=None, bytes=nbytes,
            warp=c(warp), proxy="async", bar=bar, idx=c(0) if idx is None else idx)  # fmt: skip
+    if lane is not None:
+        e["lane"] = c(lane)
     e["async"] = True
     if cta is not None:
         e["cta"] = cta
@@ -920,10 +924,96 @@ def phase_landing():
                   barriers=(("full", 1), ("go", 1)))  # fmt: skip
 
 
+def classes():
+    """Plain generic accesses of one role, thread and CTA between the same two other events of
+    the role are classified once per async access (`ProxyFence.breakpoints`); accesses of other
+    threads, of the async access's own role, of a role with a fence of one thread, or across a
+    fence are not one class. MODE 0: one 1-warp role, lanes 0 and 1 read [0, 64) and [64, 128) of
+    the slot, then lane 0 issues a TMA load into it: lane 0's read is issued before the copy in
+    its thread and unfenced (F1), lane 1's is unordered with it (F2). MODE 1: role r's lanes 0
+    and 1 read the slot, lane 0 alone fences, every thread releases `empty`, then role p loads
+    the slot: lane 0's read is fenced, lane 1's is not (F1). MODE 2: role r's lane 0 reads the
+    slot, every thread fences, lane 0 reads it again and every thread releases `empty`: the
+    first read is fenced, the second is not (F1). MODE 3: as 2 with lane 0's fence alone, which
+    is no fence cut (`pairs`' window starts below it): again the first read alone is fenced."""
+    f = "classes.py"
+    lane0 = read(f"{f}:2", n=1, step=64, warp=0, lane=0)
+    lane1 = read(f"{f}:3", n=1, step=64, base=c(64), warp=0, lane=1)
+    load = [
+        ev("expect_tx", f"{f}:20", bar="full", idx=c(0), bytes=c(1024)),
+        arrive("full", f"{f}:20"),
+    ]
+    r_body = [
+        when(
+            mode_is(0),
+            [
+                lane0,
+                lane1,
+                *load,
+                landing(c(0), 1024, f"{f}:5", lane=0),
+                tma_load(f"{f}:5"),
+                wait("full", c(0), f"{f}:6"),
+            ],
+            f"{f}:1",
+        ),
+        when(
+            mode_is(1),
+            [
+                lane0,
+                lane1,
+                fence(f"{f}:7", warp=0, lane=0),
+                every_arrive("empty", 32, f"{f}:8"),
+            ],
+            f"{f}:1",
+        ),
+        when(
+            mode_is(2),
+            [
+                lane0,
+                fence(f"{f}:9"),
+                dict(lane0, loc=f"{f}:10"),
+                every_arrive("empty", 32, f"{f}:11"),
+            ],
+            f"{f}:1",
+        ),
+        when(
+            mode_is(3),
+            [
+                lane0,
+                fence(f"{f}:12", warp=0, lane=0),
+                dict(lane0, loc=f"{f}:13"),
+                every_arrive("empty", 32, f"{f}:14"),
+            ],
+            f"{f}:1",
+        ),
+    ]
+    p_body = [
+        when(
+            mode_is(1, 2, 3),
+            [
+                wait("empty", c(0), f"{f}:21"),
+                *load,
+                landing(c(0), 1024, f"{f}:22"),
+                tma_load(f"{f}:22"),
+                wait("full", c(0), f"{f}:23"),
+            ],
+            f"{f}:21",
+        )
+    ]
+    inputs = [
+        inp("same_role", MODE=0),
+        inp("one_thread_fence", MODE=1),
+        inp("across_fence", MODE=2),
+        inp("across_lane_fence", MODE=3),
+    ]
+    return kernel("classes", [role("r", 1, r_body), role("p", 1, p_body)], inputs, ("MODE",),
+                  barriers=(("full", 1), ("empty", 32)))  # fmt: skip
+
+
 def fixtures():
     ks = (slot_reuse(), write_store(), multicast(), remote_read(), lane_identity(), blocked(),
           timed(), misses(), peer_copy(), peer_rounds(), block_messages(), named_release(), reinit_slot(),
-          elected_release(), elected_release(2), clc_relay(), phase_landing())  # fmt: skip
+          elected_release(), elected_release(2), clc_relay(), phase_landing(), classes())  # fmt: skip
     return {k["kernel"]: k for k in ks}
 
 

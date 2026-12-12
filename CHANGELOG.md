@@ -1681,3 +1681,12 @@ First public release.
   at a time, its putter roles first, as `evalAllAsync` does (`evalClusterWith`, which both
   share), where its readers of another CTA's puts stopped at the second CTA, and prints the
   resident memory after each phase.
+- P1-2 and P1-3 in bounded memory: P1-3's pair search tallies its pairs per (kind, generic
+  access line, async access line), with the first pair and the number of the others, instead of
+  listing them (`ProxyFence.pairAgg`; a cluster of a large kernel has hundreds of millions,
+  their number growing with the square of the trace), and classifies each class of plain
+  generic access (its role, its position among the role's other events, its thread, CTA and
+  kind of write) once per async access (`ProxyFence.breakpoints`); P1-2 and P1-3 let go of each
+  cluster's view once its decision and part of the report are taken from it (`withPairs`,
+  `summarize`), where they held every cluster's view until the report. The verdicts and report
+  lines are those of the pair lists, which the self-check compares (`KV/SelfCheck.lean`).

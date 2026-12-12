@@ -63,6 +63,14 @@ shown performed before a point.
 Lock reading (FAIL vs undecided), as P1-2's: waits at `lockPhase`, every credited arrival taken
 as every thread's of its role, bytes carry order.
 
+Cost. A cluster of a large kernel has hundreds of millions of conflicting pairs (every landing
+against the generic accesses of a window that grows with the trace), so the decision and the
+report never list them: the search tallies them per (kind, generic access line, async access
+line) with the first pair and the number of the others (`pairAgg`; `pairs` lists them for the
+self-check), classifies each class of plain access once per async access (`breakpoints`), and
+each cluster's view is let go of once the cluster's decision and part of the report are taken
+from it (`summarize`, `withPairs`).
+
 Decision. P1-3 holds iff every conflicting pair is ordered in the sound reading. FAIL:
 F1 (unfenced) G happens before A is issued (in the sound reading, or for a landing at least in
 the lock reading, A's landing not preceding G even there) and no proxy fence lies on a path
@@ -708,6 +716,240 @@ def pairs (C : Ctx) : Array (Nat × Nat × PairKind) := Id.run do
     out := out ++ found.qsort fun x y => x.1 < y.1
   return out
 
+/-- The code of a kind (`PairAgg.counts`). -/
+def PairKind.code : PairKind → Nat
+  | .unfenced => 0 | .race => 1 | .lockOnly => 2 | .maybeSame => 3 | .landing => 4 | .blocked => 5
+
+/-- The kind of a code (`PairKind.code`). -/
+def PairKind.ofCode : Nat → PairKind
+  | 0 => .unfenced | 1 => .race | 2 => .lockOnly | 3 => .maybeSame | 4 => .landing | _ => .blocked
+
+/-- What P1-3's decision and report read of a cluster's classified pairs (`pairs`): per kind
+(`PairKind.code`) the number of pairs, and per key (kind, generic access line, async access
+line), in the order of the key's first pair in `pairs`' order (by async access, then generic
+access), that pair (generic access, async access, kind) and the number of the key's other
+pairs. -/
+structure PairAgg where
+  counts : Array Nat := Array.replicate 6 0
+  firsts : Array (Nat × Nat × PairKind) := #[]
+  extra : Array Nat := #[]
+  deriving BEq, Inhabited
+
+/-- The pairs counted in `a`. -/
+def PairAgg.total (a : PairAgg) : Nat := a.counts.foldl (· + ·) 0
+
+/-- The aggregate of the pairs `ps` of `C` (`PairAgg`), in one pass over them: the reference
+`pairAgg` is compared with (KV/SelfCheck.lean). -/
+def PairAgg.ofPairs (C : Ctx) (ps : Array (Nat × Nat × PairKind)) : PairAgg := Id.run do
+  let mut at_ : Std.HashMap (Nat × Loc × Loc) Nat := {}
+  let mut a : PairAgg := {}
+  for (j, i, k) in ps do
+    a := { a with counts := a.counts.modify k.code (· + 1) }
+    let key := (k.code, C.gens[j]!.loc, C.asys[i]!.loc)
+    match at_[key]? with
+    | some t => a := { a with extra := a.extra.modify t (· + 1) }
+    | none =>
+      at_ := at_.insert key a.firsts.size
+      a := { a with firsts := a.firsts.push (j, i, k), extra := a.extra.push 0 }
+  return a
+
+/-- Per role, the trace positions of its events other than plain generic accesses (an
+`smem_read`, or an `smem_write` that is no async-proxy write, no warp-synchronizing write and no
+write that lands later). `classifyRest` reads a plain access's position only against these
+(its role's waits and bar.syncs, by which its closures are indexed; the positions its closures
+hold, each just past an arrive, a wait or a bar.sync; its warp syncs and proxy fences; the async
+access itself; the role's first blocked wait) and the access's role, thread, warp-synchronizing
+write, write, landing later and CTA, so two plain accesses alike in those between the same two
+of these positions get one kind with each async access (`pairAgg`). -/
+def breakpoints (C : Ctx) : Array (Array Nat) :=
+  C.roles.map fun rt => Id.run do
+    let mut out : Array Nat := #[]
+    for (e, p) in rt.events.zipIdx do
+      let plain := match e.ev with
+        | .smemRead .. => true
+        | .smemWrite _ sync async _ _ _ _ aproxy _ _ => !aproxy && !sync && !async
+        | _ => false
+      if !plain then out := out.push p
+    return out
+
+/-- `PairAgg.ofPairs C (pairs C)`, without the list of pairs (a cluster of a large kernel has
+hundreds of millions: their number grows with the square of the trace, every landing against the
+accesses of a window that grows with it): `pairs`' search (its body is the reference this one is
+compared with, KV/SelfCheck.lean), each pair it finds tallied per async access under its key
+(kind and generic access line) with the least generic access, then the keys in that order. A
+pair's kind is computed once per class of plain access (`breakpoints`: role, the positions of the
+role's other events around it, thread, write, landing later, CTA) and async access, and taken
+for the class's other accesses of that async access; for an access of another role than the
+async access's whose role has no proxy fence of one thread, once per class without the thread
+(the kind reads the access's thread only within the async access's role, `genIssuedBefore`,
+`asyIssuedBefore`, and against proxy fences of one thread, `fenced`, `maybeOrdered`). -/
+def pairAgg (C : Ctx) : PairAgg := Id.run do
+  if C.gens.isEmpty || C.asys.isEmpty then return {}
+  let n := C.roles.size
+  -- The (CTA, symbol) of the async accesses, with the bytes they touch as `blocks` blocks of
+  -- the hull of each key's accesses: a generic access of another key, or outside every block
+  -- of its key, overlaps no async access of the cluster, so it enters no bucket below (the
+  -- search would drop it at its byte test; a kernel's generic accesses outnumber its async
+  -- ones by orders of magnitude).
+  let blocks := 64
+  let mut keys : Array (Nat × String) := #[]
+  let mut at_ : Std.HashMap (Nat × String) Nat := {}
+  let mut span : Array (Int × Int) := #[]
+  for a in C.asys do
+    let (lo, hi) := hull a.ranges
+    match at_[(a.cta, a.sym)]? with
+    | some b => span := span.modify b fun (x, y) => (min x lo, max y hi)
+    | none =>
+      at_ := at_.insert (a.cta, a.sym) keys.size
+      keys := keys.push (a.cta, a.sym)
+      span := span.push (lo, hi)
+  let blockOf (b : Nat) (x : Int) : Nat :=
+    let (lo, hi) := span[b]!
+    if hi ≤ lo then 0 else min (blocks - 1) (((max 0 (x - lo)) * blocks / (hi - lo)).toNat)
+  let mut mask : Array UInt64 := Array.replicate keys.size 0
+  for a in C.asys do
+    let b := at_[(a.cta, a.sym)]!
+    for (lo, hi) in a.ranges do
+      if lo < hi then
+        for g in [blockOf b lo : blockOf b (hi - 1) + 1] do
+          mask := mask.modify b (· ||| (1 <<< (UInt64.ofNat g)))
+  -- The generic accesses by (CTA, symbol), role and block of the bytes they touch, in program
+  -- order (index, position, hull); those that land later (`timed`) also on their own. An async
+  -- access reads only the blocks of its own bytes, where a role's accesses to a symbol are one
+  -- list in program order and almost all of them lie outside the bytes of a given async access.
+  let slot (b r blk : Nat) : Nat := (b * n + r) * blocks + blk
+  let mut buckets : Array GenRun := Array.replicate (keys.size * n * blocks) {}
+  let mut timed : Array GenRun := Array.replicate (keys.size * n * blocks) {}
+  for (g, j) in C.gens.zipIdx do
+    let some b := at_[(g.cta, g.sym)]? | continue
+    let (lo, hi) := hull g.ranges
+    let (slo, shi) := span[b]!
+    if hi ≤ slo || shi ≤ lo then continue
+    let m := mask[b]!
+    let gl := blockOf b (max lo slo)
+    let gh := blockOf b (min hi shi - 1)
+    if (m >>> (UInt64.ofNat gl)) &&& ((1 <<< (UInt64.ofNat (gh - gl + 1))) - 1) == 0 && gh - gl + 1 < 64 then continue
+    for blk in [gl:gh + 1] do
+      buckets := buckets.modify (slot b g.role blk) (·.push j g.pos lo hi)
+      if g.timed then
+        timed := timed.modify (slot b g.role blk) (·.push j g.pos lo hi)
+  -- per generic access: its class (`breakpoints`: one kind per class with an async access), its
+  -- coarse class (without its thread: the class of an access of another role than the async
+  -- access's, whose role has no proxy fence of one thread, `coarse`) and its line, as dense ids
+  let bps := breakpoints C
+  let oneThread := (Array.range n).map fun r => C.byRole[r]!.any fun k => C.fences[k]!.who.isSome
+  let mut classIds : Std.HashMap (Nat × Nat × Int × Int × Nat × Nat) Nat := {}
+  let mut coarseIds : Std.HashMap (Nat × Nat × Nat × Nat) Nat := {}
+  let mut lineIds : Std.HashMap Loc Nat := {}
+  let mut gclass : Array Nat := Array.emptyWithCapacity C.gens.size
+  let mut gcoarse : Array Nat := Array.emptyWithCapacity C.gens.size
+  let mut gline : Array Nat := Array.emptyWithCapacity C.gens.size
+  for g in C.gens do
+    let seg := searchFirst bps[g.role]! (· ≥ g.pos)
+    let flags := (if g.sync then 1 else 0) + (if g.write then 2 else 0) + (if g.timed then 4 else 0)
+    let key := (g.role, seg, (match g.who with | some w => w.warp | none => -1),
+      (match g.who with | some w => w.lane.getD (-1) | none => -2), flags, g.cta)
+    match classIds[key]? with
+    | some c => gclass := gclass.push c
+    | none =>
+      gclass := gclass.push classIds.size
+      classIds := classIds.insert key classIds.size
+    match coarseIds[(g.role, seg, flags, g.cta)]? with
+    | some c => gcoarse := gcoarse.push c
+    | none =>
+      gcoarse := gcoarse.push coarseIds.size
+      coarseIds := coarseIds.insert (g.role, seg, flags, g.cta) coarseIds.size
+    match lineIds[g.loc]? with
+    | some l => gline := gline.push l
+    | none =>
+      gline := gline.push lineIds.size
+      lineIds := lineIds.insert g.loc lineIds.size
+  let nl := max 1 lineIds.size
+  -- the kind of each class (and coarse class) with the current async access (its index + 1 in
+  -- `stamp`)
+  let mut kinds : Array (Option PairKind) := Array.replicate classIds.size none
+  let mut stamp : Array Nat := Array.replicate classIds.size 0
+  let mut kindsC : Array (Option PairKind) := Array.replicate coarseIds.size none
+  let mut stampC : Array Nat := Array.replicate coarseIds.size 0
+  -- per (kind, line) with the current async access: its least generic access and its number of
+  -- pairs (its index + 1 in `seen`), and the keys met
+  let mut least : Array Nat := Array.replicate (6 * nl) 0
+  let mut count : Array Nat := Array.replicate (6 * nl) 0
+  let mut seen : Array Nat := Array.replicate (6 * nl) 0
+  let mut agg : PairAgg := {}
+  let mut keyAt : Std.HashMap (Nat × Nat × Loc) Nat := {}
+  for (a, i) in C.asys.zipIdx do
+    let some b := at_[(a.cta, a.sym)]? | continue
+    let (alo, ahi) := hull a.ranges
+    let load := landingLoadOf C a
+    let ba := C.before C.sound a.role a.pos
+    let shown := a.shown
+    let (sl, sh) := span[b]!
+    let al := blockOf b (max alo sl)
+    let ah := blockOf b (min ahi sh - 1)
+    let mut met : Array Nat := #[]
+    for r in [0:n] do
+      let lo := fenceCut C ba r a.cta
+      let hi := if a.landing then (landCut C r shown).getD (C.sizes[r]! + 1)
+        else if r == a.role then max ba.all[r]! a.pos else ba.all[r]!
+      for blk in [al:ah + 1] do
+        let gs := buckets[slot b r blk]!
+        if gs.size == 0 then continue
+        -- below the fence cut only the accesses that land later (a landing's pairs), then the window
+        let ts := if a.landing then timed[slot b r blk]! else {}
+        let nt := searchFirst ts.pos (· ≥ lo)
+        let start := searchFirst gs.pos (· ≥ lo)
+        for k in [0:nt + (gs.size - start)] do
+          let early := k < nt
+          let u := if early then k else start + (k - nt)
+          let p := if early then ts.pos[u]! else gs.pos[u]!
+          if p ≥ hi then break
+          let glo := if early then ts.lo[u]! else gs.lo[u]!
+          let ghi := if early then ts.hi[u]! else gs.hi[u]!
+          if max glo alo ≥ min ghi ahi then continue
+          -- the pair is this block's if the first byte where the two hulls meet is in it
+          if blockOf b (max glo alo) != blk then continue
+          let j := if early then ts.idx[u]! else gs.idx[u]!
+          let g := C.gens[j]!
+          if !conflicts g a then continue
+          let kind ← if g.role != a.role && !oneThread[g.role]! then
+              let cl := gcoarse[j]!
+              if stampC[cl]! == i + 1 then pure kindsC[cl]! else do
+                let v := classifyRest C g a load
+                kindsC := kindsC.set! cl v
+                stampC := stampC.set! cl (i + 1)
+                pure v
+            else
+              let cl := gclass[j]!
+              if stamp[cl]! == i + 1 then pure kinds[cl]! else do
+                let v := classifyRest C g a load
+                kinds := kinds.set! cl v
+                stamp := stamp.set! cl (i + 1)
+                pure v
+          if let some kd := kind then
+            let t := kd.code * nl + gline[j]!
+            if seen[t]! == i + 1 then
+              least := least.modify t (min · j)
+              count := count.modify t (· + 1)
+            else
+              seen := seen.set! t (i + 1)
+              least := least.set! t j
+              count := count.set! t 1
+              met := met.push t
+    -- `pairs`' order: by async access, then generic access; a key first met here comes in the
+    -- order of its least generic access
+    let found := met.qsort fun x y => least[x]! < least[y]!
+    for t in found do
+      let (code, c, j) := (t / nl, count[t]!, least[t]!)
+      agg := { agg with counts := agg.counts.modify code (· + c) }
+      let key := (code, t % nl, a.loc)
+      match keyAt[key]? with
+      | some u => agg := { agg with extra := agg.extra.modify u (· + c) }
+      | none =>
+        keyAt := keyAt.insert key agg.firsts.size
+        agg := { agg with firsts := agg.firsts.push (j, i, PairKind.ofCode code), extra := agg.extra.push (c - 1) }
+  return agg
+
 /-! ## Decision -/
 
 /-- `C` with each landing's `shown` (`shownBy`), the waits' results shared over the landings; the
@@ -743,10 +985,13 @@ def ctxs (r : Run) (Ls : Ledgers) (ref : Bool := false) : Array Ctx :=
   let kroles := r.host.kernel.roles.toArray
   parMap (fun (c, (_, L)) => withShown (build c L kroles r.host.kernel.cta_threads ref) ref) (r.clusters.zip Ls)
 
-/-- In every cluster of `Cs` every conflicting pair is ordered in the sound reading and no
-async-proxy access meets a run of its `misses` (U5). -/
-def HoldsOn (Cs : Array Ctx) : Prop :=
-  ∀ c ∈ Cs, (pairs c).isEmpty = true ∧ c.asys.all (·.meets.isEmpty) = true
+/-- Cluster `C` holds P1-3: no conflicting pair is unordered in the sound reading (`pairAgg`
+counts none: it tallies `pairs`' pairs) and no async-proxy access meets a run of its `misses`
+(U5). -/
+def ctxOk (C : Ctx) : Bool := (pairAgg C).total == 0 && C.asys.all (·.meets.isEmpty)
+
+/-- Every cluster of `Cs` holds P1-3 (`ctxOk`). -/
+def HoldsOn (Cs : Array Ctx) : Prop := ∀ c ∈ Cs, ctxOk c = true
 
 instance (Cs : Array Ctx) : Decidable (HoldsOn Cs) := by unfold HoldsOn; infer_instance
 
@@ -754,22 +999,6 @@ instance (Cs : Array Ctx) : Decidable (HoldsOn Cs) := by unfold HoldsOn; infer_i
 def Holds (r : Run) : Prop := HoldsOn (ctxs r r.ledgersP1)
 
 instance (r : Run) : Decidable (Holds r) := by unfold Holds; infer_instance
-
-/-- The clusters with their conflicting pairs. -/
-abbrev ClusterPairs := Array (Ctx × Array (Nat × Nat × PairKind))
-
-/-- Every cluster with its conflicting pairs, the clusters in parallel; the decision and the
-report (`analyzeWith`) share them (`holdsOnB_eq`). -/
-def withPairs (Cs : Array Ctx) : ClusterPairs := parMap (fun C => (C, pairs C)) Cs
-
-/-- `decide (HoldsOn Cs)` from `withPairs Cs` (`holdsOnB_eq`). -/
-def holdsOnB (cps : ClusterPairs) : Bool :=
-  cps.all fun (C, ps) => ps.isEmpty && C.asys.all (·.meets.isEmpty)
-
-theorem holdsOnB_eq (Cs : Array Ctx) : holdsOnB (withPairs Cs) = decide (HoldsOn Cs) := by
-  rw [Bool.eq_iff_iff, decide_eq_true_iff]
-  unfold holdsOnB withPairs HoldsOn
-  simp only [parMap_eq, Array.all_map, Function.comp_def, Array.all_eq_true', Bool.and_eq_true]
 
 /-! ## Counterexamples and notes -/
 
@@ -826,10 +1055,11 @@ def pairIssue (h : Host) (C : Ctx) (j i : Nat) (k : PairKind) (extra : Nat) : Is
   { loc := g.loc, context := s!"{ctxName h C.pid} roles {h.gRoleName C.pid g.role} / {h.gRoleName C.pid a.role}",
     msg := tag ++ msg ++ more }
 
-/-- Pairs of kind `k`, one line per distinct (generic access line, async access line) with a
-count. -/
-def pairIssues (h : Host) (C : Ctx) (ps : Array (Nat × Nat × PairKind)) (k : PairKind) : Array Issue :=
-  groupPairs ps k (fun j i => (C.gens[j]!.loc, C.asys[i]!.loc)) fun j i e => pairIssue h C j i k e
+/-- The pairs of kind `k` of the aggregate `agg` (`pairAgg`), one line per distinct (generic
+access line, async access line) with the number of the others, in the order of their first pairs
+(`groupPairs`' lines of `pairs`' list). -/
+def pairIssues (h : Host) (C : Ctx) (agg : PairAgg) (k : PairKind) : Array Issue :=
+  (agg.firsts.zip agg.extra).filterMap fun ((j, i, k'), e) => if k' == k then some (pairIssue h C j i k e) else none
 
 /-- U5: one `not decided` line per (async access line, run) of the async-proxy accesses of `C`
 whose bytes meet a run of their KIR `misses` (`Asy.meets`), with the number of the others. -/
@@ -864,19 +1094,80 @@ structure P3Out where
   inconsistent : Array Int
   blocked : Nat
 
+/-- What P1-3's decision and report keep of one cluster (`summarize`): its decision (`ctxOk`)
+and its part of the report, computed while its view (`Ctx`, which holds every generic access of
+its traces) is at hand, so that the clusters' views are not all held at once (`withPairs`). -/
+structure Out where
+  ok : Bool
+  /-- The certain F1/F2 lines, and `failsUndecided`'s reason they are not certain and its head
+  line. -/
+  fails : Array Issue
+  why : Option String
+  und : Array Issue
+  /-- The U1-U5 lines. -/
+  undec : Array Issue
+  undecided : Nat
+  met : Nat
+  notes : Array Issue
+  gens : Nat
+  asys : Nat
+  landings : Nat
+  fences : Nat
+  pairs : Nat
+  named : Nat
+  inconsistent : Array Int
+  blocked : Nat
+  deriving Inhabited
+
+/-- Cluster `C`'s decision and part of the report from the aggregate `agg` of its pairs. -/
+def summarize (h : Host) (C : Ctx) (agg : PairAgg) : Out :=
+  let fails := pairIssues h C agg .unfenced ++ pairIssues h C agg .race
+  let (why, und) := failsUndecided h C.pid C.named C.exact C.ledger fails
+    "the lockstep reading the pairs below are judged under is one round's, not a fixpoint's"
+  { ok := agg.total == 0 && C.asys.all (·.meets.isEmpty), fails, why, und,
+    undec := pairIssues h C agg .lockOnly ++ pairIssues h C agg .maybeSame ++ pairIssues h C agg .landing ++
+      pairIssues h C agg .blocked ++ metIssues h C,
+    undecided := agg.total - agg.counts.getD PairKind.unfenced.code 0 - agg.counts.getD PairKind.race.code 0,
+    met := (C.asys.filter (!·.meets.isEmpty)).size, notes := blockedNote h C.pid C.blocked "P1-3",
+    gens := C.gens.size, asys := C.asys.size, landings := (C.asys.filter (·.landing)).size,
+    fences := C.fences.size, pairs := agg.total, named := C.named.size,
+    inconsistent := twoCounts C.named C.exact, blocked := C.blocked.size }
+
+/-- Every complete cluster's decision and part of the report (`summarize`), the clusters in
+parallel, each building its view (as `ctxs` does), tallying its pairs (`pairAgg`) and letting go
+of the view; the decision and the report (`analyze.analyzeWith`) share them (`holdsOnB_eq`). -/
+def withPairs (r : Run) (Ls : Ledgers) : Array Out :=
+  let kroles := r.host.kernel.roles.toArray
+  parMap (fun (c, (_, L)) =>
+    let C := withShown (build c L kroles r.host.kernel.cta_threads)
+    summarize r.host C (pairAgg C)) (r.clusters.zip Ls)
+
+/-- `decide (HoldsOn (ctxs r Ls))` from `withPairs r Ls` (`holdsOnB_eq`). -/
+def holdsOnB (os : Array Out) : Bool := os.all (·.ok)
+
+theorem holdsOnB_eq (r : Run) (Ls : Ledgers) : holdsOnB (withPairs r Ls) = decide (HoldsOn (ctxs r Ls)) := by
+  rw [Bool.eq_iff_iff, decide_eq_true_iff]
+  unfold holdsOnB withPairs HoldsOn ctxs
+  simp only [parMap_eq, Array.all_map, Function.comp_def, Array.all_eq_true', Array.mem_map]
+  constructor
+  · rintro h c ⟨x, hx, rfl⟩
+    exact h x hx
+  · intro h x hx
+    exact h _ ⟨x, hx, rfl⟩
+
 /-- P1-3's verdict lines and notes on run `r` with its P1 ledgers `Ls` (module doc): a
 stopped-trace line, then per cluster its certain F1/F2 lines (or, with a named barrier used
 with two counts that is not chunk-exact or a ledger that does not converge, a `not decided`
 line and them), then the U1-U5 lines (each a `not decided` line), after a `not decided` head
-line if nothing is certain. -/
+line if nothing is certain. From scratch: every cluster's pairs listed (`pairs`) and their
+aggregate taken (`PairAgg.ofPairs`), the reference the shared analyses are compared with
+(KV/SelfCheck.lean). -/
 def analyze (r : Run) (Ls : Ledgers) : P3Out :=
-  let Cs := ctxs r Ls
-  analyzeWith r (Cs.map fun C => (C, pairs C))
+  analyzeWith r ((ctxs r Ls).map fun C => summarize r.host C (PairAgg.ofPairs C (pairs C)))
 where
-  /-- `analyze` from the clusters with their conflicting pairs (`withPairs`, shared with the
-  decision). -/
-  analyzeWith (r : Run) (cps : ClusterPairs) : P3Out := Id.run do
-  let h := r.host
+  /-- `analyze` from the clusters' decisions and parts of the report (`withPairs`, shared with
+  the decision). -/
+  analyzeWith (r : Run) (os : Array Out) : P3Out := Id.run do
   let mut issues : Array Issue := #[]
   let mut certain := false
   let mut undec : Array Issue := #[]
@@ -891,25 +1182,21 @@ where
   let mut nnamed := 0
   let mut incons : Array Int := #[]
   let mut nblocked := 0
-  for (C, ps) in cps do
-    let fails := pairIssues h C ps .unfenced ++ pairIssues h C ps .race
-    let (why, und) := failsUndecided h C.pid C.named C.exact C.ledger fails
-      "the lockstep reading the pairs below are judged under is one round's, not a fixpoint's"
-    certain := certain || (why.isNone && !fails.isEmpty)
-    issues := issues ++ und ++ fails
-    undec := undec ++ pairIssues h C ps .lockOnly ++ pairIssues h C ps .maybeSame ++ pairIssues h C ps .landing ++
-      pairIssues h C ps .blocked ++ metIssues h C
-    nund := nund + (ps.filter fun (_, _, k) => k != .unfenced && k != .race).size
-    nmet := nmet + (C.asys.filter (!·.meets.isEmpty)).size
-    notes := notes ++ blockedNote h C.pid C.blocked "P1-3"
-    ng := ng + C.gens.size
-    na := na + C.asys.size
-    nl := nl + (C.asys.filter (·.landing)).size
-    nf := nf + C.fences.size
-    npairs := npairs + ps.size
-    nnamed := nnamed + C.named.size
-    incons := incons ++ twoCounts C.named C.exact
-    nblocked := nblocked + C.blocked.size
+  for o in os do
+    certain := certain || (o.why.isNone && !o.fails.isEmpty)
+    issues := issues ++ o.und ++ o.fails
+    undec := undec ++ o.undec
+    nund := nund + o.undecided
+    nmet := nmet + o.met
+    notes := notes ++ o.notes
+    ng := ng + o.gens
+    na := na + o.asys
+    nl := nl + o.landings
+    nf := nf + o.fences
+    npairs := npairs + o.pairs
+    nnamed := nnamed + o.named
+    incons := incons ++ o.inconsistent
+    nblocked := nblocked + o.blocked
   let unordered := s!"{nund} conflicting pair(s) of a generic-proxy and an async-proxy access of shared memory are ordered only under the lockstep reading, by a same-thread order the KIR does not pin down, or after a landing not shown complete"
   let metMsg := s!"{nmet} async-proxy access(es) meet shared bytes accessed outside the P1-3 events, in an order with those accesses the KIR does not give"
   let proof := "sound happens-before orders every pair, with a proxy fence where the generic access comes first"

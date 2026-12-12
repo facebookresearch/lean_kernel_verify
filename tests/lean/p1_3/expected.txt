@@ -78,3 +78,7 @@ clc_relay       no_wait_3                  FAIL
 phase_landing   by_phase                   PASS
 phase_landing   next_phase                 FAIL
 phase_landing   copies_ahead               UNDECIDED
+classes         same_role                  FAIL
+classes         one_thread_fence           UNDECIDED
+classes         across_fence               FAIL
+classes         across_lane_fence          FAIL

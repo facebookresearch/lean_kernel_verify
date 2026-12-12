@@ -44,7 +44,12 @@ input:
    definition; `proxyPairsRef`: every (generic access, async access) pair, by
    `ProxyFence.pairs`' definition), in every cluster: the same pairs in the same order. P1-1's
    decision and report read `TmemReuse.pairAgg`, the window search tallying its pairs, which
-   must be the aggregate of `TmemReuse.pairs`' list (`PairAgg.ofPairs`);
+   must be the aggregate of `TmemReuse.pairs`' list (`PairAgg.ofPairs`); P1-3's read
+   `ProxyFence.pairAgg`, the hull search tallying its pairs with one kind per class of plain
+   access (`ProxyFence.breakpoints`), which must be the aggregate of `ProxyFence.pairs`' list
+   (`ProxyFence.PairAgg.ofPairs`); P1-2's and P1-3's reports read each cluster's summary
+   (`StoreReuse.withPairs`, `ProxyFence.withPairs`), which 2. compares with the report computed
+   from every cluster's view and pairs (`StoreReuse.analyze`, `ProxyFence.analyze`);
 
 4. every complete cluster's barrier ledger, P0's and the P1 specs' (`Run.ledgers`,
    `Run.ledgersP1`), its landing runs one landing each (`RoleSlot.expandTx`), against the
@@ -282,28 +287,35 @@ def pairSearches (r : Run) (sh : Shared) (ss : List SpecId) : Except String (Arr
       n := n + ps.size
     out := out.push s!"TmemReuse.pairs ({cps.size} cluster(s), {n} pair(s))"
   if ss.contains .storeReuse then
-    let cps := sh.store.get.1
+    -- the decision and the report read each cluster's summary (`withPairs`), from `pairs`
+    let Cs := StoreReuse.ctxs r r.ledgersP1
     let mut n := 0
-    for (C, ps) in cps do
+    for C in Cs do
+      let ps := StoreReuse.pairs C
       let ref := storePairsRef C
       if ps != ref then
         throw s!"StoreReuse.pairs in cluster {pidStr C.pid}: {pairsDiff ps ref}"
       n := n + ps.size
-    out := out.push s!"StoreReuse.pairs ({cps.size} cluster(s), {n} pair(s))"
+    out := out.push s!"StoreReuse.pairs ({Cs.size} cluster(s), {n} pair(s))"
   if ss.contains .proxyFence then
     -- each landing's showing waits (`withShown`) as with one `returnCutsLeast` per wait
-    let fast := (ProxyFence.ctxs r r.ledgersP1).map (·.asys.map (·.shown))
+    let Cs := ProxyFence.ctxs r r.ledgersP1
+    let fast := Cs.map (·.asys.map (·.shown))
     let reference := (ProxyFence.ctxs r r.ledgersP1 (ref := true)).map (·.asys.map (·.shown))
     if fast != reference then
       throw "ProxyFence.withShown: the waits that show a landing complete differ from the reference's"
-    let cps := sh.proxy.get
+    -- the decision and the report read the aggregates (`pairAgg`); `pairs` makes the list
     let mut n := 0
-    for (C, ps) in cps do
+    for C in Cs do
+      let ps := ProxyFence.pairs C
       let ref := proxyPairsRef C
       if ps != ref then
         throw s!"ProxyFence.pairs in cluster {pidStr C.pid}: {pairsDiff ps ref}"
+      let agg := ProxyFence.pairAgg C
+      if ProxyFence.PairAgg.ofPairs C ps != agg then
+        throw s!"ProxyFence.pairAgg in cluster {pidStr C.pid}: not the aggregate of ProxyFence.pairs ({ps.size} pair(s), the aggregate counts {agg.total})"
       n := n + ps.size
-    out := out.push s!"ProxyFence.pairs ({cps.size} cluster(s), {n} pair(s))"
+    out := out.push s!"ProxyFence.pairs ({Cs.size} cluster(s), {n} pair(s))"
   return out
 
 /-- 4.: every complete cluster's barrier ledger, P0's and the P1 specs' (`precise`), against the

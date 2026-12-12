@@ -131,6 +131,11 @@ of them from those loads: every byte of them landed, X's included (however a cop
 its complete_tx). Otherwise the landing may follow the store's read (a load running ahead
 of its phase, bytes the ledger cannot place). Notes: N1 a bulk store no wait of its issuer completes before
 its role ends; N2 waits the P1 ledger finds blocked (happens-before after them is vacuous).
+
+Cost. Each cluster's view (`Ctx`: every write of its traces, its closures) is let go of once the
+cluster's decision and part of the report are taken from it (`summarize`, `withPairs`); the
+tensormap pairs of two clusters read only each cluster's stores that read a tensormap and its
+tensormap writes (`TmInfo`).
 -/
 import KV.Spec.TmemReuse
 
@@ -842,19 +847,31 @@ def pairs (C : Ctx) : Array (Nat × Nat × PairKind) := Id.run do
           out := out.push (i, j, pairKind C s x)
   return out.qsort fun a b => a.1 < b.1 || (a.1 == b.1 && a.2.1 < b.2.1)
 
-/-- The tensormap pairs of two clusters (no happens-before across clusters): per cluster of
-`Cs` its stores' tensormaps and its tensormap writes. -/
-def crossPairs (Cs : Array Ctx) : Array (Nat × Nat × Nat × Nat) := Id.run do
-  -- per cluster, the indices of its tensormap writes (few), in order
-  let tw : Array (Array Nat) := Cs.map fun D => (D.writes.zipIdx.filter (·.1.tmap)).map (·.2)
+/-- What the tensormap pairs of two clusters read of a cluster (`crossPairs`): its coordinates,
+its roles' first blocked waits, its stores that read a tensormap and its tensormap writes (few),
+each in order. -/
+structure TmInfo where
+  pid : Nat × Nat × Nat
+  firstBlocked : Array Nat
+  stores : Array Store
+  writes : Array Write
+  deriving Inhabited
+
+def TmInfo.of (C : Ctx) : TmInfo :=
+  { pid := C.pid, firstBlocked := C.firstBlocked, stores := C.stores.filter (·.tmap.isSome),
+    writes := C.writes.filter (·.tmap) }
+
+/-- The tensormap pairs of two clusters (no happens-before across clusters), from each cluster's
+stores that read a tensormap and its tensormap writes (`TmInfo`): (cluster, its store, other
+cluster, its write), indexes into `TmInfo.stores` and `TmInfo.writes`. -/
+def crossPairs (Ts : Array TmInfo) : Array (Nat × Nat × Nat × Nat) := Id.run do
   let mut out := #[]
-  for (C, a) in Cs.zipIdx do
+  for (C, a) in Ts.zipIdx do
     for (s, i) in C.stores.zipIdx do
-      if s.tmap.isSome then
-        for (D, b) in Cs.zipIdx do
-          if a != b then
-            for j in tw[b]! do
-              if conflicts s D.writes[j]! then out := out.push (a, i, b, j)
+      for (D, b) in Ts.zipIdx do
+        if a != b then
+          for (x, j) in D.writes.zipIdx do
+            if conflicts s x then out := out.push (a, i, b, j)
   return out
 
 /-! ## Decision -/
@@ -863,13 +880,17 @@ def crossPairs (Cs : Array Ctx) : Array (Nat × Nat × Nat × Nat) := Id.run do
 by the reference). -/
 def ctxs (r : Run) (Ls : Ledgers) (ref : Bool := false) : Array Ctx :=
   let kroles := r.host.kernel.roles.toArray
-  parMap (fun (c, (_, L)) => build c L kroles r.host.kernel.cta_threads ref) (r.clusters.zip Ls)
+  parMap (fun x => build x.1 x.2.2 kroles r.host.kernel.cta_threads ref) (r.clusters.zip Ls)
+
+/-- Cluster `C`'s part of P1-2: every conflicting pair is ordered in the sound reading and no
+store's bytes meet a run of its `misses` (U5). -/
+def ctxOk (C : Ctx) : Bool := (pairs C).isEmpty && C.stores.all (·.meets.isEmpty)
 
 /-- In every cluster of `Cs` every conflicting pair is ordered in the sound reading and no
 store's bytes meet a run of its `misses` (U5), and no tensormap a store of one cluster reads is
 written by another cluster. -/
 def HoldsOn (Cs : Array Ctx) : Prop :=
-  (∀ c ∈ Cs, (pairs c).isEmpty = true ∧ c.stores.all (·.meets.isEmpty) = true) ∧ (crossPairs Cs).isEmpty = true
+  (∀ c ∈ Cs, ctxOk c = true) ∧ (crossPairs (Cs.map TmInfo.of)).isEmpty = true
 
 instance (Cs : Array Ctx) : Decidable (HoldsOn Cs) := by unfold HoldsOn; infer_instance
 
@@ -878,39 +899,22 @@ def Holds (r : Run) : Prop := HoldsOn (ctxs r r.ledgersP1)
 
 instance (r : Run) : Decidable (Holds r) := by unfold Holds; infer_instance
 
-/-- The clusters with their conflicting pairs, and the tensormap pairs of two clusters
-(`crossPairs`). -/
-abbrev ClusterPairs := Array (Ctx × Array (Nat × Nat × PairKind)) × Array (Nat × Nat × Nat × Nat)
-
-/-- Every cluster with its conflicting pairs, the clusters in parallel, and the tensormap pairs of
-two clusters; the decision and the report (`analyzeWith`) share them (`holdsOnB_eq`). -/
-def withPairs (Cs : Array Ctx) : ClusterPairs :=
-  (parMap (fun C => (C, pairs C)) Cs, crossPairs Cs)
-
-/-- `decide (HoldsOn Cs)` from `withPairs Cs` (`holdsOnB_eq`). -/
-def holdsOnB (cps : ClusterPairs) : Bool :=
-  (cps.1.all fun (C, ps) => ps.isEmpty && C.stores.all (·.meets.isEmpty)) && cps.2.isEmpty
-
-theorem holdsOnB_eq (Cs : Array Ctx) : holdsOnB (withPairs Cs) = decide (HoldsOn Cs) := by
-  rw [Bool.eq_iff_iff, decide_eq_true_iff]
-  unfold holdsOnB withPairs HoldsOn
-  simp only [parMap_eq, Array.all_map, Function.comp_def, Array.all_eq_true', Bool.and_eq_true]
 
 /-! ## Counterexamples and notes -/
 
-def Store.describe (h : Host) (C : Ctx) (s : Store) : String :=
+def Store.describe (h : Host) (pid : Nat × Nat × Nat) (s : Store) : String :=
   let tm := match s.tmap with
     | some (b, a) => s!" and the tensormap at {b}+{a}"
     | none => ""
-  s!"{kindName s.kind} at {s.loc} (role {h.gRoleName C.pid s.role}, {whoName s.who}) reading {s.sym}[{s.lo}, {s.hi}){tm}"
+  s!"{kindName s.kind} at {s.loc} (role {h.gRoleName pid s.role}, {whoName s.who}) reading {s.sym}[{s.lo}, {s.hi}){tm}"
 
-def Write.describe (h : Host) (C : Ctx) (x : Write) : String :=
+def Write.describe (h : Host) (pid : Nat × Nat × Nat) (x : Write) : String :=
   let who := if x.sync then s!"every lane of warp {x.who.warp}" else whoName x.who
   let rs := (x.ranges.toList.take 2).map fun (a, b) => s!"[{a}, {b})"
   let what := if x.tmap then s!"writes the tensormap at {x.sym}+{(x.ranges[0]?.map (·.1)).getD 0}"
     else if x.async then s!"lands in {x.sym} {" ".intercalate rs}{if x.ranges.size > 2 then s!" ... ({x.ranges.size} ranges)" else ""}"
     else s!"writes {x.sym} {" ".intercalate rs}{if x.ranges.size > 2 then s!" ... ({x.ranges.size} ranges)" else ""}"
-  s!"the write at {x.loc} (role {h.gRoleName C.pid x.role}, {who}) {what}"
+  s!"the write at {x.loc} (role {h.gRoleName pid x.role}, {who}) {what}"
 
 /-- Why neither direction is ordered under `H`. -/
 def whyNot (h : Host) (C : Ctx) (H : Array (Array Hb)) (s : Store) (x : Write) : String :=
@@ -928,13 +932,13 @@ def pairIssue (h : Host) (C : Ctx) (i j : Nat) (k : PairKind) (extra : Nat) : Is
   let spec := if x.tmap then "F2" else "F1"
   let more := if extra = 0 then "" else s!" ({extra} more pair(s) at these two lines in this {if h.csize ≤ 1 then "CTA" else "cluster"})"
   let msg := match k with
-    | .fail => s!"{spec}: {x.describe h C} while the {s.describe h C} may still read it: unordered, even under the lockstep reading ({whyNot h C C.lock.get s x})"
-    | .lockOnly => s!"{x.describe h C} and the {s.describe h C}: ordered only under the lockstep reading (the ledger's lockstep contents, or mbarrier arrivals taken as every thread's), not by sound happens-before ({whyNot h C C.sound s x})"
+    | .fail => s!"{spec}: {x.describe h C.pid} while the {s.describe h C.pid} may still read it: unordered, even under the lockstep reading ({whyNot h C C.lock.get s x})"
+    | .lockOnly => s!"{x.describe h C.pid} and the {s.describe h C.pid}: ordered only under the lockstep reading (the ledger's lockstep contents, or mbarrier arrivals taken as every thread's), not by sound happens-before ({whyNot h C C.sound s x})"
     | .maybeSame => if same s x == .otherLane then
-        s!"{x.describe h C} and the {s.describe h C}: ordered only if a warp-synchronizing instruction of their warp that the KIR does not keep (such as shfl.sync; it keeps bar.warp.sync and elect.sync) orders the write with the store's issuing thread (another lane of its warp)"
-      else s!"{x.describe h C} and the {s.describe h C}: ordered only if the store's issuing thread itself executes the write in program order, which the KIR does not pin down (an elected lane and a fixed lane of one warp, or a warp-collective write after the completing wait)"
-    | .landing => s!"{x.describe h C} and the {s.describe h C}: the asynchronous copy is issued before the store, but may land after the store reads (its mbarrier's bytes do not show it complete before the store is issued)"
-    | .blocked => s!"{x.describe h C} and the {s.describe h C}: unordered even under the lockstep reading, but {if s.pos > C.firstBlocked[s.role]! then "the store" else "the write"} follows a wait the P1 ledger finds blocked (it never returns in the lockstep model: P0-2), so the pair may never run"
+        s!"{x.describe h C.pid} and the {s.describe h C.pid}: ordered only if a warp-synchronizing instruction of their warp that the KIR does not keep (such as shfl.sync; it keeps bar.warp.sync and elect.sync) orders the write with the store's issuing thread (another lane of its warp)"
+      else s!"{x.describe h C.pid} and the {s.describe h C.pid}: ordered only if the store's issuing thread itself executes the write in program order, which the KIR does not pin down (an elected lane and a fixed lane of one warp, or a warp-collective write after the completing wait)"
+    | .landing => s!"{x.describe h C.pid} and the {s.describe h C.pid}: the asynchronous copy is issued before the store, but may land after the store reads (its mbarrier's bytes do not show it complete before the store is issued)"
+    | .blocked => s!"{x.describe h C.pid} and the {s.describe h C.pid}: unordered even under the lockstep reading, but {if s.pos > C.firstBlocked[s.role]! then "the store" else "the write"} follows a wait the P1 ledger finds blocked (it never returns in the lockstep model: P0-2), so the pair may never run"
   -- an undecided pair is no counterexample, also beside certain ones (a FAIL's lines)
   let tag := if k == .fail then "" else "not decided on this input: "
   { loc := x.loc, context := s!"{ctxName h C.pid} roles {h.gRoleName C.pid s.role} / {h.gRoleName C.pid x.role}", msg := tag ++ msg ++ more }
@@ -953,7 +957,7 @@ def metIssues (h : Host) (C : Ctx) : Array Issue := Id.run do
     let s := C.stores[i]!
     let more := if e = 0 then "" else s!" ({e} more store(s) at this line in this {if h.csize ≤ 1 then "CTA" else "cluster"})"
     { loc := s.loc, context := s!"{ctxName h C.pid} role {h.gRoleName C.pid s.role}",
-      msg := s!"not decided on this input: the {s.describe h C} meets {s.sym} [{m.lo}, {m.hi}), bytes written outside the P1-2 events ({m.what}): their order with the store's read is not modeled{more}" }
+      msg := s!"not decided on this input: the {s.describe h C.pid} meets {s.sym} [{m.lo}, {m.hi}), bytes written outside the P1-2 events ({m.what}): their order with the store's read is not modeled{more}" }
 
 /-- Pairs of kind `k`, one line per distinct (write line, store line) with a count. -/
 def pairIssues (h : Host) (C : Ctx) (ps : Array (Nat × Nat × PairKind)) (k : PairKind) : Array Issue :=
@@ -974,6 +978,88 @@ structure P2Out where
   inconsistent : Array Int
   blocked : Nat
 
+/-- What P1-2's decision and report keep of one cluster (`summarize`): its decision (`ctxOk`),
+its part of the report and what the tensormap pairs of two clusters read of it (`TmInfo`),
+computed while its view (`Ctx`, which holds every write of its traces) is at hand, so that the
+clusters' views are not all held at once (`withPairs`). -/
+structure Out where
+  ok : Bool
+  /-- The certain F1/F2 lines, and `failsUndecided`'s reason they are not certain and its head
+  line. -/
+  fails : Array Issue
+  why : Option String
+  und : Array Issue
+  /-- The U1-U5 lines. -/
+  undec : Array Issue
+  undecided : Nat
+  met : Nat
+  notes : Array Issue
+  stores : Nat
+  writes : Nat
+  pairs : Nat
+  named : Nat
+  inconsistent : Array Int
+  blocked : Nat
+  tm : TmInfo
+  deriving Inhabited
+
+/-- Cluster `C`'s decision and part of the report from its pairs `ps` (`pairs`). -/
+def summarize (h : Host) (C : Ctx) (ps : Array (Nat × Nat × PairKind)) : Out :=
+  let fails := pairIssues h C ps .fail
+  let (why, und) := failsUndecided h C.pid C.named C.exact C.ledger fails
+    "the lockstep reading the pairs below are judged under is one round's, not a fixpoint's"
+  -- N1: stores never completed; N2: blocked waits
+  let never := C.stores.filterMap fun s =>
+    if s.done ≥ C.sizes[s.role]! then
+      some { loc := s.loc, context := s!"{ctxName h C.pid} role {h.gRoleName C.pid s.role}",
+             msg := s!"the {s.describe h C.pid} is never completed by a cp.async.bulk.wait_group of its issuing thread before its role ends" }
+    else none
+  { ok := ps.isEmpty && C.stores.all (·.meets.isEmpty), fails, why, und,
+    undec := pairIssues h C ps .lockOnly ++ pairIssues h C ps .maybeSame ++ pairIssues h C ps .landing ++
+      pairIssues h C ps .blocked ++ metIssues h C,
+    undecided := (ps.filter (·.2.2 != .fail)).size, met := (C.stores.filter (!·.meets.isEmpty)).size,
+    notes := never ++ blockedNote h C.pid C.blocked "P1-2",
+    stores := C.stores.size, writes := C.writes.size, pairs := ps.size, named := C.named.size,
+    inconsistent := twoCounts C.named C.exact, blocked := C.blocked.size, tm := TmInfo.of C }
+
+/-- Cluster `c`'s decision and part of the report (`summarize`) from its view (`build`, as `ctxs`
+builds it) with its P1 ledger `L` and its pairs (`pairs`); the decision's fields given here as
+well, so that `holdsOnB_eq` reads them without `summarize`. -/
+def outOf (h : Host) (kroles : Array Role) (cta : Option Nat) (c : ClusterTrace) (L : Array SlotLedger) : Out :=
+  let C := build c L kroles cta
+  let o := summarize h C (pairs C)
+  { o with ok := ctxOk C, tm := TmInfo.of C }
+
+theorem outOf_ok (h : Host) (kroles : Array Role) (cta : Option Nat) (c : ClusterTrace) (L : Array SlotLedger) :
+    (outOf h kroles cta c L).ok = ctxOk (build c L kroles cta) := by
+  simp only [outOf]
+
+theorem outOf_tm (h : Host) (kroles : Array Role) (cta : Option Nat) (c : ClusterTrace) (L : Array SlotLedger) :
+    (outOf h kroles cta c L).tm = TmInfo.of (build c L kroles cta) := by
+  simp only [outOf]
+
+/-- Every complete cluster's decision and part of the report (`outOf`), the clusters in parallel,
+each letting go of its view once summarized; the decision and the report (`analyze.analyzeWith`)
+share them (`holdsOnB_eq`). -/
+def withPairs (r : Run) (Ls : Ledgers) : Array Out :=
+  let kroles := r.host.kernel.roles.toArray
+  parMap (fun x => outOf r.host kroles r.host.kernel.cta_threads x.1 x.2.2) (r.clusters.zip Ls)
+
+/-- `decide (HoldsOn (ctxs r Ls))` from `withPairs r Ls` (`holdsOnB_eq`). -/
+def holdsOnB (os : Array Out) : Bool := os.all (·.ok) && (crossPairs (os.map (·.tm))).isEmpty
+
+theorem holdsOnB_eq (r : Run) (Ls : Ledgers) : holdsOnB (withPairs r Ls) = decide (HoldsOn (ctxs r Ls)) := by
+  have hok : (withPairs r Ls).all (·.ok) = (ctxs r Ls).all ctxOk := by
+    unfold withPairs ctxs
+    simp only [parMap_eq, Array.all_map, Function.comp_def, outOf_ok]
+  have htm : (withPairs r Ls).map (·.tm) = (ctxs r Ls).map TmInfo.of := by
+    unfold withPairs ctxs
+    simp only [parMap_eq, Array.map_map, Function.comp_def, outOf_tm]
+  unfold holdsOnB
+  rw [hok, htm, Bool.eq_iff_iff, decide_eq_true_iff]
+  unfold HoldsOn
+  rw [Bool.and_eq_true, Array.all_eq_true']
+
 /-- P1-2's verdict lines and notes on run `r` with its P1 ledgers `Ls` (module doc): a
 stopped-trace line, then per cluster its certain F1/F2 lines (or, with a named barrier used
 with two counts that is not chunk-exact or a ledger that does not converge, a `not decided`
@@ -981,15 +1067,12 @@ line and them), the
 cross-cluster F2 lines, then the U1-U5 lines (each a `not decided` line), after a
 `not decided` head line if nothing is certain. -/
 def analyze (r : Run) (Ls : Ledgers) : P2Out :=
-  let Cs := ctxs r Ls
-  analyzeWith r (Cs.map fun C => (C, pairs C), crossPairs Cs)
+  analyzeWith r ((ctxs r Ls).map fun C => summarize r.host C (pairs C))
 where
-  /-- `analyze` from the clusters with their conflicting pairs and the tensormap pairs of two
-  clusters (`withPairs`, shared with the decision). -/
-  analyzeWith (r : Run) (cp : ClusterPairs) : P2Out := Id.run do
+  /-- `analyze` from the clusters' decisions and parts of the report (`withPairs`, shared with
+  the decision). -/
+  analyzeWith (r : Run) (os : Array Out) : P2Out := Id.run do
   let h := r.host
-  let cps := cp.1
-  let Cs := cps.map (·.1)
   let mut issues : Array Issue := #[]
   let mut certain := false
   let mut undec : Array Issue := #[]
@@ -1002,39 +1085,30 @@ where
   let mut nnamed := 0
   let mut incons : Array Int := #[]
   let mut nblocked := 0
-  for (C, ps) in cps do
-    let fails := pairIssues h C ps .fail
-    let (why, und) := failsUndecided h C.pid C.named C.exact C.ledger fails
-      "the lockstep reading the pairs below are judged under is one round's, not a fixpoint's"
-    certain := certain || (why.isNone && !fails.isEmpty)
-    issues := issues ++ und ++ fails
-    let u := pairIssues h C ps .lockOnly ++ pairIssues h C ps .maybeSame ++ pairIssues h C ps .landing ++
-      pairIssues h C ps .blocked
-    undec := undec ++ u ++ metIssues h C
-    nund := nund + (ps.filter (·.2.2 != .fail)).size
-    nmet := nmet + (C.stores.filter (!·.meets.isEmpty)).size
-    -- N1: stores never completed; N2: blocked waits
-    for s in C.stores do
-      if s.done ≥ C.sizes[s.role]! then
-        notes := notes.push { loc := s.loc, context := s!"{ctxName h C.pid} role {h.gRoleName C.pid s.role}",
-                              msg := s!"the {s.describe h C} is never completed by a cp.async.bulk.wait_group of its issuing thread before its role ends" }
-    notes := notes ++ blockedNote h C.pid C.blocked "P1-2"
-    nst := nst + C.stores.size
-    nwr := nwr + C.writes.size
-    npairs := npairs + ps.size
-    nnamed := nnamed + C.named.size
-    incons := incons ++ twoCounts C.named C.exact
-    nblocked := nblocked + C.blocked.size
+  for o in os do
+    certain := certain || (o.why.isNone && !o.fails.isEmpty)
+    issues := issues ++ o.und ++ o.fails
+    undec := undec ++ o.undec
+    nund := nund + o.undecided
+    nmet := nmet + o.met
+    notes := notes ++ o.notes
+    nst := nst + o.stores
+    nwr := nwr + o.writes
+    npairs := npairs + o.pairs
+    nnamed := nnamed + o.named
+    incons := incons ++ o.inconsistent
+    nblocked := nblocked + o.blocked
   -- tensormaps shared by two clusters: no happens-before at all (certain, but U4 after a
   -- blocked wait)
-  for (a, i, b, j) in cp.2 do
-    let C := Cs[a]!
-    let D := Cs[b]!
+  let Ts := os.map (·.tm)
+  for (a, i, b, j) in crossPairs Ts do
+    let C := Ts[a]!
+    let D := Ts[b]!
     let s := C.stores[i]!
     let x := D.writes[j]!
     npairs := npairs + 1
     let context := s!"{ctxName h C.pid} / {ctxName h D.pid}"
-    let pair := s!"{x.describe h D} (in {ctxName h D.pid}) while the {s.describe h C} (in {ctxName h C.pid}) may still read it: no happens-before across clusters"
+    let pair := s!"{x.describe h D.pid} (in {ctxName h D.pid}) while the {s.describe h C.pid} (in {ctxName h C.pid}) may still read it: no happens-before across clusters"
     if s.pos > C.firstBlocked[s.role]! || x.pos > D.firstBlocked[x.role]! then
       nund := nund + 1
       undec := undec.push { loc := x.loc, context,

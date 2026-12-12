@@ -133,9 +133,9 @@ structure Shared where
   /-- The P1 CTAs (P1-1) with the aggregates of their conflicting pairs, and the contexts (P1-2)
   with their conflicting pairs (and the tensormap pairs of two clusters). -/
   tmem : Thunk (Array (TmemReuse.P1Cta × TmemReuse.PairAgg))
-  store : Thunk StoreReuse.ClusterPairs
+  store : Thunk (Array StoreReuse.Out)
   /-- The P1-3 contexts with their conflicting pairs. -/
-  proxy : Thunk ProxyFence.ClusterPairs
+  proxy : Thunk (Array ProxyFence.Out)
   /-- P0-7's analysis (`Global.analyze` with the barrier ledgers). -/
   global : Thunk Global.Outcome
   /-- P0-2's counter rules (`Counters.analyze` with the barrier ledgers, KIR change 35). -/
@@ -155,8 +155,8 @@ def Shared.ofLedgers (r : Run) (Ls : Thunk Ledgers) (L1 : Thunk Ledgers := Thunk
     covOk := Thunk.mk fun _ => Coverage.okIvWith ti.get tw.get tp.get r,
     named := Thunk.mk fun _ => NamedBarriers.analyze r,
     tmem := Thunk.mk fun _ => TmemReuse.withPairs (TmemReuse.cols r) (TmemReuse.p1Ctas r L1.get),
-    store := Thunk.mk fun _ => StoreReuse.withPairs (StoreReuse.ctxs r L1.get),
-    proxy := Thunk.mk fun _ => ProxyFence.withPairs (ProxyFence.ctxs r L1.get),
+    store := Thunk.mk fun _ => StoreReuse.withPairs r L1.get,
+    proxy := Thunk.mk fun _ => ProxyFence.withPairs r L1.get,
     global := Thunk.mk fun _ => Global.analyze r Ls.get,
     counters := Thunk.mk fun _ => Counters.analyze r Ls.get }
 
@@ -200,11 +200,11 @@ theorem holdsWith_of (s : SpecId) (r : Run) : s.holdsWith r (Shared.of r) = s.ho
       (TmemReuse.withPairs (TmemReuse.cols r) (TmemReuse.p1Ctas r r.ledgersP1Par)) = _
     rw [Run.ledgersP1Par_eq]; exact TmemReuse.holdsB_eq _ _
   have hs : StoreReuse.holdsOnB (Shared.of r).store.get = decide (StoreReuse.Holds r) := by
-    show StoreReuse.holdsOnB (StoreReuse.withPairs (StoreReuse.ctxs r r.ledgersP1Par)) = _
-    rw [Run.ledgersP1Par_eq]; exact StoreReuse.holdsOnB_eq _
+    show StoreReuse.holdsOnB (StoreReuse.withPairs r r.ledgersP1Par) = _
+    rw [Run.ledgersP1Par_eq]; exact StoreReuse.holdsOnB_eq r _
   have hp : ProxyFence.holdsOnB (Shared.of r).proxy.get = decide (ProxyFence.Holds r) := by
-    show ProxyFence.holdsOnB (ProxyFence.withPairs (ProxyFence.ctxs r r.ledgersP1Par)) = _
-    rw [Run.ledgersP1Par_eq]; exact ProxyFence.holdsOnB_eq _
+    show ProxyFence.holdsOnB (ProxyFence.withPairs r r.ledgersP1Par) = _
+    rw [Run.ledgersP1Par_eq]; exact ProxyFence.holdsOnB_eq r _
   have hl : (Shared.of r).ledgers.get = r.ledgers := Run.ledgersPar_eq r
   have hn : (Shared.of r).named.get = NamedBarriers.analyze r := rfl
   have hg : (Shared.of r).global.get = Global.analyze r r.ledgers := by

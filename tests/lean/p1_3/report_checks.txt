@@ -25,3 +25,7 @@ peer_rounds P1: P1-3: 12 generic and 24 async-proxy shared-memory access(es) (24
 peer_rounds P1: P1-3: 12 generic and 24 async-proxy shared-memory access(es) (24 landing(s)), 0 proxy fence(s), 12 unordered conflicting pair(s) (0 undecided)
 peer_rounds !ordered (the landing complete before the generic access, or a proxy fence between them) only under the lockstep reading
 phase_landing P1: P1-3: 3 generic and 3 async-proxy shared-memory access(es) (3 landing(s)), 0 proxy fence(s), 0 unordered conflicting pair(s) (0 undecided)
+classes P1: P1-3: 2 generic and 1 async-proxy shared-memory access(es) (1 landing(s)), 0 proxy fence(s), 2 unordered conflicting pair(s) (0 undecided)
+classes P1: P1-3: 2 generic and 1 async-proxy shared-memory access(es) (1 landing(s)), 1 proxy fence(s), 1 unordered conflicting pair(s) (1 undecided)
+classes P1: P1-3: 2 generic and 1 async-proxy shared-memory access(es) (1 landing(s)), 1 proxy fence(s), 1 unordered conflicting pair(s) (0 undecided)
+classes !classes.py:2: cta (0,0,0) roles r / p
