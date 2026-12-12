@@ -807,6 +807,39 @@ landing included, which the pass does not execute) or other role's write touches
 anywhere. A branch it takes as a repeated region keeps what both arms agree on, and no
 exchange is read in, or across, a loop it translates by classes.
 
+*Relays between the parts of a split role.* A role split by warps (the P1 pass splits one
+whose mbarrier wait, arrive or commit only some warps issue, "P1 pass") is translated
+part by part, each with its own exchange state, so a scalar one part stores and another
+reads after a barrier of the role (a last-arriver ticket thread 0 broadcasts) is data in
+the reading part. Where a part reads an element its own threads did not write since its
+barrier before its last one, and that last barrier is a sync of the role's threads that
+every thread of the part ran, the variant (refused for data) is translated again with
+that element relayed (policy `xchg_relays`, at most 3 rounds): at that barrier each part
+whose threads wrote the element since their barrier before, all one known value, emits
+the KIR `rput` of it (kir.md change 18; channel `exchange <region>+<byte> at PTX line
+<the barrier's>`), and the reading part emits the `rget` of it. Lean trusts a relay slot
+for order (written once per CTA, every get just reads it), so the order is the frontend's
+argument, made from the role-private barrier instances: the slot (`ord`) is the part's
+count of its arrivals at the barrier's id and count (a register every loop carries), and
+where every use of that id in the kernel is a sync of the role's threads with the role's
+thread count that orders them (none by another role, none with an arrive, a reduction,
+another count or an id that is no constant, none under a condition of some warps or
+lanes: refused otherwise), an instance completes only when every thread of the role
+arrived, each once, so a thread's k-th arrival there is in the k-th instance. A part that
+arrives at another instance at that barrier (an arrival more on its way, an instance it
+skips) gets a slot no part put: Lean takes the use of its value as a limit of the model,
+undecided, never a value. The put follows the putter's own write, and no write of its
+part may touch the element until its next barrier (a race, refused); the reading part
+wrote none of the element's bytes since its barrier before its last one (its earlier
+writes precede its arrival at a barrier of the role that the putter passed before its
+write: no part reaches a barrier's next instance before every other part reached it),
+and its later ones before its next barrier race its own threads' reads. A relayed
+element must miss the writes of other roles and of other parts from the fork barrier
+before the put on (as an exchange's), and the mbarrier arrays. A part that reads, once
+and outside loops, an element it put itself is ordered with the synchronous writes of a
+part that relays it at that barrier once, outside loops and conditions (the shared
+scratch of a cross-warp reduction that earlier instances reuse).
+
 ## Family conventions
 
 The core takes a policy per family, so that each family's KIR keeps its names and output
@@ -1897,6 +1930,7 @@ parser cannot read, an internal error): ERROR. Common reasons:
 |---|---|
 | `data value from ... reaches ... (slice soundness)` | a dropped value (float, shared or tensor memory contents, a data load) decides an event, a branch, an address or a predicate; the origin names the instruction and line that produced it |
 | `... (translated again with shared-memory exchanges: ...)`, `a shared write of byte B of R may race a read ...`, `... shared write may touch byte B of R, which role ... reads through an exchange`, `barrier B (count C) that orders its threads is also used ...` | the exchanges did not carry the value ("Exchanges"): no barrier of the role between the store and the load, two values stored, a race, another role's or an asynchronous write over the bytes, or a barrier whose id is used elsewhere with an arrive, another kind or count, or by another role |
+| `... (translated again with the relays of N element(s): ...)`, `... may race a relay of it to another part of the role ...`, `... which role ... reads through a relay`, `a barrier that orders the threads of a part of the role is also used without ordering them ...` | the relays between the parts of a split role did not carry the value ("Exchanges", relays): a write of the putter's part after the put, another role's or part's write over the element, or a barrier of the role used under a condition, with an arrive or a reduction |
 | `irreducible control flow beyond the node splitting budget`, `the loop at ... exit edges`, `N ret/exit`, `guarded ret`, `trap at line N is not reached by one conditional branch` | a control-flow shape outside the supported ones |
 | `a loop exits or continues under a thread-varying condition (divergent loop) and its body has [...] events, which need every thread of the role`, `a spin on shared memory whose exit test differs between the threads that run it (divergent loop)` | a divergent loop ("Control flow") whose body synchronizes, or a spin on shared memory ("Control flow") whose threads do not share one exit test; also `a loop under a thread-varying condition (divergent loop)` for a loop under elect.sync's lane |
 | `warp-specialize dispatch (<item>): ...` | a TLX dispatch that does not match the protocol (a Triton change of its lowering) |

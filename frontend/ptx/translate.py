@@ -253,6 +253,9 @@ class Facts:
     # policy exchanges: {(first warp, warps) of a role's translation: the (region, byte)
     # it read through an exchange} where check passed (the P0-6 pass's, nbar.py)
     xchg_used: dict | None = None
+    # the elements parts of a split role read without a value that a relay may give
+    # (Kernel.xchg_wants: translate translates the variant again with them relayed)
+    xchg_wants: set = field(default_factory=set)
 
 
 # Translations with handoff channels per variant: a round's new channels (a role that read
@@ -281,7 +284,7 @@ def translate(ptx_text: str, entry: str, launch_records: list, pol: dict,
     shared-memory exchanges (xchg.py; policy `exchanges`, absent: tried), with the claims
     too if both apply. It keeps the first translation without a refusal, else the first
     refusal with why each retry did not carry it."""
-    facts = _translate_once(ptx_text, entry, launch_records, pol, module)
+    facts = _relayed(ptx_text, entry, launch_records, pol, module)
     if not (facts.refusals and _DATA_REFUSAL.search(facts.refusals[0]["msg"])):
         return facts
     claims = {"gsync": True, "claims": "representative"}
@@ -297,15 +300,45 @@ def translate(ptx_text: str, entry: str, launch_records: list, pol: dict,
                           {**claims, "exchanges": True}))  # fmt: skip
     notes = []
     for what, extra in tries:
-        again = _translate_once(
-            ptx_text, entry, launch_records, {**pol, **extra}, module
-        )
+        again = _relayed(ptx_text, entry, launch_records, {**pol, **extra}, module)
         if not again.refusals:
             return again
         notes.append(f"translated again with {what}: {again.refusals[0]['msg']}")
     if notes and facts.refusals[0]["kind"] != "error":
         facts.refusals = [dict(facts.refusals[0], msg=(
             f"{facts.refusals[0]['msg']} ({'; '.join(notes)})"))]  # fmt: skip
+    return facts
+
+
+# Translations again with relays per variant: a round's new wanted elements translate it
+# again with them too.
+_RELAY_ROUNDS = 3
+
+
+def _relayed(ptx_text, entry, launch_records, pol, module) -> Facts:
+    """_translate_once; a translation with exchanges refused for data in which parts of a
+    split role read elements another part may have written (Facts.xchg_wants) again with
+    those relayed (policy xchg_relays: xchg.py, "Relays"), while that adds some; the first
+    one without a refusal, else the first refusal with why the relays did not carry it."""
+    facts = _translate_once(ptx_text, entry, launch_records, pol, module)
+    relays: set = set(pol.get("xchg_relays") or ())
+    for _ in range(_RELAY_ROUNDS):
+        new = set(facts.xchg_wants) - relays
+        if not (pol.get("exchanges") and facts.refusals and new
+                and _DATA_REFUSAL.search(facts.refusals[-1]["msg"])):  # fmt: skip
+            return facts
+        relays |= new
+        again = _translate_once(ptx_text, entry, launch_records,
+                                {**pol, "xchg_relays": tuple(sorted(relays, key=repr))},
+                                module)  # fmt: skip
+        if not again.refusals:
+            return again
+        if again.refusals[0]["msg"] != facts.refusals[0]["msg"]:
+            facts.refusals = [dict(facts.refusals[0], msg=(
+                f"{facts.refusals[0]['msg']} (translated again with the relays of "
+                f"{len(relays)} element(s): {again.refusals[0]['msg']})"))]  # fmt: skip
+            return facts
+        facts = again
     return facts
 
 
@@ -552,6 +585,7 @@ def _translate_gsync(facts, ptx_text, entry, records, pol, handoffs=None,
     sync -= confined
     for _ in range(8):
         f = Facts(entry)
+        f.xchg_wants = facts.xchg_wants  # (kept by a translation refused)
         try:
             _translate(
                 f, ptx_text, entry, records, {**pol, "_sync": sync}, handoffs, module
@@ -692,7 +726,9 @@ def _translate(
                  captures={} if dispatch is not None else None,
                  gate_at=dispatch.gate if dispatch is not None else None,
                  handoffs=handoffs, exchanges=bool(pol.get("exchanges")),
-                 xchg_protect=tuple(pol.get("xchg_protect") or ()))  # fmt: skip
+                 xchg_protect=tuple(pol.get("xchg_protect") or ()),
+                 xchg_relays=tuple(pol.get("xchg_relays") or ()))  # fmt: skip
+    k.xchg_wants = facts.xchg_wants  # (kept by a translation refused later)
     k.protocols = {r.k: r for r in regions}
     k.data_pred_ok = frozenset(pol.get("data_pred_ok") or ())
     k.counters = dict(pol.get("_counters") or {})

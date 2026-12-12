@@ -371,6 +371,11 @@ class Kernel:
     # where its check passed (translate.Facts.xchg_used), the only ones that pass reads
     # through an exchange (xchg.check_used); None in the P0 translation
     xchg_used: dict | None = None
+    # ... and the relays between the parts of a role split by warps (xchg.py, "Relays"):
+    # the elements translated again as relay slots (xchg.relay_key's), and those a part
+    # read without a value that a relay may give (translate.py: translated again with them)
+    xchg_relays: tuple = ()
+    xchg_wants: set = field(default_factory=set)
 
     @property
     def ncta(self) -> int:
@@ -635,10 +640,14 @@ class Translator:
         self.xs_trial_writes: list = []
         # In a maybe arm (_maybe_arms, KIR change 45): id(tcgen05.ld/st) -> its "maybe".
         self.tmem_maybe: dict | None = None
+        # the counters of this part's arrivals at the barriers its relays are keyed by
+        # ((id, count) -> a register of the translation, xchg.py "Relays")
+        self.xc: dict = {}
         if k.exchanges:
             from . import xchg  # (it imports this module)
 
-            self.xs = xchg.State(who=(w0, nw))
+            self.xs = xchg.State(who=(w0, nw), role=(self.ow0, self.onw))
+            self.xc = xchg.counters(self)
 
     def xs_step(self) -> int:
         """The next step of the translation's shared accesses (xchg Replays)."""
@@ -1710,7 +1719,8 @@ class Translator:
         innermost loop's back (exit) edge, which reads its carried registers."""
         if node.join in (R.CONTINUE, R.BREAK):
             return self.loops[-1].carried
-        return self.tree.live_in.get(node.join, frozenset()) if node.join else ()
+        live = self.tree.live_in.get(node.join, frozenset()) if node.join else ()
+        return frozenset(live) | frozenset(self.xc.values()) if self.xc else live
 
     def _branch(self, node, side: int, seq: list, env: dict):
         saved, self.stmts = self.stmts, []
@@ -1912,6 +1922,9 @@ class Translator:
                 got = self._latch_count(node, carried)
                 if got is not None:
                     self.loop_trips[id(node)] = -(-(got[2] - got[1]) // got[3])
+            # (the barrier counters of the relays: every loop carries them, xchg.py)
+            carried = carried + [r for r in sorted(self.xc.values())
+                                 if not isinstance(self.env.get(r), Data)]  # fmt: skip
             # a divergent loop carries every register in a per-thread family
             kinds = [("thread" if divergent else None)] * len(carried)
             caps = [None] * len(carried)  # trailing zeros assumed for offset slots

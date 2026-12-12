@@ -85,6 +85,37 @@ a loop or from a parameter), the kernel is translated again once with each of th
 writes under a KIR assume (per thread) that it misses the bytes (Kernel.xchg_protect,
 Protect); a write at constant offsets meets them or not, and is refused where it does. The barriers order the role's own threads only if they
 are convergent, which P0-6 decides.
+
+Relays. A role split by warps (a P1 translation splits one whose wait, arrive or commit
+only some warps issue; tmem.py `issued`) is translated part by part, each with its own
+State, so a value one part stores and another reads after a barrier of the role (a
+last-arriver ticket thread 0 broadcasts) is data in the reading part. Where a part reads
+an element that its own threads did not write since its barrier before its last one, its
+last barrier a sync of the role's threads (State.fence) that every thread of the part ran,
+the translation of the variant refused for data is translated again (translate.py,
+policy `xchg_relays`) with that element relayed: its key (relay_key) is the role, the
+element and that barrier's PTX line, id and count; at that barrier every part whose
+threads wrote the element since their barrier before, all one known value, emits the
+KIR `rput` of it (KIR change 18) in the slot of the barrier's instance, and the reading
+part emits the `rget` of the slot of its own arrival there. The slot of an instance is the
+part's count of its arrivals at the barrier's id and count (`counters`: a register every
+loop carries): where every use of the id in the kernel is a sync with the role's thread
+count by the role's threads and orders them (check: _barrier_shared, _clean), an
+instance completes only when every thread of the role arrived, each thread once, so a
+thread's k-th arrival is in the k-th instance; a part that arrives at another instance
+there (one more arrival on its way, an instance it skips) reads a slot no part put,
+which Lean takes as a limit where the read value is used (an unwritten slot), never a
+value. The put follows the putter's write: no write of its part may touch the element
+before its next barrier (State.relay_open: a race), and the reading part wrote none of
+the element's bytes since its barrier before its last one (_relay_load), so its earlier
+writes precede an arrival at a barrier of the role that the putter passed before its
+write (a part reaches a barrier's next instance only when every other part reached it),
+and its later ones in that interval race its own threads' reads (State._war). check
+refuses a relay whose element meets a write of another role or another part from the
+fork barrier before the putter's write on (as an exchange's), or an mbarrier array. A
+part that reads, once and outside loops, the bytes it put itself after that barrier
+(its own exchange) is ordered with the synchronous writes of a part that relays them
+there once, outside loops and conditions (_aligned).
 """
 
 import re
@@ -199,6 +230,26 @@ class State:
     # (region, byte) -> origin of each element taken over from the whole role at the
     # point where it was split by warps (seed), until the role writes it
     seeded: dict = field(default_factory=dict)
+    # Relays (module doc): (PTX line, id, count) of the barrier that ordered the role's
+    # threads last (None: not known, after a loop or an If whose arms differ); the
+    # elements it put as relay slots at it, which no write of the role may touch before
+    # its next barrier ((region, lo, hi)); the relay slots it put (relay_key -> the fork
+    # barriers before its latest st.shared of the element); the elements it read through
+    # a relay ((region, byte, nbytes, fork barriers before the read, relay_key, whether
+    # _aligned may rely on it)); why a write it did not follow may touch an element it put
+    # (check refuses)
+    fence: tuple | None = None
+    relay_open: set[tuple] = field(default_factory=set)
+    put: dict[tuple, int] = field(default_factory=dict)
+    relayed: set[tuple] = field(default_factory=set)
+    broken: str = ""
+    # Parts of a role split by warps (module doc, "Relays"): (first warp, warps) of the
+    # role before the split; the bytes the part wrote between its last two barriers
+    # ({(region, lo, hi)}, region or lo None: any); the ids of its barriers that did not
+    # order its threads (None: an id that is no constant)
+    role: tuple = ()
+    prev: frozenset[tuple] = frozenset()
+    unfenced: set[int | None] = field(default_factory=set)
 
     def copy(self) -> "State":
         return State(
@@ -224,6 +275,14 @@ class State:
             dict(self.wfirst),
             dict(self.replays),
             dict(self.seeded),
+            self.fence,
+            set(self.relay_open),
+            dict(self.put),
+            set(self.relayed),
+            self.broken,
+            self.role,
+            self.prev,
+            set(self.unfenced),
         )
 
     def ran(self, counts: dict, site: str) -> int:
@@ -245,6 +304,7 @@ class State:
         not known); `same(x, y)`: two stored values are equal (_same)."""
         nb = bits // 8
         me = frozenset((t,))
+        self._noted(region, b, b + nb)
         self._war(region, b, b + nb, me)
         self._track(region, b, b + nb, me)
         self._unseed(region, b, b + nb)
@@ -300,6 +360,7 @@ class State:
             for k, (bits, _readers) in self.reads.get(r, {}).items():
                 if war and _overlaps(k, bits, lo, hi):
                     raise Race(r, k, "a read")
+        self._noted(region, lo, hi)
         self._track(region, lo, hi, None, misses)
         self._in_flight(region, lo, hi)
         self._unseed(region, lo, hi)
@@ -312,6 +373,7 @@ class State:
     def taint_bytes(self, region: str, lo: int, hi: int, writers: frozenset) -> None:
         """An unknown write of bytes [lo, hi) of region by `writers`, ordered before their
         own later accesses and after their own earlier ones."""
+        self._noted(region, lo, hi)
         self._war(region, lo, hi, writers)
         self._track(region, lo, hi, writers)
         self._in_flight(region, lo, hi)
@@ -356,6 +418,14 @@ class State:
         return any((r is None or r == region) and (a is None or (a < hi and lo < z))
                    for r, a, z in self.taints)  # fmt: skip
 
+    def _noted(self, region, lo, hi) -> None:
+        """A write of bytes [lo, hi) of region (None: any) after the role put them as a relay
+        slot at its last barrier: another part of the role may read them in that barrier's
+        instance (a race)."""
+        for r, a, z in sorted(self.relay_open, key=repr):
+            if (region is None or region == r) and (lo is None or (lo < z and a < hi)):
+                raise Race(r, a, "a relay of it to another part of the role")
+
     def _war(self, region: str, lo: int, hi: int, writers: frozenset) -> None:
         for k, (bits, readers) in self.reads.get(region, {}).items():
             if _overlaps(k, bits, lo, hi) and readers - writers:
@@ -375,12 +445,17 @@ class State:
     # ------------------------------------------------------------- order
     def barrier(self) -> None:
         """A barrier of the role: every write before it is ordered before what follows."""
+        self.prev = frozenset(
+            {(r, k, k + e.bits // 8) for r, els in self.elems.items()
+             for k, e in els.items() if e.writers != FENCED} | self.taints
+        )  # fmt: skip
         for els in self.elems.values():
             for k, e in els.items():
                 if e.writers != FENCED:
                     els[k] = Entry(e.bits, e.value, FENCED)
         self.taints.clear()
         self.reads.clear()
+        self.relay_open.clear()
         for h in self.heads:
             h[1] = False
 
@@ -403,6 +478,8 @@ class State:
             self.writes.add(
                 (None, False, (), "a write in a branch on data", False, fork)
             )
+        if self.relay_open:
+            self.broken = "a write in a branch on data after a relay put"
 
     def forget(self, names) -> None:
         """The bindings `names` go out of scope: the values naming them are unknown."""
@@ -517,6 +594,14 @@ class State:
         self.wfirst.update((s, n) for s, n in a.wfirst.items() if s not in b.wfirst)
         self.replays = {**b.replays, **a.replays}
         self.seeded = {k: o for k, o in a.seeded.items() if b.seeded.get(k) == o}
+        self.fence = a.fence if a.fence == b.fence else None
+        self.role, self.prev = a.role, a.prev | b.prev
+        self.unfenced = a.unfenced | b.unfenced
+        self.relay_open = a.relay_open | b.relay_open
+        self.put = {k: min(a.put.get(k, v), v) for k, v in b.put.items()}
+        self.put.update((k, v) for k, v in a.put.items() if k not in b.put)
+        self.relayed = a.relayed | b.relayed
+        self.broken = a.broken or b.broken
         return self
 
     def enter_body(self) -> None:
@@ -530,6 +615,9 @@ class State:
         self.heads.append([{}, True])
         self.bodies.append(set())
         self.body_reads.append(set())
+        self.fence = (
+            None  # (the previous trip's last barrier, or the one before the loop)
+        )
 
     def leave_body(self) -> None:
         """The end of one translation of a loop body: its writes before its first barrier
@@ -578,6 +666,7 @@ class State:
         last trip's writes, or an exit's, may follow no barrier); the body's reads may
         follow none either."""
         self.unknown()
+        self.fence = None
         body, reads = self.last_body
         self.taints |= set(body)
         for region, b, bits in reads:
@@ -974,7 +1063,9 @@ def load(tr, i) -> bool:
         at = [o + k * nb for r, o in zip(runs, offs) if r != 0]
         first = min((st.stored.get((region, x + j), 0) for x in at for j in range(nb)),
                     default=0)  # fmt: skip
-        st.used.update((region, x, nb, first, tr.forks) for x in at)
+        # (the barrier before the read outside loops: _aligned)
+        fence = None if tr.loops else st.fence
+        st.used.update((region, x, nb, first, tr.forks, fence) for x in at)
         if origin is None:  # an element taken over at the split point (seed)?
             origin = next((st.seeded[(region, x + j)] for x in at for j in range(nb)
                            if (region, x + j) in st.seeded), None)  # fmt: skip
@@ -984,7 +1075,7 @@ def load(tr, i) -> bool:
     if once and not st.heads:
         _log(tr, site, mine, log)
     if not got:
-        return False
+        return len(regs) == 1 and _relay_load(tr, i, place, runs, regs[0], m)
     for reg in regs:
         if reg is not None:
             tr.env[reg] = Data(f"{i.opcode} at {tr.loc(i)}")
@@ -993,6 +1084,109 @@ def load(tr, i) -> bool:
         rw = _reg_width(tr.k.fn.regs.get(reg, "b32"))
         tr.write(reg, E.ext(v, rw, signed) if rw > bits else v)
     return True
+
+
+def _relay_load(tr, i, place, runs, reg, m) -> bool:
+    """A part of a role split by warps reads an element its own threads did not write since
+    its last barrier, the same one in every thread of the part (module doc, "Relays"): with
+    that element relayed (Kernel.xchg_relays) an `rget` of the slot its last barrier's
+    instance keys gives its value; else it is wanted (Kernel.xchg_wants: translate.py
+    translates the variant again with it relayed) and the register is data, as before."""
+    st, region, offs = tr.xs, place[0], place[1]
+    signed, bits = m[1] == "s", int(m[2])
+    nb = bits // 8
+    if (reg is None or (tr.w0, tr.nw) == (tr.ow0, tr.onw) or st.fence is None
+            or any(r != 1 for r in runs) or len(set(offs)) != 1):  # fmt: skip
+        return False
+    b = offs[0]
+    if st._tainted(region, b, b + nb) or any(
+        k < b + nb and b < k + e.bits // 8 and e.writers != FENCED
+        for k, e in st.elems.get(region, {}).items()
+    ) or any((r is None or r == region) and (lo is None or (lo < b + nb and b < hi))
+             for r, lo, hi in st.prev):  # fmt: skip
+        return False  # (the part wrote it since its last barrier but one)
+    key = relay_key(tr, region, b, bits)
+    ctr = tr.env.get(tr.xc.get(key[6:8], ""))
+    if key not in tr.k.xchg_relays or ctr is None or isinstance(ctr, Data):
+        tr.k.xchg_wants.add(key)
+        return False
+    for t in range(len(runs)):
+        st.note(region, b, bits, t)  # (later writes race it)
+    w = 32 if bits <= 32 else 64
+    var = tr.fresh("relay")
+    tr.emit({"op": "event", "ev": "rget", "chan": _chan(key), "ord": tr.json(ctr),
+             "field": 0, "var": var, "w": w, "loc": tr.loc(i)})  # fmt: skip
+    v = E.var(var, w)
+    v = E.trunc(v, bits) if bits < w else v
+    rw = _reg_width(tr.k.fn.regs.get(reg, "b32"))
+    tr.write(reg, E.ext(v, rw, signed) if rw > bits else v)
+    # (_aligned: read once, outside loops and conditions)
+    st.relayed.add((region, b, nb, tr.forks, key, not tr.loops and not tr.uconds))
+    return True
+
+
+def relay_key(tr, region: str, b: int, bits: int) -> tuple:
+    """The key of a relay (Kernel.xchg_relays): the role (its first warp and warps before
+    the split), the element (region, byte, bits), and the PTX line, id and count of the
+    barrier its put and reads follow (the reader's last one, State.fence)."""
+    return (tr.ow0, tr.onw, region, b, bits) + tuple(tr.xs.fence)
+
+
+def _chan(key: tuple) -> str:
+    """The relay channel of a relay key: one per element and barrier instruction, its slot
+    the barrier's instance (the parts' arrivals at the barrier, counted)."""
+    return f"exchange {key[2]}+{key[3]} at PTX line {key[5]}"
+
+
+def counters(tr) -> dict:
+    """The arrival counters of the barriers that key the relays of tr's role
+    (Kernel.xchg_relays): (id, count) -> a register, 0 at the role's start (module doc,
+    "Relays"); every loop carries them (Translator.run_loop)."""
+    out = {}
+    for key in tr.k.xchg_relays:
+        if key[:2] == (tr.ow0, tr.onw) and key[6:8] not in out:
+            reg = f"%xchg.bar{key[6]}.{key[7]}"
+            out[key[6:8]] = reg
+            tr.env[reg] = E.const(0, 32)
+    return out
+
+
+def _count(tr, bid, cnt) -> None:
+    """A barrier sync that orders the role's threads: an arrival of every thread of the
+    part at its id and count (counters). check refuses the relays of a role that uses a
+    counted id otherwise (_barrier_shared, _clean)."""
+    reg = tr.xc.get((bid, cnt))
+    v = tr.env.get(reg) if reg is not None else None
+    if v is not None and not isinstance(v, Data):
+        tr.env[reg] = E.bin("add", v, E.const(1, 32))
+
+
+def _puts(tr, i, bid, cnt) -> list:
+    """At a barrier sync that orders the role's threads, its arrival counted, before the
+    state forgets the writes since the role's previous barrier: the `rput` of each element
+    relayed at it (Kernel.xchg_relays) that the part's threads wrote since that barrier
+    with one known value (State), in the slot of this instance. The (region, lo, hi) of
+    each, which no write of the part may touch before its next barrier (State.relay_open)."""
+    st, out = tr.xs, []
+    for key in tr.k.xchg_relays:
+        if key[:2] != (tr.ow0, tr.onw) or tuple(key[5:8]) != (i.line, bid, cnt):
+            continue
+        region, b, bits = key[2:5]
+        e = st.elems.get(region, {}).get(b)
+        ctr = tr.env.get(tr.xc.get(key[6:8], ""))
+        if (e is None or e.bits != bits or e.value is None or e.writers in (None, FENCED)
+                or st._tainted(region, b, b + bits // 8)):  # fmt: skip
+            continue  # (not written by the part since that barrier: another may put it)
+        if ctr is None or isinstance(ctr, Data):
+            continue  # (Lean: an unwritten slot, a limit where read)
+        w = 32 if bits <= 32 else 64
+        tr.emit({"op": "event", "ev": "rput", "chan": _chan(key), "ord": tr.json(ctr),
+                 "field": 0, "value": tr.json(E.ext(e.value, w, False) if w > bits else e.value),
+                 "loc": tr.loc(i)})  # fmt: skip
+        st.put[key] = min(st.put.get(key, st.stored.get((region, b), 0)),
+                          st.stored.get((region, b), 0))  # fmt: skip
+        out.append((region, b, b + bits // 8))
+    return out
 
 
 def _replay(tr, site: str, mine: frozenset):
@@ -1391,11 +1585,19 @@ def _barrier(tr, i, mn: str, maybe: bool = False) -> None:
         cnt = None  # (every thread of the CTA)
     tr.xs.uses.add((bid, cnt, kind, tr.ow0, tr.onw))
     uni, var = tr.split_mask()
-    if kind == "arrive" or bid is None or cnt not in (None, 32 * tr.onw) or maybe:
+    fenced = (kind != "arrive" and bid is not None and cnt in (None, 32 * tr.onw)
+              and not maybe and E.is_const(uni, 1) and E.is_const(var, 1))  # fmt: skip
+    if not fenced:
+        tr.xs.unfenced.add(bid)
         return
-    if E.is_const(uni, 1) and E.is_const(var, 1):
-        tr.xs.fences.add((bid, cnt, kind))
-        tr.xs.barrier()
+    if kind == "sync":
+        _count(tr, bid, cnt)
+    tr.xs.fences.add((bid, cnt, kind))
+    puts = _puts(tr, i, bid, cnt) if kind == "sync" else []
+    tr.xs.barrier()
+    tr.xs.fence = (i.line, bid, cnt) if kind == "sync" else None
+    for span in puts:
+        tr.xs.relay_open.add(span)
 
 
 def _constant(tr, i, k: int) -> int | None:
@@ -1472,20 +1674,24 @@ def check(k, states: list[tuple[str, "State"]], arrays: list) -> None:
     from .interp import _region
 
     protect = set()
+    _check_relays(k, states, arrays, protect)
     for name, st in states:
         if not st.used:
             continue
         why = _barrier_shared(st, states)
         if why is not None:
             raise Unsupported("exchanges", name, why)
-        for region, b, nb, first, last in sorted(st.used):
+        for region, b, nb, first, last, fence in sorted(st.used, key=repr):
             for other, ost in states:
+                # (another part of the role the barrier orders: its synchronous writes)
+                aligned = ost is not st and _aligned(
+                    st, ost, region, b, nb, fence, states
+                )
                 for fp, unordered, assumed, site, assumable, fork in sorted(
                     ost.writes, key=repr
                 ):
-                    if (ost is st and unordered is not True) or not _meets(
-                        fp, region, b, nb
-                    ):
+                    if ((ost is st and unordered is not True) or (aligned and not unordered)
+                            or not _meets(fp, region, b, nb)):  # fmt: skip
                         continue  # ("others": a cp.async its own role follows, cp_async)
                     if ost is not st and not unordered and not first <= fork <= last:
                         continue  # (a fork barrier orders it before the stores, or after)
@@ -1515,6 +1721,101 @@ def check(k, states: list[tuple[str, "State"]], arrays: list) -> None:
                                       f"mbarrier array ({s} + {a}, {n} entries)")  # fmt: skip
     if protect:
         raise Protect(_runs_of(protect))
+
+
+def _aligned(st: "State", ost: "State", region: str, b: int, nb: int, fence,
+             states: list[tuple[str, "State"]]) -> bool:  # fmt: skip
+    """Whether the synchronous shared writes of part ost of st's role to bytes [b, b + nb)
+    of region are ordered with st's read of them after barrier `fence` ((PTX line, id,
+    count) of its last barrier sync, passed once: outside loops; None: not so) (module doc,
+    "Relays"): st alone put them there as a relay slot (written since its barrier before,
+    and not again before its next one: _puts, State.relay_open), which ost reads once
+    there, outside loops and conditions, so Lean shows both arrivals there in one instance
+    (an rget of another instance's slot reads an unwritten one), around which ost wrote
+    none of them (_relay_load: not since its barrier before; until its next one, as after
+    any read of its threads: State._war, or a KIR assume that a write misses the read
+    bytes); the parts' barriers are _clean."""
+    if fence is None or fence[2] is None or ost.role != st.role or not ost.role:
+        return False
+    return _clean(st, states) and any(
+        strict
+        and tuple(key[5:8]) == tuple(fence)
+        and key[2] == region
+        and key[3] <= b
+        and b + nb <= key[3] + key[4] // 8
+        and key in st.put
+        and sum(key in s.put for _o, s in states) == 1
+        for _r, _b, _nb, _last, key, strict in ost.relayed
+    )
+
+
+def _clean(st: "State", states: list[tuple[str, "State"]]) -> bool:
+    """Whether every barrier of an id that ordered the threads of a part of st's role (a
+    sync of the role's threads or of the CTA's, which delimits the parts' intervals) orders
+    them wherever a part of the role uses it (none under a condition of some of its warps or
+    lanes, nor an arrive or a reduction on it): the k-th arrival of every thread of the role
+    there is then in the k-th instance, and a part reaches its next one only when every
+    other part reached it."""
+    parts = [s for _o, s in states if s.role == st.role]
+    ids = {bid for s in parts for bid, _c, _k in s.fences}
+    return not any(u is None or u in ids for s in parts for u in s.unfenced)
+
+
+def _check_relays(
+    k, states: list[tuple[str, "State"]], arrays: list, protect: set
+) -> None:
+    """check's part for the relays (module doc, "Relays"): the barriers that key them order
+    only the role's threads (the k-th arrival of every thread at one is in its k-th
+    instance: _barrier_shared), no write a part did not follow may touch an element it put
+    (State.broken), and an element read through a relay meets no shared write but its
+    putters' synchronous ones (whose writes after the put its next barrier orders after the
+    read) from the fork barriers before the putters' latest st.shared of it on, nor an
+    mbarrier array; else the variant is refused, but where only writes whose offsets are
+    no constant per thread may meet it: those are assumed to miss it (`protect`, as check).
+    A relay no part put leaves its slot unwritten: Lean takes its read's use as a limit."""
+    from .interp import _region
+
+    for name, st in states:
+        if st.broken:
+            raise Unsupported("exchanges", name, st.broken)
+        if not (st.relayed or st.put):
+            continue
+        why = _barrier_shared(st, states)
+        if why is not None:
+            raise Unsupported("exchanges", name, why)
+        if not _clean(st, states):
+            raise Unsupported("exchanges", name, "a barrier that orders the threads of a "
+                              "part of the role is also used without ordering them (under "
+                              "a condition, an arrive, a reduction): no relay")  # fmt: skip
+        for region, b, nb, last, key, _strict in sorted(st.relayed, key=repr):
+            putters = [s for _o, s in states if key in s.put]
+            if not putters:
+                continue
+            first = min(s.put[key] for s in putters)
+            for other, ost in states:
+                # (the putters' and the reader's synchronous writes: ordered by the barriers,
+                # _relay_load, _puts and State.relay_open)
+                mine = ost is st or any(ost is s for s in putters)
+                for fp, unordered, assumed, site, assumable, fork in sorted(
+                    ost.writes, key=repr
+                ):
+                    if not _meets(fp, region, b, nb) or (mine and not unordered):
+                        continue
+                    if not unordered and not first <= fork <= last:
+                        continue  # (a fork barrier orders it before the put, or after)
+                    if any(lo <= b and b + nb <= hi for lo, hi in assumed):
+                        continue
+                    if assumable and not k.xchg_protect:
+                        protect.add((st.who, region, b, b + nb))
+                        continue
+                    raise Unsupported("exchanges", name, f"role {other}'s shared write "
+                                      f"({site}) may touch byte {b} of {region}, which role "
+                                      f"{name} reads through a relay")  # fmt: skip
+            for s, a, n, *_rest in arrays:
+                if _region(k, s) == region and a < b + nb and b < a + 8 * n:
+                    raise Unsupported("exchanges", name, f"byte {b} of {region}, which role "
+                                      f"{name} reads through a relay, lies in an mbarrier "
+                                      f"array ({s} + {a}, {n} entries)")  # fmt: skip
 
 
 def _before_split(origin, ost: "State", site: str) -> bool:

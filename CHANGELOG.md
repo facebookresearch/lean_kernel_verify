@@ -1473,3 +1473,13 @@ First public release.
   share there: P0-6 undecided where it was decided before the carried symbols
   (`tests/ptx/test_nbar.py`
   `CarriedSymbolTest.test_symbol_one_value_over_the_role_before_splitting`).
+- PTX translation: a value one part of a role split by warps stores and another part reads
+  after a barrier of the role (a last-arriver ticket that thread 0 broadcasts in a role the
+  P1 pass splits at thread 0's mbarrier arrive) is relayed: the variant refused for data is
+  translated again with KIR `rput`/`rget` of the element at that barrier, its slot the
+  part's count of arrivals there (`frontend/ptx/xchg.py` "Relays", `references/frontend_ptx.md`
+  "Exchanges"). Only where every use of the barrier's id is a sync of the role's threads
+  that orders them; a part arriving at another instance reads an unwritten slot (Lean: a
+  limit). A part's own read of an element it relays is ordered with the writes of a part
+  that reads the relay there, which no other exchange orders. Before, the reading part's
+  value was data (`tests/ptx/test_xchg.py` `Relays`).

@@ -28,6 +28,7 @@ the whole role's loads before the split and takes over its elements at the split
 a branch tried as one role (Trials) makes only its arms' written bytes unknown.
 """
 
+import json
 import sys
 import unittest
 from pathlib import Path
@@ -41,7 +42,7 @@ if __package__ in (None, ""):
     __package__ = "lkv_root.tests.ptx"  # noqa: A001
 
 from ...frontend.ptx import expr as E, interp, xchg  # noqa: E402
-from .fixtures.kernels import evaluate, kir_errors, run  # noqa: E402
+from .fixtures.kernels import evaluate, events, kir_errors, run  # noqa: E402
 
 PRE = """
     mov.u32 %r1, %tid.x;
@@ -868,6 +869,276 @@ $L:
         self.assertEqual(
             sorted(flat(stores(f, n=64))), sorted(META[(t + 1) % 64] for t in range(64))
         )
+
+
+# Relays (module doc of xchg.py, frontend_ptx.md "Exchanges"): a Triton direct dispatch
+# (8 warps: the default 0-3, partition0 = warp 6, partition1 = warp 7, padding 4-5, as
+# test_exchange.py's) under the P1 translation, which splits the default where thread 0
+# alone arrives on an mbarrier (warp 0 | warps 1-3). Thread 0 stores a byte of a uniform
+# flag (n == 3), the default's barrier 2 (count 128, its threads), every thread reads the
+# byte and branches on it around its barrier 3 (an event the translation needs exact);
+# partition1 runs `{late}` before its second fork barrier.
+RWS = """
+    mov.u32 %r1, %tid.x;
+    shr.u32 %r2, %r1, 5;
+    shfl.sync.idx.b32 %r3, %r2, 0, 31, -1;
+    ld.param.u64 %rd1, [k_param_0];
+    ld.param.b32 %r20, [k_param_1];
+    mov.u32 %r30, smem;
+    setp.eq.s32 %p12, %r1, 0;
+    setp.eq.s32 %p11, %r3, 0;
+    setp.eq.s32 %p5, %r1, 64;
+    setp.lt.u32 %p1, %r3, 4;
+    @!%p1 bra $HDR;
+    @%p12 mbarrier.init.shared::cta.b64 [%r30], 1;
+    mov.b32 %r9, 512;
+    @%p11 tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%r30+16], %r9;
+    @%p12 mbarrier.arrive.shared::cta.b64 %rd9, [%r30];
+    setp.eq.s32 %p6, %r20, 3;
+    selp.u16 %rs1, 1, 0, %p6;
+{ticket}    barrier.sync 1;
+    barrier.sync 1;
+    bra.uni $RET;
+$HDR:
+    barrier.sync 1;
+    setp.gt.u32 %p2, %r3, 6;
+    @!%p2 bra $L2;
+    setmaxnreg.dec.sync.aligned.u32 24;
+{late}    barrier.sync 1;
+    bra.uni $RET;
+$L2:
+    setp.eq.b32 %p3, %r3, 6;
+    @!%p3 bra $PAD;
+    setmaxnreg.dec.sync.aligned.u32 24;
+    barrier.sync 1;
+    bra.uni $RET;
+$PAD:
+    setmaxnreg.dec.sync.aligned.u32 24;
+    barrier.sync 1;
+$RET:
+    ret;
+"""
+TICKET = """{early}
+    @%p12 st.shared.b8 [%r30+64], %rs1;
+{before}
+    barrier.sync 2, 128;
+    ld.shared.u8 %rs2, [%r30+64];
+{after}
+    setp.ne.s16 %p4, %rs2, 0;
+    @!%p4 bra $NEXT;
+    barrier.sync 3, 128;
+$NEXT:
+"""
+W64 = "    @%p5 st.shared.b8 [%r30+64], %rs1;"  # thread 64 (warp 2) writes the byte
+# thread 64 writes data into the byte (no value the exchanges know)
+W64D = """    mov.u32 %r51, %clock;
+    cvt.u16.u32 %rs5, %r51;
+    @%p5 st.shared.b8 [%r30+64], %rs5;"""
+# only warps 1-3 read the byte and branch on it (around their barrier 3); thread 0 stores
+# `{again}` after the barrier
+OTHERS = """
+    @%p12 st.shared.b8 [%r30+64], %rs1;
+    barrier.sync 2, 128;
+{again}    @%p11 bra $SKIP;
+    ld.shared.u8 %rs2, [%r30+64];
+    setp.ne.s16 %p4, %rs2, 0;
+    @!%p4 bra $SKIP;
+    barrier.sync 3, 96;
+$SKIP:
+"""
+
+
+def ticket(early="", before="", after=""):
+    return TICKET.format(early=early, before=before, after=after)
+
+
+def relay(body=None, late="", exchanges=None, gsync=None, **parts):
+    pol = {
+        k: v for k, v in (("exchanges", exchanges), ("gsync", gsync)) if v is not None
+    }
+    return run(RWS.format(ticket=body or ticket(**parts), late=late), p1=True, threads=256,
+               **pol)  # fmt: skip
+
+
+def relays(f, ev):
+    return {r["name"]: [(e["chan"], e["ord"]) for e in events(f, ev, r["name"])]
+            for r in f.roles if events(f, ev, r["name"])}  # fmt: skip
+
+
+class Relays(unittest.TestCase):
+    def test_ticket_broadcast_across_the_split(self):
+        f = relay()
+        self.assertEqual(f.refusals, [])
+        self.assertEqual([(r["name"], r["warps"]) for r in f.roles][:2],
+                         [("default_w0_0", 1), ("default_w1_3", 3)])  # fmt: skip
+        one = {"e": "const", "w": 32, "v": 1}
+        ((chan, ord_),) = relays(f, "rput")["default_w0_0"]
+        self.assertTrue(chan.startswith("exchange smem+64 at PTX line "), chan)
+        self.assertEqual(ord_, one)  # (the first instance of barrier 2)
+        self.assertEqual(relays(f, "rget"), {"default_w1_3": [(chan, one)]})
+        (put,) = events(f, "rput", "default_w0_0")
+        self.assertIn(
+            put["value"]["e"], ("select", "var")
+        )  # (the flag n == 3, or its let)
+        self.assertEqual(kir_errors(f), [])
+        # also through the global-synchronization translation (translate.py
+        # _translate_gsync), which keeps a refused translation's wanted relays
+        self.assertEqual(relays(relay(gsync=True), "rget"), relays(f, "rget"))
+        # without the exchanges the reading part's flag is data
+        (r,) = relay(exchanges=False).refusals
+        self.assertIn("reaches a branch condition", r["msg"])
+
+    def test_counted_arrivals(self):
+        # warps 1-3 arrive once more before: their read takes the slot of instance 2,
+        # which no part puts (Lean: an unwritten slot, a limit where read; the gsync
+        # fixture `relay`, input `unwritten`)
+        f = relay(early="    @%p11 bra $X;\n    barrier.sync 2, 128;\n$X:")
+        self.assertEqual(f.refusals, [])
+        ((chan, put),) = relays(f, "rput")["default_w0_0"]
+        self.assertEqual(
+            relays(f, "rget"),
+            {"default_w1_3": [(chan, {"e": "const", "w": 32, "v": 2})]},
+        )
+        self.assertEqual(put, {"e": "const", "w": 32, "v": 1})
+
+    def test_relay_in_a_loop(self):
+        # (a barrier ends each trip: the next trip's store follows this one's reads)
+        body = ("    mov.u32 %r40, 0;\n$LOOP:\n" + ticket()
+                + "    barrier.sync 2, 128;\n    add.s32 %r40, %r40, 1;\n"
+                "    setp.lt.s32 %p9, %r40, %r20;\n    @%p9 bra $LOOP;\n")  # fmt: skip
+        f = relay(body)
+        self.assertEqual(f.refusals, [])
+        ((_c, put),) = relays(f, "rput")["default_w0_0"]
+        ((_c, get),) = relays(f, "rget")["default_w1_3"]
+        self.assertNotEqual(put["e"], "const")  # (the counter the loop carries)
+        self.assertEqual(kir_errors(f), [])
+
+    def test_other_part_in_an_earlier_interval(self):
+        # thread 64 writes the byte, then a barrier of the role before thread 0's store: its
+        # write precedes that store, so the putter's own read of it stays exact (_aligned)
+        f = relay(early=W64D + "\n    barrier.sync 2, 128;")
+        self.assertEqual(f.refusals, [])
+        self.assertEqual(len(relays(f, "rget")["default_w1_3"]), 1)
+        # ... where the reads are under a condition (warps 1-3 may not read there)
+        guarded = ticket(early=W64D + "\n    barrier.sync 2, 128;").replace(
+            "    ld.shared.u8", "    @!%p6 bra $NEXT;\n    ld.shared.u8")  # fmt: skip
+        self.assertNotEqual(relay(guarded).refusals, [])
+
+    def test_putter_does_not_read_it(self):
+        f = relay(OTHERS.format(again=""))
+        self.assertEqual(f.refusals, [])
+        self.assertEqual(len(relays(f, "rget")["default_w1_3"]), 1)
+        # a store of the putter after the barrier (in that instance warps 1-3 may read either)
+        f = relay(OTHERS.format(again="    @%p12 st.shared.b8 [%r30+64], %rs5;\n"))
+        self.assertIn("a relay of it to another part of the role", f.refusals[0]["msg"])
+
+    def test_put_of_a_byte_written_in_the_interval_before(self):
+        # thread 0 stores it a barrier earlier: no put at the barrier the reads follow (Lean:
+        # the read of an unwritten slot, a limit where used)
+        f = relay(before="    barrier.sync 2, 128;")
+        self.assertEqual(f.refusals, [])
+        self.assertEqual(relays(f, "rput"), {})
+        self.assertEqual(len(relays(f, "rget")["default_w1_3"]), 1)
+
+    def test_no_relay_within_a_role(self):
+        # a role not split by warps reads data a thread stored two barriers before: its own
+        # exchanges give no value, and no relay does (the data refusal stays)
+        body = (
+            """
+    mov.u32 %r51, %clock;
+    setp.eq.s32 %p2, %r1, 0;
+    @%p2 st.shared.b32 [%r30+4], %r51;
+    bar.sync 0;
+    bar.sync 0;
+    ld.shared.b32 %r9, [%r30+4];
+"""
+            + SCATTER
+        )
+        (r,) = go(body).refusals
+        self.assertIn("reaches a global address", r["msg"])
+        self.assertNotIn("relays", r["msg"])
+
+    def test_clean(self):
+        # a barrier id that orders a part's threads, used by another part without ordering
+        # its threads (under a condition, an arrive, a reduction): no relay, nothing aligned
+        a, b = xchg.State(role=(0, 4)), xchg.State(role=(0, 4))
+        a.fences.add((2, 128, "sync"))
+        states = [("default", a), ("default", b)]
+        self.assertTrue(xchg._clean(a, states))
+        for used in (2, None):
+            b.unfenced = {used}
+            self.assertFalse(xchg._clean(a, states), used)
+        b.unfenced = {4}  # (an id no part's threads are ordered by)
+        self.assertTrue(xchg._clean(a, states))
+        other = xchg.State(
+            role=(4, 1), unfenced={2}
+        )  # (another role: _barrier_shared's)
+        self.assertTrue(xchg._clean(a, states + [("partition0", other)]))
+
+    def test_unfollowed_write_after_a_put(self):
+        # a write the exchanges did not follow (an _inert trial's) while a put is open: the
+        # element may be overwritten in that barrier instance, so check refuses
+        st = xchg.State(role=(0, 4), relay_open={("smem", 64, 65)})
+        st.havoc(range(0, 1))
+        self.assertTrue(st.broken)
+        with self.assertRaises(xchg.Unsupported):
+            xchg._check_relays(None, [("default", st)], [], set())
+
+    def test_refusals(self):
+        for why, parts in (
+            ("the putter writes it again before its next barrier", {"after": "    @%p12 st.shared.b8 [%r30+64], %rs2;"}),
+            ("the putter writes it again before the reads",
+             {"body": ticket().replace("    ld.shared.u8", "    @%p12 st.shared.b8 [%r30+64], %rs1;\n    ld.shared.u8")}),
+            ("the reading part writes it in the putter's interval", {"before": W64}),
+            ("the reading part writes data into it in that interval", {"early": W64D}),
+            ("the reading part writes it after its read", {"after": W64}),
+            ("the reading part writes data into it after the barrier, before its read",
+             {"body": ticket().replace("    ld.shared.u8", W64D + "\n    ld.shared.u8")}),
+
+            ("another role's use of the barrier's id", {"late": "    barrier.sync 2, 128;\n"}),
+            ("the element in an mbarrier object",
+             {"body": OTHERS.format(again="").replace("[%r30+64]", "[%r30+4]")}),
+            ("... where the putter does not read it",
+             {"body": OTHERS.format(again=""), "late": "    barrier.sync 2, 128;\n"}),
+            ("an arrive on the barrier", {"after": "    bar.arrive 2, 128;"}),
+            ("the reading part reaches the read without the barrier",
+             {"body": ticket().replace("    barrier.sync 2, 128;\n",
+                                       "    @!%p11 bra $SKIP;\n    barrier.sync 2, 128;\n$SKIP:\n")}),
+        ):  # fmt: skip
+            with self.subTest(why):
+                f = relay(**parts)
+                self.assertNotEqual(f.refusals, [], why)
+                self.assertEqual(relays(f, "rget"), {})
+
+
+class Unfollowed(unittest.TestCase):
+    def test_write_at_its_fork_counts(self):
+        # a write the exchanges did not follow (State.havoc), made at fork count 1: another
+        # role's exchange made at fork count 1 may race it (check refuses); one ended before
+        # fork barrier 1 or begun after fork barrier 2 is ordered with it by those barriers
+        k = SimpleNamespace(xchg_protect=None)
+        for (first, last), raced in (((1, 1), True), ((0, 2), True), ((0, 0), False),
+                                     ((2, 2), False)):  # fmt: skip
+            reader = xchg.State(role=(0, 4), who=(0, 4))
+            reader.used = {("smem", 1024, 4, first, last, None)}
+            writer = xchg.State(role=(4, 1), who=(4, 1))
+            writer.havoc(range(1, 2))
+            states = [("default", reader), ("partition0", writer)]
+            with self.subTest(first=first, last=last):
+                if raced:
+                    with self.assertRaisesRegex(
+                        interp.Unsupported, "a write in a branch on data"
+                    ):
+                        xchg.check(k, states, [])
+                else:
+                    xchg.check(k, states, [])
+        # made at fork counts 1 or 2 (a fork barrier in the branch): either may race
+        reader = xchg.State(role=(0, 4), who=(0, 4))
+        reader.used = {("smem", 1024, 4, 2, 2, None)}
+        writer = xchg.State(role=(4, 1), who=(4, 1))
+        writer.havoc(range(1, 3))
+        with self.assertRaises(interp.Unsupported):
+            xchg.check(k, [("default", reader), ("partition0", writer)], [])
 
 
 class Retry(unittest.TestCase):
