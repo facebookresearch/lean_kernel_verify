@@ -6,6 +6,11 @@ All notable changes to this project are documented in this file.
 
 First public release.
 
+- `lkv.py check` of P1 KIRs alone (no P0 or P0-6 KIR) has the P1 specs' outcome: their
+  ERRORs count, and their FAIL and UNDECIDED count only with `--p1-strict`, as in a `run`. It
+  no longer reports "ERROR: no variant reached the Lean checks: the frontend made no KIR",
+  with exit status 2, when every P1 check finished. That line now needs a run without any KIR.
+  report.md says that no P0 or P0-6 KIR was checked, in its result and summary.
 - `lkv.py`: a Lean file of a KIR checked one file per input (`--lean-files`, by default from
   64 KiB on) that fails or times out is an ERROR of its inputs only. The inputs of the KIR's
   other files keep their verdicts, PASS and FAIL; the variant's report entry lists the files

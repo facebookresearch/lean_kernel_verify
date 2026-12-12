@@ -1478,6 +1478,74 @@ class Unit(unittest.TestCase):
             ["P1-1: 1 variant(s) that failed to translate or check: `k__1`"],
         )
 
+    def test_a_check_of_p1_kirs_only(self):
+        # `lkv.py check` of P1 KIRs alone: no P0 or P0-6 KIR, so its outcome is the P1
+        # specs' (their FAIL and UNDECIDED only with --p1-strict, their ERRORs always), not
+        # "the frontend made no KIR".
+        head = "== k / input a\ngrid (1,1,1): 1 CTA(s) x 2 role(s), 9 events; P1: 3 TMEM accesses\n"
+        text = head + "P1-1 TMEM reuse ordered: PASS\nVERDICT a P1-1 PASS\n"
+        undecided = (
+            head + "P1-1 TMEM reuse ordered: FAIL\n"
+            "  x.py:15: cta (0,0,0) roles mma / compute: not decided on this input: 1 "
+            "conflicting pair(s) of TMEM accesses are ordered only under the ledger's "
+            "lockstep contents\n"
+            "VERDICT a P1-1 FAIL\nUNDECIDED a P1-1\n"
+            "k.lean:9:9: error: Tactic `native_decide` evaluated that the proposition\n"
+            "  KV.Holds KV.SpecId.tmemReuse kernel input0_a\nis false\n"
+        )
+        p1_kir = {**ONE_INPUT, "tmem": {"cols": 512, "base": "zero"}}
+
+        def only_p1(entry):
+            for i in entry.get("inputs", []):
+                for s in i["specs"].values():
+                    for f in s["counterexamples"] + s["notes"]:
+                        f["source"], f["line_text"] = None, None
+            report = {"case": "unit", "host_rejected": [], "frontend_failures": [],
+                      "variants": [], "variants_nb": [], "variants_p1": [entry],
+                      "p1_not_checked": [], "nb_not_checked": []}  # fmt: skip
+            report["totals"] = lkv_py.totals([], lkv_py.labels_p0(nb=True))
+            report["totals_p1"] = lkv_py.totals(
+                report["variants_p1"], lkv_py.LABELS_P1,
+                lkv_py.no_verdicts(report, lkv_py.LABELS_P1),
+            )  # fmt: skip
+            return report
+
+        def checked(text, status):
+            inputs = lkv_py.parse_lean(text, p1_kir, status)
+            return {"variant": "k__1.p1", "kernel": "k", "status": "checked", "p1": True,
+                    "input_names": ["a"], "inputs": inputs}  # fmt: skip
+
+        report = only_p1(checked(text, 0))
+        r = lkv_py.result(report)
+        self.assertEqual((r["outcome"], r["error"], r["undecided"]), ("PASS", [], []))
+        md = markdown(report)
+        self.assertNotIn("no variant reached the Lean checks", md.lower())
+        self.assertIn(
+            "No P0 or P0-6 KIR was checked; the P1 checks below have no ERROR", md
+        )
+        self.assertIn(
+            "No P0 or P0-6 KIR reached the Lean checks; the P1 sections below have the "
+            "P1 verdicts.",
+            md,
+        )
+        self.assertIn("| k | `a` | PASS |", md.split("## P1-1 TMEM reuse ordered")[1])
+        report = only_p1(checked(undecided, 1))
+        self.assertEqual(lkv_py.result(report)["outcome"], "PASS")
+        report["p1_strict"] = True
+        self.assertEqual(lkv_py.result(report)["outcome"], "UNDECIDED")
+        self.assertEqual(
+            lkv_py.result(report)["undecided"],
+            ["P1-1: 1 spec(s) refuted without a certain counterexample (P1-1: 1)"],
+        )
+        report = only_p1({"variant": "k__1.p1", "kernel": "k", "status": "lean_error",
+                          "error": "Lean timed out after 5 s", "p1": True,
+                          "input_names": ["a"]})  # fmt: skip
+        self.assertEqual(lkv_py.exit_status(report), 2)
+        self.assertEqual(
+            lkv_py.result(report)["error"],
+            ["P1-1: 1 variant(s) that failed to translate or check: `k__1.p1`"],
+        )
+
     def test_p1_2_verdicts_are_labelled_per_spec(self):
         text = (
             "== k / input a\ngrid (1,1,1): 1 CTA(s) x 1 role(s), 9 events; P1: P1-2: 1 bulk store(s)\n"

@@ -75,7 +75,9 @@ their own and in report.json "variants_p1" / "totals_p1" / "p1_not_checked" (eac
 a variant's P1 KIR does not decide: refused, failed, not applicable or, in the legacy
 translations, not checked, with the specs it concerns). The P1 specs' FAIL and UNDECIDED
 verdicts count toward the outcome only with --p1-strict; their ERRORs always do (they are
-failures of LKV).
+failures of LKV). So a `check` of P1 KIRs alone (no P0 or P0-6 KIR) has the P1 specs'
+outcome: ERROR if one of them is an ERROR, else PASS (with --p1-strict their FAIL or
+UNDECIDED, as in a run).
 
 P0-6 (named barriers convergent, both families): to_kir also writes a P0-6 KIR per variant
 from its PTX, whatever the translation and also where the P0 translation refuses the
@@ -1491,17 +1493,17 @@ def run_reason(report):
     reached the Lean checks, unless its variants' own reasons say it all; else None."""
     if report.get("error"):
         return "ERROR", f"pipeline error: {report['error'].splitlines()[0]}"
-    if any(v["status"] == "checked" for v in report["variants"]):
-        return None
-    if any(v["status"] == "checked" for v in report.get("variants_nb", [])):
-        return None  # the P0 variants' own reasons say why they have no verdicts
+    kirs = [v for key in ("variants", "variants_nb", "variants_p1")
+            for v in report.get(key, [])]  # fmt: skip
+    if any(v["status"] == "checked" for v in kirs):
+        return None  # the variants' own reasons say why the others have no verdicts
     missing = no_verdicts(report, LABELS)
-    if not missing:
+    if not missing and not kirs:
         return "ERROR", (
             "no variant reached the Lean checks: the frontend made no KIR (see the "
             "inputs the host rejected)"
         )
-    if all(u["outcome"] == "UNDECIDED" for u in missing):
+    if missing and all(u["outcome"] == "UNDECIDED" for u in missing):
         return "UNDECIDED", (
             "no variant reached the Lean checks: the frontend refuses every variant by "
             "design"
@@ -1559,12 +1561,23 @@ def runs_of(variants):
     return [(v, i) for v in variants for i in v.get("inputs", [])]
 
 
+def has_runs(totals):
+    """Whether totals (`totals`) count any (variant, input) run."""
+    return any(x[o] for x in totals.values() for o in OUTCOMES)
+
+
 def md_result(report):
     r = report["result"]
     out = [f"## Result: {r['outcome']} (exit status {r['exit_status']})", ""]
+    p1_only = not has_runs(report.get("totals", {})) and has_runs(
+        report.get("totals_p1", {})
+    )
     out.append(
         {
-            "PASS": "Every spec is proved on every input of every compiled variant.",
+            "PASS": "No P0 or P0-6 KIR was checked; the P1 checks below have no ERROR (their "
+            "FAIL and UNDECIDED count toward the outcome only with --p1-strict)."
+            if p1_only
+            else "Every spec is proved on every input of every compiled variant.",
             "FAIL": "Certain violations in the extracted model: confirm them in the source.",
             "ERROR": "No certain violation, but something failed: fix the case, LKV or the "
             "environment.",
@@ -1580,7 +1593,10 @@ def md_result(report):
 
 def md_summary(report):
     t = report["totals"]
-    if not any(x[o] for x in t.values() for o in OUTCOMES):
+    if not has_runs(t):
+        if has_runs(report.get("totals_p1", {})):
+            return ["## Summary", "", "No P0 or P0-6 KIR reached the Lean checks; the P1 "
+                    "sections below have the P1 verdicts."]  # fmt: skip
         return ["## Summary", "", "No variant reached the Lean checks (see below)."]
     out = [
         "## Summary over (variant, input) runs",
