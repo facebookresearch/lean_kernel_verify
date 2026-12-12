@@ -673,7 +673,13 @@ memory thread by thread (`xchg.py`):
   8, 16 or 32 lanes address, written by its warp), else every byte the offsets' bounds
   allow, and such a synchronous write gets a KIR assume (per thread) that it misses the
   bytes the role read since its last barrier (else the read could see it: the role stops
-  there, undecided). A remote write (to a `mapa` address) may touch the bytes its address
+  there, undecided; in a loop body the assume holds on every trip, so the next trip's
+  write does not race the previous trip's reads of those bytes either). A branch on data
+  or on the warp that the translation tries as one path (its arms set registers only,
+  `Translator._inert`) runs its arms' shared writes without following them: afterwards
+  each makes the bytes it may touch unknown, as any write above (its address as the arm
+  computed it, every thread of the branch's mask; if a shared write of the arms did not
+  run in the trial, every byte). A remote write (to a `mapa` address) may touch the bytes its address
   in the target CTA bounds: every CTA of the cluster runs the same code, so the copies
   the others make land at those offsets here (and the KIR assume below, on each CTA's
   own copies, covers the copies every CTA receives);
@@ -710,12 +716,29 @@ memory thread by thread (`xchg.py`):
   else a table over the lanes or threads (a shuffle's form). Else its destination is
   data, as before;
 * a write of an element another thread read since the last barrier (a write-after-read
-  race) refuses the variant;
+  race) refuses the variant; only a read the exchanges gave a value counts (a racing
+  write cannot make data wrong);
 * a uniform `if` and a warp-specialize worker's gated region keep what both paths agree
   on; a loop body starts with every value unknown, its writes before its first barrier
   must not race the reads and writes after its last one (the previous trip's: refused
-  otherwise), and after the loop every element is unknown and the bytes it wrote are
-  unordered until a barrier. A value naming a `let` whose scope ends is unknown after it.
+  otherwise, unless all of them are one thread's; a write after the last barrier only
+  where the body reads its bytes with a value), and after the loop every element is
+  unknown and the bytes it wrote are unordered until a barrier. A value naming a `let`
+  whose scope ends is unknown after it;
+* a role split by warps (CuTe, `translate.split_role`) translates each part from the top
+  without the other parts' threads. Each part takes from the translation of the whole
+  role (`xchg.Split`) the values it read before the split: a load that ran once there
+  outside loop bodies and runs once in the part, by threads that ran it there (the same
+  run), gets the whole role's values, its bindings expanded (a value reading a loop slot
+  or another role-made variable is not taken). At the instruction where the role was
+  split (reached outside loop bodies, by threads that ran it there), the part also takes
+  over every element the whole role knew there and the part does not, written by threads
+  of other parts (outside the part: ordered with its threads by a barrier of the role or
+  the CTA after the split, not before). After all roles, a part's read of such an element,
+  or of a value it took, must miss every other part's write of those bytes but one that
+  ran exactly once in the whole role before that read or split, in the code before the
+  split, by threads that ran it there. That holds for every such read, also one whose value
+  no address or condition needs (a limit: such a write refuses the variant).
 
 A predicated write of a register no instruction set before (the partial results of a
 cross-warp reduction, loaded by the lanes that hold one) leaves the register undefined

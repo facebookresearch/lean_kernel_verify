@@ -1304,3 +1304,22 @@ First public release.
   Before, every `cp.async` was an
   unordered asynchronous write: a reduction over metadata a kernel stages with `cp.async` was
   data, and a branch on it refused the variant (`tests/ptx/test_exchange.py` `CpAsync`).
+- PTX translation, exchanges across a role split by warps: each part of a CuTe role split by
+  warps took no value another part's threads stored, so a thread-0 setup record broadcast
+  through shared memory before the warps branch apart was data in the other parts. Now a
+  part takes the whole role's values for the loads it ran before the split (the same run:
+  once there and in the part, outside loop bodies, by threads that ran it there) and, at
+  the split point, the elements the whole role knew there (written by other parts'
+  threads: ordered by a later barrier of the role or the CTA). A later write of those bytes
+  by another part still refuses the variant (`xchg.Split`, `seed`, `check`). Also: a branch
+  the translation tries as one path makes only the bytes its arms' shared writes may touch
+  unknown (it made every byte unknown); only a read the exchanges gave a value counts for
+  the race checks; a loop body's write that an assume keeps off the read bytes does not
+  race the previous trip's reads of them; and the previous trip's accesses are ordered with
+  the next trip's head writes only when all of them are one thread's (writes of several
+  threads joined in one footprint were taken as ordered with a reader among them)
+  (`tests/ptx/test_xchg.py` `Splits`, `Trials`, `test_race_on_a_read_without_a_value`,
+  `test_writes_of_the_previous_trip`, `test_write_without_static_bytes_in_a_loop`;
+  `tests/ptx/test_exchange.py` `test_landing_after_a_read_without_a_value`,
+  `test_in_flight_across_trips`). A limit: a replayed read whose value nothing needs still
+  refuses another part's later write of its bytes.

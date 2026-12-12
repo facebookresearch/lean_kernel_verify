@@ -616,10 +616,36 @@ class Translator:
         # else None; xs_trial: open _inert trials, which read no exchange
         self.xs = None
         self.xs_trial = 0
+        # Replays (xchg.py): the role's loads logged for its parts, should a split by warps
+        # follow (site -> entry, or None: run twice; and the sites in log order), what the
+        # translation this one is a part of left at its split (xchg.Split, or None:
+        # split_role) and whether its elements were taken over at the split point
+        # (xchg.seed), and the count of shared accesses run so far (xs_step)
+        self.xs_log: dict = {}
+        self.xs_log_keys: list = []
+        self.xs_replay = None
+        self.xs_seeded = False
+        self.xs_steps = 0
+        # the shared writes the open _inert trial ran (xchg.trial_writes)
+        self.xs_trial_writes: list = []
         if k.exchanges:
             from . import xchg  # (it imports this module)
 
             self.xs = xchg.State(who=(w0, nw))
+
+    def xs_step(self) -> int:
+        """The next step of the translation's shared accesses (xchg Replays)."""
+        self.xs_steps += 1
+        return self.xs_steps
+
+    def replay_info(self):
+        """What the parts of this role take from its exchanges if it is split by warps
+        here (translate.split_role; xchg.Split), or None."""
+        if self.xs is None:
+            return None
+        from . import xchg  # (it imports this module)
+
+        return xchg.split_info(self)
 
     # ---------------------------------------------------------------- basics
     def loc(self, i=None) -> str:
@@ -1076,7 +1102,8 @@ class Translator:
                 (self.nfresh, len(self.origin), dict(self.slot_iv), self.cur,
                  dict(self.iv_steps), dict(self.iv_affine)),
                 self.gs_bar, len(self.accessed), len(self.aligned_paths),
-                None if self.xs is None else self.xs.copy(), len(self.async_puts))  # fmt: skip
+                None if self.xs is None else self.xs.copy(), len(self.async_puts),
+                len(self.xs_log_keys))  # fmt: skip
 
     def restore(self, snap, forget: bool = True) -> None:
         """Back to a snapshot (a loop translated again): the statement lists, bindings,
@@ -1103,7 +1130,11 @@ class Translator:
             nal,
             xs,
             nap,
+            nlog,
         ) = snap
+        for site in self.xs_log_keys[nlog:]:  # (the loads it ran again log again)
+            self.xs_log.pop(site, None)
+        del self.xs_log_keys[nlog:]
         del self.accessed[na:]
         del self.aligned_paths[nal:]
         if xs is not None:
@@ -1203,8 +1234,21 @@ class Translator:
                 self.end_iteration(node == R.BREAK)
         self.work_scopes.pop()
 
+    def split_point(self) -> None:
+        """At the instruction where the whole role was split by warps (a part's
+        translation, xchg.Split.at): take over its exchange elements (xchg.seed)."""
+        if (
+            self.xs_replay is not None
+            and not self.xs_seeded
+            and self.cur is self.xs_replay.at
+        ):
+            from . import xchg  # (it imports this module)
+
+            xchg.seed(self)
+
     def step(self, i) -> None:
         self.cur = i
+        self.split_point()
         try:
             cls, why = ops.classify(i)
         except ops.UnknownInstruction as e:
@@ -1385,6 +1429,7 @@ class Translator:
         assert node.branch.guard is not None, "regions.py: an If is a guarded bra"
         reg, neg = node.branch.guard
         self.cur = node.branch
+        self.split_point()
         c = self.as_int(
             self.env.get(reg, Data(f"undefined {reg}")), "a branch condition"
         )
@@ -1545,6 +1590,11 @@ class Translator:
         nhoisted = len(hoisted)
         env0, saved, arms = self.env, self.mask, []
         aligned = []  # the arms' deferred .aligned executions (kept if the trial succeeds)
+        writes, outer = (
+            [],
+            self.xs_trial_writes,
+        )  # the arms' shared writes (xchg.trial_writes)
+        self.xs_trial_writes = writes
         for seq, m in ((node.then, c), (node.else_, None if c is None else E.not1(c))):
             self.env = dict(env0)
             self.mask = saved if m is None else E.and1(saved, m)
@@ -1564,14 +1614,14 @@ class Translator:
             aligned += self.aligned_paths[snap[14] :]
             self.restore(snap, forget=False)  # a trial that succeeds keeps its values
             del hoisted[nhoisted:]
+        self.xs_trial_writes = outer
         if all(isinstance(a, dict) for a in arms):
             self.aligned_paths += aligned
             self.env = dict(env0)
             if self.xs is not None:  # (the trials' writes are not followed)
                 from . import xchg  # (it imports this module)
 
-                if xchg.writes_shared(node.then) or xchg.writes_shared(node.else_):
-                    self.xs.havoc(range(f0, self.forks + 1))
+                xchg.trial_writes(self, node, writes, f0)
             for r in self._live(node):
                 x, y = arms[0].get(r), arms[1].get(r)
                 self.env[r] = (self._select(c, x, y, r) if c is not None else x if x is y

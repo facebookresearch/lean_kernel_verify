@@ -23,7 +23,9 @@ edge, two threads storing different values, different stores in the two arms of 
 store before a loop read in it, a value set on some threads only that reaches an address, an
 asynchronous write (cp.async) or an mbarrier object over the exchanged bytes. The retry:
 translate() without the policy key translates such a variant again with exchanges; with
-`exchanges` False it keeps the refusal.
+`exchanges` False it keeps the refusal. A CuTe role split by warps (Splits): a part replays
+the whole role's loads before the split and takes over its elements at the split point;
+a branch tried as one role (Trials) makes only its arms' written bytes unknown.
 """
 
 import sys
@@ -539,6 +541,281 @@ $L:
         self.refused(init + LOAD + CONVERT.format(barrier="    bar.sync 0;") + SCATTER,
                      "lies in an mbarrier array")  # fmt: skip
 
+    def test_race_on_a_read_without_a_value(self):
+        # a byte no exchange gives a value (never written) read by every thread, then
+        # written by thread 0 or 1 before a barrier: the read has no value a write could
+        # make wrong, so it races nothing (thread 1's write follows other threads' reads);
+        # a read with a value does (test_write_after_read_race)
+        for who in (0, 1):
+            body = (LOAD + CONVERT.format(barrier="    bar.sync 0;") + f"""
+    ld.shared.b32 %r50, [%r30+512];
+    setp.eq.s32 %p8, %r1, {who};
+    @%p8 st.shared.b32 [%r30+512], %r1;
+""" + SCATTER)  # fmt: skip
+            f = go(body)
+            with self.subTest(who=who):
+                self.assertEqual((f.refusals, kir_errors(f)), ([], []))
+                self.assertEqual(
+                    sorted(flat(stores(f))),
+                    sorted(META[(t + 1) % 64] for t in range(64)),
+                )
+
+    def test_writes_of_the_previous_trip(self):
+        # thread 0 writes a byte before a loop body's barrier, thread 1 after it: the next
+        # trip's first write is not ordered with the previous trip's second, which matters
+        # only where the body reads the byte with a value (thread 1 its own write: then the
+        # next trip's write races that read), not otherwise
+        loop = """
+    setp.eq.s32 %p8, %r1, 0;
+    setp.eq.s32 %p7, %r1, 1;
+    mov.u32 %r40, 0;
+$L:
+    @%p8 st.shared.b32 [%r30+512], %r1;
+    bar.sync 0;
+    @%p7 st.shared.b32 [%r30+512], %r1;
+READ
+    add.s32 %r40, %r40, 1;
+    setp.lt.s32 %p9, %r40, 2;
+    @%p9 bra $L;
+"""
+        conv = LOAD + CONVERT.format(barrier="    bar.sync 0;")
+        f = go(conv + loop.replace("READ", "") + SCATTER)
+        self.assertEqual((f.refusals, kir_errors(f)), ([], []))
+        read = """    @%p7 ld.shared.b32 %r51, [%r30+512];
+    mul.wide.s32 %rd9, %r51, 4;
+    add.s64 %rd10, %rd1, %rd9;
+    @%p7 st.global.b32 [%rd10], %r1;"""
+        self.refused(
+            conv + loop.replace("READ", read) + SCATTER, "of the previous trip"
+        )
+        # the head writes of several threads (threads 0 and 1 before the barrier): thread
+        # 0's next-trip write races thread 1's read of its own write after the barrier
+        both = loop.replace("    @%p8 st.shared.b32 [%r30+512], %r1;\n    bar.sync 0;",
+                            "    @%p8 st.shared.b32 [%r30+512], %r1;\n"
+                            "    @%p7 st.shared.b32 [%r30+512], %r1;\n    bar.sync 0;")  # fmt: skip
+        self.refused(
+            conv + both.replace("READ", read) + SCATTER, "of the previous trip"
+        )
+
+
+# thread 0 broadcasts meta[0] (smem + 4); {split}; a barrier; every thread stores x[meta[0]
+# + tid] (the CuTe policy: a branch on the warp splits the role, or is tried as one role
+# where its arms set registers only, Translator._inert)
+BCAST = (
+    """
+    ld.global.b32 %r2, [%rd2];
+    setp.ne.s32 %p2, %r1, 0;
+    @%p2 bra $S;
+    st.shared.b32 [%r30+4], %r2;
+$S:
+{split}
+    bar.sync 0;
+    ld.shared.b32 %r9, [%r30+4];
+    add.s32 %r9, %r9, %r1;
+"""
+    + SCATTER
+)
+
+
+def cute(body, threads=64):
+    return run(PRE + body, "cute", ptrs=("x", "meta"), threads=threads)
+
+
+def role_stores(f, meta0=100):
+    """{role: sorted gstore offsets} on meta = [meta0]."""
+    out = {}
+    for k, r in enumerate(f.roles):
+        trace = evaluate(f, {"n": 1}, metadata={"meta": [meta0]}, role=k)
+        out[r["name"]] = sorted(o for t in trace if t[0] == "gstore" for o in t[2])
+    return out
+
+
+class Trials(unittest.TestCase):
+    def test_writes_of_a_tried_branch(self):
+        # warp 1 alone writes smem + 64 under a branch on the warp whose arms set registers
+        # only (one role): only those bytes are unknown, the broadcast is carried; a write
+        # of the broadcast's bytes, or at an address of no known bytes, there is not
+        branch = """
+    shr.u32 %r10, %r1, 5;
+    setp.ne.s32 %p4, %r10, 1;
+    @%p4 bra $J;
+    WRITE
+$J:"""
+        for write, ok in (("st.shared.b32 [%r30+64], %r1;", True),
+                          ("st.shared.b32 [%r30+4], %r1;", False),
+                          ("ld.global.b32 %r12, [%rd2+4];\n    add.s32 %r13, %r30, %r12;\n"
+                           "    st.shared.b32 [%r13], %r1;", False)):  # fmt: skip
+            f = cute(BCAST.format(split=branch.replace("WRITE", write)))
+            with self.subTest(write=write):
+                if ok:
+                    self.assertEqual((f.refusals, kir_errors(f)), ([], []))
+                    self.assertEqual([r["name"] for r in f.roles], ["warps0_1"])
+                    self.assertEqual(
+                        role_stores(f), {"warps0_1": [100 + t for t in range(64)]}
+                    )
+                else:
+                    self.assertIn(NOT_CARRIED, f.refusals[0]["msg"])
+                    self.assertIn("data value from ld.shared.b32", f.refusals[0]["msg"])
+
+
+class Splits(unittest.TestCase):
+    """A role split by warps (CuTe): each part translates from the top, without the other
+    parts' threads; it takes the values the whole role read before the split (a replayed
+    load) and the elements it knew at the split point (taken over: ordered by a barrier
+    of the role or the CTA afterwards)."""
+
+    BRANCH = """
+    shr.u32 %r10, %r1, 5;
+    setp.ne.s32 %p4, %r10, 0;
+    @%p4 bra $W1;
+    mul.wide.u32 %rd5, %r1, 4;
+    add.s64 %rd6, %rd1, %rd5;
+    st.global.b32 [%rd6], %r1;
+<W0>
+    bra.uni $END;
+$W1:
+<W1>
+$END:
+    ret;
+"""
+
+    def split(self, w0="", w1=""):
+        return self.BRANCH.replace("<W0>", w0).replace("<W1>", w1)
+
+    def test_load_before_the_split(self):
+        # the broadcast read before the warps split: warp 1's part replays the load
+        body = BCAST.format(split="").replace(SCATTER, "") + self.split(
+            w1=SCATTER.replace("    ret;\n", ""))  # fmt: skip
+        f = cute(body)
+        self.assertEqual((f.refusals, kir_errors(f)), ([], []))
+        self.assertEqual(role_stores(f), {"warps0_0": list(range(32)),
+                                          "warps1_1": [100 + t for t in range(32, 64)]})  # fmt: skip
+        # a replayed read races a later write of its bytes by another thread of the part
+        racing = body.replace("$W1:\n", "$W1:\n    setp.eq.s32 %p6, %r1, 32;\n"
+                              "    @%p6 st.shared.b32 [%r30+4], %r1;\n")  # fmt: skip
+        self.assertIn("may race a read", cute(racing).refusals[0]["msg"])
+
+    def test_split_at_an_instruction(self):
+        # the warps split at a store through a base each warp selects (no branch, mem.py
+        # _pick_bases), after thread 0's store and before the barrier: each part takes the
+        # element over at that instruction (Translator.step: split_point)
+        body = PRE.replace("    mov.u32 %r30", "    ld.param.u64 %rd7, [k_param_2];\n    mov.u32 %r30") + """
+    ld.global.b32 %r2, [%rd2];
+    setp.ne.s32 %p2, %r1, 0;
+    @%p2 bra $S;
+    st.shared.b32 [%r30+4], %r2;
+$S:
+    shr.u32 %r10, %r1, 5;
+    setp.ne.s32 %p4, %r10, 0;
+    selp.b64 %rd9, %rd7, %rd1, %p4;
+    mul.wide.u32 %rd5, %r1, 4;
+    add.s64 %rd8, %rd9, %rd5;
+    st.global.b32 [%rd8+4096], %r1;
+    bar.sync 0;
+    ld.shared.b32 %r9, [%r30+4];
+    add.s32 %r9, %r9, %r1;
+""" + SCATTER  # fmt: skip
+        f = run(body, "cute", ptrs=("x", "meta", "y"), threads=64)
+        self.assertEqual((f.refusals, kir_errors(f)), ([], []))
+        got = {}
+        for k, r in enumerate(f.roles):
+            trace = evaluate(f, {"n": 1}, metadata={"meta": [100]}, role=k)
+            got[r["name"]] = sorted(o for t in trace if t[0] == "gstore" and t[1] == "x"
+                                    for o in t[2] if o < 1024)  # fmt: skip
+        self.assertEqual(got, {"warps0_0": list(range(100, 132)),
+                               "warps1_1": list(range(132, 164))})  # fmt: skip
+
+    def test_values_of_bindings_taken_over(self):
+        # an element warp 0 wrote before the split holds a value the whole role bound (a
+        # table entry of the first exchange: meta[t ^ 1]): warp 1's part takes it over with
+        # the binding expanded (xchg._portable), not as the whole role's variable, which
+        # names another binding in the part
+        body = LOAD + """
+    shl.b32 %r3, %r1, 2;
+    add.s32 %r4, %r30, %r3;
+    st.shared.b32 [%r4], %r2;
+    bar.sync 0;
+    xor.b32 %r5, %r1, 1;
+    shl.b32 %r6, %r5, 2;
+    add.s32 %r7, %r30, %r6;
+    ld.shared.b32 %r8, [%r7];
+    st.shared.b32 [%r4+256], %r8;
+""" + self.split(w0="    bar.sync 0;\n", w1="""    bar.sync 0;
+    ld.shared.b32 %r9, [%r4+128];
+""" + SCATTER.replace("    ret;\n", ""))  # fmt: skip
+        f = cute(body)
+        self.assertEqual((f.refusals, kir_errors(f)), ([], []))
+        meta = [100 + 3 * k for k in range(64)]
+        trace = evaluate(f, {"n": 1}, metadata={"meta": meta}, role=1)
+        self.assertEqual(f.roles[1]["name"], "warps1_1")
+        self.assertEqual(sorted(o for t in trace if t[0] == "gstore" for o in t[2] if o < 32 or o >= 64),
+                         [meta[k] for k in range(32)])  # fmt: skip
+
+    def test_element_taken_over_at_the_split(self):
+        # the warps split after thread 0's store, before the barrier: warp 1's part takes
+        # the element over (written by a thread outside it), and its barrier orders it
+        read = """
+    BAR1
+    ld.shared.b32 %r9, [%r30+4];
+    add.s32 %r9, %r9, %r1;
+""" + SCATTER.replace("    ret;\n", "")
+        pre = BCAST.split("{split}")[0]
+        for bar0, bar1, after0, ok in (
+            ("bar.sync 0;", "bar.sync 0;", "", True),
+            ("bar.sync 1, 64;", "bar.sync 1, 64;", "", True),  # (64: the CTA's threads)
+            ("bar.sync 0;", "", "", False),  # (no barrier before the read)
+            ("barrier.sync 1, 32;", "barrier.sync 2, 32;", "", False),  # (one warp each)
+            ("st.shared.b32 [%r30+4], %r1;\n    bar.sync 0;", "bar.sync 0;", "", False),
+            ("bar.sync 0;", "bar.sync 0;", "st.shared.b32 [%r30+4], %r1;", False),
+        ):  # fmt: skip
+            body = pre + self.split(
+                w0=f"    {bar0}\n    {after0}", w1=read.replace("BAR1", bar1)
+            )
+            f = cute(body)
+            with self.subTest(bar0=bar0, bar1=bar1, after0=after0):
+                if ok:
+                    self.assertEqual((f.refusals, kir_errors(f)), ([], []))
+                    self.assertEqual(
+                        role_stores(f)["warps1_1"], [100 + t for t in range(32, 64)]
+                    )
+                else:
+                    self.assertEqual(len(f.refusals), 1)
+
+    def test_nested_splits(self):
+        # 4 warps split into warps 0-1 and 2-3, then warps 0-1 into 0 and 1, all after
+        # thread 0's store and before the barrier: every part reads the broadcast
+        body = (
+            BCAST.split("{split}")[0]
+            + """
+    shr.u32 %r10, %r1, 5;
+    setp.gt.u32 %p4, %r10, 1;
+    @%p4 bra $HI;
+    setp.ne.s32 %p5, %r10, 0;
+    @%p5 bra $W1;
+    bar.sync 0;
+    bra.uni $END;
+$W1:
+    bar.sync 0;
+    bra.uni $READ;
+$HI:
+    bar.sync 0;
+$READ:
+    ld.shared.b32 %r9, [%r30+4];
+    add.s32 %r9, %r9, %r1;
+"""
+            + SCATTER.replace("    ret;\n", "")
+            + """
+$END:
+    ret;
+"""
+        )
+        f = cute(body, threads=128)
+        self.assertEqual((f.refusals, kir_errors(f)), ([], []))
+        got = role_stores(f)
+        self.assertEqual(sorted(got), ["warps0_0", "warps1_1", "warps2_3"])
+        self.assertEqual(got["warps1_1"], [100 + t for t in range(32, 64)])
+        self.assertEqual(got["warps2_3"], [100 + t for t in range(64, 128)])
+
 
 class Assumes(unittest.TestCase):
     def test_write_without_static_bytes(self):
@@ -560,6 +837,37 @@ class Assumes(unittest.TestCase):
             trace = evaluate(f, {"n": n}, metadata={"meta": META})
             self.assertEqual(any(t[0] == "assume" and t[1].startswith(miss) for t in trace),
                              met, n)  # fmt: skip
+
+    def test_write_without_static_bytes_in_a_loop(self):
+        # the same store in each trip of a loop without a barrier, after the reads: the
+        # next trip's store follows the previous trip's reads too, which its assume covers
+        loop = """
+    ld.param.b32 %r20, [k_param_2];
+    mov.u32 %r40, 0;
+$L:
+    add.s32 %r23, %r20, %r40;
+    shl.b32 %r21, %r23, 2;
+    add.s32 %r22, %r30, %r21;
+    st.shared.b32 [%r22], %r1;
+    add.s32 %r40, %r40, 1;
+    setp.lt.s32 %p9, %r40, 2;
+    @%p9 bra $L;
+"""
+        f = go(LOAD + CONVERT.format(barrier="    bar.sync 0;") + loop + SCATTER)
+        self.assertEqual((f.refusals, kir_errors(f)), ([], []))
+        miss = "a shared write misses the bytes [0, 256)"
+        for n, met in (
+            (64, False),
+            (63, True),
+            (-1, True),
+            (-2, False),
+        ):  # (-1: trip 1)
+            trace = evaluate(f, {"n": n}, metadata={"meta": META})
+            self.assertEqual(any(t[0] == "assume" and t[1].startswith(miss) for t in trace),
+                             met, n)  # fmt: skip
+        self.assertEqual(
+            sorted(flat(stores(f, n=64))), sorted(META[(t + 1) % 64] for t in range(64))
+        )
 
 
 class Retry(unittest.TestCase):

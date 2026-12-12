@@ -533,11 +533,38 @@ class CpAsync(unittest.TestCase):
         self.assertTrue(f.refusals)
         self.assertNotIn("TRANSLATED", refusal(f))
 
+    def test_landing_after_a_read_without_a_value(self) -> None:
+        # thread t's copy lands at its wait, after thread t ^ 1 read the bytes (a data
+        # value, only stored as data): no race, the read has no value the landing could
+        # make wrong; the other exchange (t + n through smem + 2048) gives the addresses
+        body = (
+            """
+    add.s32 %r3, %r1, %r2;
+"""
+            + CP
+            + """    st.shared.b32 [%r6+2048], %r3;
+    bar.sync 0;
+    ld.shared.b32 %r40, [%r9];
+    ld.shared.b32 %r10, [%r9+2048];
+"""
+            + CP_SYNC
+            + """    mul.wide.s32 %rd2, %r10, 4;
+    add.s64 %rd3, %rd1, %rd2;
+    st.global.b32 [%rd3], %r40;
+    ret;
+"""
+        )
+        f = self.run_cp(body)
+        self.assertEqual((f.refusals, kir_errors(f)), ([], []))
+        self.assertEqual(self.stores(f), sorted((t ^ 1) + N for t in range(128)))
+
     def test_in_flight_across_trips(self) -> None:
         # a copy left in flight at the end of a trip, whose bytes the next trip reads
-        # through the model (thread t ^ 1's copy, read before any wait): refused
+        # through the model with a value (thread t ^ 1's copy, read before any wait: its
+        # store of the trip gave the value): refused
         loop = """    mov.u32 %r20, 0;
 $CL:
+    st.shared.b32 [%r6], %r1;
     bar.sync 0;
     ld.shared.b32 %r21, [%r9];
     bar.sync 0;
@@ -548,6 +575,11 @@ $CL:
 """
         self.assertIn("a cp.async copy in flight from the previous trip",
                       refusal(self.run_cp(loop + CP_SYNC + BAR + LOAD + USE)))  # fmt: skip
+        # a read without a value (no store in the body) takes nothing the copy could make
+        # wrong (xchg.Exchanges.note: only reads with a value count); after the loop the
+        # bytes are unknown, so the exchange there is data
+        bare = loop.replace("    st.shared.b32 [%r6], %r1;\n", "")
+        self.assertIn(REFUSED, refusal(self.run_cp(bare + CP_SYNC + BAR + LOAD + USE)))
         # whose bytes the next trip only writes (a store, then the copy again): a race no
         # read of the body takes; after the loop the bytes are unknown
         writes = """    mov.u32 %r20, 0;
@@ -760,15 +792,15 @@ class WarpSpecialized(unittest.TestCase):
 
     def test_write_in_a_branch_on_data(self) -> None:
         # partition1's write of the exchanged bytes in a branch on data (a float load), which
-        # the translation tries as one path without following its writes (State.havoc): it
-        # races the default's exchange made between the same fork barriers (1 and 2) ...
+        # the translation tries as one path (xchg.trial_writes): it races the default's
+        # exchange made between the same fork barriers (1 and 2) ...
         branch = ("    ld.global.f32 %f1, [%rd1];\n    setp.lt.f32 %p7, %f1, 0f3F800000;\n"
                   "    @%p7 bra $SKW;\n    red.shared.add.u32 [%r30+1032], 1;\n$SKW:\n")  # fmt: skip
         after = WS.replace("    st.shared.b32 [%r51+1024], %r52;\n",
                            "    barrier.sync 1;\n    st.shared.b32 [%r51+1024], %r52;\n").replace(
             "    barrier.sync 1;\n    barrier.sync 1;\n    bra.uni $RET;",
             "    barrier.sync 1;\n    bra.uni $RET;")  # fmt: skip
-        self.assertIn("a write in a branch on data",
+        self.assertIn("may touch byte 1032",
                       refusal(run(after.format(late=branch), threads=256, floats=("x",))))  # fmt: skip
         # ... but not the default's exchange before fork barrier 1 (it orders the reads
         # before the write)

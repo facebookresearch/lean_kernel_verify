@@ -871,10 +871,11 @@ def split_role(make, tree, w0: int, nw: int, gate=None, finish=None,
     `keep_going`: after a data value reaches a root in one run of warps, the later runs
     are translated too (their stores may put handoff channels, _channels), then the first
     such refusal is raised, also in place of any later refusal."""
-    out, todo, first = [], [(w0, nw)], None
+    out, todo, first, replay = [], [(w0, nw)], None, {}
     while todo:
         a, n = todo.pop(0)
         tr = make(a, n)
+        tr.xs_replay = replay.get((a, n))
         try:
             if gate is None:
                 tr.run(tree.body)
@@ -884,6 +885,8 @@ def split_role(make, tree, w0: int, nw: int, gate=None, finish=None,
             tr.check_aligned_paths()
         except interp.SplitWarps as s:
             tr.k.restore_captures(tr.caps0)  # (the parts start where tr started)
+            info = tr.replay_info()  # (what the parts' exchanges read before the split)
+            replay.update((g, info) for g in s.groups)
             todo = s.groups + todo
             continue
         except interp.DataRoot as e:
