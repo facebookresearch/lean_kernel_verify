@@ -59,8 +59,10 @@ and returns one event trace per (CTA, role).
   the access itself is also a `gload` event, which P0-1 checks. A tensor `select`
   evaluates both operands on every lane.
 * Roles run independently; specs only use per-role order and per-CTA (per-cluster) totals,
-  so no interleaving is explored. The CTAs are evaluated in parallel Lean tasks (`evalAll`,
-  `parMap`, whose value is `Array.map`'s); the first error in CTA order stands, as in a loop.
+  so no interleaving is explored. The CTAs are evaluated in parallel, in runs of consecutive
+  CTAs, each run in a thread of its own on its own copy of the host (`evalAll`;
+  `parMapDedicated`, whose value is `Array.map`'s; `Host.copy`, equal to the host); the first
+  error in CTA order stands, as in a loop.
   A run with sync tensors evaluates its passes one after another (`evalSyncPasses`), the CTAs of
   each in parallel: they read only the stores and claimers of the previous pass.
 * Cost: the `BitVec` operations are KV/BV.lean's, which do not compute `2 ^ w` per operation
@@ -76,6 +78,7 @@ and returns one event trace per (CTA, role).
 import Std.Data.HashMap
 import KV.IR
 import KV.BV
+import KV.Copy
 import KV.Offs
 
 namespace KV
@@ -111,6 +114,16 @@ def parMap {α β : Type} (f : α → β) (xs : Array α) : Array β :=
 
 theorem parMap_eq {α β : Type} (f : α → β) (xs : Array α) : parMap f xs = xs.map f := by
   simp only [parMap, Array.map_map]
+  rfl
+
+/-- `parMap` with a thread of its own per element (`Task.Priority.dedicated`), for a few elements
+of long work: `parMap`'s tasks share lean's worker pool, of which only a few workers took them
+inside `#lkv_check`. -/
+def parMapDedicated {α β : Type} (f : α → β) (xs : Array α) : Array β :=
+  (xs.map fun x => Task.spawn (prio := .dedicated) fun _ => f x).map Task.get
+
+theorem parMapDedicated_eq {α β : Type} (f : α → β) (xs : Array α) : parMapDedicated f xs = xs.map f := by
+  simp only [parMapDedicated, Array.map_map]
   rfl
 
 theorem decide_forall_mem {α : Type} (xs : Array α) (P : α → Prop) [DecidablePred P] :
@@ -2500,14 +2513,42 @@ def evalAllAsync (h : Host) (order : List Nat) (isPutter : Nat → Bool) (ref : 
       out := out.set! ci (some t)
   return out.filterMap id
 
-/-- Every CTA of the grid (x-fastest order), each CTA's roles in `order`, the CTAs in parallel
-tasks (`parMap`); the first error in CTA order stands, as in a loop that stops there. A kernel
-with asynchronous handoff puts goes a cluster at a time (`evalAllAsync`, KIR change 36). -/
+/-- `h` with new copies of the objects that evaluating a CTA reads (`KV.Copy`): the kernel and
+the tensor and barrier tables, a metadata tensor's contents up to 65536 elements (a bigger one
+stays shared: every run of `evalAll` would copy it). Equal to `h` (`Host.copy_eq`). -/
+def Host.copy (h : Host) : Host :=
+  { h with kernel := Copy.kernel h.kernel,
+           tensors := h.tensors.map fun t =>
+             { t with decl := Copy.tensor t.decl, shape := Copy.ints t.shape, strides := Copy.ints t.strides,
+                      contents := if t.contents.size ≤ 65536 then Copy.ints t.contents else t.contents,
+                      rowOuter := Copy.ints t.rowOuter, order := t.order.map id },
+           barriers := h.barriers.map fun b => { b with decl := Copy.barrier b.decl, counts := Copy.ints b.counts } }
+
+theorem Host.copy_eq (h : Host) : h.copy = h := by
+  simp [Host.copy, Copy.kernel_eq, Copy.tensor_eq, Copy.barrier_eq, Copy.ints_eq]
+
+/-- The CTAs `[lo, hi)` (x-fastest order), one after another, each CTA's roles in `order`, on a
+copy of `h` of their own (`Host.copy`). -/
+def evalCtas (h : Host) (order : List Nat) (lo hi : Nat) : Array (Except EvalError CtaTrace) :=
+  let h := h.copy
+  (Array.range (hi - lo)).map fun j => evalCta h order (lo + j)
+
+/-- The runs `[lo, hi)` of consecutive CTAs of an `n`-CTA grid that `evalAll`'s tasks evaluate:
+at most 64, in order, covering `[0, n)`. -/
+def ctaRuns (n : Nat) : Array (Nat × Nat) :=
+  let size := (n + 63) / 64
+  (Array.range ((n + size - 1) / size)).map fun j => (j * size, min n ((j + 1) * size))
+
+/-- Every CTA of the grid (x-fastest order), each CTA's roles in `order`, in parallel threads
+(`parMapDedicated`) of consecutive CTAs (`ctaRuns`), each on its own copy of `h` (`evalCtas`:
+threads that read the same objects contend for their reference counts); the first error in CTA
+order stands, as in a loop that stops there. A kernel with asynchronous handoff puts goes a
+cluster at a time (`evalAllAsync`, KIR change 36). -/
 def evalAll (h : Host) (order : List Nat) : Except EvalError (Array CtaTrace) := do
   if let some isPutter := asyncPutters h.kernel then return ← evalAllAsync h order isPutter
   let (gx, gy, gz) := h.grid
   let n := gx * gy * gz
-  let xs := parMap (evalCta h order) (Array.range n)
+  let xs := (parMapDedicated (fun (lo, hi) => evalCtas h order lo hi) (ctaRuns n)).flatten
   let mut ctas := Array.emptyWithCapacity n
   for x in xs do
     ctas := ctas.push (← x)

@@ -13,10 +13,11 @@
 # LEAN_PATH and the native libKV.so loaded. Exit status is lean's: non-zero iff the file has
 # errors (#lkv_check proves each spec or its negation; in a file emit_lean.py --legacy-theorems
 # wrote, a refuted theorem, one per spec and input, is an error too). The evaluator computes
-# independent parts (CTAs, cluster ledgers, P0-1's per-CTA checks) in parallel tasks on
-# lean's thread pool: LKV_LEAN_THREADS threads (default min(8, CPUs); scripts/lkv.py sets it
-# to its CPUs divided by the Lean files it runs at a time), unless the args give -j. Without
-# -j, lean would start one worker thread per CPU in every process.
+# independent parts (cluster ledgers, P0-1's per-CTA checks) in parallel tasks on lean's
+# thread pool: LKV_LEAN_THREADS threads (default min(8, CPUs); scripts/lkv.py sets it to its
+# CPUs divided by the Lean files it runs at a time), unless the args give -j. Without -j, lean
+# would start one worker thread per CPU in every process. The CTAs go in runs of consecutive
+# CTAs, each in a thread of its own outside the pool (at most 64; Eval.lean `evalAll`).
 set -euo pipefail
 
 if [[ $# -lt 1 ]]; then

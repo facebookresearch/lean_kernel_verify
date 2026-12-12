@@ -189,7 +189,11 @@ UNDECIDED; an instruction without a row of the PTX op table is an error, ERROR).
   specs' per-CTA lines and the per-CTA (P1-1) or per-cluster (P1-2, P1-3) pair
   searches in parallel Lean tasks (`parMap`, proved equal to `Array.map`;
   `scripts/run_lean_check.sh` gives lean `LKV_LEAN_THREADS` threads, which `lkv.py` sets to
-  its CPUs divided by `--jobs`, at least 2). The barrier ledger (`Ledger.lean`) computes what
+  its CPUs divided by `--jobs`, at least 2). The evaluation runs its CTAs in runs of
+  consecutive CTAs (at most 64), each in a thread of its own, outside that bound
+  (`parMapDedicated`, proved equal to `Array.map`), on its own copy of the host (`Host.copy`,
+  proved equal to the host): in lean's worker pool only a few of its tasks ran at once, and
+  threads that read one host contend for the reference counts of its objects. The barrier ledger (`Ledger.lean`) computes what
   its rounds state with shortcuts the self-check compares with the plain computation: the
   return cuts of a role's waits in one chain in descending position, each from the greatest
   fixpoint of the next one, repeating only the steps of the slot groups whose cuts changed
@@ -407,7 +411,8 @@ it names in `elision_flags` the flags that select a mask-elided fast path.
    pointer into their storage: to_kir) and no launch the CPU run skipped wrote them.
 3. `native_decide`'s trust (Lean compiler; one compiled evaluation per input) for
    whole-trace verdicts, including the Lean runtime's tasks, which run independent parts
-   of the evaluation in parallel (`parMap`, whose value is `Array.map`'s). The kernel and
+   of the evaluation in parallel (`parMap`, `parMapDedicated`, whose values are
+   `Array.map`'s). The kernel and
    inputs a theorem is about are what the total decoder `lean/KV/Load.lean` makes of the
    text of the KIR's data files (`frontend/emit_data.py` writes them from the KIR's JSON),
    as they were the Lean terms `emit_lean.py --text` writes.

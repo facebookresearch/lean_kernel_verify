@@ -91,8 +91,9 @@ report.md / report.json: verdict per (variant, input, spec), findings at source 
   `/tmp/lkv_lean_build_$USER/<hash>`, one directory per `lean/` sources and toolchain
   (`LKV_LEAN_BUILD` overrides it), and `lkv.py` runs it when needed. Lean runs with
   `LKV_LEAN_THREADS` threads (`scripts/run_lean_check.sh`: default min(8, CPUs); `lkv.py`
-  sets max(2, CPUs // `--jobs`)): the evaluator computes independent CTAs, cluster
-  ledgers, P0-1's and P0-3's per-CTA checks and the P1 pair searches in parallel tasks.
+  sets max(2, CPUs // `--jobs`)): the evaluator computes cluster ledgers, P0-1's and P0-3's
+  per-CTA checks and the P1 pair searches in parallel tasks on them, and evaluates the CTAs
+  in runs of consecutive CTAs, each in a thread of its own (at most 64 threads).
 - **The frontends run the kernel's real host code**, so they need its Python stack:
   a Triton with TLX and torch (TLX/Triton frontend, `frontend/ttgir/`), or
   nvidia-cutlass-dsl 4.4.2 or 4.6.1 exactly (the releases the CuTe op table was

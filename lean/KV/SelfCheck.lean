@@ -17,7 +17,8 @@ libKV.so, as every module under lean/). `frontend/emit_lean.py --selfcheck` writ
 input:
 
 1. the evaluation, twice, the two runs compared event by event:
-   * `KV.eval`: the CTAs in parallel tasks (`evalAll`, `parMap`), the lane loops of tensor
+   * `KV.eval`: the CTAs in parallel threads, each run of CTAs on its own copy of the host
+     (`evalAll`, `parMapDedicated`, `Host.copy`), the lane loops of tensor
      expressions and masks without per-lane state (`mapBin`, `cmpLanes`, `bcastData`,
      `maskedVals`);
    * `evalRef`: the CTAs one after another in a loop that stops at the first error, as `eval`

@@ -206,6 +206,14 @@ def landingPhaseAgrees (seed : Nat) : Bool :=
 
 #guard (List.range 40).all landingPhaseAgrees
 
+/-- `ctaRuns n`, the runs of CTAs `evalAll`'s tasks evaluate, are at most 64 and list the CTAs
+`[0, n)` in order. -/
+def ctaRunsCover (n : Nat) : Bool :=
+  let rs := ctaRuns n
+  rs.size ≤ 64 && (rs.toList.flatMap fun (lo, hi) => (List.range (hi - lo)).map (lo + ·)) == List.range n
+
+#guard (List.range 3000).all ctaRunsCover
+
 /-! ## The P1 closures
 
 `TmemReuse.closuresScc` (one value per wait, all roles at once) against the reference
