@@ -35,7 +35,9 @@ rounds fenced, unfenced, without the wait for the readers' releases);
 a slot whose mbarrier is initialized again after its inval per tile (`reinit_slot`);
 a copy into the peer CTA (`peer_copy`); three CTAs exchanging partial sums through a ring of
 two receive slots, whose reuse only the landings' phases order (`peer_rounds`: fenced,
-unfenced, all copies issued ahead of the waits).
+unfenced, all copies issued ahead of the waits); a peer's copies that only their phases show
+complete before the reads, as a lander attribution proves them (`phase_landing`: by the phase,
+a read of the next round's bytes, the copies issued ahead).
 """
 
 import sys
@@ -855,10 +857,73 @@ def reinit_slot():
                   inputs, ("MODE", "T"), barriers=(("full", 1),))  # fmt: skip
 
 
+# ------------------------------------------------- a landing completed by its phase only
+
+
+def phase_landing():
+    """A landing shown complete only by its phase (`Core.landedByPhase`: on a slot whose lander
+    attribution is proven, a lander's landing is put in the phase after its floor, and a wait
+    for that phase returns only after it landed). A 2-CTA cluster; per round i of T:
+    - in rank 1, role prod (1 warp) expects 64 bytes on `full`, arrives, and waits for phase
+      i + 1;
+    - in rank 0, role lander (1 warp) copies 64 bytes into rank 1's [64 i, 64 i + 64): a
+      shared::cluster copy, an async-proxy landing whose load is its complete_tx on rank 1's
+      `full`, with no expect_tx and no arrival on that slot (a lander). But in MODE 2, it then
+      waits on its own `go` before the next copy;
+    - in rank 1, role relay (1 warp) waits for phase i + 1 of `full` and arrives on rank 0's
+      `go`;
+    - in rank 1, role cons (1 warp) waits for phase i + 1 and reads round i's 64 bytes.
+    The lander's next copy follows relay's wait, not cons's, so it may be issued before cons's
+    wait returns. The bytes that may land before that return then exceed the phase's, and the
+    bytes test (`landingWait`) shows nothing but for the last round. Through `go`, the copy's
+    floor is phase i + 1, so the proven attribution puts it in phase i + 2.
+    MODE:
+    - 0: cons reads round i's bytes after its wait for phase i + 1 (PASS, rounds 0 and 1 only
+      through their phase);
+    - 1: cons also reads round i + 1's bytes there. Their copy is put in phase i + 2, which that
+      wait does not show complete (not decided);
+    - 2: the lander copies every round without waiting on `go`. The attribution does not hold:
+      the second copy may complete phase 1 before the first lands (not decided)."""
+    f = "phase_landing.py"
+    i = var("i")
+    T = var("T")
+    par = b("and", i, c(1))
+    rank = b("urem", {"e": "pid", "axis": 0, "w": 32}, c(2))
+    r0 = cmp("eq", rank, c(0))
+    r1 = cmp("eq", rank, c(1))
+    off = b("mul", i, c(64))
+    prod = [ev("expect_tx", f"{f}:2", bar="full", idx=c(0), bytes=c(64)),
+            arrive("full", f"{f}:2"),
+            wait("full", par, f"{f}:3")]  # fmt: skip
+    lander = [landing(off, 64, f"{f}:5", cta=c(1)),
+              ev("complete_tx", f"{f}:5", bar="full", idx=c(0), bytes=c(64), cta=c(1)),
+              when(mode_is(0, 1), [wait("go", par, f"{f}:6")], f"{f}:6")]  # fmt: skip
+    relay = [wait("full", par, f"{f}:8"), {**arrive("go", f"{f}:9"), "cta": c(0)}]
+    cons = [wait("full", par, f"{f}:11"),
+            read(f"{f}:12", n=8, step=8, base=off, warp=0, lane=0),
+            when(b("and", mode_is(1), cmp("slt", b("add", i, c(1)), T), 1),
+                 [read(f"{f}:13", n=8, step=8, base=b("add", off, c(64)), warp=0, lane=0)], f"{f}:13")]  # fmt: skip
+
+    def looped(cond, body, line):
+        return [when(cond, [for_("i", c(0), T, body, f"{f}:{line}")], f"{f}:{line}")]
+
+    roles = [role("prod", 1, looped(r1, prod, 1)),
+             role("lander", 1, looped(r0, lander, 4)),
+             role("relay", 1, looped(r1, relay, 7)),
+             role("cons", 1, looped(r1, cons, 10))]  # fmt: skip
+    inputs = [
+        inp("by_phase", grid=2, MODE=0, T=3),
+        inp("next_phase", grid=2, MODE=1, T=3),
+        inp("copies_ahead", grid=2, MODE=2, T=3),
+    ]
+    return kernel("phase_landing", roles, inputs, ("MODE", "T"), grid=2, cluster=[2, 1, 1],
+                  barriers=(("full", 1), ("go", 1)))  # fmt: skip
+
+
 def fixtures():
     ks = (slot_reuse(), write_store(), multicast(), remote_read(), lane_identity(), blocked(),
           timed(), misses(), peer_copy(), peer_rounds(), block_messages(), named_release(), reinit_slot(),
-          elected_release(), elected_release(2), clc_relay())  # fmt: skip
+          elected_release(), elected_release(2), clc_relay(), phase_landing())  # fmt: skip
     return {k["kernel"]: k for k in ks}
 
 

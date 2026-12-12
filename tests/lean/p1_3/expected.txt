@@ -75,3 +75,6 @@ clc_relay       one_round                  PASS
 clc_relay       fenced_3                   PASS
 clc_relay       unfenced_3                 FAIL
 clc_relay       no_wait_3                  FAIL
+phase_landing   by_phase                   PASS
+phase_landing   next_phase                 FAIL
+phase_landing   copies_ahead               UNDECIDED
