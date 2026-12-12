@@ -1496,30 +1496,39 @@ class Unit(unittest.TestCase):
             os.environ["LKV_FRONTEND"] = ""  # empty: unset
             self.assertEqual(lkv_py.translation_of(ttgir), "ptx")
 
-    def test_cute_cases_refuse_sm103(self):
+    def test_cute_cases_compile_for_the_target(self):
+        # the CuTe dump compiles for the run's target (its CUTE_DSL_ARCH: dump.py)
+        calls = []
+
+        def buck_run(target, args, log_path):
+            calls.append(args)
+            Path(log_path).write_text("stub\n")
+            return 1  # (stops after the dump)
+
         case = HERE / "cases/probe_cute.json"
-        r = subprocess.run(
-            [sys.executable, "-I", str(LKV), "run", str(case), "--target", "sm_103"],
-            capture_output=True,
-            text=True,
-        )
-        self.assertEqual(r.returncode, 2)  # an ERROR (usage); 1 would mean a FAIL
-        self.assertIn("the CuTe frontend compiles for sm_100 only", r.stderr)
+        with mock.patch.object(lkv_py, "buck_run", buck_run):
+            for target in ("sm_100", "sm_103"):
+                with self.subTest(target=target), tempfile.TemporaryDirectory() as d:
+                    with self.assertRaises(RuntimeError):
+                        lkv_py.run_cute(
+                            case, {}, d, Path(d), Path(d), [], target=target
+                        )
+                    args = calls[-1]
+                    self.assertEqual(args[0], "dump")
+                    self.assertEqual(args[args.index("--target") + 1], target)
 
     def test_case_target(self):
         # a case's "target" is the default of --target (the GPU its kernels need, e.g.
-        # tcgen05.ld.red on sm_103): the CuTe probe with target sm_103 is refused as with
-        # --target sm_103, and a target outside sm_100/sm_103 is a usage error
+        # tcgen05.ld.red on sm_103); a target outside sm_100/sm_103 is a usage error
         case = json.loads((HERE / "cases/probe_cute.json").read_text())
-        for target, text in (("sm_103", "the CuTe frontend compiles for sm_100 only"),
-                             ("sm_90", "case target 'sm_90': expected sm_100 or sm_103")):  # fmt: skip
-            with self.subTest(target=target), tempfile.TemporaryDirectory() as d:
-                path = Path(d) / "probe_cute.json"
-                path.write_text(json.dumps({**case, "target": target}))
-                r = subprocess.run([sys.executable, "-I", str(LKV), "run", str(path)],
-                                   capture_output=True, text=True)  # fmt: skip
-                self.assertEqual(r.returncode, 2)
-                self.assertIn(text, r.stderr)
+        text = "case target 'sm_90': expected sm_100 or sm_103"
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "probe_cute.json"
+            path.write_text(json.dumps({**case, "target": "sm_90"}))
+            r = subprocess.run([sys.executable, "-I", str(LKV), "run", str(path)],
+                               capture_output=True, text=True)  # fmt: skip
+            self.assertEqual(r.returncode, 2)  # an ERROR (usage); 1 would mean a FAIL
+            self.assertIn(text, r.stderr)
 
 
 class EndToEnd(unittest.TestCase):

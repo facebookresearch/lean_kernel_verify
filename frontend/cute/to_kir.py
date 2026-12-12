@@ -134,6 +134,7 @@ class Variant:
         self.p1 = p1  # the P1 pass: ops_tmem's slice and op table (TMEM events)
         self.spec = ops_tmem.spec_p1 if p1 else ops.spec
         self.dsl_version = dump["dsl"]["version"]
+        self.target = dump.get("target", "sm_100")  # (dumps before --target: sm_100)
         self.cls = rec["callable"].rsplit(".", 1)[-1]
         self.notes = case.get("kernels", {}).get(self.cls, {})
         self.src_root = dump["source"]["src"].rstrip("/") + "/"
@@ -543,7 +544,7 @@ class Variant:
         ]
         obj = self.document(
             "cute-mlir",
-            "sm_100",  # dump.py compiles with CUTE_DSL_ARCH=sm_100a
+            self.target,  # dump.py's CUTE_DSL_ARCH (sm_100a or sm_103a)
             [E.to_json(g) for g in launch["cfg"].get("grid")],
             barriers,
             roles,

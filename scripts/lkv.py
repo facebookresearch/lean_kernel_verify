@@ -16,8 +16,7 @@ run    dump with the case's frontend (a buck2 binary: CuTe DSL if the case has a
        "builder", the binary of its `dsl`; the raw-PTX frontend for `"frontend":
        "rawptx"`, host code that embeds PTX (references/frontend_rawptx.md: PTX
        translation only, the target from the case's `arch`); else TTGIR for TLX/Triton;
-       only TTGIR compiles
-       for sm_103) -> to_kir ->
+       TTGIR and the CuTe DSL compile for the target, sm_100 or sm_103) -> to_kir ->
        frontend/kir.py -> frontend/emit_lean.py -> scripts/run_lean_check.sh, then
        <out>/report.json and <out>/report.md. Default out:
        /tmp/lkv_runs/<case dir name>/<case name>. Both frontends list what to_kir made,
@@ -390,7 +389,9 @@ def run_frontend(case_path, case, root, out, inputs, target, jobs=1, p1=True):
     logs.mkdir(parents=True, exist_ok=True)
     sel = ["--inputs", inputs] if inputs else []
     if frontend_of(case) == "cute":
-        kirs, failures = run_cute(case_path, case, root, fe, logs, sel, jobs, p1)
+        kirs, failures = run_cute(
+            case_path, case, root, fe, logs, sel, jobs, p1, target
+        )
     elif frontend_of(case) == "rawptx":
         kirs, failures = run_rawptx(case_path, case, root, fe, logs, sel, jobs)
     else:
@@ -410,10 +411,10 @@ CUTE_BINARIES = {
 }
 
 
-def run_cute(case_path, case, root, fe, logs, sel, jobs=1, p1=True):
-    """The CuTe frontend binary's dump (`sel`: its --inputs), then its to_kir in a process
-    of its own (--jobs processes for the passes of the variants; --no-p1 without `p1`):
-    frontend_report of its kir/report.json."""
+def run_cute(case_path, case, root, fe, logs, sel, jobs=1, p1=True, target="sm_100"):
+    """The CuTe frontend binary's dump (`sel`: its --inputs; compiled for `target`), then
+    its to_kir in a process of its own (--jobs processes for the passes of the variants;
+    --no-p1 without `p1`): frontend_report of its kir/report.json."""
     dsl = case.get("dsl", "4.4.2")
     if dsl not in CUTE_BINARIES:
         raise RuntimeError(
@@ -421,7 +422,7 @@ def run_cute(case_path, case, root, fe, logs, sel, jobs=1, p1=True):
         )
     status = buck_run(
         CUTE_BINARIES[dsl],
-        ["dump", case_path, "--src", root, "--out", fe, *sel],
+        ["dump", case_path, "--src", root, "--out", fe, "--target", target, *sel],
         logs / "dump.log",
     )
     if status != 0:
@@ -2144,8 +2145,6 @@ def cmd_run(args):
     target = args.target or case.get("target") or _arch_target(case) or "sm_100"
     if target not in ("sm_100", "sm_103"):
         die(f"lkv: case target {target!r}: expected sm_100 or sm_103")
-    if frontend_of(case) == "cute" and target != "sm_100":
-        die("lkv: the CuTe frontend compiles for sm_100 only")
     translation = translation_of(case, args.frontend)
     if translation not in ("legacy", "ptx"):  # from $LKV_FRONTEND
         die(f"lkv: LKV_FRONTEND={translation!r}: expected legacy or ptx")
@@ -2255,8 +2254,8 @@ def main():
             p.add_argument(
                 "--target",
                 choices=("sm_100", "sm_103"),
-                help="GPU the TTGIR frontend compiles for (default: the case's "
-                "`target`, else sm_100)",
+                help="GPU the TTGIR and CuTe frontends compile for (default: the "
+                "case's `target`, else sm_100)",
             )
             p.add_argument(
                 "--frontend",

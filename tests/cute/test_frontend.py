@@ -634,6 +634,24 @@ class CuteFrontendTest(unittest.TestCase):
             os.environ.clear()
             os.environ.update(saved)
 
+    def test_target_selects_the_dsl_architecture(self):
+        # `lkv.py run --target sm_103` (or a case's `target`) compiles for sm_103a
+        saved = dict(os.environ)
+        try:
+            for target, arch in (("sm_100", "sm_100a"), ("sm_103", "sm_103a")):
+                with self.subTest(target=target):
+                    try:
+                        rec = dump._pin_env({"dsl": DSL}, [HERE / "kernels.py"], target)
+                        self.assertEqual(rec["own"]["CUTE_DSL_ARCH"], arch)
+                        self.assertEqual(os.environ["CUTE_DSL_ARCH"], arch)
+                    finally:
+                        host_env.release()
+            with self.assertRaises(SystemExit):
+                dump._pin_env({"dsl": DSL}, [HERE / "kernels.py"], "sm_90")
+        finally:
+            os.environ.clear()
+            os.environ.update(saved)
+
     def test_environment_reads_the_scan_cannot_see_are_decided_at_runtime(self):
         # The case builder reads a variable through an alias of os.environ, which the scan
         # cannot name. Absent from the process environment, it reads as unset: what pinning

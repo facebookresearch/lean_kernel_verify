@@ -1060,3 +1060,7 @@ First public release.
   with it. Before, no tensor could be metadata there, and a warp-specialize decision
   over a metadata tensor was data (`tests/ptx/test_integration.py`
   `test_nb_write_set_from_the_p0_translation`).
+- CuTe frontend: `lkv.py run --target sm_103` (or a case `target`) compiles for sm_103a
+  (`CUTE_DSL_ARCH`), recorded in dump.json and the KIR's `target`; it was refused
+  (`tests/cute/test_frontend.py` `test_target_selects_the_dsl_architecture`,
+  `tests/e2e/test_e2e.py` `test_cute_cases_compile_for_the_target`).

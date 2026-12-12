@@ -199,8 +199,8 @@ tests/         lean/ (Lean layer), ptx/ (PTX translator), ttgir/ and cute/ (host
 ## Limits
 
 - Verdicts cover only the case's inputs and the compiled variants they select.
-- Kernel languages: TLX/Triton (sm_100 and sm_103) and the CuTe DSL (sm_100,
-  `nvidia-cutlass-dsl` 4.4.2 and 4.6.1); not yet CUDA C++.
+- Kernel languages: TLX/Triton and the CuTe DSL (`nvidia-cutlass-dsl` 4.4.2 and 4.6.1),
+  each for sm_100 and sm_103; not yet CUDA C++.
 - Clusters: 2-CTA and other cluster kernels get the P0 specs (remote barriers, multicast
   and `cta_group::2` TMA loads and commits, distributed shared-memory bulk copies, the
   cluster barrier, cluster launch control), and P1-1 and P1-2 run per cluster (a

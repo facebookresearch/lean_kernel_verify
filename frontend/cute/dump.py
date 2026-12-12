@@ -94,17 +94,20 @@ from typing import Any
 from ..ttgir import host_env
 
 
-def _pin_env(case: dict, roots: list) -> dict:
+def _pin_env(case: dict, roots: list, target: str = "sm_100") -> dict:
     """Pin the environment the DSL and the kernel package read at import time (so a
     case's `env` needs a fresh process; the CLI runs one case per process), after
-    checking that this process has the case's DSL (`dsl`, default 4.4.2)."""
+    checking that this process has the case's DSL (`dsl`, default 4.4.2); the DSL compiles
+    for `target` (CUTE_DSL_ARCH sm_100a or sm_103a)."""
     version = importlib.metadata.version("nvidia-cutlass-dsl")
     if version != case.get("dsl", "4.4.2"):
         raise SystemExit(
             f"dump: the case is for CuTe DSL {case.get('dsl', '4.4.2')}, this binary has "
             f'{version} (scripts/lkv.py picks the binary from the case\'s "dsl")'
         )
-    own = {"CUTE_DSL_ARCH": "sm_100a"}
+    if target not in ("sm_100", "sm_103"):
+        raise SystemExit(f"dump: target {target!r}: expected sm_100 or sm_103")
+    own = {"CUTE_DSL_ARCH": f"{target}a"}
     if version != "4.4.2":
         # DSL 4.6.1 gives ops source locations only with line info (4.4.2 always does,
         # and line info would change its pass pipeline).
@@ -163,9 +166,10 @@ def run(
     src: str | None = None,
     only: list | None = None,
     lineinfo_check: bool = False,
+    target: str = "sm_100",
 ) -> dict:
     try:
-        return _run(case_path, out, src, only, lineinfo_check)
+        return _run(case_path, out, src, only, lineinfo_check, target)
     finally:
         host_env.release()
 
@@ -262,7 +266,12 @@ def _head_launch_records(result: dict) -> None:
 
 
 def _run(
-    case_path: Path, out: Path, src: str | None, only: list | None, lineinfo_check: bool
+    case_path: Path,
+    out: Path,
+    src: str | None,
+    only: list | None,
+    lineinfo_check: bool,
+    target: str = "sm_100",
 ) -> dict:
     case = json.loads(case_path.read_text())
     src_root = Path(src or case["source"]["src"]).resolve()
@@ -271,7 +280,7 @@ def _run(
             f"dump: {src_root / case['source']['package']} does not exist; export it first"
         )
     builder_file = case_path.parent / case["builder"].split(":")[0]
-    pinned = _pin_env(case, [src_root, builder_file])
+    pinned = _pin_env(case, [src_root, builder_file], target)
     ir_dir, ptx_dir = _empty_dir(out / "ir"), _empty_dir(out / "ptx")
     sys.dont_write_bytecode = True  # keep the case and source directories clean
     sys.path.insert(0, str(src_root))
@@ -302,6 +311,7 @@ def _run(
         "source": {**case["source"], "src": str(src_root)},
         "num_sms": case["num_sms"],
         "dsl": dsl,
+        "target": target,
         "compiles": [],
         "inputs": [],
     }

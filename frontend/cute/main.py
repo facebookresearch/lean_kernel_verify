@@ -8,11 +8,12 @@
   export --rev REV --path fbcode/<pkg dir> --out DIR [--repo DIR]
                                                        export a package at a revision
   dump CASE.json [--src DIR] [--out DIR] [--inputs a,b] [--lineinfo-check]
-                                                       host run: MLIR, PTX, launch arguments
-                                                       and launch records
+               [--target sm_100|sm_103]                host run: MLIR, PTX, launch arguments
+                                                       and launch records, compiled for the
+                                                       target (default sm_100: sm_100a)
   to_kir CASE.json [--out DIR] [--jobs N]              dump.json + stages -> KIR JSON
   run CASE.json [--src DIR] [--out DIR] [--inputs a,b] [--lineinfo-check]
-                                                       dump, then to_kir
+              [--target sm_100|sm_103]                 dump, then to_kir
 
 Default output directory: /tmp/lkv_out/<case dir name>/<case name>/. `export` reads the
 repository that contains --repo (default: the current directory).
@@ -95,6 +96,13 @@ def main() -> None:
                 action="store_true",
                 help="also compile without line info and compare the PTX (DSL 4.4.2)",
             )
+            p.add_argument(
+                "--target",
+                choices=("sm_100", "sm_103"),
+                default="sm_100",
+                help="the architecture the DSL compiles for (CUTE_DSL_ARCH sm_100a or "
+                "sm_103a; default sm_100)",
+            )
     args = ap.parse_args()
 
     if args.cmd == "export":
@@ -111,6 +119,7 @@ def main() -> None:
             args.src,
             args.inputs.split(",") if args.inputs else None,
             args.lineinfo_check,
+            args.target,
         )
     if args.cmd in ("to_kir", "run"):
         from . import to_kir

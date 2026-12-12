@@ -213,7 +213,8 @@ or an alias, reads an absent variable as unset and fails the dump on a set one, 
 compiler switch (`CUTE_DSL_*`, `TRITON_*`, `MLIR_*`, `LLVM_*`, `NVPTX_*` and the
 `triton.knobs` variables outside those prefixes), except those the case's `env` sets
 (e.g. a kernel package's architecture override for CPU compilation); then it sets
-the case's `env` and its own `CUTE_DSL_ARCH=sm_100a`
+the case's `env` and its own `CUTE_DSL_ARCH` (`sm_100a`, or `sm_103a` for `lkv.py run
+--target sm_103` or a case `target` of `sm_103`, the KIR's `target` then too)
 (and with DSL 4.6.1 `CUTE_DSL_LINEINFO=1`: 4.6.1 gives ops source locations only with
 line info), which a case may not set. So a kernel package's on-disk compile cache is off unless a case turns it
 on. Until the dump ends, a read by the exported sources or

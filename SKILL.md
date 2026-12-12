@@ -55,7 +55,7 @@ kernel sources exported at REV + case file (host entry point, config, small conc
   | Layer 1: CPU only, real code (frontend/)
   |   the real host code runs on CPU tensors; device queries are patched; launch intercepted
   |   TLX/Triton: triton.compile -> TTGIR and PTX (sm_100 or sm_103)  frontend/ttgir/dump.py
-  |   CuTe DSL:   cute.compile -> MLIR stages and PTX                 frontend/cute/main.py
+  |   CuTe DSL:   cute.compile -> MLIR stages and PTX (sm_100/sm_103) frontend/cute/main.py
   |   to_kir: the PTX translation (frontend/ptx/, one core for both families), the
   |   default: op table + program slicing (refuses on anything unknown);
   |   --frontend legacy translates the TTGIR / CuTe DSL MLIR (analyzed stage) instead
@@ -116,7 +116,7 @@ python3 -I $S/scripts/lkv.py check K.kir.json... --out DIR   # Layer 2 alone on 
   `"frontend": "rawptx"` (host code that embeds PTX and launches it through the CUDA
   driver, `frontend/rawptx/`, [frontend_rawptx.md](references/frontend_rawptx.md)), else
   TLX/Triton (`frontend/ttgir/`, report.json `frontend` "ttgir"). `run` options: `--inputs a,b`, `--target sm_103`
-  (TLX/Triton only), `--jobs N` (Lean files at a time and each frontend's to_kir
+  (TLX/Triton and CuTe), `--jobs N` (Lean files at a time and each frontend's to_kir
   processes, one per P0, P0-6 or P1 KIR; default min(8, CPUs); each Lean file gets
   `LKV_LEAN_THREADS` threads, default max(2, CPUs // N)), `--lean-files auto|input|kir` (one
   Lean file per case input of a KIR of at least 64 KiB and one per smaller KIR, the default;
@@ -311,7 +311,7 @@ A verdict depends on exactly these items (`design.md`, "Trust base"):
    "Occupancy queries"): the
    kernel's PTX in the PTX translation (the default), else (`--frontend legacy`) its IR:
    TTGIR for `GPUTarget("cuda", 100|103)` or the CuTe `cute-to-nvvm` prefix stage at
-   `sm_100a`; CuTe with the case's nvidia-cutlass-dsl (4.4.2 or 4.6.1). Nothing below it
+   `sm_100a` or `sm_103a`; CuTe with the case's nvidia-cutlass-dsl (4.4.2 or 4.6.1). Nothing below it
    is checked.
 2. **The op tables**: `ir_ops_ptx.md` in the PTX translation (its TMA and bulk-copy
    issuing rules are measured on hardware per compiler version), else `ir_ops.md` /
