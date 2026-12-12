@@ -1,0 +1,1202 @@
+{
+ "kir_version": 1,
+ "kernel": "coverage_ivs",
+ "source": "tests/lean/coverage_ivs.kir.json",
+ "ir": "ttgir",
+ "grid": [
+  {
+   "e": "const",
+   "v": 1,
+   "w": 32
+  },
+  {
+   "e": "const",
+   "v": 1,
+   "w": 32
+  },
+  {
+   "e": "const",
+   "v": 1,
+   "w": 32
+  }
+ ],
+ "params": [
+  {
+   "name": "MODE",
+   "type": "i32"
+  }
+ ],
+ "tensors": [
+  {
+   "name": "a",
+   "kind": "global",
+   "elem_bytes": 4,
+   "shape": [
+    {
+     "e": "const",
+     "v": 64,
+     "w": 32
+    },
+    {
+     "e": "const",
+     "v": 8,
+     "w": 32
+    }
+   ],
+   "strides": [
+    {
+     "e": "const",
+     "v": 8,
+     "w": 32
+    },
+    {
+     "e": "const",
+     "v": 1,
+     "w": 32
+    }
+   ],
+   "segments": null,
+   "role": "output",
+   "metadata": false
+  },
+  {
+   "name": "t",
+   "kind": "global",
+   "elem_bytes": 4,
+   "shape": [
+    {
+     "e": "const",
+     "v": 16,
+     "w": 32
+    },
+    {
+     "e": "const",
+     "v": 8,
+     "w": 32
+    }
+   ],
+   "strides": [
+    {
+     "e": "const",
+     "v": 1,
+     "w": 32
+    },
+    {
+     "e": "const",
+     "v": 16,
+     "w": 32
+    }
+   ],
+   "segments": null,
+   "role": "output",
+   "metadata": false
+  },
+  {
+   "name": "o",
+   "kind": "global",
+   "elem_bytes": 4,
+   "shape": [
+    {
+     "e": "const",
+     "v": 4,
+     "w": 32
+    },
+    {
+     "e": "const",
+     "v": 4,
+     "w": 32
+    }
+   ],
+   "strides": [
+    {
+     "e": "const",
+     "v": 1,
+     "w": 32
+    },
+    {
+     "e": "const",
+     "v": 1,
+     "w": 32
+    }
+   ],
+   "segments": null,
+   "role": "output",
+   "metadata": false
+  },
+  {
+   "name": "d",
+   "kind": "desc",
+   "elem_bytes": 4,
+   "shape": [
+    {
+     "e": "const",
+     "v": 40,
+     "w": 32
+    },
+    {
+     "e": "const",
+     "v": 16,
+     "w": 32
+    }
+   ],
+   "strides": [
+    {
+     "e": "const",
+     "v": 16,
+     "w": 32
+    },
+    {
+     "e": "const",
+     "v": 1,
+     "w": 32
+    }
+   ],
+   "segments": null,
+   "role": "output",
+   "metadata": false,
+   "box": [
+    16,
+    16
+   ]
+  },
+  {
+   "name": "p",
+   "kind": "global",
+   "elem_bytes": 4,
+   "shape": [
+    {
+     "e": "const",
+     "v": 8,
+     "w": 32
+    }
+   ],
+   "strides": [
+    {
+     "e": "const",
+     "v": 1,
+     "w": 32
+    }
+   ],
+   "segments": null,
+   "role": "output",
+   "metadata": false
+  }
+ ],
+ "barriers": [],
+ "roles": [
+  {
+   "name": "default",
+   "warps": 1,
+   "threads_per_issue": 32,
+   "body": [
+    {
+     "op": "if",
+     "cond": {
+      "e": "cmp",
+      "o": "eq",
+      "a": {
+       "e": "var",
+       "name": "MODE",
+       "w": 32
+      },
+      "b": {
+       "e": "const",
+       "v": 0,
+       "w": 32
+      },
+      "w": 1
+     },
+     "then": [
+      {
+       "op": "for",
+       "var": "i",
+       "lb": {
+        "e": "const",
+        "v": 0,
+        "w": 32
+       },
+       "ub": {
+        "e": "const",
+        "v": 32,
+        "w": 32
+       },
+       "step": {
+        "e": "const",
+        "v": 1,
+        "w": 32
+       },
+       "body": [
+        {
+         "op": "event",
+         "ev": "gstore",
+         "tensor": "a",
+         "loc": "coverage_ivs.py:11",
+         "mask": null,
+         "offsets": {
+          "t": "bin",
+          "o": "add",
+          "shape": [
+           8
+          ],
+          "w": 32,
+          "a": {
+           "t": "range",
+           "start": 0,
+           "end": 8,
+           "shape": [
+            8
+           ],
+           "w": 32
+          },
+          "b": {
+           "t": "splat",
+           "shape": [
+            8
+           ],
+           "w": 32,
+           "a": {
+            "e": "bin",
+            "o": "mul",
+            "a": {
+             "e": "var",
+             "name": "i",
+             "w": 32
+            },
+            "b": {
+             "e": "const",
+             "v": 16,
+             "w": 32
+            },
+            "w": 32
+           }
+          }
+         }
+        }
+       ],
+       "loc": "coverage_ivs.py:10"
+      }
+     ],
+     "else": [],
+     "loc": "coverage_ivs.py:9"
+    },
+    {
+     "op": "if",
+     "cond": {
+      "e": "cmp",
+      "o": "eq",
+      "a": {
+       "e": "var",
+       "name": "MODE",
+       "w": 32
+      },
+      "b": {
+       "e": "const",
+       "v": 1,
+       "w": 32
+      },
+      "w": 1
+     },
+     "then": [
+      {
+       "op": "for",
+       "var": "j",
+       "lb": {
+        "e": "const",
+        "v": 0,
+        "w": 32
+       },
+       "ub": {
+        "e": "const",
+        "v": 8,
+        "w": 32
+       },
+       "step": {
+        "e": "const",
+        "v": 1,
+        "w": 32
+       },
+       "body": [
+        {
+         "op": "event",
+         "ev": "gstore",
+         "tensor": "a",
+         "loc": "coverage_ivs.py:21",
+         "mask": null,
+         "offsets": {
+          "t": "bin",
+          "o": "add",
+          "shape": [
+           64
+          ],
+          "w": 32,
+          "a": {
+           "t": "bin",
+           "o": "mul",
+           "shape": [
+            64
+           ],
+           "w": 32,
+           "a": {
+            "t": "range",
+            "start": 0,
+            "end": 64,
+            "shape": [
+             64
+            ],
+            "w": 32
+           },
+           "b": {
+            "t": "splat",
+            "shape": [
+             64
+            ],
+            "w": 32,
+            "a": {
+             "e": "const",
+             "v": 8,
+             "w": 32
+            }
+           }
+          },
+          "b": {
+           "t": "splat",
+           "shape": [
+            64
+           ],
+           "w": 32,
+           "a": {
+            "e": "var",
+            "name": "j",
+            "w": 32
+           }
+          }
+         }
+        }
+       ],
+       "loc": "coverage_ivs.py:20"
+      }
+     ],
+     "else": [],
+     "loc": "coverage_ivs.py:19"
+    },
+    {
+     "op": "if",
+     "cond": {
+      "e": "cmp",
+      "o": "eq",
+      "a": {
+       "e": "var",
+       "name": "MODE",
+       "w": 32
+      },
+      "b": {
+       "e": "const",
+       "v": 2,
+       "w": 32
+      },
+      "w": 1
+     },
+     "then": [
+      {
+       "op": "event",
+       "ev": "gstore",
+       "tensor": "a",
+       "loc": "coverage_ivs.py:31",
+       "mask": null,
+       "offsets": {
+        "t": "bin",
+        "o": "sub",
+        "shape": [
+         512
+        ],
+        "w": 32,
+        "a": {
+         "t": "splat",
+         "shape": [
+          512
+         ],
+         "w": 32,
+         "a": {
+          "e": "const",
+          "v": 511,
+          "w": 32
+         }
+        },
+        "b": {
+         "t": "range",
+         "start": 0,
+         "end": 512,
+         "shape": [
+          512
+         ],
+         "w": 32
+        }
+       }
+      }
+     ],
+     "else": [],
+     "loc": "coverage_ivs.py:29"
+    },
+    {
+     "op": "if",
+     "cond": {
+      "e": "cmp",
+      "o": "eq",
+      "a": {
+       "e": "var",
+       "name": "MODE",
+       "w": 32
+      },
+      "b": {
+       "e": "const",
+       "v": 3,
+       "w": 32
+      },
+      "w": 1
+     },
+     "then": [
+      {
+       "op": "event",
+       "ev": "gstore",
+       "tensor": "a",
+       "loc": "coverage_ivs.py:41",
+       "mask": null,
+       "offsets": {
+        "t": "range",
+        "start": 0,
+        "end": 512,
+        "shape": [
+         512
+        ],
+        "w": 32
+       }
+      },
+      {
+       "op": "event",
+       "ev": "gstore",
+       "tensor": "a",
+       "loc": "coverage_ivs.py:42",
+       "mask": null,
+       "offsets": {
+        "t": "splat",
+        "shape": [
+         4
+        ],
+        "w": 32,
+        "a": {
+         "e": "const",
+         "v": 5,
+         "w": 32
+        }
+       }
+      }
+     ],
+     "else": [],
+     "loc": "coverage_ivs.py:39"
+    },
+    {
+     "op": "if",
+     "cond": {
+      "e": "cmp",
+      "o": "eq",
+      "a": {
+       "e": "var",
+       "name": "MODE",
+       "w": 32
+      },
+      "b": {
+       "e": "const",
+       "v": 4,
+       "w": 32
+      },
+      "w": 1
+     },
+     "then": [
+      {
+       "op": "event",
+       "ev": "gstore",
+       "tensor": "t",
+       "loc": "coverage_ivs.py:51",
+       "mask": null,
+       "offsets": {
+        "t": "range",
+        "start": 0,
+        "end": 128,
+        "shape": [
+         128
+        ],
+        "w": 32
+       }
+      },
+      {
+       "op": "event",
+       "ev": "gstore",
+       "tensor": "t",
+       "loc": "coverage_ivs.py:52",
+       "mask": null,
+       "offsets": {
+        "t": "bin",
+        "o": "add",
+        "shape": [
+         2
+        ],
+        "w": 32,
+        "a": {
+         "t": "bin",
+         "o": "mul",
+         "shape": [
+          2
+         ],
+         "w": 32,
+         "a": {
+          "t": "range",
+          "start": 0,
+          "end": 2,
+          "shape": [
+           2
+          ],
+          "w": 32
+         },
+         "b": {
+          "t": "splat",
+          "shape": [
+           2
+          ],
+          "w": 32,
+          "a": {
+           "e": "const",
+           "v": 109,
+           "w": 32
+          }
+         }
+        },
+        "b": {
+         "t": "splat",
+         "shape": [
+          2
+         ],
+         "w": 32,
+         "a": {
+          "e": "const",
+          "v": 3,
+          "w": 32
+         }
+        }
+       }
+      }
+     ],
+     "else": [],
+     "loc": "coverage_ivs.py:49"
+    },
+    {
+     "op": "if",
+     "cond": {
+      "e": "cmp",
+      "o": "eq",
+      "a": {
+       "e": "var",
+       "name": "MODE",
+       "w": 32
+      },
+      "b": {
+       "e": "const",
+       "v": 5,
+       "w": 32
+      },
+      "w": 1
+     },
+     "then": [
+      {
+       "op": "event",
+       "ev": "gstore",
+       "tensor": "a",
+       "loc": "coverage_ivs.py:61",
+       "mask": null,
+       "offsets": {
+        "t": "range",
+        "start": 0,
+        "end": 512,
+        "shape": [
+         512
+        ],
+        "w": 32
+       }
+      }
+     ],
+     "else": [],
+     "loc": "coverage_ivs.py:59"
+    },
+    {
+     "op": "if",
+     "cond": {
+      "e": "cmp",
+      "o": "eq",
+      "a": {
+       "e": "var",
+       "name": "MODE",
+       "w": 32
+      },
+      "b": {
+       "e": "const",
+       "v": 6,
+       "w": 32
+      },
+      "w": 1
+     },
+     "then": [
+      {
+       "op": "event",
+       "ev": "gstore",
+       "tensor": "o",
+       "loc": "coverage_ivs.py:71",
+       "mask": null,
+       "offsets": {
+        "t": "range",
+        "start": 0,
+        "end": 3,
+        "shape": [
+         3
+        ],
+        "w": 32
+       }
+      }
+     ],
+     "else": [],
+     "loc": "coverage_ivs.py:69"
+    },
+    {
+     "op": "if",
+     "cond": {
+      "e": "cmp",
+      "o": "eq",
+      "a": {
+       "e": "var",
+       "name": "MODE",
+       "w": 32
+      },
+      "b": {
+       "e": "const",
+       "v": 7,
+       "w": 32
+      },
+      "w": 1
+     },
+     "then": [
+      {
+       "op": "for",
+       "var": "k",
+       "lb": {
+        "e": "const",
+        "v": 0,
+        "w": 32
+       },
+       "ub": {
+        "e": "const",
+        "v": 3,
+        "w": 32
+       },
+       "step": {
+        "e": "const",
+        "v": 1,
+        "w": 32
+       },
+       "body": [
+        {
+         "op": "event",
+         "ev": "tma_store",
+         "desc": "d",
+         "loc": "coverage_ivs.py:81",
+         "coords": [
+          {
+           "e": "bin",
+           "o": "mul",
+           "a": {
+            "e": "var",
+            "name": "k",
+            "w": 32
+           },
+           "b": {
+            "e": "const",
+            "v": 16,
+            "w": 32
+           },
+           "w": 32
+          },
+          {
+           "e": "const",
+           "v": 0,
+           "w": 32
+          }
+         ]
+        }
+       ],
+       "loc": "coverage_ivs.py:80"
+      }
+     ],
+     "else": [],
+     "loc": "coverage_ivs.py:79"
+    },
+    {
+     "op": "if",
+     "cond": {
+      "e": "cmp",
+      "o": "eq",
+      "a": {
+       "e": "var",
+       "name": "MODE",
+       "w": 32
+      },
+      "b": {
+       "e": "const",
+       "v": 8,
+       "w": 32
+      },
+      "w": 1
+     },
+     "then": [
+      {
+       "op": "for",
+       "var": "k",
+       "lb": {
+        "e": "const",
+        "v": 0,
+        "w": 32
+       },
+       "ub": {
+        "e": "const",
+        "v": 3,
+        "w": 32
+       },
+       "step": {
+        "e": "const",
+        "v": 1,
+        "w": 32
+       },
+       "body": [
+        {
+         "op": "event",
+         "ev": "tma_store",
+         "desc": "d",
+         "loc": "coverage_ivs.py:91",
+         "coords": [
+          {
+           "e": "bin",
+           "o": "mul",
+           "a": {
+            "e": "var",
+            "name": "k",
+            "w": 32
+           },
+           "b": {
+            "e": "const",
+            "v": 16,
+            "w": 32
+           },
+           "w": 32
+          },
+          {
+           "e": "const",
+           "v": 0,
+           "w": 32
+          }
+         ]
+        }
+       ],
+       "loc": "coverage_ivs.py:90"
+      },
+      {
+       "op": "event",
+       "ev": "tma_store",
+       "desc": "d",
+       "loc": "coverage_ivs.py:92",
+       "coords": [
+        {
+         "e": "const",
+         "v": 8,
+         "w": 32
+        },
+        {
+         "e": "const",
+         "v": 0,
+         "w": 32
+        }
+       ]
+      }
+     ],
+     "else": [],
+     "loc": "coverage_ivs.py:89"
+    },
+    {
+     "op": "if",
+     "cond": {
+      "e": "cmp",
+      "o": "eq",
+      "a": {
+       "e": "var",
+       "name": "MODE",
+       "w": 32
+      },
+      "b": {
+       "e": "const",
+       "v": 9,
+       "w": 32
+      },
+      "w": 1
+     },
+     "then": [
+      {
+       "op": "event",
+       "ev": "gstore",
+       "tensor": "t",
+       "loc": "coverage_ivs.py:101",
+       "mask": null,
+       "offsets": {
+        "t": "range",
+        "start": 0,
+        "end": 40,
+        "shape": [
+         40
+        ],
+        "w": 32
+       }
+      },
+      {
+       "op": "event",
+       "ev": "gstore",
+       "tensor": "t",
+       "loc": "coverage_ivs.py:102",
+       "mask": null,
+       "offsets": {
+        "t": "bin",
+        "o": "add",
+        "shape": [
+         76
+        ],
+        "w": 32,
+        "a": {
+         "t": "range",
+         "start": 0,
+         "end": 76,
+         "shape": [
+          76
+         ],
+         "w": 32
+        },
+        "b": {
+         "t": "splat",
+         "shape": [
+          76
+         ],
+         "w": 32,
+         "a": {
+          "e": "const",
+          "v": 44,
+          "w": 32
+         }
+        }
+       }
+      }
+     ],
+     "else": [],
+     "loc": "coverage_ivs.py:99"
+    },
+    {
+     "op": "if",
+     "cond": {
+      "e": "cmp",
+      "o": "eq",
+      "a": {
+       "e": "var",
+       "name": "MODE",
+       "w": 32
+      },
+      "b": {
+       "e": "const",
+       "v": 10,
+       "w": 32
+      },
+      "w": 1
+     },
+     "then": [
+      {
+       "op": "for",
+       "var": "i",
+       "lb": {
+        "e": "const",
+        "v": 0,
+        "w": 32
+       },
+       "ub": {
+        "e": "const",
+        "v": 32,
+        "w": 32
+       },
+       "step": {
+        "e": "const",
+        "v": 1,
+        "w": 32
+       },
+       "body": [
+        {
+         "op": "event",
+         "ev": "gstore",
+         "tensor": "a",
+         "loc": "coverage_ivs.py:111",
+         "mask": null,
+         "offsets": {
+          "t": "bin",
+          "o": "add",
+          "shape": [
+           8
+          ],
+          "w": 32,
+          "a": {
+           "t": "range",
+           "start": 0,
+           "end": 8,
+           "shape": [
+            8
+           ],
+           "w": 32
+          },
+          "b": {
+           "t": "splat",
+           "shape": [
+            8
+           ],
+           "w": 32,
+           "a": {
+            "e": "bin",
+            "o": "mul",
+            "a": {
+             "e": "var",
+             "name": "i",
+             "w": 32
+            },
+            "b": {
+             "e": "const",
+             "v": 16,
+             "w": 32
+            },
+            "w": 32
+           }
+          }
+         }
+        }
+       ],
+       "loc": "coverage_ivs.py:110"
+      },
+      {
+       "op": "event",
+       "ev": "gstore",
+       "tensor": "a",
+       "loc": "coverage_ivs.py:112",
+       "mask": null,
+       "offsets": {
+        "t": "splat",
+        "shape": [
+         2
+        ],
+        "w": 32,
+        "a": {
+         "e": "const",
+         "v": 5,
+         "w": 32
+        }
+       }
+      },
+      {
+       "op": "event",
+       "ev": "gstore",
+       "tensor": "p",
+       "loc": "coverage_ivs.py:113",
+       "part": 2,
+       "mask": null,
+       "offsets": {
+        "t": "range",
+        "start": 0,
+        "end": 13,
+        "shape": [
+         13
+        ],
+        "w": 32
+       }
+      },
+      {
+       "op": "event",
+       "ev": "gstore",
+       "tensor": "p",
+       "loc": "coverage_ivs.py:114",
+       "part": 2,
+       "mask": null,
+       "offsets": {
+        "t": "range",
+        "start": 0,
+        "end": 1,
+        "shape": [
+         1
+        ],
+        "w": 32
+       }
+      }
+     ],
+     "else": [],
+     "loc": "coverage_ivs.py:109"
+    }
+   ]
+  }
+ ],
+ "case": {
+  "name": "coverage_ivs",
+  "inputs": [
+   {
+    "name": "rows_holes",
+    "params": {
+     "MODE": 0
+    },
+    "intended_writes": {
+     "a": "all",
+     "t": "unchecked",
+     "o": "unchecked",
+     "d": "unchecked",
+     "p": "unchecked"
+    }
+   },
+   {
+    "name": "strided",
+    "params": {
+     "MODE": 1
+    },
+    "intended_writes": {
+     "a": "all",
+     "t": "unchecked",
+     "o": "unchecked",
+     "d": "unchecked",
+     "p": "unchecked"
+    }
+   },
+   {
+    "name": "descending",
+    "params": {
+     "MODE": 2
+    },
+    "intended_writes": {
+     "a": "all",
+     "t": "unchecked",
+     "o": "unchecked",
+     "d": "unchecked",
+     "p": "unchecked"
+    }
+   },
+   {
+    "name": "dup_lanes",
+    "params": {
+     "MODE": 3
+    },
+    "intended_writes": {
+     "a": "all",
+     "t": "unchecked",
+     "o": "unchecked",
+     "d": "unchecked",
+     "p": "unchecked"
+    }
+   },
+   {
+    "name": "transposed_dup",
+    "params": {
+     "MODE": 4
+    },
+    "intended_writes": {
+     "a": "unchecked",
+     "t": "all",
+     "o": "unchecked",
+     "d": "unchecked",
+     "p": "unchecked"
+    }
+   },
+   {
+    "name": "rows_beyond",
+    "params": {
+     "MODE": 5
+    },
+    "intended_writes": {
+     "a": [
+      [
+       0,
+       72
+      ]
+     ],
+     "t": "unchecked",
+     "o": "unchecked",
+     "d": "unchecked",
+     "p": "unchecked"
+    }
+   },
+   {
+    "name": "overlap_holes",
+    "params": {
+     "MODE": 6
+    },
+    "intended_writes": {
+     "a": "unchecked",
+     "t": "unchecked",
+     "o": "all",
+     "d": "unchecked",
+     "p": "unchecked"
+    }
+   },
+   {
+    "name": "tma_clip",
+    "params": {
+     "MODE": 7
+    },
+    "intended_writes": {
+     "a": "unchecked",
+     "t": "unchecked",
+     "o": "unchecked",
+     "d": "all",
+     "p": "unchecked"
+    }
+   },
+   {
+    "name": "tma_dup",
+    "params": {
+     "MODE": 8
+    },
+    "intended_writes": {
+     "a": "unchecked",
+     "t": "unchecked",
+     "o": "unchecked",
+     "d": "all",
+     "p": "unchecked"
+    }
+   },
+   {
+    "name": "transposed_holes",
+    "params": {
+     "MODE": 9
+    },
+    "intended_writes": {
+     "a": "unchecked",
+     "t": "all",
+     "o": "unchecked",
+     "d": "unchecked",
+     "p": "unchecked"
+    }
+   },
+   {
+    "name": "mixed_parts",
+    "params": {
+     "MODE": 10
+    },
+    "intended_writes": {
+     "a": "all",
+     "t": "unchecked",
+     "o": "unchecked",
+     "d": "unchecked",
+     "p": "all"
+    }
+   }
+  ]
+ }
+}

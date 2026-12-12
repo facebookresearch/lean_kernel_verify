@@ -177,8 +177,7 @@ UNDECIDED; an instruction without a row of the PTX op table is an error, ERROR).
   masks without per-lane state (`mapBin`, `cmpLanes`, `bcastData`, `maskedVals`, checked
   against the loops they replace by `tests/lean/fast_paths.lean` and the self-check
   below); the analyses the report and the decisions share (the run's barrier ledgers and
-  P1 ledgers, P0-1's, P0-3's and P0-5's decisions, P0-3's targets, plain-store ledgers and
-  intervals,
+  P1 ledgers, P0-1's, P0-3's and P0-5's decisions, P0-3's intervals,
   P0-6's analysis, P1-1's, P1-2's and P1-3's pair searches, P0-7's analysis) computed once per input
   (`Check.lean` `Shared`; `checkAll_snd` proves the decisions are the specs' decisions); P0-1's
   decision computes a tensor's span and the segment of the work item once per access, not

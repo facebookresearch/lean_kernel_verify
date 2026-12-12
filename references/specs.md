@@ -76,7 +76,7 @@ reference for what each verdict means. The Lean definitions are the authority; e
   `native_decide` adds `e = true` the same way) and proves, per spec, the theorem
   `KV.Holds .<spec> kernel input` (PASS) or its negation (FAIL, UNDECIDED) from it:
   one evaluation per input whatever the number of specs, its analyses (barrier and P1
-  ledgers, P0-1's, P0-3's and P0-5's decisions, P0-3's targets, ledgers and intervals, P0-6's
+  ledgers, P0-1's, P0-3's and P0-5's decisions, P0-3's intervals, P0-6's
   analysis, P1-1's, P1-2's and P1-3's pair searches, P0-7's analysis) computed once for the report and every
   decision (`Check.lean` `Shared`; `checkAll_snd` proves the decisions computed from them
   are the specs' decisions) (the form with one
@@ -315,8 +315,10 @@ per dim from runs of coordinates, and the offsets the plain writes reach as inte
 (a pointer store's lane runs, a TMA store's box), which, sorted, must merge into the
 intended intervals with no two overlapping (lean/KV/Ivs.lean `exactlyOnce`). Its
 cost grows with the intervals (lane runs, boxes, runs of intended rows), not with the
-elements; a tensor that part stores write (kir.md change 48) is decided per element, on
-its own (`Coverage.targetOkElems`). Writes outside the segment of their work item are
+elements, and so does the report's: its lines come from the same intervals, listing a
+tensor's elements only where its strides overlap or intended rows lie past the row
+extent; a tensor that part stores write (kir.md change 48) is decided and reported per
+element, on its own (`Coverage.targetOkElems`). Writes outside the segment of their work item are
 P0-1. Two written tensors whose memory overlaps on an input are counted in one: the
 input's `views` (kir.md change 31) make one a view of the other, its element o the
 other's element o + offset (`Coverage.viewOf`), so an element written once through

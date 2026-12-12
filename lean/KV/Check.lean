@@ -123,11 +123,8 @@ structure Shared where
   /-- `decide (Bounds.EventsOk r)` and `decide (Bounds.NoMetaOob r)` (P0-1, P0-5). -/
   eventsOk : Thunk Bool
   noMetaOob : Thunk Bool
-  /-- P0-3's targets and their plain-store ledgers (the report's lines), its targets' intervals and
-  the sorted intervals the plain stores write in each, and `decide (Coverage.Ok r)` from them
-  (`Coverage.okIv_eq`; P0-3, P0-5). -/
-  covTargets : Thunk (Array Coverage.Target)
-  covLedgers : Thunk (Array Coverage.Ledger)
+  /-- P0-3's targets as intervals and the sorted intervals the plain stores write in each, and
+  `decide (Coverage.Ok r)` from them (`Coverage.okIv_eq`; P0-3, P0-5). -/
   covIvs : Thunk (Array Coverage.ITarget)
   covWritten : Thunk (Array (Array Iv))
   covPartFree : Thunk (Array Bool)
@@ -148,15 +145,13 @@ structure Shared where
 (`r.ledgersP1`). -/
 def Shared.ofLedgers (r : Run) (Ls : Thunk Ledgers) (L1 : Thunk Ledgers := Thunk.mk fun _ => r.ledgersP1Par) :
     Shared :=
-  let tg : Thunk (Array Coverage.Target) := Thunk.mk fun _ => Coverage.targets r.host
-  let cl : Thunk (Array Coverage.Ledger) := Thunk.mk fun _ => Coverage.ledgers r tg.get
   let ti : Thunk (Array Coverage.ITarget) := Thunk.mk fun _ => Coverage.itargets r.host
   let tw : Thunk (Array (Array Iv)) := Thunk.mk fun _ => Coverage.sortedWs r ti.get
   let tp : Thunk (Array Bool) := Thunk.mk fun _ => Coverage.partFrees r ti.get
   { ledgers := Ls, ledgersP1 := L1,
     eventsOk := Thunk.mk fun _ => Bounds.eventsOkPar r,
     noMetaOob := Thunk.mk fun _ => Bounds.noMetaOobPar r,
-    covTargets := tg, covLedgers := cl, covIvs := ti, covWritten := tw, covPartFree := tp,
+    covIvs := ti, covWritten := tw, covPartFree := tp,
     covOk := Thunk.mk fun _ => Coverage.okIvWith ti.get tw.get tp.get r,
     named := Thunk.mk fun _ => NamedBarriers.analyze r,
     tmem := Thunk.mk fun _ => TmemReuse.withPairs (TmemReuse.cols r) (TmemReuse.p1Ctas r L1.get),
@@ -259,7 +254,7 @@ def Run.certainPart (r : Run) : Run :=
       else c }
 
 /-- Without a trace stopped at an `assume`, `r.certainPart` is `r` (the report then takes
-P0-3's and P0-5's lines from the shared ledgers, `SpecId.resultWith`). -/
+P0-3's and P0-5's lines from the shared intervals, `SpecId.resultWith`). -/
 theorem Run.certainPart_eq_self (r : Run) (h : r.assumeStopped = false) : r.certainPart = r := by
   have hbad : (r.ctas.filter (·.roles.any (·.assumeStop))) = #[] := by
     simp only [Run.assumeStopped, Array.any_eq_false] at h
@@ -321,25 +316,25 @@ def SpecId.resultWith (s : SpecId) (r : Run) (sh : Shared) : SpecResult :=
     p0 (TripCount.issues r.host Ls ++ o.fails) (TripCount.notes r.host Ls ++ o.notes)
       (unconverged r.host Ls ++ TripCount.undecided r.host Ls ++ o.undec)
   | .coverage =>
-    -- `Coverage.issues r.certainPart` and `Coverage.notes r` from the shared targets and
-    -- ledgers: `r.certainPart` is `r` unless a trace stopped at an `assume`
-    -- (`Run.certainPart_eq_self`); then its ledgers differ and are computed apart
+    -- `Coverage.issues r.certainPart` and `Coverage.notes r` from the shared intervals:
+    -- `r.certainPart` is `r` unless a trace stopped at an `assume` (`Run.certainPart_eq_self`);
+    -- then its written intervals differ and are computed apart
     let issues := if r.elided then #[]
-      else if r.assumeStopped then Coverage.okIssues r.certainPart
-      else Coverage.okIssuesWith sh.covTargets.get sh.covLedgers.get r
-    let notes := if r.elided then #[] else Coverage.okNotesWith sh.covTargets.get r
+      else if r.assumeStopped then Coverage.okIssuesFast r.certainPart
+      else Coverage.okIssuesIv sh.covIvs.get sh.covWritten.get sh.covPartFree.get r
+    let notes := if r.elided then #[] else Coverage.okNotesIv sh.covIvs.get r
     p0 issues notes (if r.elided then #[] else Coverage.unknownUndecided r)
   | .barrier =>
     let Ls := sh.ledgers.get
     p0 (Barrier.issues r.host Ls) (Barrier.notes r.host Ls ++ Barrier.placedNotes r)
       (unconverged r.host Ls ++ Barrier.undecided r.host Ls)
   | .maskElision =>
-    -- `MaskElision.issues r.certainPart` and `MaskElision.notes r` from the shared targets and
-    -- ledgers, as for P0-3
+    -- `MaskElision.issues r.certainPart` and `MaskElision.notes r` from the shared intervals, as
+    -- for P0-3
     let issues := if !r.elided then #[]
-      else if r.assumeStopped then MaskElision.issues r.certainPart
-      else Bounds.eventsIssues r ++ Coverage.okIssuesWith sh.covTargets.get sh.covLedgers.get r
-    let notes := if !r.elided then #[] else Bounds.eventsNotes r ++ Coverage.okNotesWith sh.covTargets.get r
+      else if r.assumeStopped then Bounds.eventsIssues r.certainPart ++ Coverage.okIssuesFast r.certainPart
+      else Bounds.eventsIssues r ++ Coverage.okIssuesIv sh.covIvs.get sh.covWritten.get sh.covPartFree.get r
+    let notes := if !r.elided then #[] else Bounds.eventsNotes r ++ Coverage.okNotesIv sh.covIvs.get r
     p0 issues notes (if !r.elided then #[] else
       Bounds.eventsUndecided r.certainPart ++ Coverage.unknownUndecided r)
   | .namedBarriers =>

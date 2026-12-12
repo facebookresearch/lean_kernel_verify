@@ -136,8 +136,9 @@ check_self() {
 
 # Fixtures emitted without the self-checks: p1/s2t_drain_scale, 13998 TMEM accesses in one CTA
 # for the cost of TmemReuse.pairs (about 2 s; with the reference search, which tries every pair,
-# about 12 s more).
-NO_SELFCHECK=(p1/s2t_drain_scale)
+# about 12 s more); coverage_scale, outputs of 268M and 1M elements for the cost of P0-3's intervals
+# (about 2 s; its per-element reference would take minutes and tens of GB).
+NO_SELFCHECK=(p1/s2t_drain_scale coverage_scale)
 
 python3 -I "$T/kir_negative.py" || bad "kir_negative.py"
 python3 -I "$T/ticket_rules.py" || bad "ticket_rules.py"

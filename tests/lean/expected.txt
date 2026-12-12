@@ -49,6 +49,32 @@ desc_view                 no_views         PASS PASS PASS PASS PASS
 desc_view                 outside          PASS PASS FAIL PASS PASS
 desc_view                 unchecked_double PASS PASS FAIL PASS PASS
 desc_view                 unchecked_outside PASS PASS PASS PASS PASS
+# P0-3 over intervals (Coverage.okIv): hole rows in many runs, lanes 8 apart, descending and repeated
+# lanes, a column-major output (its first element written twice in row-major order is not its least
+# offset), intended rows past the extent, overlapping strides, clipped and overlapping TMA boxes; lines
+# from intervals and, for an output part stores write (kir.md change 48), per element in one report.
+coverage_ivs              rows_holes       PASS PASS FAIL PASS PASS
+coverage_ivs              strided          PASS PASS PASS PASS PASS
+coverage_ivs              descending       PASS PASS PASS PASS PASS
+coverage_ivs              dup_lanes        PASS PASS FAIL PASS PASS
+coverage_ivs              transposed_dup   PASS PASS FAIL PASS PASS
+coverage_ivs              rows_beyond      PASS PASS FAIL PASS PASS
+coverage_ivs              overlap_holes    PASS PASS FAIL PASS PASS
+coverage_ivs              tma_clip         PASS PASS PASS PASS PASS
+coverage_ivs              tma_dup          PASS PASS FAIL PASS PASS
+coverage_ivs              transposed_holes PASS PASS FAIL PASS PASS
+coverage_ivs              mixed_parts      PASS PASS FAIL PASS PASS
+# P0-3 at scale (no self-check: the per-element reference would list 268M elements): TMA boxes over
+# 2^20 x 256 elements, all of them or all but the last; 1024 x 1024 by columns (1M one-element intervals).
+coverage_scale            boxes            PASS PASS PASS PASS PASS
+coverage_scale            boxes_hole       PASS PASS FAIL PASS PASS
+coverage_scale            columns          PASS PASS PASS PASS PASS
+# P0-3 over intervals with a view the input names unchecked (kir.md change 31): its write intervals
+# count only inside the root's intended row ranges [0, 16) and [32, 48), its rows [16, 32) are no
+# violation.
+coverage_unchecked        uv_double        PASS PASS FAIL PASS PASS
+coverage_unchecked        uv_exact         PASS PASS PASS PASS PASS
+coverage_unchecked        uv_hole          PASS PASS FAIL PASS PASS
 unmasked_load_oob         n256             PASS PASS PASS PASS PASS
 unmasked_load_oob         n200             FAIL PASS PASS PASS PASS
 i32_offset_overflow       fits             PASS PASS PASS PASS PASS

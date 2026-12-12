@@ -61,3 +61,4 @@ shrunk_shift UNDECIDED shrunk_shl P0-1
 shrunk_shift UNDECIDED lanes_shrunk P0-1
 shrunk_shift !UNDECIDED lanes_one_certain P0-1
 inval_lifetime !which role(s) other also use
+coverage_unchecked !outside the intended region

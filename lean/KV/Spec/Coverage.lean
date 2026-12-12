@@ -1353,13 +1353,23 @@ def intentIssues (h : Host) : Array Issue :=
     { loc := "", context := s!"tensor {t.decl.name}",
       msg := "output tensor without an intended_writes entry in this input: give its intended region, or \"unchecked\" to opt out of the coverage check" }
 
+/-- The line of `n` intended elements of tensor `t` no plain store writes, in the rows `rows`. -/
+def holeIssue (h : Host) (t n : Nat) (rows : String) : Issue :=
+  { loc := "", context := s!"tensor {h.tensorName t}",
+    msg := s!"{n} intended element(s) never written by a plain store: rows {rows}" }
+
+/-- The line of `n` elements of tensor `t` written more than once, in the rows `rows`; the first
+(offset `o`, row `row`) written `times` times, first by `writers`. -/
+def dupIssue (h : Host) (t n : Nat) (rows : String) (o row : Int) (times : Nat) (writers : Array String) : Issue :=
+  { loc := "", context := s!"tensor {h.tensorName t}",
+    msg := s!"{n} element(s) written more than once by plain stores (rows {rows}); e.g. offset {o} (row {row}) {times} times, by {" and ".intercalate writers.toList}" }
+
 /-- Intended elements no plain store writes (nor a part store: `partHoleIssues`). -/
 def holeIssues (h : Host) (Ls : Array Ledger) : Array Issue :=
   Ls.filterMap fun L =>
     let miss := L.target.elems.filter fun (o, _) => L.plain o == 0 && !L.parts.contains o
     if miss.isEmpty then none
-    else some { loc := "", context := s!"tensor {h.tensorName L.target.t}",
-                msg := s!"{miss.size} intended element(s) never written by a plain store: rows {runs (dedup (miss.map (·.2)))}" }
+    else some (holeIssue h L.target.t miss.size (runs (dedup (miss.map (·.2)))))
 
 /-- Intended elements written more than once. -/
 def dupIssues (h : Host) (Ls : Array Ledger) : Array Issue :=
@@ -1369,8 +1379,7 @@ def dupIssues (h : Host) (Ls : Array Ledger) : Array Issue :=
     | none => none
     | some (o, row) =>
       let c := L.counts.getD o { plain := 0, writers := #[] }
-      some { loc := "", context := s!"tensor {h.tensorName L.target.t}",
-             msg := s!"{dups.size} element(s) written more than once by plain stores (rows {runs (dedup (dups.map (·.2)))}); e.g. offset {o} (row {row}) {c.plain} times, by {" and ".intercalate c.writers.toList}" }
+      some (dupIssue h L.target.t dups.size (runs (dedup (dups.map (·.2)))) o row c.plain c.writers)
 
 /-- KIR change 48: intended elements that part stores write with a byte they never write. -/
 def partHoleIssues (h : Host) (Ls : Array Ledger) : Array Issue :=
@@ -1403,20 +1412,22 @@ def partDupIssues (h : Host) (Ls : Array Ledger) : Array Issue :=
       some { loc := "", context := s!"tensor {h.tensorName L.target.t}",
              msg := s!"{dups.size} element(s) written in parts more than once (rows {runs (dedup (dups.map (·.2)))}); e.g. offset {o} (row {row}) {why}" }
 
-/-- Elements of the write event `e` outside the intended region of its tensor: plain stores
-(`plain = true`, violations) or reductions (`plain = false`, notes). An event of the other kind
-gives none (tested first: `writes` and the filter are per lane). -/
-def outsideWrites (h : Host) (tgs : Array Target) (plain : Bool) (e : TEvent) : Array String :=
-  let kind := match e.ev with
-    | .gstore .. | .gpart .. | .tmaStore .. => some true
-    | .gatomic .. | .tmaReduce .. => some false
-    | _ => none
-  if kind != some plain || (plain && throughUncheckedView h e) then #[] else
+/-- Whether the event `e` writes with plain stores (`true`), reductions (`false`) or not at all. -/
+def writeKind (e : TEvent) : Option Bool :=
+  match e.ev with
+  | .gstore .. | .gpart .. | .tmaStore .. => some true
+  | .gatomic .. | .tmaReduce .. => some false
+  | _ => none
+
+/-- `outsideWrites` with `inside t`, the membership test of the intended region of tensor `t`
+(`none`: no target). -/
+def outsideWritesBy (h : Host) (inside : Nat → Option (Int → Bool)) (plain : Bool) (e : TEvent) : Array String :=
+  if writeKind e != some plain || (plain && throughUncheckedView h e) then #[] else
   match writes h e with
   | some (t, p, xs) =>
-    match tgs.find? (·.t == t) with
-    | some g =>
-      let outside := xs.filter fun (o, _) => !g.set.contains o
+    match inside t with
+    | some mem =>
+      let outside := xs.filter fun (o, _) => !mem o
       if p != plain || outside.isEmpty then #[]
       else
         -- (a view's write names the view and the tensor it is a view of, KIR change 31)
@@ -1430,6 +1441,12 @@ def outsideWrites (h : Host) (tgs : Array Target) (plain : Bool) (e : TEvent) : 
         #[if plain then msg else msg ++ "; harmless only if the reduction leaves the values there unchanged (e.g. it adds zero)"]
     | none => #[]
   | none => #[]
+
+/-- Elements of the write event `e` outside the intended region of its tensor: plain stores
+(`plain = true`, violations) or reductions (`plain = false`, notes). An event of the other kind
+gives none (tested first: `writes` and the filter are per lane). -/
+def outsideWrites (h : Host) (tgs : Array Target) (plain : Bool) (e : TEvent) : Array String :=
+  outsideWritesBy h (fun t => (tgs.find? (·.t == t)).map fun g => g.set.contains) plain e
 
 /-- KIR change 47: the tensors plain stores of unknown footprint write (`unknownStore`). -/
 def unknownTensors (r : Run) : Std.HashSet Nat :=
@@ -1475,5 +1492,280 @@ def issues (r : Run) : Array Issue := if r.elided then #[] else okIssues r
 
 /-- Notes of P0-3. -/
 def notes (r : Run) : Array Issue := if r.elided then #[] else okNotes r
+
+/-! ## Counterexamples and notes from intervals
+
+The report's lines of `okIssuesWith` / `okNotesWith` from the targets' intervals and the sorted
+written intervals the decision computed (`Shared`), so a large output costs no per-element
+structure there either. The self-check compares them with the per-element lines on every
+fixture (lean/KV/SelfCheck.lean). A target's counts and rows are read off its intervals where
+every intended offset is one element's (`ivLayout`); elsewhere its elements are listed. -/
+
+/-- `x` lies in one of the canonical intervals `I` (binary search). -/
+def memIvs (I : Array Iv) (x : Int) : Bool :=
+  let k := go 0 I.size
+  k > 0 && x < I[k - 1]!.2
+where
+  /-- The number of intervals whose lower end is at most `x`, searched in `[lo, hi)`. -/
+  go (lo hi : Nat) : Nat :=
+    if lo < hi then
+      let mid := (lo + hi) / 2
+      if I[mid]!.1 ≤ x then go (mid + 1) hi else go lo mid
+    else lo
+  termination_by hi - lo
+
+/-- The integers `[lo, hi)` (nonempty) lie in one interval of the canonical intervals `I`. -/
+def coveredIvs (I : Array Iv) (lo hi : Int) : Bool :=
+  let k := memIvs.go I lo 0 I.size
+  k > 0 && lo < I[k - 1]!.2 && hi ≤ I[k - 1]!.2
+
+/-- `acc` with `v` appended, merged into the last interval if they overlap or touch (`acc`
+canonical, `v` nonempty and starting at or after the last one's lower end). -/
+def pushUnion (acc : Array Iv) (v : Iv) : Array Iv :=
+  match acc.back? with
+  | some (a, b) => if v.1 ≤ b then acc.pop.push (a, max b v.2) else acc.push v
+  | none => acc.push v
+
+/-- The union of the intervals `ws` (sorted by lower end), canonical. -/
+def unionSorted (ws : Array Iv) : Array Iv :=
+  ws.foldl (init := #[]) fun acc w => if w.2 ≤ w.1 then acc else pushUnion acc w
+
+/-- The integers two or more of the intervals `ws` (sorted by lower end) hold, canonical: the
+part of each interval below the furthest end of the ones before it. -/
+def multi2 (ws : Array Iv) : Array Iv := Id.run do
+  let mut out : Array Iv := #[]
+  let mut reach : Option Int := none
+  for w in ws do
+    if w.1 < w.2 then
+      match reach with
+      | some m =>
+        if w.1 < m then out := pushUnion out (w.1, min w.2 m)
+        reach := some (max m w.2)
+      | none => reach := some w.2
+  return out
+
+/-- `A ∩ B` of canonical intervals, canonical. -/
+def interIvs (A B : Array Iv) : Array Iv := Id.run do
+  let mut out : Array Iv := #[]
+  let mut i := 0
+  let mut j := 0
+  while i < A.size && j < B.size do
+    let (a, b) := A[i]!
+    let (c, d) := B[j]!
+    let lo := max a c
+    let hi := min b d
+    if lo < hi then out := out.push (lo, hi)
+    if b ≤ d then i := i + 1 else j := j + 1
+  return out
+
+/-- `A \ U` of canonical intervals, canonical. -/
+def diffIvs (A U : Array Iv) : Array Iv := Id.run do
+  let mut out : Array Iv := #[]
+  let mut j := 0
+  for (a, b) in A do
+    while j < U.size && U[j]!.2 ≤ a do j := j + 1
+    let mut lo := a
+    let mut k := j
+    while k < U.size && U[k]!.1 < b do
+      let (c, d) := U[k]!
+      if lo < c then out := out.push (lo, c)
+      lo := max lo d
+      k := k + 1
+    if lo < b then out := out.push (lo, b)
+  return out
+
+/-- The number of integers of the canonical intervals `A`. -/
+def measure (A : Array Iv) : Nat := A.foldl (fun n (a, b) => n + (b - a).toNat) 0
+
+/-- `runs` of the integers of the canonical intervals `rows`: their maximal runs are the
+intervals. -/
+def runsIv (rows : Array Iv) (max : Nat := 4) : String :=
+  let shown := (rows.toList.take max).map fun (lo, hi) => s!"[{lo}, {hi})"
+  " ".intercalate shown ++ (if rows.size > max then s!" ... ({rows.size} runs)" else "")
+
+/-- What the report reads off a target's layout: its intended offsets apart from the row
+coordinate (`others`, canonical: every sum over the other dims), the row stride and extent; `none`
+unless every intended offset is one element's: the strides do not overlap (`TensorInfo.exact`) and
+the intended rows lie inside the row extent. -/
+structure IvLayout where
+  others : Array Iv
+  stride : Int
+  extent : Int
+  /-- The coordinate order of `cartesian` (dims in index order, the last fastest) is the order
+  of the offsets: the strides of the dims with more than one coordinate decrease. -/
+  ordered : Bool
+
+def ivLayout (info : TensorInfo) (rows : Array Int) : Option IvLayout :=
+  let n := info.shape[info.rowDim]!
+  if info.exact && rows.all (fun r => 0 ≤ r && r < n) then
+    let rs := (coordRuns info rows).set! info.rowDim #[(0, 1)]
+    let big := ((info.shape.zip info.strides).filter (·.1 > 1)).map (·.2)
+    let ordered := (big.zip (big.extract 1)).all fun (a, b) => a > b
+    some { others := canonize (info.ivCartesian rs), stride := info.strides[info.rowDim]!, extent := n, ordered }
+  else none
+
+/-- The rows of the elements at the intended offsets `H` (canonical) of a target with layout `L`,
+canonical; `none` if that takes more than `cap` interval pairs. -/
+def IvLayout.rows (L : IvLayout) (H : Array Iv) (cap : Nat := 4000000) : Option (Array Iv) :=
+  if H.isEmpty then some #[]
+  else if L.extent ≤ 1 then some #[(0, 1)]
+  else if H.size * L.others.size > cap then none
+  else
+    let s := L.stride
+    let rs := H.foldl (init := #[]) fun acc (a, b) => L.others.foldl (init := acc) fun acc (q0, q1) =>
+      -- the rows c with [c * s + q0, c * s + q1) meeting [a, b)
+      let lo := max 0 ((a - q1) / s + 1)
+      let hi := min L.extent ((b - q0 - 1) / s + 1)
+      if lo < hi then acc.push (lo, hi) else acc
+    some (canonize rs)
+
+/-- How many times the plain store `e` writes offset `x` in target `itgs[i]`. -/
+def hits (h : Host) (itgs : Array ITarget) (i : Nat) (x : Int) (e : TEvent) : Nat :=
+  let pick (t : Nat) : Option Int :=
+    let (u, k) := (viewOf h t).getD (t, 0)
+    if itgs.findIdx? (·.t == u) = some i then some k else none
+  match e.ev with
+  | .gstore t offs =>
+    match pick t with
+    | some k => offs.runs.foldl (init := 0) fun n r =>
+      let d := x - k - r.start
+      if r.step == 0 then (if d == 0 then n + r.len else n)
+      else if d % r.step == 0 && 0 ≤ d / r.step && d / r.step < r.len then n + 1 else n
+    | none => 0
+  | .tmaStore t cs =>
+    match pick t with
+    | some k =>
+      let info := h.tensors[t]!
+      (info.ivCartesian (info.boxRuns cs)).foldl (init := 0) fun n v =>
+        if v.1 + k ≤ x && x < v.2 + k then n + 1 else n
+    | none => 0
+  | _ => 0
+
+/-- The first two writes of offset `x` in target `itgs[i]`, as `ledgers` records them. -/
+def firstWriters (r : Run) (itgs : Array ITarget) (i : Nat) (x : Int) : Array String := Id.run do
+  let mut out : Array String := #[]
+  for c in r.ctas do
+    for t in c.roles do
+      for e in t.events do
+        let n := hits r.host itgs i x e
+        if n > 0 then
+          let who := s!"{if e.loc.isEmpty then "?" else e.loc} ({r.host.roleCtx c.pid t.role})"
+          for _ in [0:n] do
+            if out.size < 2 then out := out.push who
+          if out.size ≥ 2 then return out
+  return out
+
+/-- The ledger of target `i` alone (`ledgerAt`), for the lines of a target part stores write. -/
+def ledgerOf (r : Run) (itgs : Array ITarget) (i : Nat) : Ledger :=
+  ledgerAt r itgs (Target.ofIntent (intents r.host)[i]!) i
+
+/-- `holeIssues` from the targets' intervals `itgs` and the sorted written intervals `ws` (per
+element for a target part stores write, KIR change 48). -/
+def holeIssuesIv (r : Run) (itgs : Array ITarget) (ws : Array (Array Iv)) (pf : Array Bool) : Array Issue :=
+  let its := intents r.host
+  (Array.range itgs.size).filterMap fun i =>
+    let g := itgs[i]!
+    let H := diffIvs g.ivs (unionSorted ws[i]!)
+    if !pf[i]! then (holeIssues r.host #[ledgerOf r itgs i])[0]?
+    else if H.isEmpty then none
+    else
+      let (_, info, rows) := its[i]!
+      let line : Nat × String :=
+        match (ivLayout info rows).bind (·.rows H) with
+        | some rs => (measure H, runsIv rs)
+        | none =>
+          let miss := (intentElems its[i]!).filter fun (o, _) => memIvs H o
+          (miss.size, runs (dedup (miss.map (·.2))))
+      some (holeIssue r.host g.t line.1 line.2)
+
+/-- `dupIssues` from the targets' intervals `itgs` and the sorted written intervals `ws` (per
+element for a target part stores write, KIR change 48). -/
+def dupIssuesIv (r : Run) (itgs : Array ITarget) (ws : Array (Array Iv)) (pf : Array Bool) : Array Issue :=
+  let its := intents r.host
+  (Array.range itgs.size).filterMap fun i =>
+    let g := itgs[i]!
+    let w := ws[i]!
+    let D := interIvs (multi2 w) g.ivs
+    if !pf[i]! then (dupIssues r.host #[ledgerOf r itgs i])[0]?
+    else if D.isEmpty then none
+    else
+      let (_, info, rows) := its[i]!
+      let layout := ivLayout info rows
+      -- the count, the rows, and the first element (in `cartesian` order) written twice
+      let line : Option (Nat × String × Int × Int) := do
+        let L ← layout
+        if !L.ordered then none
+        let rs ← L.rows D
+        let o := D[0]!.1
+        let row ← (L.rows #[(o, o + 1)]).bind (·[0]?)
+        pure (measure D, runsIv rs, o, row.1)
+      let (n, rowsStr, o, row) := line.getD <|
+        let dups := (intentElems its[i]!).filter fun (o, _) => memIvs D o
+        let (o, row) := dups[0]!
+        (dups.size, runs (dedup (dups.map (·.2))), o, row)
+      let times := w.foldl (init := 0) fun k v => if v.1 ≤ o && o < v.2 then k + 1 else k
+      some (dupIssue r.host g.t n rowsStr o row times (firstWriters r itgs i o))
+
+/-- Every offset the write event `e` writes lies in the intended intervals of its target (or it
+has none). -/
+def insideIv (h : Host) (itgs : Array ITarget) (e : TEvent) : Bool :=
+  let target (t : Nat) : Option (Array Iv × Int) :=
+    let (u, k) := (viewOf h t).getD (t, 0)
+    (itgs.find? (·.t == u)).map fun g => (g.ivs, k)
+  let offs (t : Nat) (o : Offs) : Bool :=
+    match target t with
+    | some (I, k) => o.runs.all fun r =>
+      if r.len == 0 then true
+      else if r.step == 1 then coveredIvs I (r.start + k) (r.start + k + r.len)
+      else if r.step == -1 then coveredIvs I (r.start + k + 1 - r.len) (r.start + k + 1)
+      else r.all fun x => memIvs I (x + k)
+    | none => true
+  let box (t : Nat) (cs : Array Int) : Bool :=
+    match target t with
+    | some (I, k) =>
+      let info := h.tensors[t]!
+      (info.ivCartesian (info.boxRuns cs)).all fun v => v.2 ≤ v.1 || coveredIvs I (v.1 + k) (v.2 + k)
+    | none => true
+  match e.ev with
+  | .gstore t o | .gatomic t o => offs t o
+  | .gpart t us n => offs t (h.partOffs t us n)
+  | .tmaStore t cs | .tmaReduce t cs => box t cs
+  | _ => true
+
+/-- `outsideWrites` with the targets' intervals `itgs`. -/
+def outsideWritesIv (h : Host) (itgs : Array ITarget) (plain : Bool) (e : TEvent) : Array String :=
+  if writeKind e != some plain || insideIv h itgs e then #[]
+  else outsideWritesBy h (fun t => (itgs.find? (·.t == t)).map fun g => memIvs g.ivs) plain e
+
+/-- `partHoleIssues` and `partDupIssues` (KIR change 48) of the targets part stores write, each
+from its ledger alone. -/
+def partIssuesIv (r : Run) (itgs : Array ITarget) (pf : Array Bool) (holes : Bool) : Array Issue :=
+  (Array.range itgs.size).filterMap fun i =>
+    if pf[i]! then none
+    else
+      let L := ledgerOf r itgs i
+      (if holes then partHoleIssues r.host #[L] else partDupIssues r.host #[L])[0]?
+
+/-- `okIssuesWith` from the targets' intervals and the sorted written intervals. -/
+def okIssuesIv (itgs : Array ITarget) (ws : Array (Array Iv)) (pf : Array Bool) (r : Run) : Array Issue :=
+  let unk := unknownTensors r
+  let known (is : Array Issue) : Array Issue :=  -- (KIR change 47: `okIssuesWith`)
+    if unk.isEmpty then is
+    else is.filter fun i => !unk.toArray.any fun t => i.context == s!"tensor {r.host.tensorName t}"
+  intentIssues r.host ++ known ((if r.complete then holeIssuesIv r itgs ws pf ++ partIssuesIv r itgs pf true else #[]) ++
+    dupIssuesIv r itgs ws pf ++ partIssuesIv r itgs pf false) ++ r.collect (outsideWritesIv r.host itgs true)
+
+/-- `okIssues` over intervals. -/
+def okIssuesFast (r : Run) : Array Issue :=
+  let itgs := itargets r.host
+  okIssuesIv itgs (sortedWs r itgs) (partFrees r itgs) r
+
+/-- `okNotesWith` from the targets' intervals. -/
+def okNotesIv (itgs : Array ITarget) (r : Run) : Array Issue :=
+  let unchecked := r.host.input.intended_writes.toArray.filterMap fun (name, iw) =>
+    if let .unchecked := iw then
+      some { loc := "", context := s!"tensor {name}", msg := "intended_writes is \"unchecked\": its coverage is not checked" }
+    else none
+  unchecked ++ r.collect (outsideWritesIv r.host itgs false)
 
 end KV.Coverage

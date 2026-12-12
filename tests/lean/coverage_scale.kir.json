@@ -1,0 +1,323 @@
+{
+ "kir_version": 1,
+ "kernel": "coverage_scale",
+ "source": "tests/lean/coverage_scale.kir.json",
+ "ir": "ttgir",
+ "grid": [
+  {
+   "e": "const",
+   "v": 1,
+   "w": 32
+  },
+  {
+   "e": "const",
+   "v": 1,
+   "w": 32
+  },
+  {
+   "e": "const",
+   "v": 1,
+   "w": 32
+  }
+ ],
+ "params": [
+  {
+   "name": "MODE",
+   "type": "i32"
+  },
+  {
+   "name": "BOXES",
+   "type": "i32"
+  }
+ ],
+ "tensors": [
+  {
+   "name": "big",
+   "kind": "desc",
+   "elem_bytes": 2,
+   "shape": [
+    {
+     "e": "const",
+     "v": 1048576,
+     "w": 32
+    },
+    {
+     "e": "const",
+     "v": 256,
+     "w": 32
+    }
+   ],
+   "strides": [
+    {
+     "e": "const",
+     "v": 256,
+     "w": 32
+    },
+    {
+     "e": "const",
+     "v": 1,
+     "w": 32
+    }
+   ],
+   "segments": null,
+   "role": "output",
+   "metadata": false,
+   "box": [
+    256,
+    256
+   ]
+  },
+  {
+   "name": "col",
+   "kind": "global",
+   "elem_bytes": 2,
+   "shape": [
+    {
+     "e": "const",
+     "v": 1024,
+     "w": 32
+    },
+    {
+     "e": "const",
+     "v": 1024,
+     "w": 32
+    }
+   ],
+   "strides": [
+    {
+     "e": "const",
+     "v": 1024,
+     "w": 32
+    },
+    {
+     "e": "const",
+     "v": 1,
+     "w": 32
+    }
+   ],
+   "segments": null,
+   "role": "output",
+   "metadata": false
+  }
+ ],
+ "barriers": [],
+ "roles": [
+  {
+   "name": "default",
+   "warps": 1,
+   "threads_per_issue": 32,
+   "body": [
+    {
+     "op": "if",
+     "cond": {
+      "e": "cmp",
+      "o": "slt",
+      "a": {
+       "e": "var",
+       "name": "MODE",
+       "w": 32
+      },
+      "b": {
+       "e": "const",
+       "v": 2,
+       "w": 32
+      },
+      "w": 1
+     },
+     "then": [
+      {
+       "op": "for",
+       "var": "k",
+       "lb": {
+        "e": "const",
+        "v": 0,
+        "w": 32
+       },
+       "ub": {
+        "e": "var",
+        "name": "BOXES",
+        "w": 32
+       },
+       "step": {
+        "e": "const",
+        "v": 1,
+        "w": 32
+       },
+       "body": [
+        {
+         "op": "event",
+         "ev": "tma_store",
+         "desc": "big",
+         "loc": "coverage_scale.py:5",
+         "coords": [
+          {
+           "e": "bin",
+           "o": "mul",
+           "a": {
+            "e": "var",
+            "name": "k",
+            "w": 32
+           },
+           "b": {
+            "e": "const",
+            "v": 256,
+            "w": 32
+           },
+           "w": 32
+          },
+          {
+           "e": "const",
+           "v": 0,
+           "w": 32
+          }
+         ]
+        }
+       ],
+       "loc": "coverage_scale.py:4"
+      }
+     ],
+     "else": [],
+     "loc": "coverage_scale.py:3"
+    },
+    {
+     "op": "if",
+     "cond": {
+      "e": "cmp",
+      "o": "eq",
+      "a": {
+       "e": "var",
+       "name": "MODE",
+       "w": 32
+      },
+      "b": {
+       "e": "const",
+       "v": 2,
+       "w": 32
+      },
+      "w": 1
+     },
+     "then": [
+      {
+       "op": "for",
+       "var": "j",
+       "lb": {
+        "e": "const",
+        "v": 0,
+        "w": 32
+       },
+       "ub": {
+        "e": "const",
+        "v": 1024,
+        "w": 32
+       },
+       "step": {
+        "e": "const",
+        "v": 1,
+        "w": 32
+       },
+       "body": [
+        {
+         "op": "event",
+         "ev": "gstore",
+         "tensor": "col",
+         "loc": "coverage_scale.py:9",
+         "mask": null,
+         "offsets": {
+          "t": "bin",
+          "o": "add",
+          "shape": [
+           1024
+          ],
+          "w": 32,
+          "a": {
+           "t": "bin",
+           "o": "mul",
+           "shape": [
+            1024
+           ],
+           "w": 32,
+           "a": {
+            "t": "range",
+            "start": 0,
+            "end": 1024,
+            "shape": [
+             1024
+            ],
+            "w": 32
+           },
+           "b": {
+            "t": "splat",
+            "shape": [
+             1024
+            ],
+            "w": 32,
+            "a": {
+             "e": "const",
+             "v": 1024,
+             "w": 32
+            }
+           }
+          },
+          "b": {
+           "t": "splat",
+           "shape": [
+            1024
+           ],
+           "w": 32,
+           "a": {
+            "e": "var",
+            "name": "j",
+            "w": 32
+           }
+          }
+         }
+        }
+       ],
+       "loc": "coverage_scale.py:8"
+      }
+     ],
+     "else": [],
+     "loc": "coverage_scale.py:7"
+    }
+   ]
+  }
+ ],
+ "case": {
+  "name": "coverage_scale",
+  "inputs": [
+   {
+    "name": "boxes",
+    "params": {
+     "MODE": 0,
+     "BOXES": 4096
+    },
+    "intended_writes": {
+     "big": "all",
+     "col": "unchecked"
+    }
+   },
+   {
+    "name": "boxes_hole",
+    "params": {
+     "MODE": 1,
+     "BOXES": 4095
+    },
+    "intended_writes": {
+     "big": "all",
+     "col": "unchecked"
+    }
+   },
+   {
+    "name": "columns",
+    "params": {
+     "MODE": 2,
+     "BOXES": 0
+    },
+    "intended_writes": {
+     "big": "unchecked",
+     "col": "all"
+    }
+   }
+  ]
+ }
+}

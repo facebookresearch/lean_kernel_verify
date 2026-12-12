@@ -419,8 +419,9 @@ First public release.
   output's intended region as canonical intervals, the offsets its plain stores write as
   intervals (lane runs, TMA boxes), which, sorted, must merge into the intended ones with no
   two overlapping; an output that part stores write (KIR change 48) per element, on its own.
-  Its cost grows with the intervals, not with the elements of an output. Same verdicts and
-  reports.
+  The report's lines (holes, elements written twice, writes outside the intended region) come
+  from the same intervals; the per-element computation is the self-check's reference. Cost
+  grows with the intervals, not with the elements of an output. Same verdicts and reports.
 - Lean: P1-1's pair search (`TmemReuse.pairs`) tries, per column group, only the accesses of
   each run of one role, warp and kind that lie between two bounds found by binary search
   (those completing before the later access, those before which it completes, and for two

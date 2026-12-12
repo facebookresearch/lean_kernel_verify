@@ -28,11 +28,11 @@ input:
      with `evalAll`), so the passes, their stores and claimers (`Host.puts`, `Host.claimOrder`)
      are compared too;
 2. every spec's result in the report (verdict, certainty, every counterexample and note line)
-   as `SpecId.resultWith` computes it from the shared analyses (`Shared`: one P0-3 ledger for
+   as `SpecId.resultWith` computes it from the shared analyses (`Shared`: P0-3's intervals for
    the decision and the lines, the pair searches of P1-1..P1-3 for the decision and the
    report, P0-1's per-event checks, P0-7's analysis with the shared ledgers) against
    `resultRef`, which computes each from scratch with the decisions `decide (s.Holds r)`, as the
-   report did before;
+   report did before (P0-3: per intended element, its targets and plain-store ledgers);
 3. if SPECS has P1-1, P1-2 or P1-3, the pairs of that spec's search the decision and the report
    use (`Shared`: `TmemReuse.pairs`, the window search; `StoreReuse.pairs`, the cursor search;
    `ProxyFence.pairs`, the hull search with shared landing cuts) against a search that tries

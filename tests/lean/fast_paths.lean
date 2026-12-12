@@ -10,6 +10,9 @@ The evaluator's loops that replace a zip or a lane-state loop give what they rep
 (tests/lean/run_all.sh, step 6): `mapBin` / `mapBinRef` (every operation, every KIR width, edge
 values, shift amounts around the width), `cmpLanes` / the zipped comparison, `bcastData` /
 `bcastDataRef`, `maskedVals` / the zipped filter. Lean stops with an error at the first `#guard` that fails.
+Also P0-3's interval helpers for the report (lean/KV/Spec/Coverage.lean), which no theorem covers,
+against the sets of integers they stand for: union, cover counts of two or more, intersection,
+difference, membership, runs and the rows of a layout (`IvLayout.rows`, also over its cap).
 -/
 import KV
 
@@ -183,5 +186,55 @@ def landedAgrees (seed : Nat) : Bool :=
 
 #guard (List.range 40).all fun seed => landedAgrees seed
 
+/-! ## P0-3's interval helpers -/
+
+/-- The integers of `[-24, 24)`. -/
+def smallInts : List Int := (List.range 48).map fun (i : Nat) => (i : Int) - 24
+
+/-- How many of the intervals `vs` hold `x`. -/
+def countOf (vs : Array Iv) (x : Int) : Nat := (vs.filter fun v => v.1 ≤ x && x < v.2).size
+
+/-- The integers of `[-24, 24)` the intervals `vs` hold, ascending. -/
+def setOf (vs : Array Iv) : List Int := smallInts.filter fun x => countOf vs x ≥ 1
+
+/-- `n` pseudo-random intervals inside `[-20, 23)`, some of them empty. -/
+def randIvs (n seed : Nat) : Array Iv := Id.run do
+  let mut out : Array Iv := #[]
+  let mut s := seed + 11
+  for _ in [0:n] do
+    s := next s
+    let a : Int := ((s / 2 ^ 20 % 36 : Nat) : Int) - 20
+    s := next s
+    out := out.push (a, a + (((s / 2 ^ 20 % 9 : Nat) : Int) - 1))
+  return out
+
+/-- The helpers agree with the sets on the intervals of `seed`. -/
+def ivHelpersAgree (seed : Nat) : Bool :=
+  let ws := sortIvs (randIvs (seed % 9) seed)
+  let us := sortIvs (randIvs (seed % 6) (seed + 1000))
+  let A := Coverage.unionSorted ws
+  let B := Coverage.unionSorted us
+  let M := Coverage.multi2 ws
+  let I := Coverage.interIvs A B
+  let D := Coverage.diffIvs A B
+  let (sA, sB, sM, sI, sD) := (setOf A, setOf B, setOf M, setOf I, setOf D)
+  let canon (vs : Array Iv) := isCanon vs.toList
+  canon A && canon B && canon M && canon I && canon D &&
+    smallInts.all (fun x =>
+      (sA.contains x == (countOf ws x ≥ 1)) && (sM.contains x == (countOf ws x ≥ 2)) &&
+      (sI.contains x == (sA.contains x && sB.contains x)) && (sD.contains x == (sA.contains x && !sB.contains x)) &&
+      (Coverage.memIvs A x == sA.contains x)) &&
+    Coverage.measure A == sA.length && Coverage.runsIv A == runs sA.toArray &&
+    (List.range 12).all fun lo => (List.range 6).all fun len =>
+      let lo : Int := (lo : Int) * 3 - 18
+      Coverage.coveredIvs A lo (lo + len + 1) == ((List.range (len + 1)).all fun j => sA.contains (lo + j))
+
+#guard (List.range 200).all ivHelpersAgree
+
+-- offsets 1..5 of rows of stride 4 (columns 0..3): rows 0 and 1; over its cap, no rows
+#guard ({ others := #[(0, 4)], stride := 4, extent := 8, ordered := true } : Coverage.IvLayout).rows #[(1, 6)] ==
+  some #[(0, 2)]
+#guard ({ others := #[(0, 4)], stride := 4, extent := 8, ordered := true } : Coverage.IvLayout).rows #[(1, 6)]
+  (cap := 0) == none
 
 end KV.FastPaths
