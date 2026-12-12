@@ -347,13 +347,14 @@ def _clc(tr: Translator, i, mn: str) -> None:
             # only the asking CTA receives the response: one CTA per cluster may ask (the
             # schedule model's one claim per cluster and round), and only it may query
             # (_query; quack's scheduler warp of rank 0, which relays the tile it decodes)
-            ranks = _cta_ranks(tr)
-            if ranks is None or len(ranks) != 1:
+            got = _cta_ranks(tr)
+            if got is None or len(got[0]) != 1:
                 tr.fail(i, f"{mn} in a cluster of {n} CTAs without .multicast::cluster::all, "
                            "issued by other than one fixed CTA of the cluster (by its rank): "
                            "every asking CTA would claim a cluster of its own (gap)")  # fmt: skip
             if resp is not None:
-                tr.k.clc_local[resp] = tr.k.clc_local.get(resp, frozenset()) | ranks
+                ranks, clusters = tr.k.clc_local.get(resp, (frozenset(), frozenset()))
+                tr.k.clc_local[resp] = (ranks | got[0], clusters | got[1])
         fields = (
             {"cta_mask": E.const((1 << n) - 1, 32)}
             if n > 1 and ".multicast::cluster::all" in mn
@@ -413,28 +414,38 @@ def _has_pid(e) -> bool:
 
 
 def _cta_ranks(tr: Translator):
-    """The ranks in the cluster of the CTAs that run the current instruction, by the
+    """(ranks, cluster conditions) of the CTAs that run the current instruction, by the
     conjuncts of the open uniform conditions and the uniform part of the mask that depend on
     the CTA (a pid): each must be a function of the CTA's coordinates in its cluster alone
     (`urem(pid.a, cluster[a])`, as `%cluster_ctarank` and `%cluster_ctaid` read), so that
-    the set is the same in every cluster; None otherwise."""
+    the ranks are the same in every cluster, or of its cluster's coordinates alone
+    (`udiv(pid.a, cluster[a])`, `%clusterid`: the same in every CTA of a cluster), a
+    cluster condition, which selects clusters (e.g. quack's scheduler loop, skipped by a
+    cluster with no first tile) and is returned apart; None otherwise."""
     dims = tr.k.cluster
     conds = [c for u in (*tr.uconds, tr.split_mask()[0]) for c in interp_conjuncts(u)
              if _has_pid(c)]  # fmt: skip
-    out = set()
-    for r in range(tr.k.ncta):
-        xyz = (r % dims[0], r // dims[0] % dims[1], r // (dims[0] * dims[1]))
-        holds = True
-        for c in conds:
+    ranks, clusters = set(range(tr.k.ncta)), set()
+    for c in conds:
+        per = []
+        for r in range(tr.k.ncta):
+            xyz = (r % dims[0], r // dims[0] % dims[1], r // (dims[0] * dims[1]))
+            x = c
             for a in range(3):
-                node = E.bin("urem", E.pid(a), E.const(dims[a], 32))
-                c = E.subst_node(c, node, E.const(xyz[a], 32))
-            if not E.is_const(c) or _has_pid(c):
+                x = E.subst_node(x, E.bin("urem", E.pid(a), E.const(dims[a], 32)),
+                                 E.const(xyz[a], 32))  # fmt: skip
+                x = E.subst_node(x, E.bin("udiv", E.pid(a), E.const(dims[a], 32)),
+                                 E.var(f"%cluster_index.{a}", 32))  # fmt: skip
+            if _has_pid(x):
                 return None
-            holds = holds and c[2] != 0
-        if holds:
-            out.add(r)
-    return frozenset(out)
+            per.append(x)
+        if all(E.is_const(x) for x in per):
+            ranks &= {r for r, x in enumerate(per) if x[2] != 0}
+        elif all(x == per[0] for x in per):
+            clusters.add(c)
+        else:
+            return None
+    return frozenset(ranks), frozenset(clusters)
 
 
 def _query(tr: Translator, i, reg: str, tok: ClcResponse) -> None:
@@ -446,11 +457,14 @@ def _query(tr: Translator, i, reg: str, tok: ClcResponse) -> None:
         tr.fail(i, "a CLC query under a condition (the role queries as a whole)")
     local = tr.k.clc_local.get(tok.read[0]) if tok.read else None
     if local is not None:
-        ranks = _cta_ranks(tr)
-        if ranks is None or not ranks <= local:
+        # only in the asking CTA, and only in a cluster that asked (the query's cluster
+        # conditions include every asking site's)
+        got = _cta_ranks(tr)
+        if got is None or not got[0] <= local[0] or not local[1] <= got[1]:
             tr.fail(i, "a CLC query in a CTA of the cluster that a try_cancel without "
                        ".multicast::cluster::all does not answer (only the asking CTA, "
-                       f"rank {sorted(local)}, receives the response)")  # fmt: skip
+                       f"rank {sorted(local[0])}, receives the response, in the clusters "
+                       "that ask)")  # fmt: skip
     dst = i.operands[0]
     if tok.query is not None:
         if dst[0] == "reg":
@@ -648,11 +662,14 @@ def response_half(tr: Translator, i):
     a = _address(tr, i)
     if a is None:
         return None
+
+    def at(x, k: int):  # (offsets compare by value, whatever their widths)
+        return E.resize(E.bin("add", x, E.const(k, E.width(x))), 64, False)
+
     for r in tr.k.clc_responses:
-        if a == r:
+        if r[0] == a[0] and at(r[1], 0) == at(a[1], 0):
             return r, 0
-        if (".v2." not in i.opcode and r[0] == a[0]
-                and E.bin("add", r[1], E.const(8, E.width(r[1]))) == a[1]):  # fmt: skip
+        if ".v2." not in i.opcode and r[0] == a[0] and at(r[1], 8) == at(a[1], 0):
             return r, 1
     return None
 

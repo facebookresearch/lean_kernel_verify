@@ -567,6 +567,47 @@ class Clc(unittest.TestCase):
         )
         # a CTA that does not ask queries
         self.assertIn("does not answer", refusal(sync(plain, cluster=(2, 1, 1))))
+        # a condition on the cluster (its index in the grid: the same in each of its CTAs)
+        # selects clusters, not CTAs: around both the try_cancel and the query (quack's
+        # scheduler loop, skipped by a cluster with no first tile) the asker stays one fixed
+        # CTA; on the try_cancel alone, the clusters that do not ask query anyway
+        skip = "    mov.u32 %r42, %clusterid.x;\n    setp.ge.u32 %p22, %r42, %r2;\n    @%p22 bra DONE;\n"
+        both = rank0.replace(
+            "    mov.b32 %r30, 0;\nLOOP:", skip + "    mov.b32 %r30, 0;\nLOOP:"
+        )
+        self.assertNotEqual(both, rank0)
+        f = sync(both, cluster=(2, 1, 1))
+        self.assertEqual(f.refusals, [])
+        self.assertEqual(kir_errors(f), [])
+        alone = rank0.replace(
+            "    and.pred pi, %p12, pf;\n",
+            "    and.pred pi, %p12, pf;\n    mov.u32 %r43, %clusterid.x;\n"
+            "    setp.eq.u32 %p23, %r43, 0;\n    and.pred pi, pi, %p23;\n",
+        )
+        self.assertNotEqual(alone, rank0)
+        self.assertIn(
+            "in the clusters that ask", refusal(sync(alone, cluster=(2, 1, 1)))
+        )
+        # a condition on the CTA's index in the grid itself is neither: refused
+        grid = rank0.replace(
+            "mov.u32 %r41, %cluster_ctaid.x;", "mov.u32 %r41, %ctaid.x;"
+        )
+        self.assertNotEqual(grid, rank0)
+        self.assertIn(
+            "issued by other than one fixed CTA", refusal(sync(grid, cluster=(2, 1, 1)))
+        )
+        # nor is a condition that differs between the CTAs of a cluster but names no fixed
+        # rank (the rank against a parameter), around both the try_cancel and the query: it
+        # selects no clusters, so the asker is not known to be one CTA
+        ranked = rank0.replace(
+            "    mov.b32 %r30, 0;\nLOOP:",
+            "    setp.ge.u32 %p24, %r41, %r2;\n    @%p24 bra DONE;\n    mov.b32 %r30, 0;\nLOOP:",
+        )
+        self.assertNotEqual(ranked, rank0)
+        self.assertIn(
+            "issued by other than one fixed CTA",
+            refusal(sync(ranked, cluster=(2, 1, 1))),
+        )
 
     def test_refusals(self):
         bad = CLC.replace(
@@ -666,8 +707,18 @@ SKIP:
 }
 """
         quack = CLC[:start] + halves + query[query.index("    setp.eq.s32 %p19") :]
+        # quack reads the halves at the symbol plus an immediate, the try_cancel writes
+        # through a register: the offsets compare by value, whatever their widths
+        symbol = quack.replace("[%r10+16];\n    ld.shared.u64 %rd24, [%r10+24]",
+                               "[smem+16];\n    ld.shared.u64 %rd24, [smem+24]")  # fmt: skip
+        self.assertNotEqual(symbol, quack)
         sched = {(0, 0): 5, (0, 1): 7, (0, 2): -1}
-        for family, text in (("ttgir", cute), ("cute", cute), ("cute", quack)):
+        for family, text in (
+            ("ttgir", cute),
+            ("cute", cute),
+            ("cute", quack),
+            ("cute", symbol),
+        ):
             f = sync(text, family=family)
             self.assertEqual(f.refusals, [], family)
             self.assertEqual(kir_errors(f), [], family)

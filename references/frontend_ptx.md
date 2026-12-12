@@ -950,9 +950,13 @@ Coordinates, footprints, transaction bytes, issuing threads, sub-byte formats:
   `tma_load` with `cta_mask` over the cluster) or is issued by one fixed CTA of each
   cluster (by its rank, e.g. quack's scheduler warp of rank 0), whose response lands there
   alone and which alone may query it (a query in another CTA is refused; a CTA that waits
-  for the response without asking never gets its bytes: P0-4). The response may be read as one
+  for the response without asking never gets its bytes: P0-4). A condition on the cluster's
+  index in the grid (`%clusterid`: quack's scheduler loop, skipped by a cluster with no
+  first tile) selects clusters, not CTAs: the asker stays one fixed CTA, and a query must
+  run under every such condition of the try_cancels it reads. The response may be read as one
   `ld.shared.b128` (TLX) or as two 64-bit halves packed by `mov.b128` before a query
-  (`ld.shared.v2.b64`, or two `ld.shared.u64` at the response and 8 bytes past it: the
+  (`ld.shared.v2.b64`, or two `ld.shared.u64` at the response and 8 bytes past it, whatever
+  the widths of their offsets and the try_cancel's (the symbol plus an immediate): the
   CuTe DSL kernels and their inline asm; a response packed again from queried halves is
   the same response, its is_canceled the same entry). An unpredicated `get_first_ctaid`,
   ISA-undefined for a response that is not canceled, is defined only where is_canceled

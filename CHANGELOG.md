@@ -1026,3 +1026,6 @@ First public release.
   exchange only bytes that translation read where its check passed
   (`tests/ptx/test_nbar.py` `test_decision_through_an_exchange`, `tests/ptx/test_xchg.py`
   `P0_6`).
+- PTX translation: a CLC try_cancel under a condition on the cluster's index in the grid
+  (`%clusterid`), which selects clusters, not CTAs; and response halves read at the symbol plus
+  an immediate (`tests/ptx/test_sync.py` `Clc`).
