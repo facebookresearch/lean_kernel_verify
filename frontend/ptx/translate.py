@@ -608,6 +608,22 @@ def _translate_gsync(facts, ptx_text, entry, records, pol, handoffs=None,
     )
 
 
+class Channels(dict):
+    """The handoff channels by name (translate._channels), with `steps`: the stage stride
+    of each strided ring channel (its elements the words lo + k S; interp: gets and other
+    writes are matched modulo it)."""
+
+    steps: dict = {}
+
+
+def _strided_apart(k: interp.Kernel, x, y) -> bool:
+    """Two ring candidates x, y (region, lo, hi) of one region with the same stage stride S
+    (Kernel.handoff_ring_steps) whose words lie apart modulo S: their elements, the words
+    lo + k S, never meet (4-byte words: residues apart by at least 4)."""
+    sx, sy = k.handoff_ring_steps.get(x), k.handoff_ring_steps.get(y)
+    return bool(sx) and sx == sy and sx % 4 == 0 and (x[1] - y[1]) % sx != 0
+
+
 def _channels(k: interp.Kernel, extern: set) -> dict:
     """The handoff channels of interp.Kernel.handoff_cands: the bytes one role stores that
     overlap no other candidate's and that another role loads after a wait
@@ -652,10 +668,13 @@ def _channels(k: interp.Kernel, extern: set) -> dict:
             *k.handoff_loads.items(),
             *(k.handoff_ring_loads.items() if ring else ()),
         ]
+        step = k.handoff_ring_steps.get((region, lo, hi)) if ring else None
         if len(roles) == 1 and not any(
             r == region and a < hi and lo < b and (a, b) != (lo, hi)
+            and not _strided_apart(k, (region, lo, hi), (r, a, b))
             for r, a, b in cands
         ) and (any(r == region and lo <= a and b <= hi and readers - roles
+                   and (not step or (a - lo) % step == 0)
                    for (r, a, b), readers in loads)
                or (ring and reached(region, lo, hi, roles))):  # fmt: skip
             out[f"{name}+{lo}"] = (
@@ -769,10 +788,19 @@ def _translate(
         translators += got
     if first is not None:  # (TTGIR partitions: a CuTe role is a range of warps)
         part = pol["roles"] == "partition"
-        channels = {**_channels(k, extern), **(gring.channels(k) if part else {})}
+        channels = Channels(
+            {**_channels(k, extern), **(gring.channels(k) if part else {})}
+        )
+        channels.steps = {
+            name: k.handoff_ring_steps[(c[0], c[1], c[2])]
+            for name, c in channels.items()
+            if c[4] and k.handoff_ring_steps.get((c[0], c[1], c[2]))
+        }
         if not channels or (handoffs is not None and set(channels) <= set(handoffs)):
             raise first
-        raise _Handoffs(first, {**(handoffs or {}), **channels})
+        merged = Channels({**(handoffs or {}), **channels})
+        merged.steps = {**getattr(handoffs, "steps", {}), **channels.steps}
+        raise _Handoffs(first, merged)
     if p1 is not None:
         p1.r10(translators)  # (before the arrivals are counted)
     facts.barriers = mem.barriers(translators)

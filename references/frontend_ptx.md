@@ -560,6 +560,28 @@ store of exactly its bytes by its putter is a `handoff_put` with `index` (offset
 that it lies in [0, n) (a read outside the ring stops the role: UNDECIDED). Lean keys a
 ring's values by element, so a put of one element needs no order with a read of another.
 
+*Strided rings* (a stage struct: each stage's fields `stride` bytes after the last stage's,
+the fields of one stage side by side, with other data beside them): a ring store's offset
+whose one non-constant term is a stage index times a constant S > 4 (a multiple of 4; the
+nested product, as `sync._scale`) gives its ring that stage stride
+(`Kernel.handoff_ring_steps`, None where its puts disagree): its elements are the words
+lo + k S only (a store whose constant lies at another residue gives its ring none). Two
+such rings of one region with the same stride whose starts differ modulo S never meet
+(translate.py `_strided_apart`), so each field of the struct is a ring channel of its own
+(the channel keeps n = (hi - lo) / 4, element (offset - lo) / 4); a load counts for it and
+gets from it only with its constant at lo modulo S (`Channels.steps`). A get or put of it
+whose offset is not lo plus multiples of S by its form (its terms that are no multiples of
+S sum to lo modulo S) carries a KIR assume that (offset - lo) is a multiple of S
+(`Translator._stride_assume`: a dense offset with an aligned constant may name a word
+between the elements, which no put of the channel holds and which other writes may touch;
+an input where it does stops there, undecided). A record read or put of several words, and
+an asynchronous put of several, are never its gets or puts (its words are not adjacent), a
+chain of rings read as one array (below) never includes one, and another write of its
+region touches it only where its bytes in some
+thread, without its terms that are multiples of S, may meet [lo mod S, + 4) modulo S
+(`Translator._misses_ring_words`: each thread's remaining offset bounded, no wider than
+S); anything else keeps the interval rules.
+
 Rings of **several putters read as one array** (the staging rings of consumer groups, each
 filling its own part of one array a store role reads with one index): a ring load may also
 read the rings of one putter each that follow one another (each starting where the last

@@ -695,6 +695,40 @@ REC_RING_GET = RING_GET.replace(
 )
 
 
+# A ring of 4 stages 48 bytes apart (a stage struct): field a at 160 + 48 s, field b at
+# 164 + 48 s, beside per-lane words at 128 + 48 s + 4 (lane % 4) (residues 32 .. 47 mod 48,
+# the fields' 16 and 20): each field is a ring of its own, its elements the words 48 apart
+STRIDED_PUT = SREM.replace("shl.b32 %r58, %r57, 2", "mul.lo.s32 %r58, %r57, 48") + (
+    "    add.s32 %r59, %r30, %r58;\n"
+    "    st.shared.b32 [%r59+160], %r51;\n"
+    "    add.s32 %r53, %r51, 7;\n"
+    "    st.shared.b32 [%r59+164], %r53;\n"
+    "    and.b32 %r54, %r1, 3;\n    shl.b32 %r54, %r54, 2;\n    add.s32 %r55, %r59, %r54;\n"
+    "    st.shared.b32 [%r55+128], %r1;\n")  # fmt: skip
+STRIDED_GET = RING_GET.replace(
+    "shl.b32 %r68, %r67, 2", "mul.lo.s32 %r68, %r67, 48"
+).replace("ld.shared.b32 %r62, [%r69+128]", "ld.shared.b32 %r62, [%r69+164]")
+# a dense read at 164 + 4 (j % 4): its constant at field b's residue, its varying part no
+# multiple of 48 (j % 4 = 1 names the word 168, between field b's elements)
+DENSE_GET = RING_GET.replace(
+    "ld.shared.b32 %r62, [%r69+128]", "ld.shared.b32 %r62, [%r69+164]"
+)
+# the putter of field b alone (one strided ring channel); after its loop a store at 168 + 48 n
+# (n a parameter: no bounds, so an unbounded put of that channel), a word between its elements
+STRIDE_PUTTER = PUTTER.replace(
+    "{put}    mbarrier.arrive.shared::cta.b64 %rd30, [global_smem+72];",
+    SREM.replace("shl.b32 %r58, %r57, 2", "mul.lo.s32 %r58, %r57, 48")
+    + "    add.s32 %r59, %r30, %r58;\n    st.shared.b32 [%r59+164], %r51;\n"
+    "    mbarrier.arrive.shared::cta.b64 %rd30, [global_smem+72];",
+).replace(
+    "{put}    mbarrier.arrive.shared::cta.b64 %rd31, [global_smem+72];",
+    "    mul.lo.s32 %r90, %r20, 48;\n    add.s32 %r91, %r30, %r90;\n"
+    "    st.shared.b32 [%r91+168], %r51;\n"
+    "    mbarrier.arrive.shared::cta.b64 %rd31, [global_smem+72];",
+)
+STRIDE_MSG = "of the handoff ring %extern+164 is one of its elements, 48 bytes apart"
+
+
 def indices(evs: list[dict]) -> list:
     """The `index` of each event, its constant where it is one."""
     return [e["index"].get("v", e["index"]) if "index" in e else None for e in evs]
@@ -799,6 +833,58 @@ class Records(unittest.TestCase):
         (role,) = [r for r in f.roles if r["name"] == "partition0"]
         self.assertFalse([s for s in _exprs(role["body"]) if s.get("op") == "assume"])
         self.assertEqual([e for e in kir.validate(kir_of(f)) if "handoff" in e], [])
+
+    def test_rings_of_a_stage_struct(self) -> None:
+        # two fields of a 48-byte stage struct, beside per-lane words: one ring channel each
+        # (their words apart modulo 48); the reader's get of field b is its ring's element
+        # (offset - 164) / 4, and the per-lane words write neither ring
+        f = run(put=STRIDED_PUT, get=STRIDED_GET)
+        self.assertEqual(f.refusals, [])
+        puts, gets = (
+            events(f, "handoff_put")["partition1"],
+            events(f, "handoff_get")["partition0"],
+        )
+        self.assertEqual({e["chan"] for e in puts}, {"%extern+160", "%extern+164"})
+        self.assertEqual({e["chan"] for e in gets}, {"%extern+164"})
+        self.assertTrue(all("index" in e for e in puts + gets))
+        self.assertEqual([e for e in kir.validate(kir_of(f)) if "handoff" in e], [])
+        # per-lane words that reach field a's residue (148 + 48 s + 4 (lane % 4): 4 .. 19):
+        # a write of its ring, refused
+        g = run(put=STRIDED_PUT.replace("[%r55+128]", "[%r55+148]"), get=STRIDED_GET)
+        self.assertIn("may overwrite the handoff channel %extern+160", refusal(g))
+        # a two-word read of fields a and b reads two rings, no record of one: no get
+        two = STRIDED_GET.replace("ld.shared.b32 %r62, [%r69+164]",
+                                  "ld.shared.v2.b32 {%r62, %r63}, [%r69+160]")  # fmt: skip
+        h = run(put=STRIDED_PUT, get=two)
+        self.assertNotIn("handoff_get", json.dumps(h.roles))
+
+    def test_strided_ring_accesses_assume_its_elements(self) -> None:
+        # a strided ring's elements are the words 48 apart only: an access whose offset is
+        # not 164 plus multiples of 48 by its form assumes it is one of them (else no put of
+        # the channel holds the word); the accesses of the stage struct are by their form
+        def stride_assumes(f, role):
+            (r,) = [r for r in f.roles if r["name"] == role]
+            return [x.get("msg", "") for x in _exprs(r["body"])
+                    if x.get("op") == "assume" and STRIDE_MSG in x.get("msg", "")]  # fmt: skip
+
+        f = run(put=STRIDED_PUT, get=STRIDED_GET)
+        self.assertEqual(
+            (stride_assumes(f, "partition0"), stride_assumes(f, "partition1")), ([], [])
+        )
+        # a dense read (element j % 4: 1, 2, 3 between the elements) of field b's channel
+        g = run(put=STRIDED_PUT, get=DENSE_GET)
+        self.assertEqual(g.refusals, [])
+        self.assertEqual(stride_assumes(g, "partition0"), ["a read " + STRIDE_MSG])
+        (role,) = [r for r in g.roles if r["name"] == "partition0"]
+        order = [x.get("ev") or x.get("msg") for x in _exprs(role["body"])
+                 if x.get("ev") == "handoff_get" or STRIDE_MSG in x.get("msg", "")]  # fmt: skip
+        self.assertEqual(order, ["a read " + STRIDE_MSG, "handoff_get"])
+        # an unbounded put at 168 + 48 n into field b's channel (element 1 + 12 n)
+        h = run(putter=STRIDE_PUTTER, get=STRIDED_GET)
+        self.assertEqual(h.refusals, [])
+        puts = events(h, "handoff_put")["partition1"]
+        self.assertEqual([p["chan"] for p in puts], ["%extern+164", "%extern+164"])
+        self.assertEqual(stride_assumes(h, "partition1"), ["a put " + STRIDE_MSG])
 
     def test_ring_read_without_bounds_assumes_its_elements(self) -> None:
         # the reader's counter steps by n (no induction variable): its record has no static

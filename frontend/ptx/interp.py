@@ -332,6 +332,9 @@ class Kernel:
     handoff_loads: dict = field(default_factory=dict)
     handoffs: dict | None = None
     handoff_rings: set = field(default_factory=set)
+    # a ring's stage stride S (bytes from one stage's word to the next, its elements the
+    # words lo + k S): rows -> S, None where its puts disagree (translate._channels)
+    handoff_ring_steps: dict = field(default_factory=dict)
     handoff_ring_loads: dict = field(default_factory=dict)
     # handoff rings in the CTA's own words of a sync tensor (gring.py): (tensor, A, B, W) ->
     # the roles that store them / load them after a wait; every launch record's grid
@@ -2367,21 +2370,24 @@ class Translator:
 
     def _handoff_candidates(self, saved: tuple | None = None) -> tuple:
         """A copy of the kernel's handoff candidates (Kernel.handoff_cands, handoff_rings,
-        handoff_loads, handoff_ring_loads, handoff_ring_spans, handoff_ring_open), or with
+        handoff_loads, handoff_ring_loads, handoff_ring_spans, handoff_ring_open,
+        handoff_ring_steps), or with
         `saved` those set back to it: a loop
         translated again (run_loop) drops what its aborted attempt recorded under the
         assumptions it refuted (a ring's bounds from a refuted induction variable)."""
         k = self.k
         if saved is not None:
             (k.handoff_cands, k.handoff_rings, k.handoff_loads, k.handoff_ring_loads,
-             k.gring_cands, k.gring_loads, k.handoff_ring_spans, k.handoff_ring_open) = saved  # fmt: skip
+             k.gring_cands, k.gring_loads, k.handoff_ring_spans, k.handoff_ring_open,
+             k.handoff_ring_steps) = saved  # fmt: skip
         return ({r: set(v) for r, v in k.handoff_cands.items()}, set(k.handoff_rings),
                 {r: set(v) for r, v in k.handoff_loads.items()},
                 {r: set(v) for r, v in k.handoff_ring_loads.items()},
                 {r: set(v) for r, v in k.gring_cands.items()},
                 {r: set(v) for r, v in k.gring_loads.items()},
                 {r: set(v) for r, v in k.handoff_ring_spans.items()},
-                {r: set(v) for r, v in k.handoff_ring_open.items()})  # fmt: skip
+                {r: set(v) for r, v in k.handoff_ring_open.items()},
+                dict(k.handoff_ring_steps))  # fmt: skip
 
     def _syntactic_step(self, node, reg: str) -> int | None:
         """c if the only instruction of the loop that writes `reg` is an unguarded
@@ -2469,6 +2475,26 @@ class Translator:
         inside = E.bin("and", E.cmp("sge", o, E.const(lo, 64)),
                        E.cmp("sle", o, E.const(hi - nbytes, 64)))  # fmt: skip
         self.assume(inside, what)
+
+    def _stride_assume(self, name: str, off, lo: int, what: str) -> None:
+        """For a strided ring channel `name` (Channels.steps: its elements the words lo + k
+        S only), a KIR assume (change 16) that the access of the channel at offset `off`
+        is one of its elements, (off - lo) a multiple of S, unless its form shows it (its
+        terms that are no multiples of S, _terms_mod, sum to lo modulo S): a dense offset
+        with an aligned constant may name a word between the elements, which belongs to no
+        put of the channel (an input where it does stops there, undecided). Nothing for any
+        other channel."""
+        step = getattr(self.k.handoffs, "steps", {}).get(name)
+        if not step:
+            return
+        off = E.resize(off, 32, False)
+        rest = _terms_mod(off, step)
+        if E.is_const(rest) and (rest[2] - lo) % step == 0:
+            return
+        d = E.bin("sub", E.ext(off, 64, True), E.const(lo, 64))
+        self.assume(E.cmp("eq", E.bin("srem", d, E.const(step, 64)), E.const(0, 64)),
+                    f"{what} of the handoff ring {name} is one of its elements, "
+                    f"{step} bytes apart")  # fmt: skip
 
     def iv_range(self, n: str):
         """Signed bounds of basic induction variable n (iv_steps) over its loop's trips, the
@@ -3990,7 +4016,7 @@ class Translator:
             return
         fp = self._footprint(a, nbytes)
         if handoffs:
-            self._handoff_clobber(i, self._handoff_footprint(a, nbytes))
+            self._handoff_clobber(i, self._handoff_footprint(a, nbytes), a, nbytes)
         if caps is None or fp == () or (self.forks > 1 and not remote):
             return
         if (fp is not None and fp[0] != "dyn" and self.k.capture_forwarded
@@ -4317,11 +4343,15 @@ class Translator:
                     if not ring[1]:
                         self._ring_assume(ring[0], lo, hi, 4,
                                           f"a put of the handoff ring {name} is one of its {n} elements")  # fmt: skip
+                    self._stride_assume(name, ring[0], lo, "a put")
                     return [
                         self._async_put_item(
                             name, E.resize(q, 32), cta, vals[0], self.loc()
                         )
                     ]
+                if getattr(self.k.handoffs, "steps", {}).get(name):
+                    self.fail(i, f"a put of several words into the strided handoff ring "
+                                 f"{name} (its elements are no adjacent words)")  # fmt: skip
                 return [self._async_put_item(name, w if n else None, cta, v, self.loc())
                         for w, v in enumerate(vals)]  # fmt: skip
         self._handoff_clobber(i, self._handoff_footprint(a, write_bytes(i.opcode)))
@@ -4387,6 +4417,14 @@ class Translator:
             self.k.handoff_cands.setdefault(rows, set()).add(self.hname)
             if ring is not None:
                 self.k.handoff_rings.add(ring)
+                got = self._ring_offset(i, r"st\.shared\.[bsu]32")
+                step = _ring_step(got[1]) if got is not None else None
+                if got is not None and step is not None:
+                    rest = _terms_mod(got[1], step)
+                    if not E.is_const(rest) or (rest[2] - ring[1]) % step:
+                        step = None  # (its words not lo + k S by its form)
+                old_step = self.k.handoff_ring_steps.get(ring, step)
+                self.k.handoff_ring_steps[ring] = step if old_step == step else None
         rec = self._record_put(i, maybe) if val is None else None
         if rec is not None:
             self.k.handoff_cands.setdefault(rec[0], set()).add(self.hname)
@@ -4413,13 +4451,14 @@ class Translator:
                     if not rb[2]:
                         self._ring_assume(ro[1], lo, hi, 4,
                                           f"a put of the handoff ring {name} is one of its {n} elements")  # fmt: skip
+                    self._stride_assume(name, ro[1], lo, "a put")
                     stmt["index"] = self.json(self._ring_index(i, lo))
                 self.emit(stmt)
                 return
         mem = next((x for x in i.operands if x[0] == "mem"), None)
         a = self.k.mem.address(self, mem) if mem is not None else None
         nb = 16 if i.opcode.startswith("stmatrix") else access_bytes(i.opcode)
-        self._handoff_clobber(i, self._handoff_footprint(a, nb))
+        self._handoff_clobber(i, self._handoff_footprint(a, nb), a, nb)
 
     def _unbounded_put(self, i) -> bool:
         """In the translation with channels: a 32-bit store of one value the same in every
@@ -4443,6 +4482,7 @@ class Translator:
         if idx is None:
             return False
         self._ring_assume(got[1], lo, hi, 4, f"a put of the handoff ring {name} is one of its {n} elements")  # fmt: skip
+        self._stride_assume(name, got[1], lo, "a put")
         self.emit({"op": "event", "ev": "handoff_put", "chan": name, "value": self.json(val),
                    "index": self.json(idx)})  # fmt: skip
         return True
@@ -4461,14 +4501,21 @@ class Translator:
             return fp
         return self._footprint(a, nbytes, self.iv_bounds)
 
-    def _handoff_clobber(self, i, fp) -> None:
+    def _handoff_clobber(self, i, fp, a=None, nb: int | None = None) -> None:
         """A shared write other than a handoff put, with footprint fp (_footprint), in the
         translation with channels: refused if it may touch a channel (fp None: any
         byte); one whose offsets have no static bounds (fp "dyn") gets a KIR assume per
-        channel of its region that its bytes miss it (change 16)."""
+        channel of its region that its bytes miss it (change 16). A ring channel with a
+        stage stride S (its elements the words lo + k S) is touched only where the write's
+        bytes at address `a` (nb per thread) may meet those words modulo S
+        (_misses_ring_words)."""
         if fp == ():
             return
+        steps = getattr(self.k.handoffs, "steps", {})
         for name, (region, lo, hi, _putter, _n) in (self.k.handoffs or {}).items():
+            if fp is not None and fp[0] == region and steps.get(name) \
+                    and self._misses_ring_words(a, nb, lo, steps[name]):  # fmt: skip
+                continue
             if fp is not None and fp[0] == "dyn":
                 if fp[1] == region:
                     o, n = E.ext(fp[2], 64, True), fp[3]
@@ -4481,6 +4528,43 @@ class Translator:
                 self.fail(
                     i, f"a shared write that may overwrite the handoff channel {name}"
                 )
+
+    def _misses_ring_words(self, a, nb: int | None, lo: int, step: int) -> bool:
+        """The write of nb bytes per thread at shared address `a` misses every word lo + k
+        step (a strided ring's elements) in every thread that may execute it: each thread's
+        offset, without its terms that are multiples of step (_terms_mod), has bounds no
+        more than step - nb wide, and its bytes modulo step miss [lo mod step, + 4).
+        False where that is not shown."""
+        from .mem import peel
+
+        if a is None or isinstance(a, Data) or nb is None or step % 4 or step <= 4:
+            return False
+        p = peel(a)
+        if p is None or p[0][2][:3] not in ("%s:", "%S:"):
+            return False
+        off = E.resize(p[1], 32, False)
+        if _has_elect(off):
+            return False
+        act = self.active(_any_elected(self.split_mask()[1]))
+        vals = [off]
+        if E.thread_varying(off):
+            if act is None:
+                act = list(range(32 * self.nw))
+            inst = self.instances(off)
+            vals = list({id(inst[t]): inst[t] for t in act}.values())
+        word = lo % step
+        for v in vals:
+            rest = _terms_mod(v, step)
+            b = None if rest is None else self.iv_bounds(rest) or bounds(rest)
+            if b is None or b[1] - b[0] + nb > step:
+                return False
+            r0 = b[0] % step
+            # the bytes [r0, r0 + width) modulo step, against the word [word, word + 4)
+            width = b[1] - b[0] + nb
+            for shift in (0, step):
+                if r0 < word + 4 + shift and word + shift < r0 + width:
+                    return False
+        return True
 
     def _handoff_load(self, i, mn: str) -> bool:
         """In the translation with channels: a 32-bit handoff load (_handoff_rows) under no
@@ -4636,9 +4720,14 @@ class Translator:
         bounds hold only for a non-negative dividend (not `exact`); False for any other
         record put (a write that may touch a channel: the caller's _handoff_clobber)."""
         (region, lo, hi), off, vals, exact = rec
+        steps = getattr(self.k.handoffs, "steps", {})
         for name, (cregion, clo, chi, putter, n) in (self.k.handoffs or {}).items():
             if (cregion, clo, chi) != (region, lo, hi) or putter != self.hname or not n:
                 continue
+            if steps.get(
+                name
+            ):  # a record's words are adjacent, a strided ring's are not
+                return False
             base = E.div_exact(E.bin("sub", off, E.const(lo, 32)), 4, self.slot_facts)
             if base is None:
                 return False
@@ -4684,6 +4773,7 @@ class Translator:
             r[0] != "reg" for r in regs
         ):
             return False
+        steps = getattr(handoffs, "steps", {})
         for name, (cregion, lo, hi, _putter, n) in handoffs.items():
             if (
                 not n
@@ -4691,6 +4781,8 @@ class Translator:
                 or not any(lo <= r[1] and r[2] <= hi for r in cands)
             ):
                 continue
+            if steps.get(name) and (words > 1 or (c - lo) % steps[name]):
+                continue  # words of another strided ring between its elements
             base = E.div_exact(E.bin("sub", off, E.const(lo, 32)), 4, self.slot_facts)
             if base is None:
                 return False
@@ -4731,12 +4823,15 @@ class Translator:
         an element of the ring (the load reads the ring only then; KIR change 16), which
         leaves an input where it is not undecided."""
         word = rows is not None and rows[2] - rows[1] == 4
+        steps = getattr(handoffs, "steps", {})
         for name, (region, lo, hi, _putter, n) in handoffs.items():
             got = ring if n and ring is not None else (rows if not n or word else None)
             if got is None or got[0] != region or not lo <= got[1] < hi:
                 continue
             if (got[1] - lo) % 4 or got[2] > hi:
                 continue
+            if steps.get(name) and (got[1] - lo) % steps[name]:
+                continue  # a word of another strided ring between its elements
             get = {"op": "event", "ev": "handoff_get", "chan": name}
             if n and ring is None:
                 get["index"] = self.json(E.const((got[1] - lo) // 4, 32))
@@ -4753,6 +4848,10 @@ class Translator:
                     inside,
                     f"a read of the handoff ring {name} is one of its {n} elements",
                 )
+                ro = self._ring_offset(i, r"ld\.shared\.[bsu]32")
+                if ro is None:
+                    return None
+                self._stride_assume(name, ro[1], lo, "a read")
                 get["index"] = self.json(idx)
             get["var"] = self.fresh("handoff")
             return get
@@ -4781,8 +4880,10 @@ class Translator:
             return None
         region, start = (span or load)[:2]
         end = span[2] if span is not None else None
+        steps = getattr(handoffs, "steps", {})
+        # (a strided ring's elements are no run of its bytes: never part of a chain)
         rings = sorted((lo, hi, name) for name, (r, lo, hi, _p, n) in handoffs.items()
-                       if n and r == region)  # fmt: skip
+                       if n and r == region and not steps.get(name))  # fmt: skip
         run = [x for x in rings if x[0] <= start < x[1]]
         while run and (nxt := next((x for x in rings if x[0] == run[-1][1]), None)):
             if end is not None and nxt[1] > end:
@@ -6249,6 +6350,49 @@ def _peek_names(p: str) -> tuple:
     _peek_flag)."""
     q = p.lstrip("%").replace("%", "_")
     return f"__peek_off_{q}", f"__peek_ph_{q}", f"__peek_src_{q}"
+
+
+def _ring_step(off):
+    """The stage stride of a ring offset `off`: the nested-product coefficient (sync._scale)
+    of its one non-constant top-level term (a stage index times the stride), a multiple of
+    4 above 4 (a ring of consecutive words has none); else None."""
+    from .sync import _scale
+
+    terms = [t for t in _sum_terms(off) if not E.is_const(t)]
+    k = _scale(terms[0]) if len(terms) == 1 else None
+    return k if k is not None and k > 4 and k % 4 == 0 else None
+
+
+def _sum_terms(e) -> list:
+    """The terms of e's top-level sum (nested adds flattened; a sub of a constant as its
+    negation)."""
+    if e[0] == "bin" and e[2] == "add":
+        return _sum_terms(e[3]) + _sum_terms(e[4])
+    if e[0] == "bin" and e[2] == "sub" and E.is_const(e[4]):
+        return _sum_terms(e[3]) + [E.const(-e[4][2], E.width(e))]
+    return [e]
+
+
+def _terms_mod(e, step: int):
+    """e without its top-level terms whose nested-product coefficient (sync._scale) is a
+    multiple of `step` (zero modulo step), as a sum; e itself where none is."""
+    from .sync import _scale
+
+    kept, dropped = [], False
+    for t in _sum_terms(e):
+        k = None if E.is_const(t) else _scale(t)
+        if k is not None and k % step == 0:
+            dropped = True
+        else:
+            kept.append(t)
+    if not dropped:
+        return e
+    if not kept:
+        return E.const(0, E.width(e))
+    out = kept[0]
+    for t in kept[1:]:
+        out = E.bin("add", out, t)
+    return out
 
 
 def _has_elect(e) -> bool:

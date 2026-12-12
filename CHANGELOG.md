@@ -1601,3 +1601,12 @@ First public release.
   the host packs right behind a tensor in the same allocation was a P0-1 FAIL
   (`tests/lean/storage_span.kir.json`, `tests/lean/kir_negative.py`, `tests/cute/test_core.py`
   `StorageSpanTest`).
+- PTX translation: handoff rings of a stage struct (each stage's fields a constant stride
+  after the last stage's, beside other data): a ring's elements are the words its stage
+  stride apart, so the fields are ring channels of their own, a load reads the field at its
+  residue, and a write beside them (per-lane data in the same stage) touches a field only
+  where its bytes may meet the field's words modulo the stride; a get or put whose offset is
+  not the field's word plus multiples of the stride by its form assumes it is one. Before,
+  the fields' rings overlapped as intervals and none was a channel
+  (`tests/ptx/test_handoffs.py` `Records.test_rings_of_a_stage_struct`,
+  `Records.test_strided_ring_accesses_assume_its_elements`).
