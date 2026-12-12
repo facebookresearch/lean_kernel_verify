@@ -205,7 +205,9 @@ before T, after phase g' - 1 >= g completed by its floor, whose happens-before c
 waits that returned before that issue, whose phases therefore completed correctly before T:
 a contradiction. A landing put in an earlier phase landed in its own (completed before T,
 correctly). So phase g received only landings put in it, and needs all of them (`TxOk`), so it
-received exactly those.
+received exactly those. P1-2 and P1-3 use a proven attribution (`landersProven`) the same way:
+a wait for phase k returns only after every landing put in a phase up to k there landed
+(StoreReuse.lean `landsCover`, `Core.landedByPhase`).
 
 Landing runs (`TxRec.count`). A loop's per-thread `complete_tx` (each thread of a warp group
 lands its own bytes on one slot, often of another CTA of the cluster) gives a lander many equal
@@ -1510,6 +1512,10 @@ def addTx (ps : Array TxPhase) (p expect landed : Int) (loc : Loc) : Array TxPha
   | some j => ps.modify j fun x => { x with expect := x.expect + expect, landed := x.landed + landed }
   | none => ps.push { phase := p, expect, landed, loc }
 
+/-- The phase a lander's landing `x` is put in (module doc, "Landers"): the phase after its
+floor, at most K + 1. -/
+def SlotLedger.landingPhase (L : SlotLedger) (x : TxRec) : Int := min (x.floor + 1) (L.completions + 1)
+
 /-- Attribute the slot's transaction bytes to phases under the share assignment `shares`
 (module doc, `SlotLedger.phaseOf`) and the landers' lower bounds (module doc, "Landers");
 nothing is attributed on a slot nobody waits on. -/
@@ -1522,7 +1528,7 @@ def SlotLedger.attributeWith (L : SlotLedger) (shares : Array Int) : SlotLedger 
     if rs.lander then
       -- a lander: the first phase its landing can complete (module doc)
       for x in rs.tx do
-        phases := addTx phases (min (x.floor + 1) (L.completions + 1)) 0 (x.bytes * x.count) x.loc
+        phases := addTx phases (L.landingPhase x) 0 (x.bytes * x.count) x.loc
       continue
     -- phase of the role's latest expect_tx (`some none`: unattributed)
     let mut cur : Option (Option Int) := none
@@ -1554,6 +1560,12 @@ def SlotLedger.TxOk (L : SlotLedger) : Prop :=
   (L.waited ≤ 0 → L.tmaBytes = 0) ∧ L.uncovered.size = 0 ∧ L.unattributed.size = 0
 
 instance (L : SlotLedger) : Decidable L.TxOk := by unfold SlotLedger.TxOk; infer_instance
+
+/-- The slot's lander attribution is proven (module doc, "Landers", "Landers across rounds"): it
+has a lander, its ledger converged and its transaction clauses hold under the attribution
+(`TxOk`), so every landing of a lander lands in the phase it is put in (`landingPhase`). -/
+def SlotLedger.landersProven (L : SlotLedger) : Bool :=
+  L.converged && L.roles.any (·.lander) && decide L.TxOk
 
 /-- `TxOk` fails under this attribution only through landers' bytes, whose phases are lower
 bounds (module doc, "Landers"): no clause of the slot's own roles fails, no byte is put in a

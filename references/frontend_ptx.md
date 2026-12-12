@@ -1204,10 +1204,13 @@ keeps it at the first message), so that every landing of the block lies before i
 with only the block's other landings between (`tma._later_landed`). A block one
 instruction copies through the elected lanes of several warps is one `tma_load` right
 after that instruction's landings (a P1 pass that splits the role per warp leaves each
-role part of the block's boxes: refused, as any incomplete block). A multicast load, one
-whose mbarrier is a select between arrays or one whose load computes the slot index only
-after the landing names none (P1-3 takes the order of such a landing with a generic access
-as undecided, U3, never a race: `specs.md` "P1-3"). A TMA store is one `bulk_store` per
+role part of the block's boxes: refused, as any incomplete block). Where the load computes
+the slot index only after the landing and only `let`s and `gload`s lie between the landing
+and the `let`s the index reads, the landing moves right after those `let`s
+(`bulk._past_lets`) and names the slot. A multicast load, one whose mbarrier is a select
+between arrays or one whose index is computed after another statement names none (P1-3
+takes the order of such a landing with a generic access as undecided, U3, never a race:
+`specs.md` "P1-3"). A TMA store is one `bulk_store` per
 message, with that message's source; where a P1 pass leaves a role only some messages of a
 block (TLX's epilogue: warps 0 and 1 each store one box of the block, and a thread-0 arrive
 splits warp 0 off), that role gets its messages' `bulk_store`s and no `tma_store` of the

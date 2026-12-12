@@ -21,7 +21,9 @@ every work item while the previous item's stores through it may still read it
 the issuing thread's own program order (`same_thread`); warp syncs (`warp_syncs`: an
 elected arrive after elect.sync, the lanes of a warp of a 2-warp role); a TMA load landing
 in a store source, completed through its mbarrier before the store or not (`landing`), also
-in a 2-CTA pair whose loads complete on the pair leader's mbarrier (`pair_chain`); a write
+in a 2-CTA pair whose loads complete on the pair leader's mbarrier (`pair_chain`); a lander's
+writes of a store source ordered before the store only by its TMA load's bytes
+(`lander_handoff`: with and without a warp sync before the load); a write
 after a wait that never returns in the lockstep model (`blocked`, U4; `blocked_cross`, a
 tensormap write in another CTA); an st.async into the other CTA's store source
 (`cluster_remote`); an `assume` that does not hold (`assume_stop`); a store source without static bounds whose
@@ -771,6 +773,54 @@ def landing():
                   tensors=[src])  # fmt: skip
 
 
+# ------------------------------------------------------------- a lander's handoff
+
+
+def lander_handoff():
+    """Role l (1 warp) per tile i of T waits `empty` (producer parity), its 32 lanes write
+    16 bytes each of the store source of tile i, [2048 + 512 i, +512), then its elected lane
+    issues a TMA load into [0, 1024) completing on `full`, which l neither arrives on nor
+    expects (a lander, Ledger.lean "Landers"). Role c (1 warp, every thread arrives) per tile
+    expects the 1024 bytes on `full` and arrives, waits for phase i + 1, stores the source of
+    tile i with its elected lane, waits `.read` for it and arrives on `empty`. Phase i + 1 of
+    `full` needs l's load i (its lander attribution holds), so l had issued it before c's
+    wait returned (landings carry order). MODE: 0 a warp sync of l between the writes and the
+    load (every lane passed the writes before the load: PASS); 1 none (the elected lane's
+    load shows only its own writes before the store: the other lanes' are ordered only in
+    the lock reading, undecided)."""
+    f = "lander_handoff.py"
+    i = var("i")
+    t = var("t")
+    src = b("add", c(2048), b("mul", i, c(512)))
+    lanes = for_("t", c(0), c(32), [write1(b("add", src, b("mul", t, c(16))), 16, f"{f}:4",
+                                           c(0), t)], f"{f}:4")  # fmt: skip
+    l_body = [
+        wait("empty", b("xor", b("and", i, c(1)), c(1)), f"{f}:3"),
+        lanes,
+        when(mode_is(0), [ev("warp_sync", f"{f}:5")], f"{f}:5"),
+        write1(c(0), 1024, f"{f}:6", c(0), async_=True, bar="full"),
+        ev("tma_load", f"{f}:6", desc="src", coords=[c(0)], bar="full", idx=c(0)),
+    ]
+    c_body = [
+        ev("expect_tx", f"{f}:11", bar="full", idx=c(0), bytes=c(1024)),
+        arrive("full", f"{f}:11"),
+        wait("full", b("and", i, c(1)), f"{f}:12"),
+        store(src, 512, f"{f}:13", kind="bulk"),
+        commit(f"{f}:13"),
+        bwait(0, True, f"{f}:14"),
+        arrive("empty", f"{f}:15"),
+    ]
+    desc = {"name": "src", "kind": "desc", "elem_bytes": 4, "shape": [c(256)],
+            "strides": [c(1)], "box": [256], "segments": None, "role": "input",
+            "metadata": False}  # fmt: skip
+    cons = role("c", 1, [for_("i", c(0), var("T"), c_body, f"{f}:10")])
+    cons["threads_per_issue"] = 32
+    roles = [role("l", 1, [for_("i", c(0), var("T"), l_body, f"{f}:2")]), cons]
+    inputs = [inp("warp_sync_3", MODE=0, T=3), inp("no_warp_sync_3", MODE=1, T=3)]
+    return kernel("lander_handoff", roles, inputs, ("MODE", "T"),
+                  barriers=(("full", 32), ("empty", 32)), tensors=[desc])  # fmt: skip
+
+
 # ------------------------------------------------------------- a pair's landings
 
 
@@ -912,7 +962,8 @@ def fixtures():
           every_lane("every_lane_tpi1", tpi=1), every_lane("every_lane_per_warp", per_warp=True),
           every_lane("every_lane_flag", tpi=1, every=True),
           every_lane_mixed(),
-          tmap_rebuild(), handoff(), same_thread(), warp_syncs(), landing(), pair_chain(),
+          tmap_rebuild(), handoff(), same_thread(), warp_syncs(), landing(), lander_handoff(),
+          pair_chain(),
           blocked(), blocked_cross(), cluster_remote(), assume_stop(), misses(),
           staging_lane0())  # fmt: skip
     return {k["kernel"]: k for k in ks}

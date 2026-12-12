@@ -45,6 +45,11 @@ misses          store_into_run             UNDECIDED
 misses          racy_into_run              FAIL
 peer_copy       read_after_wait            PASS
 peer_copy       read_before_wait           FAIL
+peer_rounds     fenced_2                   PASS
+peer_rounds     fenced_4                   PASS
+peer_rounds     unfenced_4                 FAIL
+peer_rounds     copies_ahead_4             FAIL
+peer_rounds     landing_runs_4             PASS
 block_messages  named_3                    PASS
 block_messages  unnamed_2                  UNDECIDED
 block_messages  named_after_load_2         UNDECIDED

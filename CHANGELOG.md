@@ -1207,3 +1207,15 @@ First public release.
   arguments (`capture._device_params`, `_direct_values`). Both were refused
   (`tests/ttgir/test_ptx_capture.py` `test_tuple_with_a_descriptor`,
   `test_bound_launcher_of_tuple_arguments`).
+- P1-2, P1-3: landings carry order on a slot whose lander attribution is proven (P0-4's
+  transaction clauses hold under it, `SlotLedger.landersProven`: each landing of a lander,
+  such as a peer CTA's shared::cluster copy, lands in the phase it is put in). A wait that
+  returned for phase k saw every landing put in phases 1..k land, so happens-before raises
+  each lander's `done` past them (`StoreReuse.landsCover`; a warp sync before the copy then
+  orders the role's other lanes), and P1-3 shows such a landing complete before a generic
+  access after that wait (`Core.landedByPhase`). Before, only the lock reading carried
+  these orders, so CTAs that exchange partial sums through a ring of receive slots had their
+  reads and the peers' copies into those slots ordered only in the lock reading (U1, U3:
+  undecided); a peer that issues later rounds' copies before its waits keeps the race (the
+  attribution does not hold; `tests/lean/p1_3` `peer_rounds`, `tests/lean/p1_2`
+  `lander_handoff`).

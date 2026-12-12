@@ -25,7 +25,9 @@ memory, at least one a write, conflict (A: an async-proxy landing, KIR `smem_wri
   fence): P1-2's landing test toward G's point (`landedAt`: the bytes of A's mbarrier slot
   show A's load complete before a wait that surely returned before G, every such wait tried),
   with the events that surely follow that wait's return computed from below
-  (`returnCutsLeast`), or
+  (`returnCutsLeast`), or that wait's phase bound reaching the phase A's landing is put in on
+  a slot whose lander attribution is proven (`Core.landedByPhase`: a lander's landing lands in
+  its phase, which completed before the wait returned), or
 - G happens before A is issued (`genBefore`) with a proxy fence F such that G happens before F
   and F before A (`fenced`), F ordering the shared memory of G's CTA (`.shared::cta` in that
   CTA; `.shared::cluster` or no state space anywhere in the cluster). F is a fence of every
@@ -497,8 +499,8 @@ def fenceCut (C : Ctx) (hb : Hb) (r cta : Nat) : Nat := Id.run do
   return 0
 
 /-- Per role `r'`, the position of its first wait on slot `si` that shows the landing of the
-load at position `t` of role `ar` complete (`landingWait`), the waits' results memoized in
-`memo`. -/
+load at position `t` of role `ar` complete (by its phase, `Core.landedByPhase`, or by the bytes
+that may land before its return, `landingWait`), the waits' byte results memoized in `memo`. -/
 def shownBy (C : Ctx) (si t ar : Nat) (memo : Std.HashMap (Nat × Nat) (Array Nat × Bool)) :
     Array (Nat × Nat) × Std.HashMap (Nat × Nat) (Array Nat × Bool) := Id.run do
   let mut memo := memo
@@ -507,6 +509,9 @@ def shownBy (C : Ctx) (si t ar : Nat) (memo : Std.HashMap (Nat × Nat) (Array Na
     for (s', xs) in C.ws[r']! do
       if s' != si then continue
       for (p, k) in xs do
+        if C.toCore.landedByPhase si t ar k then
+          out := out.push (r', p)
+          break
         let w ← match memo.get? (r', p) with
           | some w => pure w
           | none =>

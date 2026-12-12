@@ -30,7 +30,10 @@ with the `misses` the frontend gives them (`misses`); a Triton TMA block of two 
 one tma_load follows both landings, or a later landing that names no slot (`block_messages`);
 a 2-CTA response that a split consumer releases from one thread after a named barrier of its
 two roles (`named_release`: exact, none, not exact);
-a slot whose mbarrier is initialized again after its inval per tile (`reinit_slot`).
+a slot whose mbarrier is initialized again after its inval per tile (`reinit_slot`);
+a copy into the peer CTA (`peer_copy`); three CTAs exchanging partial sums through a ring of
+two receive slots, whose reuse only the landings' phases order (`peer_rounds`: fenced,
+unfenced, all copies issued ahead of the waits).
 """
 
 import sys
@@ -113,11 +116,11 @@ def fence(loc, warp=None, lane=None, cluster=False):
     return e
 
 
-def landing(off, nbytes, loc, bar="full", cta=None, warp=0):
+def landing(off, nbytes, loc, bar="full", cta=None, warp=0, idx=None):
     """The async-proxy landing of a copy issued by the elected lane of `warp`, completing on
-    `bar`[0] (with `cta`: that CTA's)."""
+    `bar`[idx] (idx 0 by default; with `cta`: that CTA's)."""
     e = ev("smem_write", loc, sym=SYM, offsets=splat(off), mask=None, bytes=nbytes,
-           warp=c(warp), proxy="async", bar=bar, idx=c(0))  # fmt: skip
+           warp=c(warp), proxy="async", bar=bar, idx=c(0) if idx is None else idx)  # fmt: skip
     e["async"] = True
     if cta is not None:
         e["cta"] = cta
@@ -181,7 +184,10 @@ def kernel(
         "grid": [c(grid), c(1), c(1)],
         "params": [{"name": p, "type": "i32"} for p in params],
         "tensors": [SRC],
-        "barriers": [{"name": n, "count": c(k), "num": c(1)} for n, k in barriers],
+        "barriers": [
+            {"name": x[0], "count": c(x[1]), "num": c(x[2] if len(x) > 2 else 1)}
+            for x in barriers
+        ],  # fmt: skip
         "roles": roles,
         "p1": ["P1-3"],
         "case": {"name": name, "inputs": inputs},
@@ -554,6 +560,61 @@ def peer_copy():
                   cluster=[2, 1, 1], barriers=(("full", 1),))  # fmt: skip
 
 
+# ------------------------------------------------------------- rounds of peer copies
+
+
+def peer_rounds():
+    """A 3-CTA cluster exchanging partial sums each round through a ring of two receive slots
+    (the pattern of `tests/lean/cluster_peer_rounds` `two_buffers`, P0-4 PASS). Role w (1 warp)
+    of each CTA, per round i of T, slot s = i % 2: a warp sync, then its elected lane copies
+    128 bytes into each peer's receive slot s, at [512 s + 128 r, +128) for its own rank r (a
+    shared::cluster bulk copy: an async-proxy landing naming the peer's `full`[s], whose load
+    is its complete_tx there), expects their 256 bytes on its own `full`[s] and arrives, waits
+    on it and reads its slot s [512 s, 512 s + 384). The landings of round i + 2 into slot s
+    follow the read of round i only through the bytes of the peers' waits for round i + 1,
+    which need this CTA's copies of round i + 1 (KIR: their phases, which the lander
+    attribution proves). MODE: 0 a proxy fence of every thread before each round's warp sync
+    (after the last round's read: PASS); 1 none (F1 from round 2 on); 2 as 0, but the copies
+    of all rounds come before the first wait (round i + 2's copy may overwrite slot s before
+    round i's read: the attribution does not hold, F2); 3 as 0, but each copy completes as 4
+    landings of 32 bytes in a row, as per-thread st.async do (a landing run, `TxRec.count` 4:
+    the waits order the copies of round i + 1 through the run's phase, `landsCover`, PASS)."""
+    f = "peer_rounds.py"
+    i = var("i")
+    rank = b("urem", {"e": "pid", "axis": 0, "w": 32}, c(3))
+    s = b("urem", i, c(2))
+    copies = [
+        when(mode_is(0, 2, 3), [fence(f"{f}:2")], f"{f}:2"),
+        ev("warp_sync", f"{f}:3"),
+    ]
+    for d in (1, 2):
+        peer = b("urem", b("add", rank, c(d)), c(3))
+        off = b("add", b("mul", s, c(512)), b("mul", rank, c(128)))
+        whole = ev("complete_tx", f"{f}:4", bar="full", idx=s, bytes=c(128), cta=peer)
+        run = for_("t", c(0), c(4), [ev("complete_tx", f"{f}:4", bar="full", idx=s, bytes=c(32), cta=peer)],
+                   f"{f}:4")  # fmt: skip
+        copies += [landing(off, 128, f"{f}:4", cta=peer, idx=s),
+                   if_(mode_is(3), [run], [whole], f"{f}:4")]  # fmt: skip
+    copies += [ev("expect_tx", f"{f}:5", bar="full", idx=s, bytes=c(256)),
+               {**arrive("full", f"{f}:5"), "idx": s}]  # fmt: skip
+    w = wait("full", b("and", b("udiv", i, c(2)), c(1)), f"{f}:6")
+    w["idx"] = s
+    reads = [w, read(f"{f}:7", n=32, step=12, base=b("mul", s, c(512)))]
+    T = var("T")
+    roles = [role("w", 1, [if_(mode_is(2), [for_("i", c(0), T, copies, f"{f}:1"),
+                                             for_("i", c(0), T, reads, f"{f}:6")],
+                               [for_("i", c(0), T, copies + reads, f"{f}:1")], f"{f}:1")])]  # fmt: skip
+    inputs = [
+        inp("fenced_2", grid=3, MODE=0, T=2),
+        inp("fenced_4", grid=3, MODE=0, T=4),
+        inp("unfenced_4", grid=3, MODE=1, T=4),
+        inp("copies_ahead_4", grid=3, MODE=2, T=4),
+        inp("landing_runs_4", grid=3, MODE=3, T=4),
+    ]
+    return kernel("peer_rounds", roles, inputs, ("MODE", "T"), grid=3, cluster=[3, 1, 1],
+                  barriers=(("full", 1, 2),))  # fmt: skip
+
+
 # ------------------------------------------------------------- a block of messages
 
 
@@ -700,7 +761,7 @@ def reinit_slot():
 
 def fixtures():
     ks = (slot_reuse(), write_store(), multicast(), remote_read(), lane_identity(), blocked(),
-          timed(), misses(), peer_copy(), block_messages(), named_release(), reinit_slot())  # fmt: skip
+          timed(), misses(), peer_copy(), peer_rounds(), block_messages(), named_release(), reinit_slot())  # fmt: skip
     return {k["kernel"]: k for k in ks}
 
 

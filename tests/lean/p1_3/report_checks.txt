@@ -21,3 +21,6 @@ misses (1 landing(s), 2 meeting shared bytes accessed outside the events)
 misses P1-3 is proved only if no such access meets those bytes
 block_messages P1: P1-3: 3 generic and 6 async-proxy shared-memory access(es) (6 landing(s)), 3 proxy fence(s), 0 unordered conflicting pair(s) (0 undecided)
 block_messages !F2: the generic read at block_messages.py:14
+peer_rounds P1: P1-3: 12 generic and 24 async-proxy shared-memory access(es) (24 landing(s)), 12 proxy fence(s), 0 unordered conflicting pair(s) (0 undecided)
+peer_rounds P1: P1-3: 12 generic and 24 async-proxy shared-memory access(es) (24 landing(s)), 0 proxy fence(s), 12 unordered conflicting pair(s) (0 undecided)
+peer_rounds !ordered (the landing complete before the generic access, or a proxy fence between them) only under the lockstep reading

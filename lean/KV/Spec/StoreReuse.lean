@@ -44,7 +44,12 @@ role that may precede the wait's return (`may`, the
 arrivals of its events before `returnCuts`' cut, from which every event surely follows the
 return: no slack): then all of those arrivals happened, each event's from every thread, so
 every thread issued the last of those events and passed what precedes it in its program order.
-Otherwise the KIR does not say which threads issued the arrivals. A named barrier whose
+Otherwise the KIR does not say which threads issued the arrivals. Landings carry order: on a
+slot whose lander attribution is proven (`SlotLedger.landersProven`: Ledger.lean "Landers",
+"Landers across rounds"; each landing of a lander lands in the phase it is put in,
+`landingPhase`), phase k completed only after every landing put in phases 1..k landed, so a
+wait that returned for phase k raises each lander's `done` past its last such landing
+(`landsCover`), never its `all` (one thread issues a copy). A named barrier whose
 participants all use bar.sync with one count, their threads summing to it or its count the
 CTA's thread count (KIR `cta_threads`: every thread of the CTA takes part, idle warps the KIR
 has no role for included), or whose count changes per phase in a pattern every participant
@@ -199,6 +204,8 @@ structure Core where
   ws : WaitsBySlot
   /-- Per ledger slot, its `TxIndex` (`landingWait`). -/
   ix : Array TxIndex
+  /-- Per ledger slot, its lander attribution is proven (`SlotLedger.landersProven`). -/
+  proven : Array Bool
   sizes : Array Nat
   /-- Per role, the trace positions of its warp syncs (ascending). -/
   wsyncs : Array (Array Nat)
@@ -260,10 +267,21 @@ def loadsCoverLock (L : SlotLedger) (rs : RoleSlot) (k : Int) : Nat := Id.run do
         if acc * K ≥ kk * total then return last
   return last
 
+/-- Landings carry order (module doc): the trace position after the last landing of the lander
+`rs` on the proven slot `L` that phases 1..k need (put in a phase up to k, bytes > 0); 0 if
+none. A landing run (`TxRec.count`, Ledger.lean module doc, "Landing runs") goes to one phase
+and counts whole, as in `loadsCoverLock`: its span holds only this role's landings on the slot,
+so the position after its last landing orders the same accesses as the one after its first. -/
+def landsCover (L : SlotLedger) (rs : RoleSlot) (k : Int) : Nat :=
+  rs.tx.foldl (init := 0) fun q x =>
+    if x.load && 0 < x.bytes && L.landingPhase x ≤ k then max q (x.pos + x.count) else q
+
 /-- Grow `h` to a fixpoint over the waits inside its `done` prefixes (module doc; `everyAt r p`:
-every thread of role `r` issues its arrive at trace position `p`; P1-2: `Ctx.every`, role by role). -/
+every thread of role `r` issues its arrive at trace position `p`; P1-2: `Ctx.every`, role by role;
+`proven`: per ledger slot, `SlotLedger.landersProven`). -/
 def saturate (named : Array NamedSlot) (exact : Array Bool) (ledger : Array SlotLedger) (everyAt : Nat → Nat → Bool)
-    (waits : Array (Array PWait)) (lockstep : Bool) (h : Hb) (applied : Array Nat) : Hb × Array Nat :=
+    (proven : Array Bool) (waits : Array (Array PWait)) (lockstep : Bool) (h : Hb) (applied : Array Nat) :
+    Hb × Array Nat :=
   saturateWith (·.done) (fun h (_, isNamed, s, k, may) => Id.run do
     let mut done := h.done
     let mut all := h.all
@@ -291,6 +309,13 @@ def saturate (named : Array NamedSlot) (exact : Array Bool) (ledger : Array Slot
         -- (the arrive event at `one - 1` holds the last of them)
         if lockstep || (everyAt rs.role (one - 1) && may.size == l.roles.size && may[j]! ≤ m) then
           all := all.modify rs.role (max · one)
+      -- landings carry order (module doc): phases 1..k of a proven slot received every landing
+      -- put in them, so each was issued before the wait returned
+      if 0 < k && proven[s]! then
+        for rs in l.roles do
+          if rs.lander then
+            let q := landsCover l rs k
+            if q > 0 then done := done.modify rs.role (max · q)
       if lockstep then
         -- bytes carry order (module doc, "Lock reading"): the loads that brought the
         -- bytes of phases 1..k were issued before the wait returned
@@ -304,9 +329,10 @@ def saturate (named : Array NamedSlot) (exact : Array Bool) (ledger : Array Slot
 /-- Per role in `wanted`, the closures before a point of the role after k of its waits,
 k = 0 .. its waits (incrementally: each starts from the one before; `closuresWith`). -/
 def closures (named : Array NamedSlot) (exact : Array Bool) (ledger : Array SlotLedger) (everyAt : Nat → Nat → Bool)
-    (waits : Array (Array PWait)) (lockstep : Bool) (wanted : Array Bool) : Array (Array Hb) :=
+    (proven : Array Bool) (waits : Array (Array PWait)) (lockstep : Bool) (wanted : Array Bool) : Array (Array Hb) :=
   closuresWith { done := Array.replicate waits.size 0, all := Array.replicate waits.size 0 }
-    (fun h r p applied => saturate named exact ledger everyAt waits lockstep { h with done := h.done.modify r (max · p) } applied)
+    (fun h r p applied =>
+      saturate named exact ledger everyAt proven waits lockstep { h with done := h.done.modify r (max · p) } applied)
     waits wanted
 
 /-- The closure before position `q` of role `r`: after the role's waits before `q`. -/
@@ -430,11 +456,12 @@ def Core.build (cl : ClusterTrace) (croles : Array RoleTrace) (L : Array SlotLed
   let (named', exact') := (named ++ wslots, exact ++ wslots.map fun _ => true)
   let mbar := waitBounds L n (·.minPhase)
   let waits := mergedWaits L sizes nwaits mbar keep
+  let proven := L.map (·.landersProven)
   { pid := cl.cid, roles := croles, ledger := L, named, exact, waits, ws := WaitsBySlot.of mbar, ix := L.map (·.txIndex),
-    sizes, wsyncs, blocked := blockedWaits L, firstBlocked := firstBlockedOf L sizes,
-    sound := closures named' exact' L everyAt waits false wanted,
+    proven, sizes, wsyncs, blocked := blockedWaits L, firstBlocked := firstBlockedOf L sizes,
+    sound := closures named' exact' L everyAt proven waits false wanted,
     lock := Thunk.mk fun _ =>
-      closures named' exact' L everyAt (mergedWaits L sizes nwaits (waitBounds L n (·.lockPhase))) true wanted }
+      closures named' exact' L everyAt proven (mergedWaits L sizes nwaits (waitBounds L n (·.lockPhase))) true wanted }
 
 /-- The P1-2 view of cluster `cl` with its P1 ledger `L` (`kroles`: the kernel's roles). -/
 def build (cl : ClusterTrace) (L : Array SlotLedger) (kroles : Array Role) (ctaThreads : Option Nat) : Ctx :=
@@ -565,6 +592,15 @@ def Core.landingWaits (C : Core) (si : Nat) (hb : Hb) : Array (Nat × Nat × Int
 
 /-- `Core.landingWaits` of P1-2's view (`hb`: the closure before the store). -/
 def landingWaits (C : Ctx) (si : Nat) (hb : Hb) : Array (Nat × Nat × Int) := C.toCore.landingWaits si hb
+
+/-- The landing whose load is at position `t` of role `xrole` on ledger slot `si` completed before
+a wait on that slot returned for phase `k` (P1-3's landing test, ProxyFence.lean `shownBy`): a
+lander's landing of bytes on a slot whose lander attribution is proven, put in a phase up to `k`
+(the phase completed only after every landing put in it landed). -/
+def Core.landedByPhase (C : Core) (si t xrole : Nat) (k : Int) : Bool :=
+  let L := C.ledger[si]!
+  C.proven[si]! && (L.roles.find? (·.role == xrole)).any fun rs =>
+    rs.lander && (rs.tx.find? (·.pos == t)).any fun x => x.load && 0 < x.bytes && L.landingPhase x ≤ k
 
 /-- The landing of role `xrole` whose load is `load` (`Core.landingLoad`) completed before the
 point at position `q` of role `r` under the closures `H` (module doc, "Landings"): its load may

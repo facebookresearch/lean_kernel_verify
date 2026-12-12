@@ -1106,7 +1106,16 @@ phase k its k-th warp sync; not reported or counted with the named barriers), wh
 raises the role's `all` in every role's closure, also through its arrives (an elected
 lane's arrive after `elect.sync` shows that every lane passed what precedes the
 `elect.sync`, its `wait_group` included). In a role of several warps a warp sync orders
-the lanes of each warp, not the warps. A write of another fixed lane of t's warp that
+the lanes of each warp, not the warps. Landings carry order too: on a slot whose lander
+attribution is proven (section "P0-4": every landing of a lander lands in the phase it is
+put in), a wait that returned for phase k saw every landing put in phases 1..k land, so its
+issuing thread had issued it before: that raises the lander role's `done` past its last such
+landing (`StoreReuse.landsCover`; never `all`, as one thread issues a copy; in a role of one
+warp a warp sync before the copy then raises `all` as above), as the ledger's own floors use
+it (`Ledger.lean`, "Landers across rounds"). E.g. a peer CTA's next copy into a buffer
+follows this CTA's reads of it when the peer issued it after a wait that needed this CTA's
+later copy (`tests/lean/p1_3` `peer_rounds`), or a role that only loads into a slot another
+role arms wrote a store source before its load (`tests/lean/p1_2` `lander_handoff`). A write of another fixed lane of t's warp that
 t's program order would order, with no warp sync between, is undecided (U2), not a FAIL:
 a warp-synchronizing instruction the KIR does not keep (`shfl.sync`, `vote.sync`,
 `redux.sync`, `match.sync`) may order it.
@@ -1266,7 +1275,15 @@ same CTA's shared memory (an `smem_write` with `proxy` `"async"`, A's landing; o
   more bytes than its phases surely hold. The positions that surely follow that return are computed from
   below (`ProxyFence.returnCutsLeast`, a least fixpoint, sound by induction over time) rather
   than P1-2's `returnCuts`, which cannot show a multicast landing complete when the
-  consumers of two CTAs release one slot. A role passes its k-th bar.sync of an exact named
+  consumers of two CTAs release one slot. Also a landing of a lander (a role whose only
+  events on the slot are landings: a peer CTA's copy, a multicast destination) on a slot
+  whose lander attribution is proven (section "P0-4", the clauses holding under it:
+  `SlotLedger.landersProven`) is complete before the return of a wait on that slot whose
+  phase bound is at least the phase the landing is put in (`Core.landedByPhase`): that
+  phase completed only after every landing put in it landed. E.g. CTAs exchanging partial
+  sums through a ring of receive slots, where a peer may already have copied a later round
+  into another slot, so the bytes the waits see do not tell which copies landed
+  (`tests/lean/p1_3` `peer_rounds`). A role passes its k-th bar.sync of an exact named
   barrier there only once every participant reached its own k-th bar.sync (a role released by
   another role's thread after their common bar.sync, TLX's `clc_consumer`, cannot fall a
   phase behind its releaser). A landing of a multicast load names the slot of
