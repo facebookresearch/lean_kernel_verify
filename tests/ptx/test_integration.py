@@ -740,7 +740,12 @@ class MetadataProblems(unittest.TestCase):
 
     def test_problems(self):
         self.assertIsNone(self.problem())
-        self.assertEqual(self.problem(storage_offset=1), "metadata tensor m is a view")
+        # a view: its recorded contents are its elements, read from its data pointer
+        self.assertIsNone(self.problem(storage_offset=3))
+        self.assertIn("metadata tensor m has strides [2]",
+                      self.problem(storage_offset=3, strides=[2]))  # fmt: skip
+        self.assertIn("shares storage with o",
+                      self.problem(storage_offset=3, storage=[60, 76]))  # fmt: skip
         self.assertIn("metadata tensor m has strides [2]", self.problem(strides=[2]))
         writer = [{"launch": 0, "kernel": "w", "param": "out"}]
         self.assertIn("metadata tensor m may hold data that launch 0 of w (argument out)",

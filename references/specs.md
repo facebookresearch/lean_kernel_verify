@@ -627,9 +627,9 @@ data the pass classifies as uniform:
    does not make every tensor a possible store target; tensors are told apart by name:
    that no other tensor argument shares the storage of a written tensor is **assumed**,
    only metadata tensors are checked for it). Where the dump recorded the
-   tensor's contents (a 1-D contiguous integer tensor that is no view, holds no stale
-   data and shares no storage with a written tensor) the load is exact, a metadata `load`
-   Lean evaluates on each input's contents, as in the P0 translation (the same trust:
+   tensor's contents (a 1-D contiguous integer tensor, a view included, that holds no
+   stale data and shares no storage with a written tensor) the load is exact, a metadata
+   `load` Lean evaluates on each input's contents, as in the P0 translation (the same trust:
    the recorded contents are what the kernel reads); then loops bounded by such data are
    exact and Lean counts their passes;
 3. shared-memory data at a uniform address (a weak `ld.shared`, a generic load of a

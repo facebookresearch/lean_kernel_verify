@@ -663,7 +663,8 @@ module and unsupported constructs it has its own rules and refusals (`frontend_p
   or (per input) one whose storage overlaps a written tensor's or a written
   descriptor's base, is refused: its recorded contents are not what the kernel reads.
 * Metadata layout: contents are recorded in index order and `load` indices are element
-  offsets, so a metadata tensor must be contiguous (stride 1) at storage offset 0, with
+  offsets from the tensor's data pointer, so a metadata tensor must be contiguous (stride
+  1; a view at a storage offset too, whose recorded contents are its own elements), with
   recorded contents (integer tensors of at most 65536 elements).
 * TMA descriptor extents: Layer 2 checks TMA accesses against the descriptor's extents
   (TMA clips there), so per input every in-extent element of a host descriptor, and of

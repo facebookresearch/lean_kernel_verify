@@ -2942,13 +2942,14 @@ def _metadata_problem(name: str, launch: dict, written: set) -> str | None:
     """Why tensor `name` of a launch cannot be a metadata tensor of it, whose contents in
     the KIR are the recorded ones (`metadata tensor <name> ...`; _input's KirError puts the
     input first), or None. The checks need nothing but the launch and the kernel's write
-    set `written`, so a pass can make them before it translates (build_nb)."""
+    set `written`, so a pass can make them before it translates (build_nb). A view (a
+    storage offset) is one too: its recorded contents are its own elements in index order,
+    which the kernel reads at element offsets from its data pointer (the argument it
+    gets); the storage check below covers the rest of its storage."""
     snap = launch["args"]
     rec = snap[name]
     if "values" not in rec:
         return f"metadata tensor {name} contents were not recorded"
-    if rec["storage_offset"] != 0:
-        return f"metadata tensor {name} is a view"
     if rec["shape"][0] > 1 and rec["strides"] != [1]:
         return (
             f"metadata tensor {name} has strides {rec['strides']}: its "

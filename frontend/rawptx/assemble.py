@@ -166,8 +166,8 @@ def views_as_allocations(launches: list) -> list:
     contents the dump recorded, row-major contiguous) given as an allocation of its own:
     storage offset 0, its storage the bytes of its elements. Its recorded contents are its
     elements in index order, which are the element offsets a load computes from the
-    pointer the host passed (its data_ptr), so a metadata `load` of them is exact (the
-    TTGIR to_kir refuses views as metadata, `metadata tensor X is a view`); an access
+    pointer the host passed (its data_ptr), so a metadata `load` of them is exact (as the
+    TTGIR to_kir takes a view, _metadata_problem, judging its whole storage); an access
     outside its elements is outside the tensor (P0-1), and only a written tensor whose
     bytes overlap its elements shares its storage."""
     import copy  # noqa: PLC0415

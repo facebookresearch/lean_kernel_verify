@@ -1082,3 +1082,11 @@ First public release.
   not decided, or, where the consumers put a handoff channel, the KIR was refused as "a role
   that puts handoff channels after a role that puts relay slots" (`tests/lean/gsync`
   `relay_chain`, `tests/lean/handoff_relay`).
+- TLX/Triton translations (both, and the P0-6 pass): a metadata tensor may be a view (a
+  1-D contiguous integer tensor at a storage offset, e.g. a slice of a range's offsets):
+  its recorded contents are its own elements in index order, which the kernel reads at
+  element offsets from its data pointer, so its loads are exact metadata `load`s as any
+  metadata tensor's (the storage it shares with a written tensor is still judged whole).
+  Before, `metadata tensor X is a view` refused the input in the P0 translation, and the
+  P0-6 pass took its loads as uniform data, whose loops it translated by classes
+  (`tests/ptx/test_integration.py` `MetadataProblems`).

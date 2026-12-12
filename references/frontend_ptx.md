@@ -1351,8 +1351,9 @@ the named barriers and the values that decide them.
   A weak integer load of a 1-D tensor whose contents the dump recorded and the kernel
   never writes is an exact metadata `load` (mem.py, as in the P0 translation): the TTGIR
   hook declares such tensors with their `<t>.shape.0`/`<t>.stride.0` params and
-  `_input`'s checks (`_metadata_problem`: recorded, no view, contiguous, not stale, no
-  storage shared with a written tensor; none for an input whose contents the case gives,
+  `_input`'s checks (`_metadata_problem`: recorded, contiguous (a view too: its recorded
+  contents are its own elements, read from its data pointer), not stale, no storage
+  shared with a written tensor; none for an input whose contents the case gives,
   `metadata_contents`), the CuTe hook as flat buffers of `<t>.nb_len`
   elements (every launch recorded the contents or the case gives them,
   `metadata_contents`; 1-D contiguous, no storage shared with a written tensor). Both make
