@@ -192,6 +192,20 @@ def landedAgrees (seed : Nat) : Bool :=
 
 #guard (List.range 40).all fun seed => landedAgrees seed
 
+/-- `StoreReuse.Core.landedByPhase` is `Core.landingPhaseOf`'s phase compared with the bound
+(P1-3's `shownBy` looks the phase up once per landing), on the synthetic slot ledgers of `seed`
+with the landings' floors varied, for every role, landing position and bound, the slots proven
+or not. -/
+def landingPhaseAgrees (seed : Nat) : Bool :=
+  let Ls := (slotsOf 3 10 2 seed).1.map fun l =>
+    { l with roles := l.roles.map fun rs => { rs with tx := rs.tx.map fun x => { x with floor := (x.pos % 4 : Nat) } } }
+  [true, false].all fun pr =>
+    let C : StoreReuse.Core := { (default : StoreReuse.Core) with ledger := Ls, proven := Ls.map fun _ => pr }
+    (List.range Ls.size).all fun si => (List.range 4).all fun r => (List.range 16).all fun t =>
+      (List.range 7).all fun k => C.landedByPhase si t r k == (C.landingPhaseOf si t r).any (· ≤ (k : Int))
+
+#guard (List.range 40).all landingPhaseAgrees
+
 /-! ## The P1 closures
 
 `TmemReuse.closuresScc` (one value per wait, all roles at once) against the reference

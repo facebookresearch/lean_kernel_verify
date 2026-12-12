@@ -672,6 +672,17 @@ def Core.landedByPhase (C : Core) (si t xrole : Nat) (k : Int) : Bool :=
   C.proven[si]! && (L.roles.find? (·.role == xrole)).any fun rs =>
     rs.lander && (rs.tx.find? (·.pos == t)).any fun x => x.load && 0 < x.bytes && L.landingPhase x ≤ k
 
+/-- The phase that landing is put in, if `Core.landedByPhase` can show it (on a proven slot, a
+lander's landing of bytes): `C.landedByPhase si t xrole k` is `(C.landingPhaseOf si t xrole).any
+(· ≤ k)`, without scanning the slot's records for each `k`. -/
+def Core.landingPhaseOf (C : Core) (si t xrole : Nat) : Option Int := Id.run do
+  let L := C.ledger[si]!
+  if !C.proven[si]! then return none
+  let some rs := L.roles.find? (·.role == xrole) | return none
+  if !rs.lander then return none
+  let some x := rs.tx.find? (·.pos == t) | return none
+  return if x.load && 0 < x.bytes then some (L.landingPhase x) else none
+
 /-- The landing of role `xrole` whose load is `load` (`Core.landingLoad`) completed before the
 point at position `q` of role `r` under the closures `H` (module doc, "Landings"): its load may
 land before the return of a wait on that slot that surely returned before the point (the last

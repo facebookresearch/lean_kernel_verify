@@ -549,17 +549,20 @@ def fenceCut (C : Ctx) (hb : Hb) (r cta : Nat) : Nat := Id.run do
 
 /-- Per role `r'`, the position of its first wait on slot `si` that shows the landing of the
 load at position `t` of role `ar` complete (by its phase, `Core.landedByPhase`, or by the bytes
-that may land before its return, `landingWait`), the waits' byte results memoized in `memo`. -/
+that may land before its return, `landingWait`), the waits' byte results memoized in `memo`. The
+landing's phase is looked up once (`Core.landingPhaseOf`; `ref`: `Core.landedByPhase` at each
+wait, the reference). -/
 def shownBy (C : Ctx) (si t ar : Nat) (memo : Std.HashMap (Nat × Nat) (Array Nat × Bool))
-    (least : Std.HashMap (Nat × Nat) (Array Nat) := {}) :
+    (least : Std.HashMap (Nat × Nat) (Array Nat) := {}) (ref : Bool := false) :
     Array (Nat × Nat) × Std.HashMap (Nat × Nat) (Array Nat × Bool) := Id.run do
   let mut memo := memo
   let mut out := #[]
+  let phase := C.toCore.landingPhaseOf si t ar
   for r' in [0:C.ws.size] do
     for (s', xs) in C.ws[r']! do
       if s' != si then continue
       for (p, k) in xs do
-        if C.toCore.landedByPhase si t ar k then
+        if (if ref then C.toCore.landedByPhase si t ar k else phase.any (· ≤ k)) then
           out := out.push (r', p)
           break
         let w ← match memo.get? (r', p) with
@@ -709,7 +712,8 @@ def pairs (C : Ctx) : Array (Nat × Nat × PairKind) := Id.run do
 
 /-- `C` with each landing's `shown` (`shownBy`), the waits' results shared over the landings; the
 cuts from below of every wait on a landing's slot computed per role in one chain
-(`returnCutsLeastChain`, the roles in parallel; `ref`: one `returnCutsLeast` per wait). -/
+(`returnCutsLeastChain`, the roles in parallel; `ref`: one `returnCutsLeast` per wait, and
+`shownBy`'s reference). -/
 def withShown (C : Ctx) (ref : Bool := false) : Ctx := Id.run do
   let slots : Std.HashSet Nat := C.asys.foldl (init := {}) fun s a =>
     match landingLoadOf C a with
@@ -726,7 +730,7 @@ def withShown (C : Ctx) (ref : Bool := false) : Ctx := Id.run do
   for a in C.asys do
     match landingLoadOf C a with
     | some (si, t) =>
-      let (sw, memo') := shownBy C si t a.role memo least
+      let (sw, memo') := shownBy C si t a.role memo least ref
       memo := memo'
       asys := asys.push { a with shown := sw }
     | none => asys := asys.push a
