@@ -117,7 +117,7 @@ The first run builds `lean/KV` and its native library `libKV.so` in
 (`LKV_LEAN_BUILD` overrides the directory). Lean evaluates independent parts of an input
 (cluster ledgers, pair searches) in parallel tasks on `LKV_LEAN_THREADS` threads (`lkv.py`:
 the CPUs divided by `--jobs`, at least 2), and the CTAs in runs of consecutive CTAs, each in a
-thread of its own (at most 64). `pipeline_ok`
+thread of its own (at most 16). `pipeline_ok`
 passes every spec; `floor_tile_tail` launches `N // 64` programs of 64 rows, so for
 N = 100 and N = 40 the rows after the last full tile are never written:
 

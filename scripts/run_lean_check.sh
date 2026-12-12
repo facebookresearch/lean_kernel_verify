@@ -17,7 +17,7 @@
 # thread pool: LKV_LEAN_THREADS threads (default min(8, CPUs); scripts/lkv.py sets it to its
 # CPUs divided by the Lean files it runs at a time), unless the args give -j. Without -j, lean
 # would start one worker thread per CPU in every process. The CTAs go in runs of consecutive
-# CTAs, each in a thread of its own outside the pool (at most 64; Eval.lean `evalAll`).
+# CTAs, each in a thread of its own outside the pool (at most 16; Eval.lean `evalAll`).
 set -euo pipefail
 
 if [[ $# -lt 1 ]]; then

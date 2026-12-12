@@ -190,7 +190,7 @@ UNDECIDED; an instruction without a row of the PTX op table is an error, ERROR).
   searches in parallel Lean tasks (`parMap`, proved equal to `Array.map`;
   `scripts/run_lean_check.sh` gives lean `LKV_LEAN_THREADS` threads, which `lkv.py` sets to
   its CPUs divided by `--jobs`, at least 2). The evaluation runs its CTAs in runs of
-  consecutive CTAs (at most 64), each in a thread of its own, outside that bound
+  consecutive CTAs (at most 16), each in a thread of its own, outside that bound
   (`parMapDedicated`, proved equal to `Array.map`), on its own copy of the host (`Host.copy`,
   proved equal to the host): in lean's worker pool only a few of its tasks ran at once, and
   threads that read one host contend for the reference counts of its objects. The barrier ledger (`Ledger.lean`) computes what

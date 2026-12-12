@@ -2533,10 +2533,12 @@ def evalCtas (h : Host) (order : List Nat) (lo hi : Nat) : Array (Except EvalErr
   let h := h.copy
   (Array.range (hi - lo)).map fun j => evalCta h order (lo + j)
 
-/-- The runs `[lo, hi)` of consecutive CTAs of an `n`-CTA grid that `evalAll`'s tasks evaluate:
-at most 64, in order, covering `[0, n)`. -/
+/-- The runs `[lo, hi)` of consecutive CTAs of an `n`-CTA grid that `evalAll`'s threads
+evaluate: at most 16, in order, covering `[0, n)`. The threads are outside lean's pool (its
+`LKV_LEAN_THREADS` do not bound them), and the cursor certificate evaluates up to 16 nodes at
+once (KV/Cursors.lean `chunkSize`), each with runs of its own. -/
 def ctaRuns (n : Nat) : Array (Nat × Nat) :=
-  let size := (n + 63) / 64
+  let size := (n + 15) / 16
   (Array.range ((n + size - 1) / size)).map fun j => (j * size, min n ((j + 1) * size))
 
 /-- Every CTA of the grid (x-fastest order), each CTA's roles in `order`, in parallel threads
