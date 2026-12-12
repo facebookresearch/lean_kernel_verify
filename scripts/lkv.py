@@ -41,8 +41,12 @@ check  the Layer-2 half of `run` on existing KIR files (e.g. tests/lean fixtures
        (`<variant>.in<i>.lean`) and one `<variant>.lean` for a smaller KIR or a KIR with one
        input (--lean-files input|kir: per input or per KIR for all), all reading the KIR's
        data files, and run --jobs Lean files at a time (default min(8, CPUs)), over the
-       inputs of every KIR; a variant's Lean seconds are its files' sum, and a Lean error or
-       timeout of one of its files is the variant's. A KIR with representative claims also
+       inputs of every KIR; a variant's Lean seconds are its files' sum. A Lean error or
+       timeout of one of its files is an ERROR of that file's inputs only (report.json
+       `lean_errors`; the report names them with the error, e.g. "Lean timed out after
+       S s"): its other files' inputs keep their verdicts, as each file checks its own
+       inputs; a variant none of whose files checks (one with one file) is `lean_error`.
+       A KIR with representative claims also
        gets `<variant>.cert.lean`, its certificate commands (ticket, cursor) for all inputs,
        run beside the others: a timeout or failure of that file leaves the inputs not
        certified (their PASSes UNDECIDED, as on any uncertified input) and never touches
@@ -959,13 +963,14 @@ def run_lean(k, src, lean_dir, stem, group, split, timeout, threads, slots, cert
     `<stem>.in<i>.lean`; the data files `<stem>.*.lkvd` are written already), lean with `threads`
     threads once one of `slots` is free. Returns its inputs' results (`parse_lean`, with the
     certificate lines of `cert`, the future of `run_certs`, if any) or the error, its output,
-    its seconds and its Lean file."""
+    its seconds, its Lean file and the names of its inputs."""
     lean = lean_dir / (f"{stem}.in{group[0]}.lean" if split else f"{stem}.lean")
     lean.write_text(emit_lean.emit(k, src, data=stem, inputs=group, certs="none"))
     sub = {
         **k,
         "case": {**k["case"], "inputs": [k["case"]["inputs"][i] for i in group]},
     }
+    names = [i.get("name") for i in sub["case"]["inputs"]]
     with slots:
         start = time.time()
         try:
@@ -977,11 +982,16 @@ def run_lean(k, src, lean_dir, stem, group, split, timeout, threads, slots, cert
                 env=dict(os.environ, LKV_LEAN_THREADS=str(threads)),
             )
         except subprocess.TimeoutExpired:
-            return {"error": f"Lean timed out after {timeout} s", "lean": lean}
+            return {
+                "error": f"Lean timed out after {timeout} s",
+                "lean": lean,
+                "names": names,
+            }
         seconds = time.time() - start
     out = lean.with_suffix(".out")
     out.write_text(r.stdout + r.stderr)
-    res = {"lean": lean, "out": out, "seconds": seconds, "stdout": r.stdout}
+    res = {"lean": lean, "out": out, "seconds": seconds, "stdout": r.stdout,
+           "names": names}  # fmt: skip
     certs = ""
     if cert is not None:
         res["cert"] = cert.result()
@@ -1031,8 +1041,10 @@ def check_kir(
     path, lean_dir, sources, timeout, threads=2, lean_files="auto", slots=None
 ):
     """Validate, emit and check one KIR file (`run_inputs`). Returns its report entry: the
-    inputs' results in case order, the sum of its Lean files' seconds; a Lean error or timeout
-    of one of its files is the variant's (`lean_error`), as it was of its one file."""
+    inputs' results in case order, the sum of its Lean files' seconds. A Lean error or timeout
+    of one of its files is an ERROR of that file's inputs only (`lean_errors`: their names and
+    the error); the inputs of its other files keep their verdicts, as each file checks its own
+    inputs. A variant none of whose files checks is `lean_error`, as is one with one file."""
     entry = {"variant": variant_name(path), "kir": str(path)}
     k = json.loads(path.read_text())
     entry.update(
@@ -1070,16 +1082,22 @@ def check_kir(
     if cert := next((x["cert"] for x in runs if "cert" in x), None):
         entry.update(cert_lean=str(cert["lean"]), cert_seconds=round(cert.get("seconds", 0.0), 1),
                      **({"cert_output": str(cert["out"])} if "out" in cert else {}))  # fmt: skip
-    if failed := next((x for x in runs if "error" in x), None):
-        return dict(entry, status="lean_error", error=failed["error"])
-    inputs = [inp for x in runs for inp in x["inputs"]]
+    failed = [x for x in runs if "error" in x]
+    if len(failed) == len(runs):
+        return dict(entry, status="lean_error", error=failed[0]["error"])
+    checked = [x for x in runs if "error" not in x]
+    if failed:
+        entry["lean_errors"] = [
+            {"inputs": x["names"], "error": x["error"]} for x in failed
+        ]
+    inputs = [inp for x in checked for inp in x["inputs"]]
     resolve_locs(inputs, sources)
     if entry[
         "nb"
     ]:  # P0-6 verdicts that rest on the warp-ahead reading (specs.md "P0-6")
         held = re.findall(
             r"(\d+) arrival\(s\) held under the warp-ahead reading",
-            "".join(x["stdout"] for x in runs),
+            "".join(x["stdout"] for x in checked),
         )
         entry["nb_held"] = max((int(x) for x in held), default=0)
     return dict(entry, status="checked", inputs=inputs)
@@ -1131,6 +1149,11 @@ def layer2(kirs, out, sources, jobs, timeout, lean_files="auto"):
                 if e["status"] == "checked"
                 else e["status"]
             )
+            if bad := e.get("lean_errors"):
+                state += (
+                    f"; {sum(len(g['inputs']) for g in bad)} input(s) not checked "
+                    f"({bad[0]['error']})"
+                )
             log(
                 f"lean {n}/{len(kirs)} {e['variant']}: {state} ({e.get('seconds', '-')} s)"
             )
@@ -1165,6 +1188,10 @@ def merge_witness(results):
                 f"its witness KIR did not check: {e.get('error', e['status'])}"
             )
             continue
+        if e.get("lean_errors"):
+            base["nb_witness_why"] = "its witness KIR did not check on " + "; ".join(
+                f"{', '.join(g['inputs'])}: {g['error']}" for g in e["lean_errors"]
+            )
         if base["status"] == "checked":
             _adopt_witness(base, e)
     return out
@@ -1282,7 +1309,9 @@ def no_verdicts(report, labels):
     for a construct the frontend refuses by design (kind "gap"; a P1 entry: status
     "refused"); a P1 entry not applicable or not checked has no outcome. `inputs` names the
     inputs that launched the variant, if the frontend says; every spec of each of them has
-    the variant's outcome."""
+    the variant's outcome. A checked KIR some of whose Lean files did not finish
+    (`lean_errors`, check_kir) gives one ERROR record per such file, of its inputs only
+    (`part` true)."""
     out = []
     for key, entries, prefix, failed, refused, part_labels in parts():
         out += [
@@ -1296,6 +1325,20 @@ def no_verdicts(report, labels):
             }
             for v in report.get(key, [])
             if v["status"] != "checked"
+        ]
+        out += [
+            {
+                "variant": v["variant"],
+                "kernel": v.get("kernel"),
+                "inputs": g["inputs"],
+                "why": f"{prefix}lean_error: {g['error']}",
+                "outcome": "ERROR",
+                "labels": spec_labels(v),
+                "part": True,
+            }
+            for v in report.get(key, [])
+            if v["status"] == "checked"
+            for g in v.get("lean_errors", [])
         ]
         for x in report.get(entries, []):
             if part_labels is None and x["status"] not in ("refused", "error"):
@@ -1371,6 +1414,25 @@ def names(us):
     return ", ".join(code(u["variant"]) for u in us)
 
 
+def failed_names(us):
+    """The variants of the ERROR records `us` (no_verdicts), each once; one that failed on
+    some of its inputs only (records with `part`) with those inputs."""
+    by = defaultdict(list)
+    for u in us:
+        by[u["variant"]].append(u)
+    out = []
+    for v, rs in by.items():
+        part = (
+            [i for r in rs for i in r["inputs"]]
+            if all(r.get("part") for r in rs)
+            else []
+        )
+        out.append(
+            code(v) + (f" (inputs {', '.join(map(code, part))})" if part else "")
+        )
+    return len(by), ", ".join(out)
+
+
 def reasons(prefix, variants, no_verdicts, counts):
     """{outcome: report lines} of one part of a run (P0, or with `prefix` P0-6 or one P1
     spec): its failures (ERROR) always, its certain violations and known limits only if
@@ -1379,6 +1441,7 @@ def reasons(prefix, variants, no_verdicts, counts):
     errs, gaps = (
         [u for u in no_verdicts if u["outcome"] == o] for o in ("ERROR", "UNDECIDED")
     )
+    n_failed, failed = failed_names(errs)
     lines = {
         "FAIL": [
             (fails, f"{sum(fails.values())} certain violation(s) ({per_spec(fails)})"),
@@ -1391,7 +1454,7 @@ def reasons(prefix, variants, no_verdicts, counts):
         "ERROR": [
             (
                 errs,
-                f"{len(errs)} variant(s) that failed to translate or check: {names(errs)}",
+                f"{n_failed} variant(s) that failed to translate or check: {failed}",
             ),
             (
                 evals["unexpected"],
@@ -1820,9 +1883,11 @@ def md_variants(report):
         ]
         for v in report["variants"]:
             flags = ", ".join(k for k, b in v.get("flags", {}).items() if b)
+            late = sum(len(g["inputs"]) for g in v.get("lean_errors", []))
             out.append(
                 f"| {code(v['variant'])} | {v.get('kernel')} | {flags} "
-                f"| {len(v.get('inputs', []))} | {v.get('seconds', '-')} |"
+                f"| {len(v.get('inputs', []))}{f' (+{late} not checked)' if late else ''} "
+                f"| {v.get('seconds', '-')} |"
             )
         if report.get("not_tensors"):
             out += [

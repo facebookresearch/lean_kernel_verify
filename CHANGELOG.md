@@ -6,6 +6,13 @@ All notable changes to this project are documented in this file.
 
 First public release.
 
+- `lkv.py`: a Lean file of a KIR checked one file per input (`--lean-files`, by default from
+  64 KiB on) that fails or times out is an ERROR of its inputs only. The inputs of the KIR's
+  other files keep their verdicts, PASS and FAIL; the variant's report entry lists the files
+  that did not check (`lean_errors`: their inputs and the error, e.g. "Lean timed out after
+  S s"), and the report names those inputs. Before, one file's timeout made every input of
+  the KIR an ERROR, dropping the verdicts of the inputs that finished. A variant none of
+  whose files checks stays `lean_error`.
 - PTX translation: a wait whose slot is the signed remainder of a sum of two loop counters
   without bounds (LLVM's running count: a loop's counter plus the trips of the loops before
   it) now gets its `wait_reach` bound (`kir.md` change 37). The bound took each counter in

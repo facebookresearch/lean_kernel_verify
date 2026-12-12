@@ -1703,6 +1703,88 @@ class EndToEnd(unittest.TestCase):
         self.assertIn("cursor certificate: the certificate file timed out after 600 s",
                       late["inputs"][0]["specs"]["P0-1"]["counterexamples"][-1]["msg"])  # fmt: skip
 
+    def test_a_timed_out_input_keeps_the_other_inputs_verdicts(self):
+        # One Lean file per input (--lean-files input; auto for a KIR of SPLIT_BYTES): a
+        # timeout of one file is an ERROR of its input only (`lean_errors`); the inputs of the
+        # other files keep their verdicts, a PASS and a certain FAIL here, which decides the
+        # outcome. A variant none of whose files checks stays `lean_error`.
+        real = subprocess.run
+
+        def times_out(*stems):
+            def run(cmd, *args, **kw):
+                if str(cmd[-1]).endswith(stems):
+                    raise subprocess.TimeoutExpired(cmd, kw.get("timeout"))
+                return real(cmd, *args, **kw)
+
+            return run
+
+        fixture = SKILL / "tests/lean/i32_offset_overflow.kir.json"
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / fixture.name
+            path.write_text(fixture.read_text())
+
+            def check():
+                return lkv_py.check_kir(
+                    path, Path(d), lkv_py.Sources(None), 600, lean_files="input"
+                )
+
+            ok = check()
+            with mock.patch.object(lkv_py.subprocess, "run", times_out(".in1.lean")):
+                late = check()
+            with mock.patch.object(
+                lkv_py.subprocess, "run", times_out(".in1.lean", ".in2.lean")
+            ):
+                two = check()
+            with mock.patch.object(lkv_py.subprocess, "run", times_out(".lean")):
+                none = check()
+            out = Path(d) / "out"
+            out.mkdir()
+            report = {"case": "unit", "host_rejected": [], "frontend_failures": [],
+                      "variants": [late]}  # fmt: skip
+            with mock.patch.object(lkv_py, "NB_NOT_CHECKED", []), \
+                    mock.patch.object(lkv_py, "P1_NOT_CHECKED", []):  # fmt: skip
+                status = lkv_py.write_report(report, out)
+            md = (out / "report.md").read_text()
+        names = ["fits", "wraps", "wraps_in_bounds"]
+        self.assertEqual([i["name"] for i in ok["inputs"]], names)
+        self.assertEqual(late["status"], "checked")
+        self.assertEqual(late["inputs"], [ok["inputs"][0], ok["inputs"][2]])
+        self.assertEqual(
+            late["lean_errors"],
+            [{"inputs": ["wraps"], "error": "Lean timed out after 600 s"}],
+        )
+        p01 = {i["name"]: i["specs"]["P0-1"]["outcome"] for i in late["inputs"]}
+        self.assertEqual(p01, {"fits": "PASS", "wraps_in_bounds": "FAIL"})
+        self.assertEqual((none["status"], none["error"]),
+                         ("lean_error", "Lean timed out after 600 s"))  # fmt: skip
+        # two files of one variant that did not check: one variant, both inputs named
+        self.assertEqual(
+            lkv_py.result({"variants": [two], "host_rejected": [], "frontend_failures": []})["error"],
+            ["1 variant(s) that failed to translate or check: `i32_offset_overflow` "
+             "(inputs `wraps`, `wraps_in_bounds`)"],
+        )  # fmt: skip
+        self.assertEqual(status, 1)
+        self.assertEqual(
+            {o: report["totals"]["P0-1"][o] for o in lkv_py.OUTCOMES},
+            {"PASS": 1, "FAIL": 1, "ERROR": 1, "UNDECIDED": 0},
+        )
+        self.assertEqual(
+            report["result"]["error"],
+            ["1 variant(s) that failed to translate or check: `i32_offset_overflow` "
+             "(inputs `wraps`)"],
+        )  # fmt: skip
+        self.assertIn(
+            "- `i32_offset_overflow` (inputs `wraps`): lean_error: Lean timed out after "
+            "600 s",
+            md,
+        )
+        kernel = json.loads(fixture.read_text())["kernel"]
+        self.assertIn(
+            f"| {kernel} | `wraps` | " + " | ".join(["**ERROR** (1/1)"] * 5) + " |", md
+        )
+        self.assertIn(f"| {kernel} | `fits` | " + " | ".join(["PASS"] * 5) + " |", md)
+        self.assertIn("| 2 (+1 not checked) |", md)
+
     def test_lean_fixtures(self):
         fixtures = sorted(str(p) for p in (SKILL / "tests/lean").glob("*.kir.json"))
         report = lkv("check", "lean_fixtures", *fixtures, "--name", "lean_fixtures")

@@ -122,7 +122,8 @@ python3 -I $S/scripts/lkv.py check K.kir.json... --out DIR   # Layer 2 alone on 
   `LKV_LEAN_THREADS` threads, default max(2, CPUs // N)), `--lean-files auto|input|kir` (one
   Lean file per case input of a KIR of at least 64 KiB and one per smaller KIR, the default;
   per input; per KIR),
-  `--timeout S` (per Lean file, default 3600; the certificate commands of a KIR with
+  `--timeout S` (per Lean file, default 3600: a timeout is an ERROR of that file's inputs
+  only, the others keep their verdicts; the certificate commands of a KIR with
   representative claims run in a file of their own, whose timeout only leaves its inputs not
   certified), `--src DIR` (default: the case's
   `src_root` / `source.src`), `--frontend ptx|legacy` (the Layer-1 translation: `ptx`

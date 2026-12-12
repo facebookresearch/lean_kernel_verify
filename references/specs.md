@@ -1814,8 +1814,13 @@ KIRs in `.nb`, and an all-preferred cluster geometry of a TTGIR variant adds
 `@cluster<x>x<y>x<z>` to the spec), `flags` the variant's flag values,
 `input_names` the inputs of its KIR. `status` is `checked`
 (with `inputs`, `lean`, `lean_output`, `seconds`), `invalid_kir`, or `lean_error` (Lean
-failed or timed out, or its output does not agree with itself); the last two carry
-`error`, and every spec of each of `input_names` is an ERROR. An entry of `inputs` is
+failed or timed out, or its output does not agree with itself, in every Lean file of the
+KIR); the last two carry `error`, and every spec of each of `input_names` is an ERROR. A
+checked variant some of whose Lean files (one per input of a large KIR, `lkv.py
+--lean-files`) failed or timed out also carries `lean_errors`, `[{inputs, error}]` per
+such file: `inputs` lacks those inputs, and every spec of each of them is an ERROR (a
+variant without verdicts on them, with `error` as the reason); the other inputs keep
+their verdicts. An entry of `inputs` is
 `{name, eval_error, eval_kind, specs}`: `eval_error` is null or the error that stopped
 the input's evaluation, `eval_kind` its kind (`kernel`, `limit` or `unexpected`;
 "Evaluation errors"). `specs` maps each label (`P0-1`..`P0-5`, and `P0-7` in a run
