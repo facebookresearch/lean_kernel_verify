@@ -19,10 +19,15 @@ two writers with different values, without a barrier, with one of part of the ro
 whose id is also used with an arrive, another count or (with the role's count) by
 another role, with another write between the store and the load or before the store in
 its epoch, a write after the load in its epoch, a load across two elements, a strong
-load, a store in a loop read after it, an asynchronous write (cp.async) or an mbarrier
-array over the bytes, or another role's write of them; a write of another role whose
-offsets have no static bounds keeps the exchange under a KIR assume that it misses the
-bytes.
+load, a store in a loop read after it, an asynchronous write (cp.async of floating-point
+data) or an mbarrier array over the bytes, or another role's write of them; a write of
+another role whose offsets have no static bounds keeps the exchange under a KIR assume
+that it misses the bytes. cp.async copies of integer tensor elements are writes of their
+values that land at the wait_group (wait_all) covering their group, zeros under
+ignore-src; no value without the wait, with the group not waited for, a wait before the
+commit, without a barrier for another thread, a write of the bytes while the copy is in
+flight; a copy in flight at the end of a loop trip whose bytes the next trip writes
+refuses the variant.
 """
 
 import sys
@@ -183,13 +188,18 @@ class Exchange(unittest.TestCase):
                 [(t ^ 1) + N for t in range(128)])  # fmt: skip
 
     def test_asynchronous_writes_and_mbarriers(self) -> None:
-        # a cp.async landing in the bytes may land at any time: anywhere in the role
+        # a cp.async of floating-point data (not followed: cp_async) landing in the bytes
+        # may land at any time: anywhere in the role
         one = "    setp.eq.u32 %p3, %r1, 0;\n"
         cp = "    @%p3 cp.async.ca.shared.global [%r5+8], [%rd1], 4;\n"
         use = USE.replace("    ret;\n", "")
-        self.refused(PRE + one + STORE + BAR + LOAD + use + BAR + cp + "    ret;\n")
+        self.refused(PRE + one + STORE + BAR + LOAD + use + BAR + cp + "    ret;\n",
+                     floats=("x",))  # fmt: skip
         cp_far = cp.replace("[%r5+8]", "[%r5+1024]")
         self.ok(PRE + one + STORE + BAR + LOAD + use + BAR + cp_far + "    ret;\n",
+                [(t ^ 1) + N for t in range(128)], floats=("x",))  # fmt: skip
+        # one of integer elements is followed: issued after the reads, it misses them
+        self.ok(PRE + one + STORE + BAR + LOAD + use + BAR + cp + "    ret;\n",
                 [(t ^ 1) + N for t in range(128)])  # fmt: skip
         # an mbarrier object over the bytes
         init = "    @%p3 mbarrier.init.shared::cta.b64 [%r5+8], 1;\n"
@@ -358,6 +368,224 @@ SPLIT = (
     ret;
 """
 )
+
+
+# thread t copies element t of the metadata tensor m into smem + 4t (cp.async); after
+# the group lands (CP_SYNC) and a barrier, it reads smem + 4(t ^ 1) and stores x at it
+CP_PRE = """
+    mov.u32 %r1, %tid.x;
+    ld.param.u64 %rd1, [k_param_0];
+    ld.param.u64 %rd4, [k_param_1];
+    ld.param.b32 %r2, [k_param_2];
+    mov.u32 %r5, smem;
+    shl.b32 %r4, %r1, 2;
+    add.s32 %r6, %r5, %r4;
+    xor.b32 %r7, %r1, 1;
+    shl.b32 %r8, %r7, 2;
+    add.s32 %r9, %r5, %r8;
+    mul.wide.u32 %rd5, %r1, 4;
+    add.s64 %rd6, %rd4, %rd5;
+"""
+CP = "    cp.async.ca.shared.global [%r6], [%rd6], 4;\n"
+CP_SYNC = "    cp.async.commit_group;\n    cp.async.wait_group 0;\n"
+META = {"m": {i: 3 * i + 1 for i in range(128)}}
+
+
+class CpAsync(unittest.TestCase):
+    """cp.async copies of tensor elements into shared memory (xchg.cp_async)."""
+
+    def run_cp(self, body: str, **kw):
+        return run(CP_PRE + body, ptrs=("x", "m"), **kw)
+
+    def stores(self, f) -> list:
+        return sorted(
+            o for t in evaluate(f, {"n": N}, META) if t[0] == "gstore" for o in t[2]
+        )
+
+    def test_landed_copies(self) -> None:
+        # the group lands at its wait_group 0 (or a wait_all): m[t ^ 1] after the barrier
+        for sync in (CP_SYNC, "    cp.async.wait_all;\n",
+                     "    cp.async.commit_group;\n" + CP_SYNC):  # fmt: skip
+            with self.subTest(sync=sync):
+                f = self.run_cp(CP + sync + BAR + LOAD + USE)
+                self.assertEqual((f.refusals, kir_errors(f)), ([], []))
+                self.assertEqual(
+                    self.stores(f), sorted(3 * (t ^ 1) + 1 for t in range(128))
+                )
+        # ignore-src (threads 64..): the copy writes zeros
+        ign = "    setp.ge.u32 %p7, %r1, 64;\n" + CP.replace(", 4;", ", 4, %p7;")
+        f = self.run_cp(ign + CP_SYNC + BAR + LOAD + USE)
+        self.assertEqual((f.refusals, kir_errors(f)), ([], []))
+        self.assertEqual(self.stores(f),
+                         sorted(3 * (t ^ 1) + 1 if (t ^ 1) < 64 else 0 for t in range(128)))  # fmt: skip
+
+    def test_copies_that_give_no_value(self) -> None:
+        cases = {
+            "no wait": CP + BAR,
+            "the group not waited for": CP + "    cp.async.commit_group;\n"
+            "    cp.async.wait_group 1;\n" + BAR,
+            "no barrier after the wait": CP + CP_SYNC,
+            "a wait before the commit": CP + "    cp.async.wait_group 0;\n"
+            "    cp.async.commit_group;\n" + BAR,
+            # the copying thread stores the bytes while its copy is in flight (either may
+            # land last), or thread t ^ 1 does after a barrier
+            "a write that races the copy": CP
+            + "    st.shared.b32 [%r6], %r1;\n"
+            + CP_SYNC
+            + BAR,
+            "another thread's write while in flight": CP
+            + BAR
+            + "    st.shared.b32 [%r9], %r1;\n"
+            + CP_SYNC
+            + BAR,
+            # thread 33 stores thread 0's bytes before thread 0 issues its copy, with no
+            # barrier between them: either may land last
+            "another thread's write before the copy": "    setp.eq.u32 %p3, %r1, 33;\n"
+            "    mov.u32 %r30, 100000;\n    @%p3 st.shared.b32 [%r5], %r30;\n"
+            + CP
+            + BAR
+            + CP_SYNC
+            + BAR,
+        }
+        for what, body in cases.items():
+            with self.subTest(what):
+                self.assertIn(REFUSED, refusal(self.run_cp(body + LOAD + USE)))
+        # floating-point elements: an asynchronous write, unordered
+        f = self.run_cp(CP + CP_SYNC + BAR + LOAD + USE, floats=("m",))
+        self.assertIn("data value", refusal(f))
+        # 1- and 2-byte elements (no KIR `load` of their width): unknown bytes
+        for eb, ld in ((1, "u8"), (2, "u16")):
+            with self.subTest(elem_bytes=eb):
+                f = self.run_cp(CP + CP_SYNC + BAR + LOAD.replace("b32", ld) + USE,
+                                elem={"m": eb})  # fmt: skip
+                self.assertIn("data value from ld.shared." + ld, refusal(f))
+                self.assertNotIn("ExprError", refusal(f))
+
+    def test_rules_each_case_pins(self) -> None:
+        # inputs on which a weaker rule gives a value (review killers): the copy's
+        # bytes give none (refused at their use) where its landing or its value depends on
+        # something the model does not follow
+        u = "    setp.eq.u32 %p3, %r1, 33;\n"
+        arms = "    setp.gt.u32 %p8, %r2, 3;\n    @%p8 bra $T;\n    bra.uni $J;\n$T:\n"
+        store7 = "    mov.u32 %r31, 7;\n    st.shared.b32 [%r6], %r31;\n"
+        refused = {
+            # an If arm commits an extra group, then wait_group 1
+            "commit in one arm": CP + "    cp.async.commit_group;\n" + arms
+            + "    cp.async.commit_group;\n$J:\n    cp.async.wait_group 1;\n" + BAR,
+            # a copy issued in one If arm (either), then the thread's store
+            "copy in one arm": arms + CP + "$J:\n" + store7 + BAR,
+            "copy in the other arm": "    setp.gt.u32 %p8, %r2, 3;\n    @%p8 bra $T;\n"
+            + CP + "    bra.uni $J;\n$T:\n    mov.u32 %r32, 0;\n$J:\n" + store7 + BAR,
+            # the wait under tid < 64 only
+            "partial wait": CP + "    cp.async.commit_group;\n    setp.lt.u32 %p7, %r1, 64;\n"
+            "    @%p7 cp.async.wait_group 0;\n" + BAR,
+            # in flight across a trial translation of a data branch that writes
+            "trial write": CP + "    ld.shared.b32 %r40, [%r5+3000];\n    setp.ne.s32 %p8, %r40, 0;\n"
+            "    @%p8 bra $T;\n    bra.uni $J;\n$T:\n    atom.shared.add.u32 %r41, [%r5+4], 1;\n$J:\n"
+            + BAR + "    cp.async.wait_all;\n" + BAR,
+            # thread 33 writes thread 32's bytes while its copy is in flight: a store, an
+            # atomic, a store at a data address
+            "store in flight": CP + u + "    mov.u32 %r31, 100000;\n"
+            "    @%p3 st.shared.b32 [%r5+128], %r31;\n" + BAR + CP_SYNC + BAR,
+            "atomic in flight": CP + u + "    @%p3 atom.shared.add.u32 %r41, [%r5+128], 1;\n"
+            + BAR + CP_SYNC + BAR,
+            "unknown write in flight": CP + "    ld.volatile.global.b32 %r40, [%rd4];\n"
+            "    and.b32 %r41, %r40, 508;\n    add.s32 %r42, %r5, %r41;\n" + u
+            + "    @%p3 st.shared.b32 [%r42], %r1;\n" + BAR + CP_SYNC + BAR,
+            # a copy only some threads issue, by a predicate on a parameter
+            "runtime issuers": store7 + BAR + "    setp.lt.u32 %p7, %r1, %r2;\n"
+            "    @%p7 cp.async.ca.shared.global [%r6], [%rd6], 4;\n" + CP_SYNC + BAR,
+            # issued before a loop, landed in its body, which overwrites after its read
+            "landed in a loop body": (
+                CP + "    mov.u32 %r20, 0;\n$L:\n    cp.async.wait_all;\n" + BAR + LOAD
+                + "    mul.wide.s32 %rd2, %r10, 4;\n    add.s64 %rd3, %rd1, %rd2;\n"
+                "    st.global.b32 [%rd3], %r1;\n" + BAR + store7
+                + "    add.s32 %r20, %r20, 1;\n    setp.lt.u32 %p9, %r20, %r2;\n"
+                "    @%p9 bra $L;\n    ret;\n"
+            ),
+        }  # fmt: skip
+        for what, body in refused.items():
+            with self.subTest(what):
+                text = body if body.endswith("ret;\n") else body + LOAD + USE
+                self.assertIn(REFUSED, refusal(self.run_cp(text)))
+        # a copy under a data predicate: refused at its predicate
+        data = (store7 + BAR + "    ld.volatile.global.b32 %r40, [%rd4];\n"
+                "    setp.ne.s32 %p7, %r40, 0;\n"
+                "    @%p7 cp.async.ca.shared.global [%r6], [%rd6], 4;\n" + CP_SYNC + BAR)  # fmt: skip
+        self.assertIn(
+            "reaches the predicate of an event", refusal(self.run_cp(data + LOAD + USE))
+        )
+        # src-size 0 for threads >= 64: zeros there
+        zfill = ("    setp.lt.u32 %p7, %r1, 64;\n    selp.b32 %r33, 4, 0, %p7;\n"
+                 "    cp.async.ca.shared.global [%r6], [%rd6], 4, %r33;\n")  # fmt: skip
+        f = self.run_cp(zfill + CP_SYNC + BAR + LOAD + USE)
+        self.assertEqual((f.refusals, kir_errors(f)), ([], []))
+        self.assertEqual(self.stores(f),
+                         sorted(3 * (t ^ 1) + 1 if (t ^ 1) < 64 else 0 for t in range(128)))  # fmt: skip
+        # copies of no known group (the arms commit differently), wait_all lands them all:
+        # the thread's store after it gives 7
+        f = self.run_cp(CP + arms + "    cp.async.commit_group;\n$J:\n    cp.async.wait_all;\n"
+                        + store7 + BAR + LOAD + USE)  # fmt: skip
+        self.assertEqual((f.refusals, kir_errors(f)), ([], []))
+        self.assertEqual(self.stores(f), [7] * 128)
+        # a copy from a sync tensor (another CTA may write it while the kernel runs)
+        f = self.run_cp(CP + CP_SYNC + BAR + LOAD + USE, gsync=True, sync_tensors=["m"])
+        self.assertTrue(f.refusals)
+        self.assertNotIn("TRANSLATED", refusal(f))
+
+    def test_in_flight_across_trips(self) -> None:
+        # a copy left in flight at the end of a trip, whose bytes the next trip reads
+        # through the model (thread t ^ 1's copy, read before any wait): refused
+        loop = """    mov.u32 %r20, 0;
+$CL:
+    bar.sync 0;
+    ld.shared.b32 %r21, [%r9];
+    bar.sync 0;
+    cp.async.ca.shared.global [%r6], [%rd6], 4;
+    add.s32 %r20, %r20, 1;
+    setp.lt.u32 %p9, %r20, %r2;
+    @%p9 bra $CL;
+"""
+        self.assertIn("a cp.async copy in flight from the previous trip",
+                      refusal(self.run_cp(loop + CP_SYNC + BAR + LOAD + USE)))  # fmt: skip
+        # whose bytes the next trip only writes (a store, then the copy again): a race no
+        # read of the body takes; after the loop the bytes are unknown
+        writes = """    mov.u32 %r20, 0;
+$CL:
+    st.shared.b32 [%r6], %r1;
+    cp.async.ca.shared.global [%r6], [%rd6], 4;
+    add.s32 %r20, %r20, 1;
+    setp.lt.u32 %p9, %r20, %r2;
+    @%p9 bra $CL;
+"""
+        self.assertIn(
+            REFUSED, refusal(self.run_cp(writes + CP_SYNC + BAR + LOAD + USE))
+        )
+        # each trip waits for the previous trip's copy before issuing the next one into
+        # bytes no exchange reads: translated, the exchange before the loop kept
+        prefetch = """
+    add.s32 %r3, %r1, %r2;
+    st.shared.b32 [%r6], %r3;
+    bar.sync 0;
+    ld.shared.b32 %r10, [%r9];
+    mul.wide.s32 %rd2, %r10, 4;
+    add.s64 %rd3, %rd1, %rd2;
+    st.global.b32 [%rd3], %r1;
+    mov.u32 %r20, 0;
+$CL:
+    cp.async.wait_group 0;
+    bar.sync 0;
+    cp.async.ca.shared.global [%r6+2048], [%rd6], 4;
+    cp.async.commit_group;
+    add.s32 %r20, %r20, 1;
+    setp.lt.u32 %p9, %r20, %r2;
+    @%p9 bra $CL;
+    cp.async.wait_all;
+    ret;
+"""
+        f = self.run_cp(prefetch)
+        self.assertEqual((f.refusals, kir_errors(f)), ([], []))
+        self.assertEqual(self.stores(f), sorted((t ^ 1) + N for t in range(128)))
 
 
 class OtherRoles(unittest.TestCase):

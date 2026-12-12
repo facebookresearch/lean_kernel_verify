@@ -1291,3 +1291,16 @@ First public release.
   (the parts of a split role, a warp-specialize fork barrier) is quiet when every role those
   syncs release, from the released instance on, is quiet too (`lockstepBar`, `claimQuiet` in
   Eval.lean; `tests/lean/gsync` `cluster_tickets_parts`, `cluster_tickets`).
+- PTX translation, exchanges: a `cp.async` of integer tensor elements into shared memory, by
+  every thread that may run it at a constant offset in each, is a write of the elements'
+  values (`load(T, [index])`, 0 under ignore-src) that lands at the thread's
+  `cp.async.wait_group` covering its group (or `cp.async.wait_all`); read back through an
+  exchange after the wait and a barrier, the values are known (the tensor becomes metadata
+  where they reach a root), unless another thread wrote those bytes since the last barrier
+  (no value). Until it lands its bytes are unknown and a write of them races it; a copy in
+  flight across a loop trip whose bytes the body reads through the model refuses the
+  variant, and another role's exchange reads of those bytes are refused. Floating-point and
+  1- or 2-byte elements stay asynchronous writes; the P0-6 pass lands copies the same way.
+  Before, every `cp.async` was an
+  unordered asynchronous write: a reduction over metadata a kernel stages with `cp.async` was
+  data, and a branch on it refused the variant (`tests/ptx/test_exchange.py` `CpAsync`).

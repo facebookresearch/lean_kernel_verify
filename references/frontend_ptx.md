@@ -677,6 +677,24 @@ memory thread by thread (`xchg.py`):
   in the target CTA bounds: every CTA of the cluster runs the same code, so the copies
   the others make land at those offsets here (and the KIR assume below, on each CTA's
   own copies, covers the copies every CTA receives);
+* a `cp.async` (global -> shared, per thread) of integer elements of a tensor, by every
+  thread of the role that may run it, to a constant offset of a shared symbol in each:
+  each element is that thread's write of `load(T, [index])` (an integer `ld.global`'s
+  value: the tensor becomes metadata where it reaches a root), 0 where ignore-src holds
+  or src-size is 0, that lands at the latest at the thread's `cp.async.wait_group N`
+  that leaves its group out of the N most recent committed ones (`cp.async.wait_all`:
+  every copy); until then its bytes are unknown, a write of them races it (both values
+  unknown: either may land last). It lands that value only over bytes no other thread
+  wrote since the last barrier (an unordered or unknown write may land after it: no
+  value). A copy still in flight at the end of a loop trip whose bytes the body reads
+  through the model refuses the variant (the body was translated with no copy in flight
+  at its start; a write of them there may race it, a value no read of the body takes, and
+  after the loop every element is unknown). Another role's reads of those bytes through
+  an exchange are refused, as for an asynchronous write (no fork barrier orders the
+  landing); a `cp.async` of floating-point data or of 1- or 2-byte elements (no KIR
+  `load` of their width), at no constant offset, or by a thread that may run it is an
+  asynchronous write as before (`xchg.cp_async`). The P0-6 pass lands copies the same
+  way (`nbar`);
 * a `bar.sync` / `barrier.sync` (with a reduction too) with a constant id that every
   thread of the role runs, without a thread count or with the role's (before a split by
   warps) or the CTA's, is a barrier of the role: it orders every write before it before

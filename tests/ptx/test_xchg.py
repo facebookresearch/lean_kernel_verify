@@ -513,14 +513,21 @@ $L:
         self.assertNotIn("Undefined", msg)
 
     def test_asynchronous_write_of_the_bytes(self):
-        # issued before a barrier, it may still land after the store (check); in the
-        # stores' interval it makes the byte unknown; after the reads it races them
+        # a cp.async of floating-point data (xchg.cp_async does not follow it): issued
+        # before a barrier, it may still land after the store (check); in the stores'
+        # interval it makes the byte unknown; after the reads it races them
         cp = "    cp.async.ca.shared.global [%r30+8], [%rd1], 4;\n"
         convert = CONVERT.format(barrier="    bar.sync 0;")
         self.refused(cp + "    bar.sync 0;\n" + LOAD + convert + SCATTER,
                      "an asynchronous or remote shared write (cp.async.ca.shared.global at "
-                 "PTX line 23) may touch byte 8")  # fmt: skip
-        self.refused(cp + LOAD + convert + SCATTER)
+                     "PTX line 23) may touch byte 8", floats=("x",))  # fmt: skip
+        self.refused(cp + LOAD + convert + SCATTER, floats=("x",))
+        self.refused(LOAD + convert + cp + SCATTER, "may race a read by another thread",
+                     floats=("x",))  # fmt: skip
+        # one of integer elements is followed (cp_async): in flight, no wait, when another
+        # thread stores byte 8 (either may land last), the byte is unknown; after the reads
+        # it races them
+        self.refused(cp + "    bar.sync 0;\n" + LOAD + convert + SCATTER)
         self.refused(LOAD + convert + cp + SCATTER, "may race a read by another thread")
 
     def test_mbarrier_array_over_the_bytes(self):

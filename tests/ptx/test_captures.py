@@ -205,8 +205,8 @@ def tma(at: int) -> str:
 def reaches_a_hook(mn: str, cls: str, exchanges: bool = False) -> bool:
     """mn, an op-table row of class cls, reaches _capture_store or _capture_clobber at a
     shared address through the dispatch Translator.execute takes for its class (event:
-    _capture_write, drop: _shared_drop); with `exchanges`, xchg.store or xchg.clobber
-    instead (event: xchg.event, drop: _shared_drop)."""
+    _capture_write, drop: _shared_drop); with `exchanges`, xchg.store, xchg.cp_async or
+    xchg.clobber instead (event: xchg.event, drop: _shared_drop)."""
     hits = []
     smem = E.var("%s:global_smem", 32)
     tma_ = SimpleNamespace(staging_store=lambda *a: None, close_staging=lambda *a: None)
@@ -227,6 +227,7 @@ def reaches_a_hook(mn: str, cls: str, exchanges: bool = False) -> bool:
     logged = []
     with mock.patch.object(cluster, "_address", lambda *a: smem), \
             mock.patch.object(xchg, "store", lambda *a: logged.append(mn)), \
+            mock.patch.object(xchg, "cp_async", lambda *a: logged.append(mn) or True), \
             mock.patch.object(xchg, "clobber", lambda *a, **kw: logged.append(mn)):  # fmt: skip
         if cls == "event":
             if exchanges:

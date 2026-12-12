@@ -615,6 +615,21 @@ $END:
         msg = g.refusals[0]["msg"] if g.refusals else ""
         self.assertIn("run a round depends on data", msg)
         self.assertIn("translated again with shared-memory exchanges", msg)
+        # before it, a loop in which thread t copies x[t] into smem + 2048 + 4t and waits
+        # for it in the same trip: this pass lands the copies (xchg.cp_async_sync) as the
+        # P0 translation does, so the loop leaves nothing in flight
+        loop = ("    ld.param.u64 %rd50, [k_param_0];\n    mul.wide.u32 %rd51, %r1, 4;\n"
+                "    add.s64 %rd52, %rd50, %rd51;\n    mov.u32 %r60, smem;\n"
+                "    shl.b32 %r61, %r1, 2;\n    add.s32 %r62, %r60, %r61;\n"
+                "    mov.u32 %r63, 0;\n$CL:\n"
+                "    cp.async.ca.shared.global [%r62+2048], [%rd52], 4;\n"
+                "    cp.async.commit_group;\n    cp.async.wait_group 0;\n"
+                "    add.s32 %r63, %r63, 1;\n    setp.lt.u32 %p20, %r63, 4;\n"
+                "    @%p20 bra $CL;\n")  # fmt: skip
+        looped = text.replace("    ld.param.b32 %r40, [k_param_1];\n",
+                              loop + "    ld.param.b32 %r40, [k_param_1];\n", 1)  # fmt: skip
+        self.assertEqual(run(looped, threads=256).refusals, [])
+        self.ok(facts(looped, threads=256))
 
     def test_id_from_memory_is_not_certain(self) -> None:
         f = facts("""

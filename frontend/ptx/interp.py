@@ -97,6 +97,9 @@ _ABSENT = object()
 # tensormap.replace in tma.py, mbarrier objects in bulk.finish, an mbarrier.inval's object
 # in sync.py) and the tensormap staging buffers (tma.py, tma.CLOSE_ALL).
 # tests/ptx/test_captures.py checks the op table against them and that each kind reaches
+# the cp.async group operations, which exchanges follow (xchg.cp_async_sync)
+_CP_ASYNC_SYNC = ("cp.async.commit_group", "cp.async.wait_group", "cp.async.wait_all")
+
 # the captures and P1-2, tests/ptx/test_tma.py that each closes the staging buffers.
 SHARED_WRITERS = (
     (r"st\.shared$", "st.shared"),  # drops (Translator._shared_drop): the first three
@@ -3278,6 +3281,11 @@ class Translator:
             if gsev.hook(self, i, mn, cls):
                 return
         if cls == "drop":
+            if self.xs is not None and mn in _CP_ASYNC_SYNC:
+                from . import xchg  # (it imports this module)
+
+                xchg.cp_async_sync(self, i, mn)  # (the landing of cp.async copies)
+                return
             if mn == "ld.shared" and (
                 i.opcode.endswith(".b128") or self._response_halves(i)
             ):  # a CLC response

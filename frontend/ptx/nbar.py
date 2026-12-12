@@ -799,6 +799,9 @@ class _Nb(interp.Translator):
                 self._barrier_red(i, mn)
             return
         if cls == "drop":
+            if self.xs is not None and mn in interp._CP_ASYNC_SYNC:
+                xchg.cp_async_sync(self, i, mn)  # (the landing of cp.async copies)
+                return
             if self.xs is not None:
                 self._xchg_drop(i, mn, maybe)
             if mn.startswith(("ld.shared", "ldmatrix")):
