@@ -55,11 +55,12 @@ input:
 
 4. every complete cluster's barrier ledger, P0's and the P1 specs' (`Run.ledgers`,
    `Run.ledgersP1`; their arrivals bisected as scalars, `ArrIx`, in `saturate`, `groupStep` and
-   `mayBeforeReturn`; the landers' attribution with hash maps, `SlotLedger.attributeWith`; merge
-   sorts), its landing runs one landing each (`RoleSlot.expandTx`), against the ledger computed
-   with the reference helpers and without landing runs (`ledger` with `ref`: `RoleSlot.arrivals`
-   and `creditArrivals` for the arrivals; `SlotLedger.attributeWithRef`; `Array.qsort`;
-   `mayBeforeReturnRef`, one `returnCuts` per wait in sequence; `completedIn` and
+   `mayBeforeReturn`; every role's closures at once, `surelyBeforeAllRoles`; the landers'
+   attribution with hash maps, `SlotLedger.attributeWith`; merge sorts), its landing runs one
+   landing each (`RoleSlot.expandTx`), against the ledger computed with the reference helpers and
+   without landing runs (`ledger` with `ref`: `RoleSlot.arrivals` and `creditArrivals` for the
+   arrivals; each role's closures by `surelyBeforeAll`; `SlotLedger.attributeWithRef`;
+   `Array.qsort`; `mayBeforeReturnRef`, one `returnCuts` per wait in sequence; `completedIn` and
    `completedUpTo`, which scan the waits; `arrivalsMayPrecede` with a copy of the cuts per wait
    checked; a closure per landing), slot by slot, and on a slot left not decided the candidate
    phases of its landings (`roundPuts`), landing by landing;

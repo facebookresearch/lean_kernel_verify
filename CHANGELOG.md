@@ -6,6 +6,19 @@ All notable changes to this project are documented in this file.
 
 First public release.
 
+- Barrier ledgers: the closures before every role's waits (and before the landings and arrive
+  events the ledger asks about) are computed for every role at once (`surelyBeforeAllRoles`): one
+  credit per wait and the strongly connected components of the waits' credits, as the P1-2/P1-3
+  closures already were (`TmemReuse.closuresScc`). Before, each role's `surelyBeforeAll` applied
+  again every wait its closures hold. Also:
+  - P0 computes the credited closures only when a wait needs them (a repeated parity that
+    neither the sound closure nor the arrivals before the least-fixpoint cuts decide);
+  - `returnCutsBelowChain` tries in each round only the readers of the roles that moved, and
+    reads each wait's needed bytes and own cuts from tables built once per `mayBeforeReturn`;
+  - the landed bytes before met cuts no longer build the met cuts (`landedBeforeMeet`).
+  Verdicts and reports are unchanged. The reference ledger (`ledger` with `ref`) keeps each role's
+  `surelyBeforeAll`, and tests/lean/fast_paths.lean compares the two (sound and lockstep, with and
+  without warps, `may` and landings).
 - Barrier ledgers: no step is quadratic in a slot's phases or in a role's events any more, which
   decided the time of a cluster that holds most of a kernel's work (a greedy tile schedule):
   - the landers' attribution (`SlotLedger.attributeWith`) finds each phase's entry and each

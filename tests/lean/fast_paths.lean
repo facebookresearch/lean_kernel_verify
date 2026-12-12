@@ -17,6 +17,7 @@ every lane.
 The scalar arrivals of the barrier ledgers (`ArrIx`) against `RoleSlot.arrivals`' bisections and
 `creditArrivals`, and `saturate`'s closures with them against those without.
 The landers' attribution with hash maps (`SlotLedger.attributeWith`) against `attributeWithRef`.
+Every role's closures at once (`surelyBeforeAllRoles`) against each role's `surelyBeforeAll`.
 Also P0-3's interval helpers for the report (lean/KV/Spec/Coverage.lean), which no theorem covers,
 against the sets of integers they stand for: union, cover counts of two or more, intersection,
 difference, membership, runs and the rows of a layout (`IvLayout.rows`, also over its cap).
@@ -251,6 +252,31 @@ def attributeAgrees (seed : Nat) : Bool :=
       same ({ l with contents := none }.attributeWith #[]) ({ l with contents := none }.attributeWithRef #[])
 
 #guard (List.range 60).all fun seed => attributeAgrees (seed + 900)
+
+/-- `surelyBeforeAllRoles` (every role at once, from the components of the waits' credits) gives
+each role's `surelyBeforeAll` on the ledgers of `seed`, at every wait and some positions between,
+sound and lockstep, with and without warps, `may` and landings. -/
+def rolesAgree (seed : Nat) : Bool :=
+  let (Ls, waits) := slotsVaried 3 10 2 seed
+  let x := ArrIx.of Ls
+  let n := waits.size
+  let ps : Array (Array Nat) := (Array.range n).map fun r =>
+    (((waits[r]!.map fun (w : Nat × Nat × Int) => w.1) ++ #[0, 3, 9, 11]).qsort (· < ·)).toList.eraseDups.toArray
+  let may : Array (Array (Array Int)) := waits.mapIdx fun r ws => ws.mapIdx fun i _ =>
+    if (r + i) % 3 == 0 then #[] else (Ls[0]!.roles.map fun _ => ((r + 2 * i) % 4 : Nat))
+  let lands : Array (Array (Array (Int × Nat))) := Ls.mapIdx fun s l => l.roles.mapIdx fun j _ =>
+    if (s + j) % 2 == 0 then #[] else #[(1, 2 + j), (2, 5 + j)]
+  [(#[] : Array Nat), #[1, 2, 4]].all fun warps => [false, true].all fun ls =>
+    [(#[] : Array (Array (Array Int))), may].all fun mw => [(#[] : Array (Array (Array (Int × Nat)))), lands].all fun ld =>
+      let all := surelyBeforeAllRoles Ls waits ls ps x mw warps ld
+      (List.range n).all fun r => all[r]! == surelyBeforeAll Ls waits ls r ps[r]! mw warps ld
+
+#guard (List.range 40).all fun seed => rolesAgree (seed + 700)
+#guard (List.range 20).all fun seed =>
+  let (Ls, waits) := slotsVaried 4 14 3 (seed + 800)
+  let ps := waits.map fun ws => ws.map fun (w : Nat × Nat × Int) => w.1
+  let all := surelyBeforeAllRoles Ls waits false ps (ArrIx.of Ls)
+  (List.range waits.size).all fun r => all[r]! == surelyBeforeAll Ls waits false r ps[r]!
 
 
 /-- `TxIndex.landed` of a landing run gives, at every position, the bytes of the landings of
