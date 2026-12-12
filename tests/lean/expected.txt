@@ -30,6 +30,12 @@ box_mask_tile             full_tiles       PASS PASS PASS PASS PASS
 box_mask_tile             partial_tiles    PASS PASS PASS PASS PASS
 affine_signs              mixed            FAIL PASS FAIL PASS PASS
 affine_signs              nonneg           PASS PASS FAIL PASS PASS
+affine_masks              nonneg           PASS PASS FAIL PASS PASS
+affine_masks              neg              FAIL PASS FAIL PASS PASS
+affine_masks              above_mask       PASS PASS FAIL PASS PASS
+affine_masks              shift_wraps      FAIL PASS FAIL PASS PASS
+affine_masks              shift_width      FAIL PASS FAIL PASS PASS
+affine_masks              shift_neg        FAIL PASS FAIL PASS PASS
 tma_store_spill           aligned          PASS PASS PASS PASS PASS
 tma_store_spill           partial_last     PASS PASS PASS PASS PASS
 tma_store_spill           empty_segment    PASS PASS PASS PASS PASS

@@ -1705,3 +1705,8 @@ First public release.
   (thousands with thousands of small clusters). `ledger`, `classify` and `mayBeforeReturn` take
   the map to use (`ArrayMap`, a map with its proof that it equals `Array.map`); every two are
   equal, so the ledgers are the same (`ledger_arrayMap`, `Run.ledgersPar_eq`).
+- Evaluation: the closed form of a global access's affine offsets (`affEval`) also takes an
+  `and` with a uniform mask of the low bits, where every lane lies under the mask, and a `shl`
+  by a uniform amount below the width, where no lane wraps. Raw-PTX tile loads whose address
+  ends in such a mask (`& 0x7fffffffffffffff`) took the lane-by-lane evaluation before. The
+  traces are the same (the self-check compares the lane-by-lane run, `Ctx.ref`).

@@ -1,0 +1,34 @@
+{
+  "kir_version": 1,
+  "kernel": "affine_masks",
+  "source": "tests/lean/affine_masks.kir.json",
+  "ir": "ttgir",
+  "grid": [
+    {"e": "const", "v": 1, "w": 32},
+    {"e": "const", "v": 1, "w": 32},
+    {"e": "const", "v": 1, "w": 32}
+  ],
+  "params": [{"name": "N", "type": "i32"}, {"name": "S", "type": "i32"}, {"name": "C", "type": "i32"}],
+  "tensors": [
+    {"name": "inp", "kind": "global", "elem_bytes": 4, "shape": [{"e": "var", "name": "N", "w": 32}], "strides": [{"e": "const", "v": 1, "w": 32}], "segments": null, "role": "input", "metadata": false},
+    {"name": "out", "kind": "global", "elem_bytes": 4, "shape": [{"e": "var", "name": "N", "w": 32}], "strides": [{"e": "const", "v": 1, "w": 32}], "segments": null, "role": "output", "metadata": false}
+  ],
+  "barriers": [],
+  "roles": [
+    {"name": "default", "warps": 1, "threads_per_issue": 32, "body": [
+      {"op": "event", "ev": "gload", "tensor": "inp", "loc": "affine_masks.py:5", "offsets": {"t": "bin", "o": "and", "shape": [16], "w": 32, "a": {"t": "bin", "o": "add", "shape": [16], "w": 32, "a": {"t": "splat", "shape": [16], "w": 32, "a": {"e": "var", "name": "S", "w": 32}}, "b": {"t": "range", "start": 0, "end": 16, "shape": [16], "w": 32}, "addr": true}, "b": {"t": "full", "v": 2147483647, "shape": [16], "w": 32}}, "mask": null},
+      {"op": "event", "ev": "gload", "tensor": "inp", "loc": "affine_masks.py:6", "offsets": {"t": "bin", "o": "and", "shape": [16], "w": 32, "a": {"t": "full", "v": 15, "shape": [16], "w": 32}, "b": {"t": "bin", "o": "add", "shape": [16], "w": 32, "a": {"t": "splat", "shape": [16], "w": 32, "a": {"e": "var", "name": "S", "w": 32}}, "b": {"t": "range", "start": 0, "end": 16, "shape": [16], "w": 32}, "addr": true}}, "mask": null},
+      {"op": "event", "ev": "gload", "tensor": "inp", "loc": "affine_masks.py:7", "offsets": {"t": "bin", "o": "and", "shape": [4], "w": 32, "a": {"t": "bin", "o": "add", "shape": [4], "w": 32, "a": {"t": "splat", "shape": [4], "w": 32, "a": {"e": "var", "name": "S", "w": 32}}, "b": {"t": "range", "start": 0, "end": 4, "shape": [4], "w": 32}, "addr": true}, "b": {"t": "full", "v": 12, "shape": [4], "w": 32}}, "mask": null},
+      {"op": "event", "ev": "gstore", "tensor": "out", "loc": "affine_masks.py:8", "offsets": {"t": "bin", "o": "shl", "shape": [16], "w": 32, "a": {"t": "bin", "o": "add", "shape": [16], "w": 32, "a": {"t": "splat", "shape": [16], "w": 32, "a": {"e": "var", "name": "S", "w": 32}}, "b": {"t": "range", "start": 0, "end": 16, "shape": [16], "w": 32}, "addr": true}, "b": {"t": "splat", "shape": [16], "w": 32, "a": {"e": "var", "name": "C", "w": 32}}, "addr": true}, "mask": null},
+      {"op": "event", "ev": "gload", "tensor": "inp", "loc": "affine_masks.py:9", "offsets": {"t": "bin", "o": "shl", "shape": [4], "w": 32, "a": {"t": "splat", "shape": [4], "w": 32, "a": {"e": "const", "v": 1, "w": 32}}, "b": {"t": "range", "start": 0, "end": 4, "shape": [4], "w": 32}, "addr": true}, "mask": null}
+    ]}
+  ],
+  "case": {"name": "masks", "inputs": [
+    {"name": "nonneg", "params": {"N": 256, "S": 0, "C": 2}},
+    {"name": "neg", "params": {"N": 256, "S": -4, "C": 2}},
+    {"name": "above_mask", "params": {"N": 256, "S": 8, "C": 2}},
+    {"name": "shift_wraps", "params": {"N": 256, "S": 0, "C": 30}},
+    {"name": "shift_width", "params": {"N": 256, "S": 0, "C": 32}},
+    {"name": "shift_neg", "params": {"N": 256, "S": 0, "C": -1}}
+  ]}
+}

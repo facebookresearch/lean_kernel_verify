@@ -1676,9 +1676,10 @@ def TExpr.shapeOf : TExpr → List Nat
 
 /-- `e` lies in the affine fragment `affEval` evaluates, with the shapes and widths
 `evalTExprC` checks: `range` over its one axis, `splat`, `full`, `bcast`, an `expand` that only
-inserts or drops extents of 1, `add` and `sub` of two operands and `mul` of an operand by a
-uniform one (`TExpr.uniform`), each of the result's shape, `ext` and `trunc` from width at least 2
-of the same shape. Then `evalTExprC` throws no shape or width error on `e`. -/
+inserts or drops extents of 1, `add` and `sub` of two operands, `mul` and `and` of an operand by a
+uniform one (`TExpr.uniform`) and `shl` by a uniform amount, each of the result's shape, `ext` and
+`trunc` from width at least 2 of the same shape. Then `evalTExprC` throws no shape or width error
+on `e`. -/
 def TExpr.affine : TExpr → Bool
   | .range s e shape w => 2 ≤ w && shape == [(e - s).toNat]
   | .splat _ _ w | .full _ _ w => 2 ≤ w
@@ -1686,7 +1687,7 @@ def TExpr.affine : TExpr → Bool
       a.shapeOf.getD axis 0 == 1 && (List.range shape.length).all fun d => d == axis || a.shapeOf[d]? == shape[d]?
   | .expand a _ shape w => a.affine && a.wd == w && bigExtents a.shapeOf == bigExtents shape
   | .bin o a b shape w _ =>
-    (match o with | .add | .sub => true | .mul => a.uniform || b.uniform | _ => false) &&
+    (match o with | .add | .sub => true | .mul | .and => a.uniform || b.uniform | .shl => b.uniform | _ => false) &&
       a.affine && b.affine && a.wd == w && b.wd == w && a.shapeOf == shape && b.shapeOf == shape
   | .ext _ a shape w => a.affine && 2 ≤ a.wd && a.wd < w && a.shapeOf == shape
   | .trunc a shape w _ => a.affine && 2 ≤ w && w < a.wd && a.shapeOf == shape
@@ -1718,6 +1719,17 @@ def affEval (loc : Loc) (quiet : Bool) : TExpr → M (Option Aff)
     | .mul =>
       let (k, z) := if x.coefs.all (· == 0) then (x.base, y) else (y.base, x)
       pure (ok { base := k * z.base, coefs := z.coefs.map (k * ·), shape := sh } w)
+    | .and =>
+      -- a mask `m` of the low bits (`m + 1` a power of two) keeps lanes that lie in [0, m]
+      let (m, z) := if y.coefs.all (· == 0) then (y.base, x) else (x.base, y)
+      let (lo, hi) := z.bounds
+      if 0 ≤ m && ((m + 1).toNat &&& m.toNat) == 0 && 0 ≤ lo && hi ≤ m then pure (ok { z with shape := sh } w)
+      else return none
+    | .shl =>
+      -- by an amount `c` in [0, w): times 2 ^ c
+      if !y.coefs.all (· == 0) || y.base < 0 || y.base ≥ w then return none
+      let k : Int := 2 ^ y.base.toNat
+      pure (ok { base := k * x.base, coefs := x.coefs.map (k * ·), shape := sh } w)
     | _ => return none
   | .ext signed a shape w => do
     let some x ← affEval loc quiet a | return none
