@@ -213,8 +213,10 @@ UNDECIDED; an instruction without a row of the PTX op table is an error, ERROR).
   window search `TmemReuse.pairs`, P1-2's cursor search `StoreReuse.pairs`, P1-3's bucketed
   search `ProxyFence.pairs`) with those of the references that try every pair
   (`tmemPairsRef`, `storePairsRef`, `proxyPairsRef`) on every cluster:
-  the same pairs in the same order, and every cluster's barrier ledgers, P0's and P1's, landing
-  runs expanded, with those of the ledger with the reference helpers and without landing runs
+  the same pairs in the same order (and P1-1's tally `TmemReuse.pairAgg`, which its decision
+  and report read, against the aggregate of `TmemReuse.pairs`' list), and every cluster's
+  barrier ledgers, P0's and P1's, landing runs expanded, with those of the ledger with the
+  reference helpers and without landing runs
   (`ledger` with `ref`: one `returnCuts` per wait, `arrivalsMayPrecede` per wait from the start,
   `completedIn` and `completedUpTo` scanning the waits, a closure per landing), slot by slot,
   and the candidate phases of every slot left not decided, landing by landing (`p1/s2t_drain_scale`, sized for the window search's
@@ -308,7 +310,9 @@ named-barrier happens-before between roles (the P1 ledger's phase lower bounds
 and per-wait needs from the arrivals that may precede the wait's return, partial
 credit of a multi-warp role's arrivals, plus commit landing; trust item 6), and
 every access is inside the allocation and its warp's lane quarter; the Prop is stated
-over the window search (`TmemReuse.pairs`), which finds those pairs without trying
+over the window search, tallied (`TmemReuse.pairAgg`: per kind the number of pairs, per pair
+of lines and kind the first pair, as the report reads them; the self-check compares it with the
+aggregate of the search's list, `TmemReuse.pairs`), which finds those pairs without trying
 every pair (per column group, runs of one role, warp, completion kind and CTA set, the runs
 of other CTAs skipped; the pairs packed one per `Nat`, `TmemReuse.Pairs`): that it misses
 none is argued in its docstring and tested against the all-pairs reference (the self-check
@@ -465,7 +469,8 @@ it names in `elision_flags` the flags that select a mask-elided fast path.
    Intra-role cross-warp pairs are notes. A P1-1 PASS uses no lockstep contents;
    they only tell F1 from undecided. tcgen05 fences and TMEM lifetime are not
    checked. The pair searches: `TmemReuse.Holds` is stated over the window search
-   (`TmemReuse.pairs`) and `StoreReuse.Holds` (item 8) over the cursor search
+   (`TmemReuse.pairAgg`, its pairs tallied; `TmemReuse.pairs` lists them) and
+   `StoreReuse.Holds` (item 8) over the cursor search
    (`StoreReuse.pairs`), which find the conflicting pairs without trying every pair;
    that the searches miss no pair is argued in their docstrings and tested against the
    all-pairs references (`KV.SelfCheck.tmemPairsRef`, `storePairsRef`) on every P1

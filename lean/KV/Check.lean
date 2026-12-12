@@ -130,9 +130,9 @@ structure Shared where
   covPartFree : Thunk (Array Bool)
   covOk : Thunk Bool
   named : Thunk NamedBarriers.Out
-  /-- The P1 CTAs (P1-1) and contexts (P1-2) with their conflicting pairs (P1-2: and the
-  tensormap pairs of two clusters). -/
-  tmem : Thunk (Array (TmemReuse.P1Cta × TmemReuse.Pairs))
+  /-- The P1 CTAs (P1-1) with the aggregates of their conflicting pairs, and the contexts (P1-2)
+  with their conflicting pairs (and the tensormap pairs of two clusters). -/
+  tmem : Thunk (Array (TmemReuse.P1Cta × TmemReuse.PairAgg))
   store : Thunk StoreReuse.ClusterPairs
   /-- The P1-3 contexts with their conflicting pairs. -/
   proxy : Thunk ProxyFence.ClusterPairs

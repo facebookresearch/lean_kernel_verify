@@ -40,7 +40,9 @@ input:
    every pair (`tmemPairsRef`: every pair of accesses of a column group, the search the window
    search replaced; `storePairsRef`: every (store, write) pair, by `StoreReuse.pairs`'
    definition; `proxyPairsRef`: every (generic access, async access) pair, by
-   `ProxyFence.pairs`' definition), in every cluster: the same pairs in the same order;
+   `ProxyFence.pairs`' definition), in every cluster: the same pairs in the same order. P1-1's
+   decision and report read `TmemReuse.pairAgg`, the window search tallying its pairs, which
+   must be the aggregate of `TmemReuse.pairs`' list (`PairAgg.ofPairs`);
 
 4. every complete cluster's barrier ledger, P0's and the P1 specs' (`Run.ledgers`,
    `Run.ledgersP1`), its landing runs one landing each (`RoleSlot.expandTx`), against the
@@ -259,12 +261,16 @@ name with the clusters and pairs, or the first cluster where they differ. -/
 def pairSearches (r : Run) (sh : Shared) (ss : List SpecId) : Except String (Array String) := do
   let mut out := #[]
   if ss.contains .tmemReuse then
+    -- the decision and the report read the aggregates (`pairAgg`); `pairs` makes the list
     let cps := sh.tmem.get
     let mut n := 0
-    for (C, ps) in cps do
+    for (C, agg) in cps do
+      let ps := TmemReuse.pairs C (TmemReuse.cols r)
       let ref := tmemPairsRef C (TmemReuse.cols r)
       if ps.toArray != ref then
         throw s!"TmemReuse.pairs in cluster {pidStr C.pid}: {pairsDiff ps.toArray ref}"
+      if TmemReuse.PairAgg.ofPairs C ps != agg then
+        throw s!"TmemReuse.pairAgg in cluster {pidStr C.pid}: not the aggregate of TmemReuse.pairs ({ps.size} pair(s), the aggregate counts {agg.counts.foldl (· + ·) 0})"
       n := n + ps.size
     out := out.push s!"TmemReuse.pairs ({cps.size} cluster(s), {n} pair(s))"
   if ss.contains .storeReuse then

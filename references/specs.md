@@ -1019,7 +1019,8 @@ sound phase lower bounds and needs (never its lockstep contents). Each mbarrier
 wait, arrive and commit of a role is issued by all its warps (the P1 pass splits
 roles so, above), and an arrive counts as every warp's only when the phase needs
 more of its arrivals than all warps but one give (partial credit, above).
-`TmemReuse.Holds` is stated over the window search (`TmemReuse.pairs`): that it misses
+`TmemReuse.Holds` is stated over the window search (`TmemReuse.pairAgg`, which tallies the
+pairs `TmemReuse.pairs` lists): that it misses
 no pair is argued in its docstring and tested against the all-pairs reference
 (`KV.SelfCheck.tmemPairsRef`) on every input of the fixtures that decide P1-1 but
 `p1/s2t_drain_scale` (the self-check, `design.md` "Layer 2"), not proved. What

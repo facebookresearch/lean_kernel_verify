@@ -64,7 +64,8 @@
 #    one with the reference loops, every spec's result in the report (from the shared analyses)
 #    is the one computed from scratch, and in every cluster of a P1 KIR the pair searches find
 #    the pairs of a search that tries every pair, in the same order (TmemReuse.pairs, the window
-#    search, on every input of a p1 fixture, StoreReuse.pairs, the cursor search, on every input
+#    search, on every input of a p1 fixture, where TmemReuse.pairAgg, the tally P1-1 decides on,
+#    is the aggregate of its list; StoreReuse.pairs, the cursor search, on every input
 #    of a p1_2 fixture, ProxyFence.pairs on every input of a p1_3 fixture, and each wherever the
 #    KIR names its spec) and the closures of its specs are those of the reference
 #    (`closuresWith`), and on every input that evaluates, every cluster's barrier ledgers (P0's
