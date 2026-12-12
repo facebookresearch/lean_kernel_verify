@@ -2859,11 +2859,107 @@ def Host.copy (h : Host) : Host :=
 theorem Host.copy_eq (h : Host) : h.copy = h := by
   simp [Host.copy, Copy.kernel_eq, Copy.tensor_eq, Copy.barrier_eq, Copy.ints_eq]
 
+/-- The role puts handoff or relay channels: the CTA's handoff records or relay slots after it
+can differ from those before it (`runRoleRun`). A role that puts neither leaves both as they
+were (a record is made only of a role's own puts), so no role later in the order depends on it. -/
+def Role.writes (role : Role) : Bool :=
+  (stmtsHandoffs role.body).any (·.1) || !(relayChans false role.body).isEmpty
+
+/-- A role of a CTA to run (`evalRolesPar`): its CTA's linear index and position in the CTA's
+list, its index, and whether it is one of the roles that put handoff or relay channels. -/
+structure EvalSlot where
+  ci : Nat
+  j : Nat
+  ri : Nat
+  writes : Bool
+  deriving Inhabited
+
+/-- The runs of `slots`, a list of roles of some CTAs in the order one after another would run
+them, with the handoff records carried across them and each CTA's relay slots from role to role
+(`evalCtaWith`, `evalClusterWith`; `records` and `relays` at the list's start): the roles that put
+handoff or relay channels (`Role.writes`) one after another on `h`, until the first that fails;
+then the others before that one in parallel tasks, each from the records and relay slots at its
+place in the list, the first of them on this thread and on `h`, the others in tasks each on a copy
+of `h0` of its own (`Host.copy`: `h0` is the host the threads share). Per slot, its run (none
+after the first failing writer), and the records and relay slots after the list. -/
+def evalRolesPar (h0 h : Host) (slots : Array EvalSlot) (records : Handoffs)
+    (relays : Array Relay) : Array (Option RoleRun) × Handoffs × Array Relay := Id.run do
+  let roles := h.kernel.roles.toArray
+  let mut records := records
+  let mut relays := relays
+  -- per slot: the writer's run, or the records and relay slots a reader starts from
+  let mut plan : Array (Option (Sum RoleRun (Handoffs × Relay))) := Array.replicate slots.size none
+  for q in [0:slots.size] do
+    let sl := slots[q]!
+    let some role := roles[sl.ri]? | continue
+    let pid := h.pidAt sl.ci
+    if sl.writes then
+      let rr := runRoleRun h pid sl.ri role (h.rankOf pid) records sl.ci relays[sl.j]!
+      plan := plan.set! q (some (.inl rr))
+      match rr.trace with
+      | .error _ => break
+      | .ok t =>
+        records := rr.records
+        -- a putter blocked at a take never writes its later slots
+        relays := relays.set! sl.j (if t.blocked then
+          (relayChans false role.body).foldl (fun m c => m.insert (blockedKey c) 1) rr.relay
+          else rr.relay)
+    else
+      plan := plan.set! q (some (.inr (records, relays[sl.j]!)))
+  -- the first of them on this thread, on `h`, while the tasks run
+  let first := (Array.range slots.size).find? fun q => match plan[q]! with
+    | some (.inr _) => true
+    | _ => false
+  let tasks := (Array.range slots.size).map fun q => match plan[q]! with
+    | some (.inr (recs, rel)) =>
+      if first == some q then none else
+      let sl := slots[q]!
+      some (Task.spawn fun _ =>
+        let h' := h0.copy
+        let pid := h'.pidAt sl.ci
+        (h'.kernel.roles.toArray[sl.ri]?).map fun role => runRoleRun h' pid sl.ri role (h'.rankOf pid) recs sl.ci rel)
+    | _ => none
+  let here : Option RoleRun := match first with
+    | some q => match plan[q]! with
+      | some (.inr (recs, rel)) =>
+        let sl := slots[q]!
+        let pid := h.pidAt sl.ci
+        roles[sl.ri]?.map fun role => runRoleRun h pid sl.ri role (h.rankOf pid) recs sl.ci rel
+      | _ => none
+    | none => none
+  let runs := (Array.range slots.size).map fun q => match plan[q]!, tasks[q]! with
+    | some (.inl rr), _ => some rr
+    | _, some t => t.get
+    | some (.inr _), none => here
+    | none, none => none
+  return (runs, records, relays)
+
+/-- `evalCta h order ci` with the roles that put no handoff or relay channel in parallel tasks
+(`evalRolesPar`; `h0`: the host the threads share): the same traces, and the same first error in
+`order` (KV/SelfCheck.lean compares the runs). -/
+def evalCtaPar (h0 h : Host) (order : List Nat) (ci : Nat) : Except EvalError CtaTrace := Id.run do
+  let roles := h.kernel.roles.toArray
+  let pid := h.pidAt ci
+  let slots : Array EvalSlot := (order.filter (· < roles.size)).toArray.map fun ri =>
+    { ci, j := 0, ri, writes := (roles[ri]?.map (·.writes)).getD false }
+  let (runs, _, _) := evalRolesPar h0 h slots {} #[{}]
+  let mut traces := Array.replicate roles.size ({ role := 0, events := #[], stopped := false } : RoleTrace)
+  for q in [0:slots.size] do
+    let some rr := runs[q]! | break
+    match rr.trace with
+    | .error e =>
+      return .error (withCertainStop (traces.map fun t =>
+        (t, s!"cta {pidStr pid} role {(roles[t.role]?.map (·.name)).getD "?"}")) e)
+    | .ok t => traces := traces.set! slots[q]!.ri t
+  return .ok { pid, roles := traces, rank := h.rankOf pid }
+
 /-- The CTAs `[lo, hi)` (x-fastest order), one after another, each CTA's roles in `order`, on a
-copy of `h` of their own (`Host.copy`). -/
-def evalCtas (h : Host) (order : List Nat) (lo hi : Nat) : Array (Except EvalError CtaTrace) :=
+copy of `h` of their own (`Host.copy`); `par`: a CTA's roles that put no handoff or relay channel
+in parallel tasks (`evalCtaPar`). -/
+def evalCtas (h : Host) (order : List Nat) (lo hi : Nat) (par : Bool := false) : Array (Except EvalError CtaTrace) :=
+  let h0 := h
   let h := h.copy
-  (Array.range (hi - lo)).map fun j => evalCta h order (lo + j)
+  (Array.range (hi - lo)).map fun j => if par then evalCtaPar h0 h order (lo + j) else evalCta h order (lo + j)
 
 /-- The runs `[lo, hi)` of consecutive CTAs of an `n`-CTA grid that `evalAll`'s threads
 evaluate: at most 16, in order, covering `[0, n)`. The threads are outside lean's pool (its
@@ -2921,6 +3017,48 @@ def evalClusterWith {m : Type → Type} [Monad m] (h : Host) (order : List Nat) 
               else rr.relay)
   return cs.zipIdx.map fun (ci, j) => (ci, { pid := h.pidAt ci, roles := traces[j]!, rank := h.rankOf (h.pidAt ci) })
 
+/-- The slots of one of `evalClusterWith`'s passes over the CTAs `cs` (`pass`: the putter roles,
+`isPutter`, each a writer), in its order. -/
+def clusterSlots (h : Host) (order : List Nat) (isPutter : Nat → Bool) (cs : Array Nat) (pass : Bool) :
+    Array EvalSlot :=
+  let roles := h.kernel.roles.toArray
+  (Array.range cs.size).flatMap fun j =>
+    (order.filter fun ri => ri < roles.size && isPutter ri == pass).toArray.map fun ri =>
+      { ci := cs[j]!, j, ri, writes := pass || (roles[ri]?.map (·.writes)).getD false }
+
+/-- `evalClusterWith`'s putters' pass over the CTAs `cs` of a cluster (`evalRolesPar`, all of them
+writers): its runs, and the handoff records and the CTAs' relay slots after it. -/
+def clusterPass1 (h0 h : Host) (order : List Nat) (isPutter : Nat → Bool) (cs : Array Nat) :
+    Array (Option RoleRun) × Handoffs × Array Relay :=
+  evalRolesPar h0 h (clusterSlots h order isPutter cs true) {} (cs.map fun _ => {})
+
+/-- `evalClusterWith h order isPutter cs runRoleRun` from its putters' pass (`p1`,
+`clusterPass1`): its other roles (`par`: those that put no handoff or relay channel in parallel
+tasks, `evalRolesPar`; else one after another), then the traces and the first error in the order
+of the two passes. -/
+def clusterPass2 (h0 h : Host) (order : List Nat) (isPutter : Nat → Bool) (cs : Array Nat) (par : Bool)
+    (p1 : Array (Option RoleRun) × Handoffs × Array Relay) : Except EvalError (Array (Nat × CtaTrace)) := Id.run do
+  let empty : RoleTrace := { role := 0, events := #[], stopped := false }
+  let roles := h.kernel.roles.toArray
+  let s1 := clusterSlots h order isPutter cs true
+  let (runs1, records, relays) := p1
+  let pass1Ok := runs1.all fun r => r.any fun rr => rr.trace.isOk
+  let s2 := (clusterSlots h order isPutter cs false).map fun sl => { sl with writes := sl.writes || !par }
+  let runs2 := if pass1Ok then (evalRolesPar h0 h s2 records relays).1 else #[]
+  let mut traces : Array (Array RoleTrace) := cs.map fun _ => Array.replicate roles.size empty
+  for (slots, runs) in [(s1, runs1), (s2, runs2)] do
+    for q in [0:runs.size] do
+      let some rr := runs[q]! | break
+      let sl := slots[q]!
+      match rr.trace with
+      | .error e =>
+        let named := (traces.zip cs).flatMap fun (ts, c) => ts.map fun t =>
+          (t, s!"cta {pidStr (h.pidAt c)} role {(roles[t.role]?.map (·.name)).getD "?"}")
+        return .error (withCertainStop named e)
+      | .ok t => traces := traces.modify sl.j (·.set! sl.ri t)
+  return .ok ((Array.range cs.size).map fun j =>
+    (cs[j]!, { pid := h.pidAt cs[j]!, roles := traces[j]!, rank := h.rankOf (h.pidAt cs[j]!) }))
+
 /-- `evalAll` for a kernel with asynchronous handoff puts (KIR change 36): each cluster's roles
 as `evalClusterWith` runs them (`runRoleRun`), the clusters in parallel, as `evalAll` runs CTAs:
 in threads of consecutive clusters (`ctaRuns`), each on its own copy of the host (`ref`: a task
@@ -2938,9 +3076,24 @@ def evalAllAsync (h : Host) (order : List Nat) (isPutter : Nat → Bool) (ref : 
   -- `ref`: a task per cluster on `h`; else threads of consecutive clusters, each on its own copy
   -- of `h` (`evalAll`'s runs)
   let xs := if ref then parMap (fun cid => runCluster h (byCluster.getD cid #[])) keys
-    else (parMapDedicated (fun ((lo, hi) : Nat × Nat) =>
-      let h' := h.copy
-      (keys.extract lo hi).map fun cid => runCluster h' (byCluster.getD cid #[])) (ctaRuns keys.size)).flatten
+    else
+      -- first every cluster's putters' pass; then its other roles, those that put no handoff or
+      -- relay channel in parallel tasks in a cluster of a run of few clusters or whose putters'
+      -- pass holds at least a 16th of the events of all of them (`clusterPass2`), else one after
+      -- another
+      let runs := ctaRuns keys.size
+      let p1s := (parMapDedicated (fun ((lo, hi) : Nat × Nat) =>
+        let h' := h.copy
+        (keys.extract lo hi).map fun cid => clusterPass1 h h' order isPutter (byCluster.getD cid #[])) runs).flatten
+      let evs : Array Nat := p1s.map fun (rs, _, _) => rs.foldl (init := 0) fun n r => match r with
+        | some { trace := .ok t, .. } => n + t.events.size
+        | _ => n
+      let total := evs.foldl (· + ·) 0
+      let par (c : Nat) : Bool := keys.size ≤ 16 || (0 < total && total ≤ 16 * evs[c]!)
+      (parMapDedicated (fun ((lo, hi) : Nat × Nat) =>
+        let h' := h.copy
+        (Array.range (hi - lo)).map fun d =>
+          clusterPass2 h h' order isPutter (byCluster.getD keys[lo + d]! #[]) (par (lo + d)) p1s[lo + d]!) runs).flatten
   let mut out : Array (Option CtaTrace) := Array.replicate n none
   for x in xs do
     for (ci, t) in ← x do
@@ -2956,7 +3109,8 @@ def evalAll (h : Host) (order : List Nat) : Except EvalError (Array CtaTrace) :=
   if let some isPutter := asyncPutters h.kernel then return ← evalAllAsync h order isPutter
   let (gx, gy, gz) := h.grid
   let n := gx * gy * gz
-  let xs := (parMapDedicated (fun (lo, hi) => evalCtas h order lo hi) (ctaRuns n)).flatten
+  -- (a run of few CTAs: a CTA's roles that put no handoff or relay channel in parallel tasks)
+  let xs := (parMapDedicated (fun (lo, hi) => evalCtas h order lo hi (par := n ≤ 16)) (ctaRuns n)).flatten
   let mut ctas := Array.emptyWithCapacity n
   for x in xs do
     ctas := ctas.push (← x)

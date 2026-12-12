@@ -1739,3 +1739,9 @@ First public release.
   merged in the order of one pass; a kernel whose one large cluster held most of the P1 time ran
   that search on one thread. The results are the same (`pairAgg_arrayMap`, `pairs_arrayMap`;
   the self-check compares both with their references).
+- Evaluation: the roles of a CTA that put no handoff or relay channel run in parallel tasks, from
+  the CTA's records and relay slots at their place in the role order, in a run of at most 16 CTAs
+  or clusters and in a cluster whose putters' pass holds at least a 16th of the run's (KIR change
+  36); the roles that put channels run one after another as before (`evalRolesPar`). A run whose
+  work is in one cluster or in few CTAs left most threads idle. The traces are the same (the
+  self-check compares the run of one pass, `evalAllRef`).
