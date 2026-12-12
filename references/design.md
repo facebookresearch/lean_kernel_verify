@@ -195,9 +195,10 @@ UNDECIDED; an instruction without a row of the PTX op table is an error, ERROR).
   (`returnCutsChain`; the scan of a lander's slot for missing bytes reads tables of what does
   not depend on the cuts, `groupStep`), the arrivals that may precede a wait that repeats a
   parity from least-fixpoint cuts grown position by position (`mayPrecedeCuts`), completions
-  looked up per role and slot (`completedInIx`), one closure per run of a role's
-  landings with no wait or arrive event between them (the same floor), and the slots and
-  closures of a round and the roles' chains in parallel tasks.
+  looked up per role and slot (`completedInIx`, `UpToIndex`), one closure per run of a role's
+  landings with no wait or arrive event between them (the same floor), a lander's equal
+  landings in a row as one record (`TxRec.count`, Ledger.lean "Landing runs"), and the slots
+  and closures of a round and the roles' chains in parallel tasks.
   `lean/KV/SelfCheck.lean` (`emit_lean.py
   --selfcheck`, `tests/lean/run_all.sh` step 6) compares, on every fixture input, the
   evaluation with the sequential one that uses the reference loops (the same role order,
@@ -207,10 +208,11 @@ UNDECIDED; an instruction without a row of the PTX op table is an error, ERROR).
   window search `TmemReuse.pairs`, P1-2's cursor search `StoreReuse.pairs`, P1-3's bucketed
   search `ProxyFence.pairs`) with those of the references that try every pair
   (`tmemPairsRef`, `storePairsRef`, `proxyPairsRef`) on every cluster:
-  the same pairs in the same order, and every cluster's barrier ledgers, P0's and P1's, with
-  those of the ledger with the reference helpers (`ledger` with `ref`: one `returnCuts` per
-  wait, `arrivalsMayPrecede` per wait from the start, `completedIn` scanning the waits), slot
-  by slot (`p1/s2t_drain_scale`, sized for the window search's
+  the same pairs in the same order, and every cluster's barrier ledgers, P0's and P1's, landing
+  runs expanded, with those of the ledger with the reference helpers and without landing runs
+  (`ledger` with `ref`: one `returnCuts` per wait, `arrivalsMayPrecede` per wait from the start,
+  `completedIn` and `completedUpTo` scanning the waits, a closure per landing), slot by slot,
+  and the candidate phases of every slot left not decided, landing by landing (`p1/s2t_drain_scale`, sized for the window search's
   cost, runs without self-checks: the references are quadratic); `lean/KV/Profile.lean`
   (debug only, `emit_lean.py --profile LOG[:N]`) times the phases of one evaluation, or
   dumps every issue and note of every spec. Lean does not elaborate a KIR: the Lean file

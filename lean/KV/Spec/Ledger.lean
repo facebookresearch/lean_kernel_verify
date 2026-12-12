@@ -207,6 +207,21 @@ a contradiction. A landing put in an earlier phase landed in its own (completed 
 correctly). So phase g received only landings put in it, and needs all of them (`TxOk`), so it
 received exactly those.
 
+Landing runs (`TxRec.count`). A loop's per-thread `complete_tx` (each thread of a warp group
+lands its own bytes on one slot, often of another CTA of the cluster) gives a lander many equal
+landings in a row. The ledger keeps them as one record: a lander's landings on one slot with
+equal bytes and loc at consecutive positions of its trace, so no other event of the role lies
+between them. Nothing the ledger computes tells them apart but their positions, which it
+counts landing by landing: they have one floor (no wait or arrival of the role between them
+changes what surely completed before them, the closure before each is the same but for the
+role's own landings), so they go to one phase; the bytes landed before a cut count the landings
+of a run before it (`TxIndex.landed`); a phase's bytes are the run's bytes times its landings;
+`lands` holds a run's last landing; the candidate phases take a run's landings one by one, as
+they would take the events, and may split it (`roundPuts`, `RoleSlot.splitTx`). Every other
+role keeps one record per event (`RoleSlot.expandTx`). The self-check compares the ledger, runs
+expanded, and the candidate phases of every slot left not decided, landing by landing, with the
+ledger without runs (`ledger` with `ref`).
+
 Sequential contents (P0-2, `SlotLedger.sequentialWith`). A slot whose arrivals have no
 lockstep contents can still have certain ones: when happens-before (sound, with the precise
 needs, as for the landers' floors) orders its arrive events totally, every interleaving of the
@@ -345,7 +360,9 @@ structure WaitRec where
   lockPhase : Int := 0
   deriving BEq, Inhabited
 
-/-- An expect_tx (`load = false`) or a tma_load of one role on one slot. -/
+/-- An expect_tx (`load = false`) or a tma_load of one role on one slot; a lander's `count` equal
+landings at consecutive positions `pos`, ..., `pos + count - 1` of its trace (a loop's per-thread
+`complete_tx`, "Landing runs" in the module doc; 1 for every other event). -/
 structure TxRec where
   load : Bool
   bytes : Int
@@ -357,7 +374,12 @@ structure TxRec where
   /-- A lander's landing (module doc, "Landers"): the highest phase of the slot that surely
   completed before it is issued (`ledger`, sound happens-before with the precise needs). -/
   floor : Int := 0
+  count : Nat := 1
   deriving Inhabited, BEq
+
+/-- The events of `x` one by one (`count` 1 each). -/
+def TxRec.units (x : TxRec) : Array TxRec :=
+  (Array.range x.count).map fun j => { x with pos := x.pos + j, count := 1 }
 
 structure RoleSlot where
   role : Nat
@@ -393,6 +415,10 @@ def RoleSlot.needed (rs : RoleSlot) : Int := (rs.waits.back?.map (·.assumedPhas
 arrival, no expect_tx), of another CTA or of the slot's own. -/
 def RoleSlot.lander (rs : RoleSlot) : Bool :=
   rs.arrivals.isEmpty && !rs.tx.isEmpty && rs.tx.all (·.load)
+
+/-- `rs` with its transaction events one by one (`TxRec.units`). -/
+def RoleSlot.expandTx (rs : RoleSlot) : RoleSlot :=
+  if rs.tx.all (·.count == 1) then rs else { rs with tx := rs.tx.flatMap (·.units) }
 
 /-- Index of the first entry of `rs.arrivals` satisfying the monotone predicate `p`
 (`rs.arrivals.size` if none). -/
@@ -579,6 +605,9 @@ structure TxIndex where
   loadPre : Array (Array Int)
   expectAt : Array (Array Int)
   expectPre : Array (Array Int)
+  /-- Per load record, its `count` and its `bytes` (a landing run's per landing). -/
+  loadCnt : Array (Array Nat) := #[]
+  loadUnit : Array (Array Int) := #[]
   deriving Inhabited
 
 private def prefixSums (xs : Array Int) : Array Int :=
@@ -587,16 +616,22 @@ private def prefixSums (xs : Array Int) : Array Int :=
 def SlotLedger.txIndex (L : SlotLedger) : TxIndex :=
   let loads := L.roles.map fun rs => rs.tx.filter (·.load)
   let expects := L.roles.map fun rs => rs.tx.filter (!·.load)
-  { loadPos := loads.map (·.map (·.pos)), loadPre := loads.map fun xs => prefixSums (xs.map (·.bytes)),
+  { loadPos := loads.map (·.map (·.pos)), loadPre := loads.map fun xs => prefixSums (xs.map fun x => x.bytes * x.count),
     expectAt := expects.map (·.map (·.arrivedBefore)),
-    expectPre := expects.map fun xs => prefixSums (xs.map (·.bytes)) }
+    expectPre := expects.map fun xs => prefixSums (xs.map (·.bytes)),
+    loadCnt := loads.map (·.map (·.count)), loadUnit := loads.map (·.map (·.bytes)) }
+
+/-- Bytes of entry `j`'s loads and landings at trace positions before `c`: the records that start
+before `c`, the last of them only for its landings before `c` (a landing run). -/
+def TxIndex.landed (ix : TxIndex) (j c : Nat) : Int :=
+  let k := searchFirst ix.loadPos[j]! (· ≥ c)
+  if k == 0 then 0 else
+    ix.loadPre[j]![k - 1]! + ((min ix.loadCnt[j]![k - 1]! (c - ix.loadPos[j]![k - 1]!) : Nat) : Int) * ix.loadUnit[j]![k - 1]!
 
 /-- Bytes of the loads and landings on the slot at trace positions before `cuts[role]`, over
 all roles (through the slot's `TxIndex` `ix`). -/
 def SlotLedger.landedBefore (L : SlotLedger) (ix : TxIndex) (cuts : Array Nat) : Int :=
-  L.roles.zipIdx.foldl (init := 0) fun acc (rs, j) =>
-    let c := cuts[rs.role]!
-    acc + ix.loadPre[j]![searchFirst ix.loadPos[j]! (· ≥ c)]!
+  L.roles.zipIdx.foldl (init := 0) fun acc (rs, j) => acc + ix.landed j cuts[rs.role]!
 
 /-- `L.landedBefore ix (meetCuts cuts own)` without building the met cuts (`groupStep`'s
 scan of a lander's slot asks it for every wait before the first one that blocks). -/
@@ -605,7 +640,7 @@ def SlotLedger.landedBeforeMeet (L : SlotLedger) (ix : TxIndex) (cuts own : Arra
   for j in [0:L.roles.size] do
     let a := cuts[L.roles[j]!.role]!
     let c := if own.isEmpty then a else min a (own.getD L.roles[j]!.role a)
-    acc := acc + ix.loadPre[j]![searchFirst ix.loadPos[j]! (· ≥ c)]!
+    acc := acc + ix.landed j c
   return acc
 
 /-- The expect_tx bytes of each entry `j` of the slot's `roles` issued before its arrivals reach
@@ -770,10 +805,11 @@ program order). -/
 abbrev WaitsBySlot := Array (Array (Nat × Array (Nat × Int)))
 
 def WaitsBySlot.of (waits : Array (Array WaitPos)) : WaitsBySlot :=
-  waits.map fun ws => ws.foldl (init := #[]) fun acc (p, s, k) =>
-    match acc.findIdx? (·.1 == s) with
-    | some j => acc.modify j fun (s, xs) => (s, xs.push (p, k))
-    | none => acc.push (s, #[(p, k)])
+  waits.map fun ws => (ws.foldl (init := ((#[] : Array (Nat × Array (Nat × Int))), ({} : Std.HashMap Nat Nat)))
+    fun (acc, at_) (p, s, k) =>
+      match at_[s]? with
+      | some j => (acc.modify j fun (s, xs) => (s, xs.push (p, k)), at_)
+      | none => (acc.push (s, #[(p, k)]), at_.insert s acc.size)).1
 
 /-- `arrivalsMayPrecede`'s cuts at their fixpoint for the return of the wait at position
 `pos` of `role` (P1-1, `precise`): per role, the first trace position from which every
@@ -1211,6 +1247,30 @@ def completedUpTo (waits : Array (Array WaitPos)) (done : Array Nat) (slot : Nat
       if s == slot then k := max k b
   return k
 
+/-- `completedUpTo waits` through an index of `waits` (`UpToIndex.of`): per role, its waits on
+each slot in program order (`WaitIndex`) with the running maximum of their phase bounds, so the
+waits of a role before `done[r]` on the slot are a prefix found by bisection. -/
+structure UpToIndex where
+  ix : WaitIndex
+  /-- Per role, per group of `ix.groups`, the maximum phase bound of its first `i + 1` waits. -/
+  maxes : Array (Array (Array Int))
+
+def UpToIndex.of (waits : Array (Array WaitPos)) : UpToIndex :=
+  let ix := WaitIndex.of waits
+  { ix, maxes := ix.groups.map (·.map fun (_, xs) => (xs.foldl (init := (#[], (0 : Int))) fun (acc, m) (_, b) =>
+      let m := max m b
+      (acc.push m, m)).1) }
+
+/-- `completedUpTo waits done slot` (`u = UpToIndex.of waits`). -/
+def UpToIndex.completed (u : UpToIndex) (done : Array Nat) (slot : Nat) : Int := Id.run do
+  let mut k : Int := 0
+  for r in [0:u.ix.groups.size] do
+    let some g := u.ix.slotGroup[r]![slot]? | continue
+    let xs := u.ix.groups[r]![g]!.2
+    let n := searchFirst xs (·.1 ≥ done[r]!)
+    if 0 < n then k := max k u.maxes[r]![g]![n - 1]!
+  return k
+
 /-! ## Phase classification -/
 
 /-- One classification round (module doc): the phase of every wait from the phase lower
@@ -1462,7 +1522,7 @@ def SlotLedger.attributeWith (L : SlotLedger) (shares : Array Int) : SlotLedger 
     if rs.lander then
       -- a lander: the first phase its landing can complete (module doc)
       for x in rs.tx do
-        phases := addTx phases (min (x.floor + 1) (L.completions + 1)) 0 x.bytes x.loc
+        phases := addTx phases (min (x.floor + 1) (L.completions + 1)) 0 (x.bytes * x.count) x.loc
       continue
     -- phase of the role's latest expect_tx (`some none`: unattributed)
     let mut cur : Option (Option Int) := none
@@ -1548,12 +1608,13 @@ def SlotLedger.phasedWith (L : SlotLedger) (floor : Nat → Nat → Int) : Bool 
 
 /-- Candidate phases for the landings on the slot `L`, attributed and not decided
 (`txUndecided`; module doc, "Landers across rounds"): per entry of `roles`, per transaction
-event, its phase (0 for a role that is not a lander). The waited phases are filled in order
+record, its landings' phases in order as (phase, landings) (none for a role that is not a
+lander; a landing run's landings are taken one by one, as the run's events would be). The waited phases are filled in order
 with the bytes their expect_tx bytes need beyond the loads of the slot's own roles, from the
 landers in turn, one landing each per turn, each lander in program order and never before
 the phase after its floor; the landings left over go to the phase after their floor, never
 before their role's last phase. -/
-def SlotLedger.roundPuts (L : SlotLedger) : Array (Array Int) := Id.run do
+def SlotLedger.roundPuts (L : SlotLedger) : Array (Array (Array (Int × Nat))) := Id.run do
   let lim := L.completions + 1
   let put (x : TxRec) : Int := min (x.floor + 1) lim
   let n := L.waited.toNat
@@ -1566,11 +1627,17 @@ def SlotLedger.roundPuts (L : SlotLedger) : Array (Array Int) := Id.run do
     if rs.lander then
       for x in rs.tx do
         let g := put x
-        if 1 ≤ g && g ≤ n then need := need.modify (g - 1).toNat (· + x.bytes)
-  let mut out : Array (Array Int) := L.roles.map fun rs => rs.tx.map fun _ => 0
-  let mut next : Array Nat := L.roles.map fun _ => 0
+        if 1 ≤ g && g ≤ n then need := need.modify (g - 1).toNat (· + x.bytes * x.count)
+  -- per entry of `roles`, per record, its landings' phases as (phase, landings) in order
+  let push (ss : Array (Int × Nat)) (g : Int) (u : Nat) : Array (Int × Nat) :=
+    match ss.back? with
+    | some (h, v) => if h == g then ss.pop.push (h, v + u) else ss.push (g, u)
+    | none => ss.push (g, u)
+  let mut out : Array (Array (Array (Int × Nat))) := L.roles.map fun rs => rs.tx.map fun _ => #[]
+  -- per entry, its next landing: (record, landing in it)
+  let mut next : Array (Nat × Nat) := L.roles.map fun _ => (0, 0)
   let mut last : Array Int := L.roles.map fun _ => 1
-  let events := L.roles.foldl (· + ·.tx.size) 0
+  let events := L.roles.foldl (fun m rs => rs.tx.foldl (· + ·.count) m) 0
   for gi in [0:n] do
     let g : Int := gi + 1
     let mut left := need[gi]!
@@ -1579,21 +1646,37 @@ def SlotLedger.roundPuts (L : SlotLedger) : Array (Array Int) := Id.run do
       let mut moved := false
       for (rs, j) in L.roles.zipIdx do
         if !rs.lander || left ≤ 0 then continue
-        let some x := rs.tx[next[j]!]? | continue
+        let (k, u) := next[j]!
+        let some x := rs.tx[k]? | continue
         if put x ≤ g && x.bytes ≤ left then
-          out := out.modify j (·.set! next[j]! g)
-          next := next.modify j (· + 1)
+          out := out.modify j (·.modify k (push · g 1))
+          next := next.set! j (if u + 1 < x.count then (k, u + 1) else (k + 1, 0))
           last := last.set! j g
           left := left - x.bytes
           moved := true
       if !moved then break
   for (rs, j) in L.roles.zipIdx do
     if rs.lander then
-      for k in [next[j]!:rs.tx.size] do
-        let g := max (put rs.tx[k]!) last[j]!
-        out := out.modify j (·.set! k g)
+      let (k0, u0) := next[j]!
+      for k in [k0:rs.tx.size] do
+        let x := rs.tx[k]!
+        let g := max (put x) last[j]!
+        out := out.modify j (·.modify k (push · g (if k == k0 then x.count - u0 else x.count)))
         last := last.set! j g
   return out
+
+/-- `rs` with each record `k` split into the records of its landings' phases `segs[k]` (in order,
+`roundPuts`), and those phases. -/
+def RoleSlot.splitTx (rs : RoleSlot) (segs : Array (Array (Int × Nat))) : RoleSlot × Array Int := Id.run do
+  let mut tx := #[]
+  let mut phases := #[]
+  for (x, k) in rs.tx.zipIdx do
+    let mut off := 0
+    for (g, u) in segs.getD k #[] do
+      tx := tx.push { x with pos := x.pos + off, count := u }
+      phases := phases.push g
+      off := off + u
+  return ({ rs with tx }, phases)
 
 /-- Attribute the slot's transaction bytes under the representative shares or, if that
 violates `TxOk`, under the first other fitting assignment that does not (module doc). If none
@@ -1757,8 +1840,15 @@ def ledger (h : Host) (c : ClusterTrace) (precise : Bool := false) (ref : Bool :
                     tmaBytes := 0, roles := #[], staticWaiters := #[], initDeclared := false,
                     contents := none, txPhases := #[], uncovered := #[], unattributed := #[] }
   let slot (s : Slot) : Nat := if s.life == 0 then base[s.cta * nb + s.bar]! + s.idx else later.getD s.key 0
+  -- a landing equal to the role's last one on the slot, right after it in its trace, joins its
+  -- record (module doc, "Landing runs"; not with `ref`)
   let tx (load : Bool) (n : Int) (loc : Loc) (pos : Nat) (rs : RoleSlot) : RoleSlot :=
-    { rs with tx := rs.tx.push { load, bytes := n, loc, arrivedBefore := rs.total, pos } }
+    match rs.tx.back? with
+    | some x =>
+      if !ref && load && x.load && x.bytes == n && x.loc == loc && x.pos + x.count == pos then
+        { rs with tx := rs.tx.pop.push { x with count := x.count + 1 } }
+      else { rs with tx := rs.tx.push { load, bytes := n, loc, arrivedBefore := rs.total, pos } }
+    | none => { rs with tx := rs.tx.push { load, bytes := n, loc, arrivedBefore := rs.total, pos } }
   -- per barrier array, the kernel's roles that waited on one of its slots in their own CTA in
   -- this cluster: a static waiter too (an index that leaves its array waits on another array's
   -- slot, KIR change 25; otherwise the role's code names the array anyway)
@@ -1804,6 +1894,8 @@ def ledger (h : Host) (c : ClusterTrace) (precise : Bool := false) (ref : Bool :
       | .tmaLoad _ _ s n | .landTx s n =>
         L := bump L (slot s) e.loc r (tx true n e.loc pos) fun l => { l with tmaBytes := l.tmaBytes + n }
       | _ => pure ()
+  -- landing runs only for landers: every other role's records one event each
+  L := L.map fun l => { l with roles := l.roles.map fun rs => if rs.lander then rs else rs.expandTx }
   -- Round 0 knows no other waits and no contents, so only each role's own events order
   -- anything; its bounds are sound, and every later round uses the bounds and contents of
   -- the round before.
@@ -1915,11 +2007,13 @@ def ledger (h : Host) (c : ClusterTrace) (precise : Bool := false) (ref : Bool :
       last := some (k, v)
       out := out.push v
     return out
-  let floor (i r p : Nat) : Int := completedUpTo bounds (hb[r]![runOf r p]!).1 i
+  let upTo := UpToIndex.of bounds
+  -- (`ref`: `completedUpTo`, which scans the waits)
+  let upToAt (done : Array Nat) (i : Nat) : Int := if ref then completedUpTo bounds done i else upTo.completed done i
+  let floor (i r p : Nat) : Int := upToAt (hb[r]![runOf r p]!).1 i
   let used := (fin.zipIdx.filter (·.1.used)).map (·.2)
   -- slot `i` with every lander's landings given the floors `fl rs` (one per landing)
-  let attributed (i : Nat) (fl : RoleSlot → Array Int) : SlotLedger :=
-    let l := fin[i]!
+  let attributedOf (l : SlotLedger) (fl : RoleSlot → Array Int) : SlotLedger :=
     SlotLedger.attribute { l with staticWaiters := ((sw[l.slot.bar]!).map (· + l.slot.cta * nr)).filter
                                     (reachOk · l.slot.bar l.slot.idx),
                                   skippedWaiters := ((sw[l.slot.bar]!).map (· + l.slot.cta * nr)).filter
@@ -1937,7 +2031,7 @@ def ledger (h : Host) (c : ClusterTrace) (precise : Bool := false) (ref : Bool :
     for (a, i) in out.zip used do
       if a.roles.any (·.lander) && decide a.TxOk then
         lands := lands.set! i (a.roles.map fun rs => if !rs.lander then #[] else
-          (rs.tx.filter (·.bytes > 0)).map fun x => (min (x.floor + 1) (a.completions + 1), x.pos))
+          (rs.tx.filter (·.bytes > 0)).map fun x => (min (x.floor + 1) (a.completions + 1), x.pos + x.count - 1))
     if lands.all (·.all (·.isEmpty)) then return out
     let arrives := out.foldl (init := Array.replicate n #[]) fun acc l => if !open_ l then acc else
       l.roles.foldl (init := acc) fun acc rs => acc.modify rs.role (· ++ rs.arrivals.map (·.1))
@@ -1946,26 +2040,38 @@ def ledger (h : Host) (c : ClusterTrace) (precise : Bool := false) (ref : Bool :
       if arrives[r]!.isEmpty then #[] else surelyBeforeAll fin bounds false r arrives[r]! mayS (lands := lands)
     let hbAt (r p : Nat) : Array Nat := ((hbL[r]?.bind (·[searchFirst arrives[r]! (· ≥ p)]?)).map (·.1)).getD #[]
     return (out.zip used).map fun (l, i) => if !open_ l then l else { l with phased := l.phasedWith (l.floorIn bounds i hbAt) }
-  let first := used.map fun i => attributed i (perRun (floor i))
+  let first := used.map fun i => attributedOf fin[i]! (perRun (floor i))
   if !first.any (·.txUndecided) then return throughLandings first
   -- Landers across rounds (module doc): candidate phases for the slots not decided, the
   -- happens-before they induce with the phases of the slots whose attribution holds, and
   -- the check that every landing's floor under it reaches the phase before its own
+  -- per landing record (the slots of `cand` split by their candidate phases, `RoleSlot.splitTx`),
+  -- its phase
   let mut puts : Std.HashMap (Nat × Nat × Nat) Int := {}
   let mut cand : Array Nat := #[]
   let mut known : Array Nat := #[]
+  let mut fin := fin
   for (a, i) in first.zip used do
     if !a.roles.any (·.lander) then continue
-    let ps : Array (Array Int) ←
-      if a.txUndecided then do cand := cand.push i; pure a.roundPuts
-      else if decide a.TxOk then do
-        known := known.push i
-        pure (a.roles.map fun rs => rs.tx.map fun x => min (x.floor + 1) (a.completions + 1))
-      else pure #[]
-    for (rs, j) in a.roles.zipIdx do
-      if rs.lander then
-        for (x, k) in rs.tx.zipIdx do
-          if let some g := ps[j]?.bind (·[k]?) then puts := puts.insert (i, rs.role, x.pos) g
+    if a.txUndecided then
+      cand := cand.push i
+      let segs := a.roundPuts
+      let mut roles := #[]
+      for (rs, j) in fin[i]!.roles.zipIdx do
+        if !rs.lander then
+          roles := roles.push rs
+          continue
+        let (rs', phases) := rs.splitTx (segs.getD j #[])
+        roles := roles.push rs'
+        for (x, g) in rs'.tx.zip phases do
+          puts := puts.insert (i, rs.role, x.pos) g
+      fin := fin.set! i { fin[i]! with roles }
+    else if decide a.TxOk then
+      known := known.push i
+      for rs in a.roles do
+        if rs.lander then
+          for x in rs.tx do
+            puts := puts.insert (i, rs.role, x.pos) (min (x.floor + 1) (a.completions + 1))
   let mut out := first
   for _ in [0:cand.size + 1] do
     if cand.isEmpty then break
@@ -1973,15 +2079,15 @@ def ledger (h : Host) (c : ClusterTrace) (precise : Bool := false) (ref : Bool :
     -- only landings with bytes: a phase needs each of them, so none can land later
     let lands : Array (Array (Array (Int × Nat))) := fin.mapIdx fun i l => l.roles.map fun rs =>
       if !rs.lander || !on.contains i then #[] else
-        (rs.tx.filter (·.bytes > 0)).map fun x => (puts.getD (i, rs.role, x.pos) 0, x.pos)
+        (rs.tx.filter (·.bytes > 0)).map fun x => (puts.getD (i, rs.role, x.pos) 0, x.pos + x.count - 1)
     let hb2 := parMap (fun r =>
       if reps[r]!.isEmpty then #[] else surelyBeforeAll fin bounds false r reps[r]! mayF (lands := lands))
       (Array.range n)
-    let floor2 (i r p : Nat) : Int := completedUpTo bounds (hb2[r]![runOf r p]!).1 i
+    let floor2 (i r p : Nat) : Int := upToAt (hb2[r]![runOf r p]!).1 i
     let holds (i : Nat) : Bool := fin[i]!.roles.all fun rs => !rs.lander ||
       (rs.tx.zip (perRun (floor2 i) rs)).all fun (x, f) => f ≥ puts.getD (i, rs.role, x.pos) 0 - 1
     if !known.all holds then break
-    let second := cand.map fun i => (i, attributed i fun rs => rs.tx.map fun x => puts.getD (i, rs.role, x.pos) 1 - 1)
+    let second := cand.map fun i => (i, attributedOf fin[i]! fun rs => rs.tx.map fun x => puts.getD (i, rs.role, x.pos) 1 - 1)
     let bad := second.filter fun (i, a) => !holds i || !decide a.TxOk
     if bad.isEmpty then
       out := used.zipIdx.map fun (i, j) => ((second.find? (·.1 == i)).map (·.2)).getD first[j]!

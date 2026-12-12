@@ -42,9 +42,12 @@ input:
    `ProxyFence.pairs`' definition), in every cluster: the same pairs in the same order;
 
 4. every complete cluster's barrier ledger, P0's and the P1 specs' (`Run.ledgers`,
-   `Run.ledgersP1`), against the ledger computed with the reference helpers (`ledger` with
-   `ref`: `mayBeforeReturnRef`, one `returnCuts` per wait in sequence; `completedIn`, which scans
-   the waits; `arrivalsMayPrecede` with a copy of the cuts per wait checked), slot by slot;
+   `Run.ledgersP1`), its landing runs one landing each (`RoleSlot.expandTx`), against the
+   ledger computed with the reference helpers and without landing runs (`ledger` with `ref`:
+   `mayBeforeReturnRef`, one `returnCuts` per wait in sequence; `completedIn` and
+   `completedUpTo`, which scan the waits; `arrivalsMayPrecede` with a copy of the cuts per wait
+   checked; a closure per landing), slot by slot, and on a slot left not decided the candidate
+   phases of its landings (`roundPuts`), landing by landing;
 
 then prints `SELFCHECK <input> OK <counts>` (with 3., `same pairs as the reference searches:`
 and per search its clusters and pairs), or `SELFCHECK <input> DIFF <what>` at the first
@@ -274,10 +277,20 @@ ledger of the reference helpers (`ledger` with `ref`: `mayBeforeReturnRef`, `com
 that differs. -/
 def sameLedgers (r : Run) : Except String Nat := do
   let cs := r.clusters
+  -- per entry of a slot's `roles`, the candidate phase of each landing (`roundPuts`)
+  let perLanding (segs : Array (Array (Array (Int × Nat)))) : Array (Array Int) :=
+    segs.map (·.flatMap (·.flatMap fun (g, u) => Array.replicate u g))
   for c in cs do
     for precise in [false, true] do
-      if ledger r.host c precise != ledger r.host c precise (ref := true) then
-        throw s!"{if precise then "P1" else "P0"} barrier ledger of cluster {pidStr c.cid} differs from the reference helpers'"
+      let what := s!"{if precise then "P1" else "P0"} barrier ledger of cluster {pidStr c.cid}"
+      let fast := ledger r.host c precise
+      let reference := ledger r.host c precise (ref := true)
+      if fast.map (fun l => { l with roles := l.roles.map (·.expandTx) }) != reference then
+        throw s!"{what} differs from the reference helpers'"
+      -- the candidate phases of the slots not decided, landing by landing (landing runs split)
+      for (a, b) in fast.zip reference do
+        if a.txUndecided && perLanding a.roundPuts != perLanding b.roundPuts then
+          throw s!"{what}: the candidate phases of slot {a.slot.bar}[{a.slot.idx}] differ from the reference helpers'"
   return cs.size
 
 def run (k : Kernel) (i : Input) (ss : List SpecId := SpecId.all) : IO Unit := do

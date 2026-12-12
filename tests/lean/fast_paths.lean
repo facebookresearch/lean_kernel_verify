@@ -127,9 +127,9 @@ def slotsOf (nr size count seed : Nat) : Array SlotLedger × Array (Array (Nat �
     for p in [0:size] do
       let k := pick[p % 8]! % 5
       if lander then
-        -- a landing, none over the middle
+        -- a run of 1 to 3 landings of equal bytes at consecutive positions, none over the middle
         if k < 2 && p + 3 < size && (p + 3 ≤ mid || mid < p) then
-          tx := tx.push { load := true, bytes := 16 * (1 + (k : Int)), loc := "f:1", arrivedBefore := 0, pos := p }
+          tx := tx.push { load := true, bytes := 16 * (1 + (k : Int)), loc := "f:1", arrivedBefore := 0, pos := p, count := 1 + k % 3 }
       else if k < 2 then
         as := as.push (p, n + 1)
         n := n + 1
@@ -152,7 +152,7 @@ def slotsOf (nr size count seed : Nat) : Array SlotLedger × Array (Array (Nat �
     rel := rel.push { role := r, waits := relWs, arrivals := relAs, tx := #[], firstCommit := none }
   let mk (rs : Array RoleSlot) (cnt arr : Int) : SlotLedger := Id.run do
     let expectBytes := rs.foldl (init := (0 : Int)) fun a x => a + (x.tx.filter (!·.load)).foldl (fun b y => b + y.bytes) 0
-    let tmaBytes := rs.foldl (init := (0 : Int)) fun a x => a + (x.tx.filter (·.load)).foldl (fun b y => b + y.bytes) 0
+    let tmaBytes := rs.foldl (init := (0 : Int)) fun a x => a + (x.tx.filter (·.load)).foldl (fun b y => b + y.bytes * (y.count : Int)) 0
     return { (default : SlotLedger) with count := cnt, used := true, arrivals := arr, roles := rs, expectBytes := expectBytes, tmaBytes := tmaBytes }
   return (#[mk roles (count : Int) arrivals, mk rel 1 relArrivals], waits)
 
@@ -172,6 +172,16 @@ def cutsAgree (nr size count seed : Nat) : Bool :=
 #guard (List.range 40).all fun seed => cutsAgree 4 12 8 (seed + 400)
 #guard (List.range 40).all fun seed => cutsAgree 2 16 4 (seed + 500)
 
+/-- `TxIndex.landed` of a landing run gives, at every position, the bytes of the landings of
+the run before it: the same as the index of the expanded records (`TxRec.units`, one landing
+each), whose runs are of one landing. -/
+def landedAgrees (seed : Nat) : Bool :=
+  let L := (slotsOf 3 10 2 seed).1[0]!
+  let ix := L.txIndex
+  let ex := ({ L with roles := L.roles.map (·.expandTx) } : SlotLedger).txIndex
+  (List.range L.roles.size).all fun j => (List.range 16).all fun p => ix.landed j p == ex.landed j p
+
+#guard (List.range 40).all fun seed => landedAgrees seed
 
 
 end KV.FastPaths

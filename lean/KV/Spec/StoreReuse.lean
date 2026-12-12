@@ -242,16 +242,18 @@ all; 0 if it has no load or no phase completes). -/
 def loadsCoverLock (L : SlotLedger) (rs : RoleSlot) (k : Int) : Nat := Id.run do
   let K := L.completions
   if K ≤ 0 || k ≤ 0 then return 0
-  let total : Int := rs.tx.foldl (fun n x => if x.load then n + x.bytes else n) 0
+  let total : Int := rs.tx.foldl (fun n x => if x.load then n + x.bytes * x.count else n) 0
   if total ≤ 0 then return 0
   let kk := min k K
   let mut acc : Int := 0
   let mut last := 0
   for x in rs.tx do
     if x.load then
-      acc := acc + x.bytes
-      last := x.pos + 1
-      if acc * K ≥ kk * total then return last
+      -- a landing run's landings one by one
+      for u in [0:x.count] do
+        acc := acc + x.bytes
+        last := x.pos + u + 1
+        if acc * K ≥ kk * total then return last
   return last
 
 /-- Grow `h` to a fixpoint over the waits inside its `done` prefixes (module doc; `everyAt r p`:
@@ -496,16 +498,18 @@ def Core.landingLoad (C : Core) (role pos : Nat) (slot : Option Slot)
     | return none
   let L := C.ledger[si]!
   let some rs := L.roles.find? (·.role == role) | return none
-  let some t := rs.tx.find? fun t => t.load && t.pos > pos | return none
+  -- the first load after `pos` (in a landing run, its first landing after `pos`)
+  let some t := rs.tx.find? fun t => t.load && t.pos + t.count - 1 > pos | return none
+  let q := max t.pos (pos + 1)
   let evs := (C.roles[role]?.map (·.events)).getD #[]
   let sameSlot (e : Ev) : Bool := match e with
     | .smemWrite _ _ true _ _ _ (some s) _ _ _ => s == sl
     | _ => false
-  let ok := (List.range (t.pos - pos - 1)).all fun d =>
+  let ok := (List.range (q - pos - 1)).all fun d =>
     match evs[pos + 1 + d]? with
     | some e => between e.ev || sameSlot e.ev
     | none => false
-  return if ok then some (si, t.pos) else none
+  return if ok then some (si, q) else none
 
 /-- The ledger slot of the landing `x` and the position of its load: the first transaction
 event of `x`'s role on `x`'s slot after it, with only global accesses and other landings on that

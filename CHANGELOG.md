@@ -320,6 +320,16 @@ First public release.
   where the cuts bind and reads the others from a table (`groupStep`); the landings of a role
   between which it has no wait or arrive event share one closure and one floor. The
   self-check's reference ledger uses the plain computations (`ledger` with `ref`).
+- The barrier ledger keeps a lander's equal landings in a row as one record (`TxRec.count`,
+  Ledger.lean "Landing runs": a loop's per-thread `complete_tx`, e.g. 128 landings of 16 bytes
+  per `st.async` of a warp group), with the same ledgers: one floor and one phase per run, the
+  bytes landed before a cut counted landing by landing (`TxIndex.landed`), the candidate phases
+  taking a run's landings one by one (`roundPuts`, which may split it, `RoleSlot.splitTx`);
+  every other role keeps one record per event. Completions up to a prefix come from prefix
+  maxima (`UpToIndex`). The self-check compares the ledgers, runs expanded, and the candidate
+  phases with the ledger without runs; `tests/lean/cluster_landing_runs` has runs, landings that
+  form none (alternating slots or sizes, a predicated half of the threads) and a run the
+  candidate phases split.
 - Lean: P0-1's decision computes a tensor's span and the work item's segment once per
   access instead of once per lane (`Bounds.eventOkB_eq`); P0-3's decision reads only the
   offsets a store writes (`Coverage.writeOkB_iff`, `Coverage.okB_eq`), and its targets and

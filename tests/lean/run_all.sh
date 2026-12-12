@@ -63,7 +63,10 @@
 #    line per input. The fixtures of NO_SELFCHECK below have none. emit_shared.py: the
 #    emitted Lean's shared terms (`sx<n>`, emit_lean.py --text) are defined before their uses
 #    and emits from several threads equal the serial ones.
-# 7. load_roundtrip.py: the Lean files above read each fixture's kernel and inputs from data
+# 8. rand_ledger.py: random cluster kernels of landings, arrivals and waits, each checked with
+#    the self-checks on, so that every cluster's barrier ledger is the one the reference helpers
+#    give (no expected verdicts: the reference ledger is the oracle).
+# 9. load_roundtrip.py: the Lean files above read each fixture's kernel and inputs from data
 #    files (frontend/emit_data.py, lean/KV/Load.lean); for every fixture (tests/lean and every
 #    generated set) the data files read every KIR key the fixture's Lean terms read
 #    (emit_lean.py --text), and the values decoded from them equal the values Lean elaborates
@@ -260,7 +263,10 @@ check_fixtures handoff "$OUT/gen/handoff" P0-1 P0-2 P0-3 P0-4 P0-5
 "$S/scripts/run_lean_check.sh" "$T/fast_paths.lean" >"$OUT/fast_paths.out" 2>&1 || bad "fast_paths.lean (output in $OUT/fast_paths.out)"
 grep -q "error" "$OUT/fast_paths.out" && bad "fast_paths.lean: errors (output in $OUT/fast_paths.out)"
 
-# 7. KIR data files
+# 8. random cluster kernels
+python3 -I "$T/rand_ledger.py" "$OUT/rand" || bad "rand_ledger.py"
+
+# 9. KIR data files
 python3 -I "$T/load_roundtrip.py" "$OUT/roundtrip" "$T" "$OUT"/gen/*/ || bad "load_roundtrip.py"
 
 if (( failures )); then

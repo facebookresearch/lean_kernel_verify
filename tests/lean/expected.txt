@@ -412,6 +412,20 @@ cluster_multicast_pipeline local_release    PASS PASS PASS UNDECIDED PASS
 # the representative assignment's lines as certain counterexamples.
 cluster_lander_shares     ordered          PASS PASS PASS UNDECIDED PASS
 cluster_lander_shares     unordered        PASS PASS PASS UNDECIDED PASS
+# Landing runs (Ledger.lean "Landing runs": a lander's equal landings at consecutive positions are
+# one record): cluster_lander_shares with each copy a loop of four 16-byte per-thread
+# complete_tx (one run each) keeps its verdicts; landings to alternating slots (bytes on x[1],
+# which nobody waits on: FAIL), of alternating sizes (no run, verdicts kept) or by a predicated
+# half of the threads (a shorter run; the bytes no longer balance: FAIL); in split_phase
+# phase 1 needs 56 of the run's 64 bytes, so the candidate phases split the run landing by
+# landing. The self-check compares every ledger, and the candidate phases, with the
+# reference ledger without runs.
+cluster_landing_runs      runs_ordered     PASS PASS PASS UNDECIDED PASS
+cluster_landing_runs      runs_unordered   PASS PASS PASS UNDECIDED PASS
+cluster_landing_runs      slots_alternate  PASS PASS PASS FAIL PASS
+cluster_landing_runs      predicated       PASS PASS PASS FAIL PASS
+cluster_landing_runs      uneven_bytes     PASS PASS PASS UNDECIDED PASS
+cluster_landing_runs      split_phase      PASS PASS PASS UNDECIDED PASS
 # TLX's cluster launch control with 2-CTA clusters: the rank-0 CTA multicasts each try_cancel
 # response into both CTAs after waiting on its empty slot, which both roles of both CTAs
 # release after their waits on their own response slot. Only the response's transaction bytes
