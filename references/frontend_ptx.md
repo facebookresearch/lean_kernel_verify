@@ -726,10 +726,17 @@ memory thread by thread (`xchg.py`):
   at its start; a write of them there may race it, a value no read of the body takes, and
   after the loop every element is unknown). Another role's reads of those bytes through
   an exchange are refused, as for an asynchronous write (no fork barrier orders the
-  landing); a `cp.async` of floating-point data or of 1- or 2-byte elements (no KIR
-  `load` of their width), at no constant offset, or by a thread that may run it is an
-  asynchronous write as before (`xchg.cp_async`). The P0-6 pass lands copies the same
-  way (`nbar`);
+  landing). Any other `cp.async` into this CTA with a footprint (floating-point data or
+  1- or 2-byte elements, no KIR `load` of their width; no constant offset; or a thread
+  that may run it: `xchg._copy_in_flight`) makes its bytes unknown from its issue on and is
+  in flight the same way, landing at such a wait as its threads' write of unknown values
+  over its footprint: a write of its bytes while it is in flight races it, and one in
+  flight at the end of a loop trip whose bytes the body reads through the model refuses
+  the variant (Triton's pipelines leave copies in flight across trips into buffers apart
+  from the exchanged bytes). After a join that loses the place of a committed group (the
+  arms committed different groups), `cp.async.wait_group 0` still lands it (it waits for
+  every committed group); one without a footprint is an asynchronous write as before. The
+  P0-6 pass lands copies the same way (`nbar`);
 * a `bar.sync` / `barrier.sync` (with a reduction too) with a constant id that every
   thread of the role runs, without a thread count or with the role's (before a split by
   warps) or the CTA's, is a barrier of the role: it orders every write before it before

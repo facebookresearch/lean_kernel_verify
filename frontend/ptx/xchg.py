@@ -33,7 +33,9 @@ by thread (State, one per role translation):
   offset per thread, writes each element's `load(T, [index])` (0 under ignore-src) when
   it lands: at the latest at the thread's `cp.async.wait_group` (`wait_all`) covering its
   group (cp_async, cp_async_sync); until then its bytes are unknown and every write of
-  them races it (State._in_flight);
+  them races it (State._in_flight); any other `cp.async` into the CTA with a footprint is
+  in flight the same way, landing as its threads' write of unknown values over its
+  footprint (_copy_in_flight), so the role's own exchanges follow it;
 * a `bar.sync` / `barrier.sync` (with a reduction too) with a constant id that every
   thread of the role runs, without a thread count or with the role's (before a split by
   warps) or the CTA's thread count, is a barrier of the role: it orders every write of
@@ -75,8 +77,8 @@ shared write of every other role (no barrier of the reader orders those) but one
 fork barrier of the warp-specialize dispatch orders before the role's latest store of
 those bytes (the one the read sees, which overwrites it) or after the read
 (Translator.forks: each one an instance of every thread of the CTA, the same count in
-every role, cfg.py), the role's own asynchronous and remote writes, and the mbarrier
-arrays; else the variant is refused.
+every role, cfg.py), the role's own asynchronous and remote writes (but its cp.async
+copies, which it follows), and the mbarrier arrays; else the variant is refused.
 Where only such writes whose offsets are no constant per thread may meet them (their
 bounds or "dyn" footprint does: a TMA ring's landings, an offset strength-reduced through
 a loop or from a parameter), the kernel is translated again once with each of those
@@ -490,14 +492,20 @@ class State:
         self.stored.update((k, v) for k, v in a.stored.items() if k not in b.stored)
         self.last_body = a.last_body
         # the copies either arm leaves in flight, with their values where both agree (the
-        # arms committed the same groups), else unknown and of no group a wait covers
+        # arms committed the same groups), else unknown: one an arm has not committed yet
+        # stays so (a later commit_group commits it), one it committed is of a committed
+        # group no wait_group but `wait_group 0` places (-2), one of no known group stays
+        # so (-1: only wait_all covers it)
         both = a.committed == b.committed
         self.committed = max(a.committed, b.committed)
-        self.pending = [list(x) if both and x in b.pending else [-1, *x[1:5], None]
-                        for x in a.pending]  # fmt: skip
-        self.pending += [
-            [-1, *x[1:5], None] for x in b.pending if not (both and x in a.pending)
+
+        def lost(x: list) -> list:
+            return [x[0] if x[0] is None or x[0] == -1 else -2, *x[1:5], None]
+
+        self.pending = [
+            list(x) if both and x in b.pending else lost(x) for x in a.pending
         ]
+        self.pending += [lost(x) for x in b.pending if not (both and x in a.pending)]
         for mine, x, y in (
             (self.wcount, a.wcount, b.wcount),
             (self.lcount, a.lcount, b.lcount),
@@ -1136,6 +1144,13 @@ def event(tr, i, mn: str, maybe: bool = False) -> None:
     if shared_write(mn) == "cp.async" and not maybe and cp_async(tr, i):
         return None
     site = tr._write_site(i, mn)
+    if (
+        site is not None
+        and shared_write(mn) == "cp.async"
+        and not maybe
+        and _copy_in_flight(tr, i, site)
+    ):
+        return None
     if site is not None:
         clobber(tr, i, *site)
     elif tr.xs_trial:  # (one the exchanges take as no write: seen, trial_writes)
@@ -1258,6 +1273,43 @@ def cp_async(tr, i) -> bool:
     return True
 
 
+def _copy_in_flight(tr, i, site) -> bool:
+    """A cp.async that cp_async does not follow (its source no integer tensor, or its
+    destination no constant offset per thread), into this CTA, with a footprint (its
+    offsets' bounds, or "dyn": all of its region): its bytes are unknown from its issue on
+    (State.taint), and it is in flight until a `cp.async.wait_group` that covers its group
+    lands it (cp_async_sync), as the issuing threads' unknown write of the footprint at that
+    wait (_land): a pending copy of no value over the footprint (State.pending). Any write
+    of those bytes meanwhile races it (State._in_flight), and one in flight at the end of a
+    loop trip whose bytes the next trip reads with a value is a Race (leave_body); so for
+    check it is ordered for its own role ("others", as cp_async's copies), unordered for the
+    others.
+    False (clobber, unordered for every role) otherwise."""
+    a, nbytes, _asynchronous, remote = site
+    if tr.xs_trial or remote or not nbytes or a is None or isinstance(a, Data):
+        return False
+    try:
+        fp = tr._footprint(a, nbytes)
+    except Unsupported:
+        return False
+    if fp in (None, ()):
+        return False
+    st, runs = tr.xs, _runs(tr)
+    st.wrote(_site(i), _threads(tr, runs), tr.xs_step())
+    try:
+        st.taint(fp, war=True, misses=())
+    except Race as e:
+        tr.fail(i, e.why())
+    region, lo, hi = (fp[1], 0, _ALL_BYTES) if fp[0] == "dyn" else fp
+    issuers = frozenset(t for t, r in enumerate(runs) if r != 0)  # (as State.write's t)
+    st.pending.append([None, region, lo, 8 * (hi - lo), issuers, None])
+    st.writes.add((fp, "others", (), _site(i), False, tr.forks))
+    return True
+
+
+_ALL_BYTES = 1 << 32  # (the bytes of a region a "dyn" footprint may touch: all of them)
+
+
 def _tensor_of(tr, i, op, nbytes: int):
     """The tensor a global access of nbytes at operand op reads, or None."""
     try:
@@ -1271,8 +1323,10 @@ def cp_async_sync(tr, i, mn: str) -> None:
     """cp.async.commit_group, cp.async.wait_group N and cp.async.wait_all of every thread
     of the role (PTX ISA cp.async: wait_group waits until at most the N most recent
     committed groups are pending; wait_all commits, then waits for all): the copies of the
-    groups waited for land, each its thread's write of its value (State.write). Under a
-    mask that some threads of the role do not run, every pending copy gives no value."""
+    groups waited for land, each its thread's write of its value (State.write; `wait_group
+    0` also lands the copies of a committed group a merge lost the place of, State.merged).
+    Under a mask that some threads of the role do not run, every pending copy gives no
+    value."""
     st = tr.xs
     uni, var = tr.split_mask()
     if not (E.is_const(uni, 1) and E.is_const(var, 1)):
@@ -1296,17 +1350,25 @@ def cp_async_sync(tr, i, mn: str) -> None:
         st.poison()
         return
     done = [
-        x for x in st.pending if x[0] is not None and 0 <= x[0] < st.committed - k[2]
+        x
+        for x in st.pending
+        if x[0] is not None
+        and (0 <= x[0] < st.committed - k[2] or (x[0] == -2 and k[2] == 0))
     ]
     st.pending = [x for x in st.pending if x not in done]
     _land(tr, i, done)
 
 
 def _land(tr, i, done: list) -> None:
-    """The copies `done` land: each its thread's write of its value (State.write)."""
+    """The copies `done` land: each its thread's write of its value (State.write), or for
+    a copy _copy_in_flight follows (its threads a set), their unknown write of its
+    footprint (State.taint_bytes)."""
     try:
         for _g, region, b, bits, t, v in done:
-            tr.xs.write(region, b, bits, t, v, lambda x, y: x == y)
+            if isinstance(t, frozenset):
+                tr.xs.taint_bytes(region, b, b + bits // 8, t)
+            else:
+                tr.xs.write(region, b, bits, t, v, lambda x, y: x == y)
     except Race as e:
         tr.fail(i, e.why())
 

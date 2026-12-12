@@ -188,12 +188,16 @@ class Exchange(unittest.TestCase):
                 [(t ^ 1) + N for t in range(128)])  # fmt: skip
 
     def test_asynchronous_writes_and_mbarriers(self) -> None:
-        # a cp.async of floating-point data (not followed: cp_async) landing in the bytes
-        # may land at any time: anywhere in the role
+        # a cp.async of floating-point data (not followed: cp_async) lands at the latest at
+        # a wait_group that covers it (xchg._copy_in_flight): issued after the reads and a
+        # barrier, it changes nothing they read; issued before the store and never waited
+        # for, it races the store (the exchanged value unknown)
         one = "    setp.eq.u32 %p3, %r1, 0;\n"
         cp = "    @%p3 cp.async.ca.shared.global [%r5+8], [%rd1], 4;\n"
         use = USE.replace("    ret;\n", "")
-        self.refused(PRE + one + STORE + BAR + LOAD + use + BAR + cp + "    ret;\n",
+        self.ok(PRE + one + STORE + BAR + LOAD + use + BAR + cp + "    ret;\n",
+                [(t ^ 1) + N for t in range(128)], floats=("x",))  # fmt: skip
+        self.refused(PRE + one + cp + BAR + STORE + BAR + LOAD + use + "    ret;\n",
                      floats=("x",))  # fmt: skip
         cp_far = cp.replace("[%r5+8]", "[%r5+1024]")
         self.ok(PRE + one + STORE + BAR + LOAD + use + BAR + cp_far + "    ret;\n",
@@ -450,7 +454,8 @@ class CpAsync(unittest.TestCase):
         for what, body in cases.items():
             with self.subTest(what):
                 self.assertIn(REFUSED, refusal(self.run_cp(body + LOAD + USE)))
-        # floating-point elements: an asynchronous write, unordered
+        # floating-point elements: a copy of unknown value (_copy_in_flight), so the bytes
+        # it lands stay unknown
         f = self.run_cp(CP + CP_SYNC + BAR + LOAD + USE, floats=("m",))
         self.assertIn("data value", refusal(f))
         # 1- and 2-byte elements (no KIR `load` of their width): unknown bytes
@@ -460,6 +465,86 @@ class CpAsync(unittest.TestCase):
                                 elem={"m": eb})  # fmt: skip
                 self.assertIn("data value from ld.shared." + ld, refusal(f))
                 self.assertNotIn("ExprError", refusal(f))
+
+    def test_copies_of_unknown_values(self) -> None:
+        # a cp.async of float elements (cp_async does not follow it): in flight until a
+        # covering wait_group lands it, as its threads' unknown write of its footprint
+        # (_copy_in_flight); an exchange stored after the landing and a barrier is known
+        exch = "    st.shared.b32 [%r6], %r1;\n" + BAR + LOAD + USE
+        for sync in (CP_SYNC, "    cp.async.wait_all;\n"):
+            with self.subTest(sync=sync):
+                f = self.run_cp(CP + sync + BAR + exch, floats=("m",))
+                self.assertEqual((f.refusals, kir_errors(f)), ([], []))
+                self.assertEqual(self.stores(f), sorted(t ^ 1 for t in range(128)))
+        # a dynamic destination (any byte of the buffer): the same
+        dyn = ("    ld.param.b32 %r31, [k_param_2];\n    and.b32 %r32, %r31, 124;\n"
+               "    add.s32 %r33, %r5, %r32;\n")  # fmt: skip
+        f = self.run_cp(
+            dyn + CP.replace("[%r6]", "[%r33]") + CP_SYNC + BAR + exch, floats=("m",)
+        )
+        self.assertEqual((f.refusals, kir_errors(f)), ([], []))
+        self.assertEqual(self.stores(f), sorted(t ^ 1 for t in range(128)))
+        # still in flight at the exchange's store or read (no wait, the group not waited
+        # for, no barrier after the landing): the exchanged value is unknown
+        cases = {
+            "no wait": CP + exch,
+            "the group not waited for": CP + "    cp.async.commit_group;\n"
+            "    cp.async.wait_group 1;\n" + BAR + exch,
+            "no barrier after the wait": CP + CP_SYNC + exch,
+            # a barrier between the issue and the wait: the landing, at the wait, is
+            # still every issuer's write, which the store right after it races
+            "no barrier after the landing": CP + BAR + CP_SYNC + exch,
+            "stored before the wait": CP
+            + "    st.shared.b32 [%r6], %r1;\n"
+            + CP_SYNC
+            + BAR
+            + LOAD
+            + USE,
+        }
+        for what, body in cases.items():
+            with self.subTest(what):
+                self.assertIn(REFUSED, refusal(self.run_cp(body, floats=("m",))))
+
+    def test_copies_committed_in_one_arm(self) -> None:
+        # a copy committed in one arm of a branch on n only: after the join its group is
+        # not known, but `wait_group 0` waits for every committed group (State.merged:
+        # -2); `wait_group 1` may leave it in flight
+        exch = "    st.shared.b32 [%r6], %r1;\n" + BAR + LOAD + USE
+        arm = ("    setp.ne.u32 %p8, %r2, 0;\n    @!%p8 bra $SKIP;\n" + CP
+               + "    cp.async.commit_group;\n$SKIP:\n")  # fmt: skip
+        for floats in ((), ("m",)):
+            with self.subTest(floats=floats):
+                f = self.run_cp(
+                    arm + "    cp.async.wait_group 0;\n" + BAR + exch, floats=floats
+                )
+                self.assertEqual((f.refusals, kir_errors(f)), ([], []))
+                self.assertEqual(self.stores(f), sorted(t ^ 1 for t in range(128)))
+                body = arm + "    cp.async.wait_group 1;\n" + BAR + exch
+                self.assertIn(REFUSED, refusal(self.run_cp(body, floats=floats)))
+
+    def test_unknown_copy_in_flight_across_trips(self) -> None:
+        # a float copy issued after the exchange in a loop body: drained before the back
+        # edge (wait_group 0, barrier), the next trip's exchange is known; left in flight,
+        # the next trip's store races it
+        def loop(drain: str) -> str:
+            return ("    mov.u32 %r20, 0;\n$CL:\n    st.shared.b32 [%r6], %r1;\n" + BAR + LOAD
+                    + "    add.s32 %r21, %r21, %r10;\n" + BAR + CP + drain
+                    + "    add.s32 %r20, %r20, 1;\n    setp.lt.u32 %p9, %r20, %r2;\n"
+                    "    @%p9 bra $CL;\n    mov.u32 %r10, %r21;\n" + USE)  # fmt: skip
+
+        f = self.run_cp("    mov.u32 %r21, 0;\n" + loop(CP_SYNC + BAR), floats=("m",))
+        self.assertEqual((f.refusals, kir_errors(f)), ([], []))
+        self.assertIn("a cp.async copy in flight from the previous trip",
+                      refusal(self.run_cp("    mov.u32 %r21, 0;\n" + loop(""), floats=("m",))))  # fmt: skip
+        # a pipeline (Triton's): each trip's copy into a buffer apart from the exchanged
+        # bytes, the latest left in flight (wait_group 1): the next trip writes only bytes
+        # of unknown value there (its own copy), which the in-flight one cannot make wrong
+        far = CP.replace("[%r6]", "[%r6+1024]")
+        piped = loop("").replace(
+            CP, far + "    cp.async.commit_group;\n    cp.async.wait_group 1;\n"
+        )
+        f = self.run_cp("    mov.u32 %r21, 0;\n" + piped, floats=("m",))
+        self.assertEqual((f.refusals, kir_errors(f)), ([], []))
 
     def test_rules_each_case_pins(self) -> None:
         # inputs on which a weaker rule gives a value (review killers): the copy's

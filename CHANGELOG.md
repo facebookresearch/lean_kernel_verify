@@ -1456,3 +1456,12 @@ First public release.
   runs whenever it is in the trace: a predicated wait in the arm is emitted under its
   predicate's `if`, and one on data refuses the branch (`tests/ptx/test_tmem.py`
   `MaybeArms.test_predicated_wait_in_an_arm`; `_maybe_marks` documents it).
+- PTX exchanges: a `cp.async` that `xchg.cp_async` does not follow (floating-point data or
+  1- or 2-byte elements, no constant offset per thread) is in flight until a
+  `cp.async.wait_group` that covers its group lands it, as its threads' write of unknown
+  values over its footprint (`xchg._copy_in_flight`, `State.pending`), instead of an
+  unordered write that refuses any exchange whose bytes it may touch: a write of its bytes
+  while it is in flight races it, and a copy in flight at the end of a loop trip refuses the
+  variant where the next trip reads its bytes with a value. After a join that loses the place
+  of a committed group, `cp.async.wait_group 0` lands its copies (`State.merged`). Tests:
+  `tests/ptx/test_exchange.py` `CpAsync`.

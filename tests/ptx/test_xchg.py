@@ -516,13 +516,13 @@ $L:
 
     def test_asynchronous_write_of_the_bytes(self):
         # a cp.async of floating-point data (xchg.cp_async does not follow it): issued
-        # before a barrier, it may still land after the store (check); in the stores'
-        # interval it makes the byte unknown; after the reads it races them
+        # before a barrier and never waited for, it is in flight at the store, which races
+        # it (xchg._copy_in_flight: the byte unknown); in the stores' interval it makes the
+        # byte unknown; after the reads it races them
         cp = "    cp.async.ca.shared.global [%r30+8], [%rd1], 4;\n"
         convert = CONVERT.format(barrier="    bar.sync 0;")
         self.refused(cp + "    bar.sync 0;\n" + LOAD + convert + SCATTER,
-                     "an asynchronous or remote shared write (cp.async.ca.shared.global at "
-                     "PTX line 23) may touch byte 8", floats=("x",))  # fmt: skip
+                     "data value from ld.shared", floats=("x",))  # fmt: skip
         self.refused(cp + LOAD + convert + SCATTER, floats=("x",))
         self.refused(LOAD + convert + cp + SCATTER, "may race a read by another thread",
                      floats=("x",))  # fmt: skip
