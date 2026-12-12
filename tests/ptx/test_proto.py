@@ -42,7 +42,7 @@ if __package__ in (None, ""):
     __package__ = "lkv_root.tests.ptx"  # noqa: A001
 
 from ...frontend.ptx import cfg as C, gsync, parse, proto, translate as T  # noqa: E402
-from .fixtures.kernels import events, kernel, kir_errors, run  # noqa: E402
+from .fixtures.kernels import events, kernel, kir_errors, run, statements  # noqa: E402
 
 JOIN = """
     ld.param.u64 %rd1, [k_param_0];
@@ -634,6 +634,68 @@ class ParsedOnce(unittest.TestCase):
                                      protocols=[{"tensor": "team"}]), 1)  # fmt: skip
 
 
+# A 3-slot relay ring at smem+64: thread 0 puts i into slot i % 3 for i in [1, n) (LLVM's
+# signed remainder by a magic multiply), then -1 into slot i % 3 of the counter after the loop
+# (skipped where n <= 1: the counter there merges its entry and the loop's exit value)
+RING3 = """
+    mov.u32 %r1, %tid.x;
+    mov.u32 %r10, smem;
+    setp.eq.s32 %p0, %r1, 0;
+    ld.param.u32 %r30, [k_param_0];
+    mov.u32 %r40, 1;
+    setp.ge.s32 %p6, %r40, %r30;
+    @%p6 bra $AFTER;
+$LOOP:
+    mul.hi.s32 %r41, %r40, 1431655766;
+    shr.u32 %r42, %r41, 31;
+    add.s32 %r43, %r41, %r42;
+    mul.lo.s32 %r44, %r43, 3;
+    sub.s32 %r45, %r40, %r44;
+    shl.b32 %r46, %r45, 2;
+    add.s32 %r47, %r10, %r46;
+    @%p0 st.shared.b32 [%r47+64], %r40;
+    add.s32 %r40, %r40, 1;
+    setp.lt.s32 %p5, %r40, %r30;
+    @%p5 bra $LOOP;
+$AFTER:
+    mul.hi.s32 %r51, %r40, 1431655766;
+    shr.u32 %r52, %r51, 31;
+    add.s32 %r53, %r51, %r52;
+    mul.lo.s32 %r54, %r53, 3;
+    sub.s32 %r55, %r40, %r54;
+    shl.b32 %r56, %r55, 2;
+    add.s32 %r57, %r10, %r56;
+    @%p0 st.shared.b32 [%r57+64], -1;
+    ret;
+"""
+
+
+class RelayRing(unittest.TestCase):
+    def test_slots_by_a_remainder_of_three_are_keyed_by_the_counter(self) -> None:
+        # the puts in the loop are keyed by the loop's counter, the one after it by the
+        # counter's value there, under the assumption that it is not negative (its
+        # bounds there are unknown): one slot per lap, no two puts of one key
+        f = run(RING3, ptrs=(), scalars=("n",), threads=32, gsync=True,
+                relay_channels=[{"symbol": "smem", "start": 64, "slots": 3, "stride": 4,
+                                 "name": "ring"}])  # fmt: skip
+        self.assertEqual(f.refusals, [])
+        loop_put, last_put = events(f, "rput")
+        self.assertEqual(
+            loop_put["ord"], loop_put["value"]
+        )  # the counter i, put as its value
+        (assume,) = [
+            s for r in f.roles for s in statements(r["body"]) if s["op"] == "assume"
+        ]
+        self.assertEqual(
+            assume["msg"], "relay channel ring: the slot counter is not negative"
+        )
+        self.assertEqual(
+            last_put["ord"]["e"], "var"
+        )  # the counter there, which the assume bounds
+        self.assertEqual(assume["cond"]["a"], last_put["ord"])
+        self.assertEqual(kir_errors(f), [])
+
+
 class RingRemainder(unittest.TestCase):
     def test_signed_remainder_slot_is_keyed_by_the_counter(self) -> None:
         from ...frontend.ptx import expr as E, gsev
@@ -648,6 +710,50 @@ class RingRemainder(unittest.TestCase):
         self.assertIs(gsev._ring_rem_terms(terms, 2, 4), X)
         self.assertIsNone(gsev._ring_rem_terms(terms, 2, 8))
         self.assertIsNone(gsev._ring_rem_terms(terms[:1], 2, 4))
+
+    def test_remainder_by_three_is_keyed_by_the_counter(self) -> None:
+        # C's `i % 3` as LLVM writes it: q = mul.hi.s32(i, 0x55555556) + (q >>u 31), then
+        # i - 3 q, the slot 4 (i - 3 q) of a 3-slot ring of 4-byte slots
+        from ...frontend.ptx import expr as E, gsev
+
+        X = E.var("c", 32)
+        h = E.trunc(E.bin("lshr", E.bin("mul", E.ext(X, 64, True), E.const(1431655766, 64)),
+                          E.const(32, 64)), 32)  # fmt: skip
+        q = E.bin("add", h, E.bin("lshr", h, E.const(31, 32)))
+        terms = [(1, E.bin("shl", E.bin("sub", X, E.bin("mul", q, E.const(3, 32))),
+                           E.const(2, 32)))]  # fmt: skip
+        self.assertEqual(
+            gsev._ring_rem_magic(terms, 3, 4, lambda e: (0, 1000)), (X, True)
+        )
+        # a counter whose bounds do not show it is not negative (srem's remainder is then
+        # negative too): keyed by X under an assumption the caller makes, X >= 0
+        self.assertEqual(
+            gsev._ring_rem_magic(terms, 3, 4, lambda e: (-5, 1000)), (X, False)
+        )
+        self.assertEqual(gsev._ring_rem_magic(terms, 3, 4, lambda e: None), (X, False))
+        # another divisor or another slot size: not a slot of the ring
+        self.assertIsNone(gsev._ring_rem_magic(terms, 5, 4, lambda e: (0, 1000)))
+        self.assertIsNone(gsev._ring_rem_magic(terms, 3, 8, lambda e: (0, 1000)))
+        # a multiplier that is no division by 3: its remainder leaves [0, 3)
+        bad = [(1, E.bin("shl", E.bin("sub", X, E.bin("mul", E.bin("add", E.trunc(E.bin(
+            "lshr", E.bin("mul", E.ext(X, 64, True), E.const(1431655700, 64)), E.const(32, 64)), 32),
+            E.bin("lshr", h, E.const(31, 32))), E.const(3, 32))), E.const(2, 32)))]  # fmt: skip
+        self.assertIsNone(gsev._ring_rem_magic(bad, 3, 4, lambda e: (0, 1 << 30)))
+        # the unsigned division (mul.hi.u32, then shr): any counter
+        hu = E.bin("lshr", E.trunc(E.bin("lshr", E.bin("mul", E.ext(X, 64, False),
+                                                       E.const(2863311531, 64)),
+                                         E.const(32, 64)), 32), E.const(1, 32))  # fmt: skip
+        tu = [
+            (
+                1,
+                E.bin(
+                    "shl",
+                    E.bin("sub", X, E.bin("mul", hu, E.const(3, 32))),
+                    E.const(2, 32),
+                ),
+            )
+        ]
+        self.assertEqual(gsev._ring_rem_magic(tu, 3, 4, lambda e: None), (X, True))
 
 
 if __name__ == "__main__":

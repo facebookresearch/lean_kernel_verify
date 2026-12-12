@@ -36,7 +36,8 @@ expressions, and refuses every other shape:
   ring): st.shared to slot k is `rput`, ld.shared `rget` (Lean: the value the CTA's earlier role
   or this role wrote; trusted: one write per slot and CTA). The slot is the constant slot, or X
   for an offset stride x (X mod slots) (also C's `%` by a power of two,
-  `X - ((X + bias) & -slots)`).
+  `X - ((X + bias) & -slots)`, and by another constant, `X - slots q` with q LLVM's quotient
+  by a magic multiply, for an X >= 0 by its bounds: `_ring_rem_magic`).
 * named_bar events (bar.sync, bar.arrive, barrier.sync...) in the P0 KIR.
 * Roles: a global sync event issued by only part of the warps of a role splits the role
   (SplitWarps), as the P1 pass does for mbarrier events: a peer warp's writes are ordered before
@@ -613,6 +614,40 @@ def _ring_rem_terms(terms: list, slots: int, stride: int):
     return X if ok else None
 
 
+def _ring_rem_magic(terms: list, slots: int, stride: int, bounds):
+    """(X, proven) if the terms sum to stride x (X - slots q), q LLVM's quotient of X by a
+    constant `slots` that is no power of two: its unsigned division (interp._udiv_magic: the
+    remainder is X mod slots for every X; proven), or its signed one (mul.hi.s32 with the
+    sign correction, interp._rem_magic) whose remainder lies in [0, slots) for every X >= 0
+    (C's `i % 3` of a counter i >= 0): proven where X's bounds (`bounds`, its induction
+    variable's) are not negative, else the caller assumes X >= 0 (a counter after the loop
+    that stepped it, merged with its entry). Else None. The slot is keyed by X, the
+    unreduced counter, as _ring_rem_terms keys a power of two's."""
+    coef: dict = {}
+    for sg, t in terms:
+        k, x = _scaled(t)
+        coef[x] = coef.get(x, 0) + sg * k
+    live = [(x, k) for x, k in coef.items() if k]
+    if len(live) != 1 or live[0][1] != stride:
+        return None
+    r = live[0][0]
+    if r[0] != "bin" or r[2] != "sub" or E.width(r) != 32:
+        return None
+    X, m = r[3], r[4]
+    if m[0] != "bin" or m[2] != "mul":
+        return None
+    q, d = (m[3], m[4]) if E.is_const(m[4]) else (m[4], m[3])
+    if not E.is_const(d) or d[2] != slots:
+        return None
+    if interp._udiv_magic(q) == (X, slots):
+        return X, True
+    bx = bounds(X)
+    proven = bx is not None and bx[0] >= 0
+    bx = bx if proven else (0, (1 << 31) - 1)
+    rr = interp._rem_magic(X, m, False, lambda y: bx if y == X else interp.bounds(y))
+    return (X, proven) if rr is not None and rr[0] >= 0 and rr[1] < slots else None
+
+
 def _channel_at(tr, i, a, nbytes: int):
     """_channel of the address expression a."""
     from .mem import peel  # mem.py imports interp, which imports this module lazily
@@ -640,6 +675,15 @@ def _channel_at(tr, i, a, nbytes: int):
         if not terms:
             return name, E.const(rel // stride, 32), field
         x = _ring_rem_terms(terms, n, stride) if rel < stride else None
+        if x is None and rel < stride:
+            got = _ring_rem_magic(terms, n, stride, tr.iv_bounds)
+            if got is not None:
+                x, proven = got
+                seen = tr.__dict__.setdefault("_relay_assumed", set())
+                if not proven and (id(i), str(x)) not in seen:
+                    seen.add((id(i), str(x)))
+                    tr.assume(E.cmp("sge", x, E.const(0, E.width(x))),
+                              f"relay channel {name}: the slot counter is not negative")  # fmt: skip
         if x is not None:
             return name, E.resize(x, 32, False), field
         lin = [(sg * k, x) for sg, t in terms for k, x in [_scaled(t)]]

@@ -1127,3 +1127,9 @@ First public release.
   became a sync tensor whose loads were refused outside a spin wait (`tests/lean`
   `metadata_written`, `gsync/meta_sync`; `kir_negative.py`; `tests/ptx/test_proto.py`
   `test_metadata_the_kernel_writes`).
+- PTX translation, relay channels: a ring slot written as C's `%` by a constant that is no
+  power of two (`i % 3`, which LLVM writes as `i - 3 q` with q a magic multiply) is keyed by
+  the counter, as one by a power of two is: one key per lap. It was keyed by the remainder, so
+  the second lap's write of a slot was a second write of one key, and the input not decided.
+  A signed remainder needs the counter not negative: its bounds where they show it, else a KIR
+  assume (`tests/ptx/test_proto.py` `RelayRing`, `RingRemainder`).

@@ -1608,7 +1608,10 @@ key is off.
   array region (`symbol` a regex of the shared symbol, from byte `start`) of `slots` slots of
   `stride` bytes, written once per slot and CTA (a claim ring): a st.shared to slot k is an
   `rput`, an ld.shared an `rget`. The slot is the constant one, or X for an offset
-  `stride x (X mod slots)` (also C's `%` by a power of two, `X - ((X + bias) & -slots)`).
+  `stride x (X mod slots)` (also C's `%` by a power of two, `X - ((X + bias) & -slots)`, and
+  by another constant, `X - slots q` with q LLVM's quotient by a magic multiply: unsigned for
+  any X, signed for an X >= 0, by its bounds where they show it, else under a KIR assume
+  that the counter is not negative, `gsev._ring_rem_magic`).
 - *Other events*: `named_bar` for bar.sync / bar.arrive / barrier.sync in the P0 KIR (P0-7's
   progress).
 - *Roles*: a sync event issued by part of a role's warps splits the role (as the P1 pass
