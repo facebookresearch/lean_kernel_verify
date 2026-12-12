@@ -1246,3 +1246,11 @@ First public release.
   variable its handoff get binds, as a scheduler relays a work item's batch index to the
   roles that use it (`tests/ptx/test_anchors.py` `test_get_anchors`,
   `tests/ptx/test_handoffs.py` `GetAnchors`).
+- PTX translation: a global `ld`, `st`, `atom` or `red` through a select of two tensors'
+  bases whose condition varies over the role's threads (not per warp in a CuTe role, which
+  splits the role) is one access per tensor, each masked per thread by its arm's condition;
+  nested selects give exclusive arms and the loaded values are each thread's own arm's.
+  Before, such an access (a hand-written PTX prologue picking each thread's source tensor
+  by `tid / 48`) was refused for an address without tensor provenance
+  (`tests/ptx/test_mem.py` `test_select_between_tensors`,
+  `test_thread_varying_nested_selects_between_tensors`).

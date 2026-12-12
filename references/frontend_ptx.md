@@ -751,8 +751,10 @@ one). A global access (`ld`/`st.global`, generic `ld`/`st`/`atom`/`red` on a glo
 address, `atom`/`red.global`, `red.async`, `cp.async`) peels its address into (tensor,
 byte offset) through adds, subtracts and selects; a select between two tensors takes the
 arm the role's condition picks (CuTe: a condition uniform per warp splits the role), and
-one whose condition is one value in the role but not known (e.g. a program id or
-parameter test) becomes one access per tensor under the condition and its negation (not
+one whose condition is not known in the role (one value in the role, e.g. a program id
+or parameter test, or one that varies over its threads, e.g. a source tensor picked by
+`tid / 48`) becomes one access per tensor under the condition and its negation, masked
+per thread where it varies, so each thread makes the one access its address names (not
 for a `cp.async` or bulk copy, nor a generic access through a select between a shared
 and a global address: refused); the bases may come from `ld.param` through a select of
 two parameter addresses. The element offset is the byte offset over

@@ -232,7 +232,7 @@ LOOP:
         # LLVM merges `if tid < 64: store x else: store y` into a selp of the base: the
         # CuTe policy splits the role by the warp-uniform condition, each part storing
         # one tensor; a condition that varies within a warp, or no splitting (Triton
-        # partitions), is refused.
+        # partitions), makes one store per tensor masked per thread by the condition.
         body = """
     mov.u32 %r1, %tid.x;
     ld.param.u64 %rd1, [k_param_0];
@@ -251,9 +251,69 @@ LOOP:
             [("warps0_1", ["x"]), ("warps2_3", ["y"])],
         )  # fmt: skip
         self.assertEqual(kir_errors(f), [])
+        # (an atom or red through it alike: one gatomic per tensor, masked per thread)
+        atomics = (
+            "red.global.add.u32 [%rd5+64], 1;",
+            "atom.global.add.u32 %r6, [%rd5+64], 1;",
+        )
         for limit, family in (("16", "cute"), ("64", "ttgir")):
-            f = run(body.replace("LIMIT", limit), family, ptrs=("x", "y"), scalars=())
-            self.assertIn("no tensor provenance", f.refusals[0]["msg"])
+            for access, ev in [("st.global.b32 [%rd5+64], %r1;", "gstore")] + [(a, "gatomic") for a in atomics]:  # fmt: skip
+                f = run(body.replace("LIMIT", limit).replace("st.global.b32 [%rd5+64], %r1;", access),
+                        family, ptrs=("x", "y"), scalars=())  # fmt: skip
+                self.assertEqual(
+                    (f.refusals, kir_errors(f)), ([], []), (limit, family, access)
+                )
+                got = [(t[1], o) for t in evaluate(f, {}) if t[0] == ev for o in t[2]]
+                n = int(limit)
+                self.assertEqual(sorted(got), sorted([("x", 16 + t) for t in range(n)]
+                                                     + [("y", 16 + t) for t in range(n, 128)]),
+                                 (limit, family, access))  # fmt: skip
+
+    def test_thread_varying_nested_selects_between_tensors(self):
+        # a prologue that loads each thread's 16 bytes from one of three tensors picked by
+        # w = tid / 48 (select(w == 1, y, select(w == 0, x, z)), as a hand-written PTX
+        # megakernel does): one load per tensor, each masked by its arm's condition, and
+        # the value each thread gets is its own tensor's
+        body = """
+    mov.u32 %r1, %tid.x;
+    ld.param.u64 %rd1, [k_param_0];
+    ld.param.u64 %rd2, [k_param_1];
+    ld.param.u64 %rd6, [k_param_2];
+    ld.param.u64 %rd9, [k_param_3];
+    setp.ge.u32 %p3, %r1, 144;
+    @%p3 bra $SKIP;
+    div.u32 %r2, %r1, 48;
+    rem.u32 %r3, %r1, 48;
+    setp.eq.u32 %p1, %r2, 0;
+    selp.b64 %rd3, %rd1, %rd6, %p1;
+    setp.eq.u32 %p2, %r2, 1;
+    selp.b64 %rd3, %rd2, %rd3, %p2;
+    mul.wide.u32 %rd4, %r3, 4;
+    add.s64 %rd5, %rd3, %rd4;
+    ld.global.b32 %r4, [%rd5];
+    mul.wide.u32 %rd7, %r1, 4;
+    add.s64 %rd8, %rd9, %rd7;
+    st.global.b32 [%rd8], %r4;
+$SKIP:
+    ret;
+"""
+        f = run(body, ptrs=("x", "y", "z", "out"), scalars=(), threads=160)
+        self.assertEqual((f.refusals, kir_errors(f)), ([], []))
+        loads = [(t[1], o) for t in evaluate(f, {}) if t[0] == "gload" for o in t[2]]
+        want = [({0: "x", 1: "y", 2: "z"}[t // 48], t % 48) for t in range(144)]
+        self.assertEqual(sorted(loads), sorted(want))
+        # the stored value is the element each thread loaded: a metadata read of its tensor
+        meta = {n: [100 * k + j for j in range(48)] for k, n in enumerate("xyz")}
+        f2 = run(body.replace("st.global.b32 [%rd8], %r4;",
+                              "mul.wide.u32 %rd10, %r4, 4;\n    add.s64 %rd8, %rd9, %rd10;\n"
+                              "    st.global.b32 [%rd8], %r1;"),
+                 ptrs=("x", "y", "z", "out"), scalars=(), threads=160)  # fmt: skip
+        self.assertEqual((f2.refusals, kir_errors(f2)), ([], []))
+        stores = sorted(o for t in evaluate(f2, {}, metadata=meta) if t[0] == "gstore"
+                        for o in t[2])  # fmt: skip
+        self.assertEqual(
+            stores, sorted(meta["xyz"[t // 48]][t % 48] for t in range(144))
+        )
 
     def test_nested_selects_between_tensors(self):
         # LLVM merges `if k == 0: st(x) elif k == 1: st(y) else: st(z)` into one store

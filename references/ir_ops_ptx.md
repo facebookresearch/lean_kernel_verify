@@ -134,11 +134,12 @@ An address is a tensor's base (a pointer parameter, or a pointer field of a stru
 parameter, named by the host adapter) plus a byte offset, through adds, subtracts, a
 select of two offsets of one base and per-lane tables of one base; a select between two
 tensors takes the arm the role's condition picks (CuTe: a condition uniform per warp
-splits the role); where that condition is one value in the role but not known (e.g. it
-depends on the program id or a parameter), an `ld`, `st`, `atom` or `red` becomes two
-accesses, one per tensor, under the condition and under its negation (a load's value: the
-select of the two; a `cp.async` or bulk copy through it, or a generic access through a
-select between a shared and a global address, is refused). Any other address is
+splits the role); where that condition is not known, one value in the role (e.g. it
+depends on the program id or a parameter) or one per thread (nested selects: exclusive
+arms, in order), an `ld`, `st`, `atom` or `red` becomes one access per tensor, each masked
+by its arm's condition (a load's value: each thread's own arm's, through a select; a
+`cp.async` or bulk copy through it, or a generic access through a select between a shared
+and a global address, is refused). Any other address is
 refused. The element offset is the byte offset
 divided by the element size, which must be provably exact (known trailing zeros, also of
 loop-carried and if-merged variables and lane-table entries, and those of a value shifted

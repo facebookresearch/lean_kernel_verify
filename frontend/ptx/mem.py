@@ -23,11 +23,12 @@ plus its element offset param times the element bytes if the adapter gives one
 select between two offsets of one base, a per-thread table of offsets of one base and,
 for shared addresses, a truncation to 32 bits. A global access through a select between
 two bases takes the arm its condition picks in the role; a condition uniform in each warp
-but not in the role splits the role (CuTe; _pick_bases); a condition that is one value in
-the role but not known (e.g. a program id or parameter test) makes an ld, st, atom or red
-two, one per base under the condition and its negation (_global_arms; a cp.async or bulk
-copy through it, or a generic access through a select between a shared and a global
-address, is refused). An address that is no such sum
+but not in the role splits the role (CuTe; _pick_bases); any other condition not known
+in the role (one value in the role, e.g. a program id or parameter test, or one that
+varies over its threads) makes an ld, st, atom or red two, one per base under the
+condition and its negation, masked per thread by it where it varies (_global_arms; a
+cp.async or bulk copy through it, or a generic access through a select between a shared
+and a global address, is refused). An address that is no such sum
 is refused, never guessed. tma.py adds
 `%d:<param>`, a descriptor parameter's address, and `%x:<param>`, Triton's scratch
 pointer: only TMA instructions may use them (any other global access is refused).
@@ -445,12 +446,15 @@ class Memory:
     def _global_arms(self, tr: Translator, i, op, nbytes: int) -> list:
         """[(condition or None, _access)] of a global access of nbytes at operand op: one
         arm, or, where the address is a select between two tensors' addresses whose
-        condition is one value in the whole role but not known (e.g. it depends on the
+        condition is not known in the role, one arm under the condition and one under its
+        negation: a condition that is one value in the whole role (e.g. it depends on the
         program id or a parameter: LLVM merged `if pid.y == 0: f(a) else: f(b)` into a
-        select of the bases), one arm under the condition and one under its negation. A
-        select between two shared addresses is one shared arm, [(None, None)]; one
-        between a shared and a global address is refused (the callers handle one address
-        space)."""
+        select of the bases) or one that varies over the role's threads (e.g. a
+        hand-written prologue picking each thread's source tensor by `tid / 48`), whose
+        arms' events are then masked per thread by it (_under: each thread makes the one
+        access its address names). A select between two shared addresses is one shared
+        arm, [(None, None)]; one between a shared and a global address is refused (the
+        callers handle one address space)."""
         a = tr.as_int(self.address(tr, op), "a global address")
         # Nested selects of tensor addresses (LLVM
         # merges `if k == 0: st(A) elif k == 1: st(B) else: st(C)` into one store through
@@ -609,7 +613,8 @@ class Memory:
 
     @staticmethod
     def _under(tr: Translator, c, f):
-        """f() with the uniform condition c (None: none) added to the role's mask."""
+        """f() with the condition c (None: none; one value in the role or one per thread: a
+        select arm's, _select_arms) added to the role's mask."""
         if c is None:
             return f()
         tr.flush()
@@ -1012,7 +1017,9 @@ def _peel_arms(e):
 
 def _select_arms(tr: Translator, a):
     """(c, a_true, a_false) if a is select(c, x, y) (plus or minus offsets) with x and y
-    addresses (reserved) and c one value in the whole role, else None."""
+    addresses (reserved), else None: c its value in the whole role if it has one, else
+    the condition itself, which varies over the role's threads (each thread accesses the
+    arm it picks: _global_arms masks each arm's events by its condition)."""
 
     def split(e):
         if e[0] == "select" and E.reserved(e[3]) and E.reserved(e[4]):
@@ -1031,7 +1038,7 @@ def _select_arms(tr: Translator, a):
     if s is None:
         return None
     c = tr.uniform(s[0])
-    return None if c is None else (c, s[1], s[2])
+    return s if c is None else (c, s[1], s[2])
 
 
 def _pick_bases(tr: Translator, e):
