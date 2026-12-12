@@ -27,8 +27,11 @@ ticket_cert_escapes SCHEDULES only not certified: w: a variable an outcome branc
 cluster_tickets SCHEDULES quiet certified (4 runs)
 cluster_tickets SCHEDULES barrier_after not certified: the representative run fails
 claims SCHEDULES n4 not certified: w: a claim value is used at
+cluster_tickets_parts SCHEDULES parts certified (4 runs)
+cluster_tickets_parts the representative claim order: CTA 1 reaches CTA 0 (tagged words, cluster or protocol region), but claims on cnt[0] 1 time(s) in turn 1 against turn 0
 ticket_cert_stop SCHEDULES only not certified: with claimer 0 of cnt[0] last: cta (0,0,0) role 0: it stops in one run only
 ticket_cert_work SCHEDULES only not certified: with claimer 0 of cnt[0] last: the global data accesses differ
 ticket_cert_bounds SCHEDULES only not certified: the ticket comparisons of cnt[0] read different values [3, 0]
 ticket_relay_cx SCHEDULES only not certified: r1: a value put inside an outcome branch at rx.py:11
 ticket_alias_cx SCHEDULES only not certified: w: claim variable or alias k is assigned twice, again at ax.py:12
+cluster_tickets_lockstep the representative claim order: CTA 1 reaches CTA 0 (tagged words, cluster or protocol region), but claims on cnt[0] 1 time(s) in turn 1 against turn 0

@@ -1276,3 +1276,7 @@ First public release.
   accesses, verdicts), proves that the verdicts hold on every claim schedule
   (`#lkv_schedules`, `KV.TicketsCertified`); scripts/lkv.py then keeps those verdicts instead
   of reporting PASS as UNDECIDED. Fixtures: tests/lean/gsync `ticket_cert*`.
+- P0-7, the representative claim order: a claim followed by syncs on lockstep named barriers
+  (the parts of a split role, a warp-specialize fork barrier) is quiet when every role those
+  syncs release, from the released instance on, is quiet too (`lockstepBar`, `claimQuiet` in
+  Eval.lean; `tests/lean/gsync` `cluster_tickets_parts`, `cluster_tickets`).

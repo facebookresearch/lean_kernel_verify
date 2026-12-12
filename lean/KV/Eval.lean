@@ -2472,29 +2472,86 @@ def takenWords (r : Run) : Std.HashSet Word := Id.run do
         | _ => pure ()
   return takes
 
+/-- Whether every named barrier event on `id` in CTA trace `c` is a `bar.sync` with the same
+count, each role's with the same thread count, those of the roles that use it summing to the
+count: each instance completes on one sync of every role that uses it (the k-th on every role's
+k-th sync), so a role's sync releases the other roles' events after their own sync of that
+instance and nothing before it. -/
+def lockstepBar (c : CtaTrace) (id : Int) : Bool := Id.run do
+  let mut evs : Array (Nat × Int × Bool × Int) := #[]  -- (role, count, sync, threads)
+  for t in c.roles do
+    for e in t.events do
+      if let .namedBar id' cnt sync _ th := e.ev then
+        if id' == id then evs := evs.push (t.role, cnt, sync, th)
+  let some (_, cnt, _, _) := evs[0]? | return true
+  let roles := evs.foldl (fun (rs : List Nat) x => if rs.contains x.1 then rs else x.1 :: rs) []
+  let thOf := fun r => (evs.find? (·.1 == r)).map (·.2.2.2) |>.getD 0
+  return evs.all (fun (r, n, sy, th) => n == cnt && sy && th == thOf r) &&
+    roles.foldl (fun acc r => acc + thOf r) 0 == cnt
+
+/-- The index after role trace `t`'s `k`-th (0-based) named barrier event on `id`, if any. -/
+def afterBarInstance (t : RoleTrace) (id : Int) (k : Nat) : Option Nat := Id.run do
+  let mut n := 0
+  for (e, j) in t.events.zipIdx do
+    if let .namedBar id' .. := e.ev then
+      if id' == id then
+        if n == k then return some (j + 1)
+        n := n + 1
+  return none
+
 /-- CTA `ci`'s claims on word `w` are quiet: every role of the CTA that claims on `w` makes no
 event after its first claim on `w` that may let another role or CTA synchronize with it
 (`mayRelease`; `taken`: `takenWords`), its trace did not stop early, the CTA is in no
 `Input.syncGroups` group and the KIR drops no spin (KIR change 29: `Kernel.spins`), whose
 synchronization the traces do not show. Then no event of
 another role or CTA follows such a claim in every execution: the claim can be delayed past any
-other CTA's claim, so its turn is free. -/
+other CTA's claim, so its turn is free. A claiming role may also sync after the claim on a
+lockstep named barrier (`lockstepBar`, e.g. a barrier of the parts of a split role, KIR change
+17, or a warp-specialize fork barrier of every role): each role it releases so, from the
+instance it releases, and each role those release in turn, is held to the same. -/
 def claimQuiet (r : Run) (taken : Std.HashSet Word) (ci : Nat) (w : Word) : Bool := Id.run do
   -- KIR change 29: dropped spins on shared memory synchronize where the traces show nothing
   if r.host.kernel.spins then return false
   if r.host.input.syncGroups.any (fun g => g.length > 1 && g.contains ci) then return false
   let some c := r.ctas[ci]? | return false
   let wide := fun (w' : Word) => r.host.syncWidth w'.t == 64
+  let traceOf := fun (ri : Nat) => c.roles.find? (·.role == ri)
   for t in c.roles do
     let some i := t.events.findIdx? (fun e => match e.ev with
       | .gclaim w' _ _ => w' == w
       | _ => false) | continue
-    let pre := fun id => ((t.events.toList.take i).filter fun e => match e.ev with
-      | .namedBar id' .. => id' == id
-      | _ => false).length
-    let free := fun id => barFree c t.role id (pre id)
-    if t.stopped || (t.events.toList.drop (i + 1)).any (fun e => mayRelease free taken.contains wide e.ev) then
-      return false
+    -- per role of the CTA, the first of its events a claim of `t` may precede
+    let mut cut : Std.HashMap Nat Nat := ({} : Std.HashMap Nat Nat).insert t.role (i + 1)
+    let mut work := [t.role]
+    let mut steps := 0
+    while !work.isEmpty && steps < 64 * (c.roles.size + 1) do
+      steps := steps + 1
+      let y := work.head!
+      work := work.tail
+      let some ty := traceOf y | return false
+      let from_ := cut.getD y ty.events.size
+      let pre := fun id => ((ty.events.toList.take from_).filter fun e => match e.ev with
+        | .namedBar id' .. => id' == id
+        | _ => false).length
+      let free := fun id => lockstepBar c id || barFree c y id (pre id)
+      if ty.stopped || (ty.events.toList.drop from_).any (fun e => mayRelease free taken.contains wide e.ev) then
+        return false
+      -- the roles this role's syncs on lockstep barriers release, from the instance released
+      for (e, j) in ty.events.zipIdx do
+        if j < from_ then continue
+        if let .namedBar id .. := e.ev then
+          if lockstepBar c id then
+            let k := ((ty.events.toList.take j).filter fun e' => match e'.ev with
+              | .namedBar id' .. => id' == id
+              | _ => false).length
+            for tx in c.roles do
+              let x := tx.role
+              if x == y then continue
+              if let some pos := afterBarInstance tx id k then
+                if cut[x]?.all (pos < ·) then
+                  cut := cut.insert x pos
+                  work := x :: work
+    if !work.isEmpty then return false
   return true
 
 /-- Per claimed word, why the representative claim order (`Event.gclaim`: in each round the

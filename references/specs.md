@@ -1440,7 +1440,12 @@ id another role of the CTA uses, unless every instance of that barrier is one `b
 each role using it, with thread counts that sum to its count, and no other role has more
 events on it than the claiming role had before the claim), nor any other event kind but waits,
 takes, plain global accesses and bookkeeping; its trace
-complete; s in no `sync_groups` group, whose synchronization the trace does not show): then
+complete; s in no `sync_groups` group, whose synchronization the trace does not show; a
+claiming role may also sync after the claim on a lockstep named barrier (`lockstepBar`: every
+event on the id a `bar.sync` of one count, each role's thread count fixed, those summing to the
+count, e.g. a barrier of the parts of a split role, KIR change 17, or a warp-specialize fork
+barrier), and each role it releases so, from the instance it releases, and each role those
+release in turn, is held to the same): then
 nothing of another CTA follows those claims in every execution, so they can be delayed past
 t's and their turn is free (e.g. the last-arriver tickets of the CTAs of a cluster, taken
 after its last synchronization); and `claimStoreProblems` that every store to a claimed word (`gsig`,

@@ -51,19 +51,21 @@ stale                     data             UNDECIDED UNDECIDED UNDECIDED UNDECID
 lifetimes                 three_lifetimes  PASS PASS PASS PASS PASS PASS
 # Tickets of the CTAs of a cluster (which reach each other), each taken after the cluster's last
 # synchronization: the claims are quiet, their turns free (quiet; a named barrier of its own,
-# private; a lockstep barrier's instance no other role reaches, lockstep_after); a cluster
-# barrier round, a claim on another word, a named barrier another role shares, a tagged store
-# or a lockstep barrier's instance another role syncs on after the claim may order the claims:
-# a limit (barrier_after, claim_after, shared_bar_after, tag_after, lockstep_needed), as a
-# sync group (grouped).
+# private; a lockstep barrier's instance no other role reaches, lockstep_after; one another role
+# syncs on and then makes nothing, shared_bar_after, lockstep_needed); a cluster barrier round,
+# a claim on another word, a tagged store, or a lockstep barrier's instance after which another
+# role makes a tagged store may order the claims: a limit (barrier_after, claim_after,
+# tag_after, shared_bar_release, lockstep_release), as a sync group (grouped).
 cluster_tickets           quiet            PASS PASS PASS PASS PASS PASS
 cluster_tickets           barrier_after    UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED
 cluster_tickets           claim_after      UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED
-cluster_tickets           shared_bar_after UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED
+cluster_tickets           shared_bar_after PASS PASS PASS PASS PASS PASS
 cluster_tickets           tag_after        UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED
 cluster_tickets           private          PASS PASS PASS PASS PASS PASS
 cluster_tickets           lockstep_after   PASS PASS PASS PASS PASS PASS
-cluster_tickets           lockstep_needed  UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED
+cluster_tickets           lockstep_needed  PASS PASS PASS PASS PASS PASS
+cluster_tickets           shared_bar_release UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED
+cluster_tickets           lockstep_release UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED
 cluster_tickets           grouped          UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED
 # The quiet tickets in a KIR that drops a spin (KIR change 29): no claim is quiet, a limit.
 cluster_tickets_spins     quiet            UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED
@@ -75,6 +77,12 @@ cluster_tickets_counter   counter_after    UNDECIDED UNDECIDED UNDECIDED UNDECID
 # to it meets the loaded element: no spec is decided (signalled).
 meta_sync                 loaded           PASS PASS PASS PASS PASS PASS
 meta_sync                 signalled        UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED
+# Quiet tickets of a split role's parts: the part the claimer releases on the parts' barrier
+# makes nothing after that instance (parts) or only before it (store_before): PASS; a tagged
+# store after it may order the claims: a limit (store_after).
+cluster_tickets_parts     parts            PASS PASS PASS PASS PASS PASS
+cluster_tickets_parts     store_after      UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED
+cluster_tickets_parts     store_before     PASS PASS PASS PASS PASS PASS
 # The ticket certificate (KIR change 38; its SCHEDULES lines in expected_messages.txt): the
 # representative verdicts; a second claim per claimer leaves out[1] unwritten (claims_twice:
 # P0-3 FAIL); the KIRs whose static conditions fail decide as before.
@@ -95,3 +103,8 @@ ticket_cert_work          only             PASS PASS PASS PASS PASS PASS
 ticket_cert_bounds        only             PASS PASS PASS PASS PASS PASS
 ticket_relay_cx           only             PASS PASS PASS PASS PASS PASS
 ticket_alias_cx           only             PASS PASS PASS PASS PASS PASS
+# Pins of claimQuiet's lockstep barriers: role o's tagged store may follow w's claim, so no
+# claim is quiet (a limit of the model).
+cluster_tickets_lockstep  cut_order        UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED
+cluster_tickets_lockstep  sum_mismatch     UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED
+cluster_tickets_lockstep  arrive           UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED

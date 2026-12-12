@@ -280,11 +280,13 @@ FIX["lifetimes"] = dict(kernel(
 # then each takes one ticket of cnt (the CTAs of a cluster reach each other), the last stores
 # out[0] and resets the word. Nothing after the claim may release another role or CTA (quiet,
 # MODE 0; private: a named barrier no other role uses; lockstep_after: a second instance of a
-# barrier of every thread of the CTA, whose one instance role o, which then exits, made before):
-# the turns are free, PASS. After the claim, a cluster barrier round (MODE 1), a claim on
-# another word (MODE 2), a named barrier role o shares (MODE 3), a tagged store (MODE 4) or the
-# second instance of a lockstep barrier role o syncs on twice (lockstep_needed) may order the
-# claims: a limit of the model, as for CTAs in a sync group (grouped).
+# barrier of every thread of the CTA, whose one instance role o, which then exits, made before;
+# shared_bar_after and lockstep_needed: an instance of a lockstep barrier role o syncs on too,
+# after which o makes nothing): the turns are free, PASS. After the claim, a cluster barrier
+# round (MODE 1), a claim on another word (MODE 2), a tagged store (MODE 4), or a lockstep
+# barrier instance after which role o makes a tagged store (shared_bar_release,
+# lockstep_release) may order the claims: a limit of the model, as for CTAs in a sync group
+# (grouped).
 def mode_is(m):
     return cmp("eq", var("MODE"), c(m))
 
@@ -301,7 +303,7 @@ NB3 = ev("named_bar", "cq.py:32", id=c(3), count=c(64), sync=True)
 
 
 def lockstep():
-    return b("or", mode_is(6), mode_is(7), 1)
+    return b("or", b("or", mode_is(6), mode_is(7), 1), mode_is(9), 1)
 
 
 FIX["cluster_tickets"] = kernel(
@@ -315,17 +317,20 @@ FIX["cluster_tickets"] = kernel(
                         ev("gsig", "cq.py:12", tensor="cnt", index=c(0), value=c(0))]),
                    iff(mode_is(1), cbar(1, "cq.py:20")),
                    iff(mode_is(2), [claim("cnt2", "k2", "cq.py:21")]),
-                   iff(mode_is(3), [NB1]),
+                   iff(b("or", mode_is(3), mode_is(8), 1), [NB1]),
                    iff(mode_is(4), [store("mail", pid(), 1 << 32, "cq.py:22")]),
                    iff(mode_is(5), [NB2]),
                    iff(lockstep(), [NB3])]),
-     role("o", 1, [iff(mode_is(3), [dict(NB1, loc="cq.py:40")]),
+     role("o", 1, [iff(b("or", mode_is(3), mode_is(8), 1), [dict(NB1, loc="cq.py:40")]),
+                   iff(mode_is(8), [store("mail", pid(), 2 << 32, "cq.py:43")]),
                    iff(lockstep(), [dict(NB3, loc="cq.py:41")]),
-                   iff(mode_is(7), [dict(NB3, loc="cq.py:42")])])],
+                   iff(b("or", mode_is(7), mode_is(9), 1), [dict(NB3, loc="cq.py:42")]),
+                   iff(mode_is(9), [store("mail", pid(), 2 << 32, "cq.py:44")])])],
     [inp(name, {"MODE": m}, intended_writes={"out": "all"}, capacity={"ctas": 4})
      for name, m in (("quiet", 0), ("barrier_after", 1), ("claim_after", 2),
                      ("shared_bar_after", 3), ("tag_after", 4), ("private", 5),
-                     ("lockstep_after", 6), ("lockstep_needed", 7))]
+                     ("lockstep_after", 6), ("lockstep_needed", 7),
+                     ("shared_bar_release", 8), ("lockstep_release", 9))]
     + [inp("grouped", {"MODE": 0}, intended_writes={"out": "all"}, capacity={"ctas": 4},
            sync_groups=[[0, 1]])],
 )  # fmt: skip
@@ -398,6 +403,33 @@ FIX["meta_sync"] = kernel(
          intended_writes={"out": [[0, 4]]}, capacity={"ctas": 2})],
 )  # fmt: skip
 FIX["meta_sync"]["representative"] = ["claims"]
+# Quiet tickets of a split role (KIR change 17 `group`): part w0 takes the ticket after the
+# cluster barrier, then syncs with part w1 on a barrier only the parts use (instance 1, after
+# instance 0 before the claim). Part w1 is released by that instance: nothing after it (parts,
+# PASS), or a tagged store before it (store_before, PASS); a tagged store after it may order the
+# claims (store_after: a limit of the model).
+NBG = ev("named_bar", "cp.py:30", id=c(7), count=c(64), sync=True)
+FIX["cluster_tickets_parts"] = kernel(
+    "cluster_tickets_parts", 4, ["MODE"],
+    [tensor("cnt", 1, sync=32), tensor("mail", 4, sync=64), tensor("out", 1, role="output")],
+    [dict(role("w0", 1, [*cbar(0, "cp.py:9"), dict(NBG, loc="cp.py:8"), claim("cnt", "k", "cp.py:10"),
+                         iff(cmp("eq", var("k"), c(3)),
+                             [gstore("out", c(0), "cp.py:11"),
+                              ev("gsig", "cp.py:12", tensor="cnt", index=c(0), value=c(0))]),
+                         NBG]), group="w"),
+     dict(role("w1", 1, [dict(NBG, loc="cp.py:40"),
+                         iff(mode_is(2), [store("mail", pid(), 1 << 32, "cp.py:41")]),
+                         dict(NBG, loc="cp.py:42"),
+                         iff(mode_is(1), [store("mail", pid(), 1 << 32, "cp.py:43")])]), group="w")],
+    [inp(name, {"MODE": m}, intended_writes={"out": "all"}, capacity={"ctas": 4})
+     for name, m in (("parts", 0), ("store_after", 1), ("store_before", 2))],
+)  # fmt: skip
+FIX["cluster_tickets_parts"]["representative"] = ["claims"]
+FIX["cluster_tickets_parts"]["cluster"] = [2, 1, 1]
+FIX["cluster_tickets_parts"]["barriers"] = [
+    {"name": "cluster_barrier", "count": c(64), "num": c(1)}
+]
+
 # The ticket certificate (KIR change 38): 4 CTAs each take one ticket of cnt and one of cnt2;
 # the last of cnt (ticket 3) stores out[0] and resets the word, the last of cnt2 stores out[1].
 # MODE 0 (pure): whichever CTA is last does the same: certified, 1 + 3 + 3 runs; in the last
@@ -550,6 +582,48 @@ FIX["ticket_cert_bounds"] = kernel(
     [inp("only", intended_writes={"out": [[0, 1]]}, capacity={"ctas": 4})],
 )  # fmt: skip
 FIX["ticket_cert_bounds"]["representative"] = ["claims"]
+
+
+# Pins of claimQuiet's lockstep barriers (lockstepBar; the claim-order check, kir.md change 18):
+# after the claim of role w (CTA pairs of a cluster reach each other), role o makes a tagged
+# store that w's claim may precede, so no input's claim is quiet (each a limit of the model):
+# - cut_order: w syncs on barrier 11, then 12, each in lockstep with o; o stores between its
+#   syncs on 11 and 12, so the instance of 11 w releases already precedes the store (a later
+#   release must not move o's cut past it);
+# - sum_mismatch: barrier 13 has count 64 but three roles of 32 threads use it, so its instances
+#   need not pair the roles' k-th syncs: w's second sync, after the claim, may complete o's
+#   first, after which o stores;
+# - arrive: o's event on barrier 14 is a bar.arrive, not a sync of lockstep instances.
+NBL = {
+    i: ev("named_bar", f"cl.py:{i}", id=c(i), count=c(64), sync=True)
+    for i in (11, 12, 13, 14)
+}
+FIX["cluster_tickets_lockstep"] = kernel(
+    "cluster_tickets_lockstep", 4, ["MODE"],
+    [tensor("cnt", 1, sync=32), tensor("mail", 4, sync=64), tensor("out", 1, role="output")],
+    [role("w", 1, [*cbar(0, "cl.py:9"), iff(mode_is(1), [dict(NBL[13], loc="cl.py:8")]),
+                   claim("cnt", "k", "cl.py:10"),
+                   iff(cmp("eq", var("k"), c(3)),
+                       [gstore("out", c(0), "cl.py:11"),
+                        ev("gsig", "cl.py:12", tensor="cnt", index=c(0), value=c(0))]),
+                   iff(mode_is(0), [NBL[11], NBL[12]]),
+                   iff(mode_is(1), [NBL[13]]),
+                   iff(mode_is(2), [NBL[14]])]),
+     role("o", 1, [iff(mode_is(0), [dict(NBL[11], loc="cl.py:40"),
+                                    store("mail", pid(), 2 << 32, "cl.py:41"),
+                                    dict(NBL[12], loc="cl.py:42")]),
+                   iff(mode_is(1), [dict(NBL[13], loc="cl.py:43"),
+                                    store("mail", pid(), 2 << 32, "cl.py:44")]),
+                   iff(mode_is(2), [dict(NBL[14], loc="cl.py:45", sync=False)])]),
+     role("p", 1, [iff(mode_is(1), [dict(NBL[13], loc="cl.py:50")])])],
+    [inp(name, {"MODE": m}, intended_writes={"out": "all"}, capacity={"ctas": 4})
+     for name, m in (("cut_order", 0), ("sum_mismatch", 1), ("arrive", 2))],
+)  # fmt: skip
+FIX["cluster_tickets_lockstep"]["representative"] = ["claims"]
+FIX["cluster_tickets_lockstep"]["cluster"] = [2, 1, 1]
+FIX["cluster_tickets_lockstep"]["barriers"] = [
+    {"name": "cluster_barrier", "count": c(64), "num": c(1)}
+]
 
 
 # Counterexamples to the first form of the ticket certificate's static part (both were certified
