@@ -24,6 +24,13 @@ First public release.
   pointer into the tensor points at the region holding it, a 1-D tensor of the region's
   dtype, so P0-1 checks the accesses through it against its region and the other checks
   see one tensor per region; an earlier write of any region makes all of them stale.
+- PTX translation (P1-2, P1-3): a landing whose load computes its mbarrier slot index right
+  after the landing keeps its slot: when only `let`s and `gload`s lie between them, the
+  landing moves past the `let`s that bind the index (no event crosses it). Before, it named
+  no slot, so its completion was not modeled and every pair with it was undecided (U3): e.g.
+  the first of a CuTe pipeline stage's TMA loads, whose shared slot index the KIR binds just
+  before that load.
+
 - P1-2: an arrive's KIR `every` (every thread of the role passed the role's events before it)
   now also orders P1-2 pairs, with P1-2's no-slack rule, as it does P1-3's (KIR change 39:
   `every` in a KIR whose `p1` names P1-2 or P1-3; `StoreReuse.everyAt`, shared with P1-3).

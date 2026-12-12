@@ -41,7 +41,8 @@ the `or` refused as before (another condition on the elected lane). CLC response
 counter: bounded by the basic induction variables (disjoint from a source: no refusal;
 inside one, or the counter's add skippable so it is no induction variable: refused). Pruning keeps a loop whose lets carry values out of it, drops the loops
 left empty and bounds a truncated offset as truncated; a landing whose load binds the
-slot index after it names no slot. The P0 pass unchanged.
+slot index after it moves past those lets and names the slot (none if another event
+comes between). The P0 pass unchanged.
 """
 
 import operator
@@ -1135,8 +1136,9 @@ WAIT:
 
     def test_slot_index_bound_after(self) -> None:
         # the load's mbarrier slot index (i & 1) is bound only after the landing, where
-        # the copy's address and mbarrier are translated: the landing names no slot
-        # (otherwise the P1 KIR reads that variable before its `let`)
+        # the copy's address and mbarrier are translated: only the copy's gload and the
+        # index's lets lie between, so the landing moves past them and names its load's
+        # slot (it must not read that variable before its `let`)
         body = """
     @%p3 mbarrier.init.shared::cta.b64 [%r10+8192], 1;
     @%p3 mbarrier.init.shared::cta.b64 [%r10+8200], 1;
@@ -1166,7 +1168,13 @@ WAIT:
         f = p12(body, threads=32)
         self.assertEqual(f.refusals, [])
         (x,) = events(f, "smem_write")
-        self.assertEqual((x.get("async"), "bar" in x, "idx" in x), (True, False, False))
+        (t,) = events(f, "tma_load")
+        self.assertEqual(
+            (x.get("async"), x["bar"], x["idx"]), (True, t["bar"], t["idx"])
+        )
+        # its index's variables are bound before it (kir_errors also reports the bulk
+        # copy's descriptor, which the helper does not declare)
+        self.assertEqual([e for e in kir_errors(f) if "unbound variable" in e], [])
         # (the fixture declares every tensor global, the bulk load's descriptor too)
         self.assertEqual(
             [e for e in kir_errors(f) if "is not a desc tensor" not in e], []

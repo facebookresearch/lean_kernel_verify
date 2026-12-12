@@ -1153,17 +1153,25 @@ def _maybe(
 
 
 def _unbound_slots(stmts: list, bound: set) -> None:
-    """Drop the mbarrier slot (`bar`, `idx`, `leader`) of a landing whose `idx` reads a
-    variable not bound before it (in place; kir.py's scopes: `bound` holds the params and
-    the variables of the enclosing `for`s, a `let` binds to the end of its statement list):
-    its load computes the index after the landing (`_slot_of`). The landing then names no
-    slot, as one whose load names none."""
+    """A landing whose mbarrier slot's `idx` reads a variable not bound before it (in place;
+    kir.py's scopes: `bound` holds the params and the variables of the enclosing `for`s, a
+    `let` binds to the end of its statement list): its load computes the index after the
+    landing (`_slot_of`). If only `let`s and `gload`s follow it up to the `let`s that bind
+    those variables, it moves right after them (`_past_lets`: no other event crosses it, and
+    its load still follows it with only `gload`s between, kir.md change 15). Otherwise it
+    loses its slot (`bar`, `idx`, `leader`) and names none, as one whose load names none."""
     bound = set(bound)
-    for s in stmts:
+    i = 0
+    while i < len(stmts):
+        s = stmts[i]
         if s["op"] == "let":
             bound.add(s["var"])
         elif s["op"] == "event":
             if s["ev"] == "smem_write" and "idx" in s and not _vars(s["idx"]) <= bound:
+                j = _past_lets(stmts, i, bound, _vars(s["idx"]))
+                if j is not None:
+                    stmts.insert(j, stmts.pop(i))
+                    continue  # stmts[i] is now the statement after it
                 for k in ("bar", "idx", "leader"):
                     s.pop(k, None)
         elif s["op"] == "for":
@@ -1172,6 +1180,23 @@ def _unbound_slots(stmts: list, bound: set) -> None:
             for k in ("then", "else", "body"):
                 if k in s:
                     _unbound_slots(s[k], bound)
+        i += 1
+
+
+def _past_lets(stmts: list, i: int, bound: set, need: set) -> int | None:
+    """Where the landing stmts[i] moves to in `stmts` once it is taken out (_unbound_slots):
+    right after the `let` that binds the last of `need` with `bound`, if only `let`s and
+    `gload`s lie between; None if another statement comes first."""
+    have = set(bound)
+    for j in range(i + 1, len(stmts)):
+        t = stmts[j]
+        if t["op"] == "let":
+            have.add(t["var"])
+            if need <= have:
+                return j
+        elif not (t["op"] == "event" and t["ev"] == "gload"):
+            return None
+    return None
 
 
 def _drop_dead_lets(stmts: list) -> bool:
