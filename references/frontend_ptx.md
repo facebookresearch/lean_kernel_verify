@@ -1226,6 +1226,30 @@ same way but are no event: P1-2 leaves a pair they might order undecided (U2), n
 Shared symbols: every `.extern .shared` variable starts at the dynamic shared memory, so
 all of them are the first one.
 
+Partial waits (P1-2 and P1-3, `tmem.py` "Partial waits"). Both specs take a role's mbarrier
+wait as every thread's: a thread that passed a position passed the waits before it, and
+they returned (`specs.md` "P1-2", happens-before). A wait executed by a fixed set S of
+lanes keeps that reading when no other thread of the role can pass its position before S
+did. The usual shape is a producer loop under `if lane == 0:`, with all lanes meeting
+at a cluster barrier after it.
+* S is fixed: neither a runtime value nor `elect.sync` decides which lanes it holds.
+* From the wait on, no thread outside S may issue an instruction that may be an event of
+  P1-2 or P1-3 or order one. That covers loads, stores and atomics other than of global,
+  local, param or const memory, bulk copies, barriers, fences, tcgen05 and warp-level
+  synchronization.
+* That holds until a rendezvous of the role: a full-mask `bar.warp.sync` or `elect.sync`,
+  or a `barrier.cluster.wait` after a `barrier.cluster.arrive` since the wait.
+* The rendezvous must be executed by every thread of the role, outside every loop and
+  uniform branch, so that it follows the wait on every path.
+* Its kind must be one that no subset of the role's threads executed alone. These
+  rendezvous pair by count, so an earlier one of S alone would pair with the other
+  threads' later one.
+* Before the rendezvous, an every-thread `barrier.cluster.arrive` is allowed: a phase
+  completes only once S's threads arrived too, after the wait. So is `tcgen05.fence::*`,
+  which P1-2 and P1-3 do not model.
+* A wait inside a loop also needs every instruction of the loop body before it to be S's,
+  since the next iteration runs them after the wait.
+
 Pruning and disjointness. The byte interval each write, store and fixed object covers
 is bounded statically over its executing threads (`expr.interval`, plus urem and srem
 by a positive constant, the ring index of a loop-carried counter, LLVM's x srem 2^j
@@ -1281,7 +1305,10 @@ predicate that depends on data; a global store or atomic into a buffer that hold
 of bulk stores (only `tensormap.cp_fenceproxy` is a tensormap write); a commit or wait
 that a bulk store issuer of its role does not execute (warp 0 alone executing one covers
 its elected lane, as Triton emits around a descriptor copy);
-`wait_group.sync_restrict::proxy::async`; an mbarrier wait executed by part of a warp;
+`wait_group.sync_restrict::proxy::async`; an mbarrier wait under a lane condition that
+depends on runtime values or under `elect.sync`, or one by part of a warp that "Partial
+waits" above does not allow (another thread's instruction or another lane's partial wait
+before the rendezvous, a loop body with other threads' instructions);
 an address that is no shared symbol plus an offset, a tensormap address of unknown
 provenance; a bulk copy whose size is no positive constant; a packed sub-byte box that
 is no whole number of 16-element groups; a multicast TMA load whose CTA mask is not a

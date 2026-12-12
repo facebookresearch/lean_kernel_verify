@@ -950,6 +950,202 @@ DONE:
         self.assertIn("part of a warp", refusal(p12(body)))
 
 
+# One warp: lane 0 alone (%p12) inits and arrives on the barrier at smem+4096, waits for its
+# phase 0, stores the buffer and waits for the store's reads; the other lanes skip to DONE.
+LANE0 = """
+    setp.eq.s32 %p12, %r1, 0;
+    @%p12 mbarrier.init.shared::cta.b64 [%r10+4096], 1;
+    @%p12 mbarrier.arrive.shared::cta.b64 _, [%r10+4096];
+    @!%p12 bra DONE;
+WAIT:
+    mbarrier.try_wait.parity.shared::cta.b64 %p5, [%r10+4096], 0;
+    @!%p5 bra WAIT;
+    cp.async.bulk.global.shared::cta.bulk_group [%rd1], [%r10], 2048;
+    cp.async.bulk.commit_group;
+    cp.async.bulk.wait_group.read 0;
+DONE:
+"""
+WRITE = "    st.shared.v4.b32 [%r6], {%r1, %r1, %r1, %r1};\n"
+CLUSTER = "    barrier.cluster.arrive.release.aligned;\n    barrier.cluster.wait.acquire.aligned;\n"
+
+
+class PartialWaits(unittest.TestCase):
+    """tmem.py "Partial waits": a wait of lane 0 alone stays a role wait if the other lanes
+    issue nothing before they synchronize with it, at a rendezvous that follows it on every
+    path and pairs with lane 0's after the wait."""
+
+    def test_synchronized_after_the_wait(self) -> None:
+        for spec in ("P1-2", "P1-3"):
+            for sync in (
+                "    bar.warp.sync -1;\n",
+                "    elect.sync %r8|%p6, -1;\n",
+                CLUSTER,
+            ):
+                with self.subTest(spec=spec, sync=sync):
+                    f = run(
+                        PRE + LANE0 + sync + WRITE + "\n    ret;\n",
+                        threads=32,
+                        p1=[spec],
+                    )
+                    self.assertEqual(f.refusals, [])
+                    # lane 0's wait, a role event (and the cluster barrier's)
+                    waits = [
+                        e for e in events(f, "wait") if e["bar"] != "cluster_barrier"
+                    ]
+                    self.assertEqual(len(waits), 1)
+                    self.assertEqual(kir_errors(f), [])
+
+    def test_other_lanes_before_the_rendezvous(self) -> None:
+        for spec in ("P1-2", "P1-3"):
+            with self.subTest(spec=spec):
+                f = run(PRE + LANE0 + WRITE + "    bar.warp.sync -1;\n    ret;\n", threads=32,
+                        p1=[spec])  # fmt: skip
+                self.assertIn(
+                    "an mbarrier wait executed by part of a warp (at ", refusal(f)
+                )
+                self.assertIn("is followed by st.shared on other threads", refusal(f))
+
+    def test_partial_member_mask_is_no_rendezvous(self) -> None:
+        # every lane runs a warp sync whose member mask leaves lanes out: no lane waits for
+        # the others there (tmem.py _full_mask), so it is no rendezvous and the window stays
+        # open at it
+        for sync, mn in (("    bar.warp.sync 0xffff;\n", "bar.warp.sync"),
+                         ("    elect.sync %r8|%p6, 0xffff;\n", "elect.sync")):  # fmt: skip
+            with self.subTest(sync=sync):
+                f = p12(LANE0 + sync + WRITE, threads=32)
+                self.assertIn(f"is followed by {mn} on other threads", refusal(f))
+
+    def test_rendezvous_that_does_not_follow_the_wait(self) -> None:
+        cases = {
+            # the cluster wait pairs with the arrive before lane 0's wait
+            "arrive before": "    barrier.cluster.arrive.release.aligned;\n" + LANE0
+            + "    barrier.cluster.wait.acquire.aligned;\n",
+            # lane 0's own warp sync before DONE pairs with the other lanes' one after it
+            "uneven": LANE0.replace("DONE:", "    bar.warp.sync 1;\nDONE:")
+            + "    bar.warp.sync -1;\n",
+            # a rendezvous under a uniform branch: not on every path
+            "branch": LANE0 + "    ld.param.u32 %r20, [k_param_1];\n"
+            "    setp.eq.s32 %p9, %r20, 0;\n    @%p9 bra SKIP;\n    bar.warp.sync -1;\nSKIP:\n",
+        }  # fmt: skip
+        at = {"arrive before": "barrier.cluster.wait", "uneven": "bar.warp.sync",
+              "branch": "bar.warp.sync"}  # fmt: skip
+        for name, body in cases.items():
+            with self.subTest(name):
+                f = p12(body + WRITE, threads=32)
+                self.assertIn(f"is followed by {at[name]}", refusal(f))
+
+    def test_cluster_arrive_before_a_second_wait(self) -> None:
+        # every lane arrives at the cluster barrier after lane 0's first wait, then lane 0
+        # waits again: the cluster wait pairs with an arrive from before that second wait,
+        # so it is no rendezvous for it (a second wait restarts the window, its arrive too)
+        again = ("    @!%p12 bra DONE2;\nWAIT2:\n"
+                 "    mbarrier.try_wait.parity.shared::cta.b64 %p5, [%r10+4096], 0;\n"
+                 "    @!%p5 bra WAIT2;\nDONE2:\n")  # fmt: skip
+        body = (LANE0 + "    barrier.cluster.arrive.release.aligned;\n" + again
+                + "    barrier.cluster.wait.acquire.aligned;\n" + WRITE)  # fmt: skip
+        self.assertIn(
+            "is followed by barrier.cluster.wait", refusal(p12(body, threads=32))
+        )
+        # (without the second wait the same cluster barrier is a rendezvous)
+        body = LANE0 + CLUSTER + WRITE
+        self.assertEqual(p12(body, threads=32).refusals, [])
+
+    def test_tensormap_write_in_the_window(self) -> None:
+        # lane 1 replaces a field of a tensormap in shared memory (a staging buffer P1-2
+        # checks; its copy is a `tmap_write`) inside lane 0's window: refused, as any
+        # instruction of _MAY_ORDER (the warp zeroes the buffer before lane 0's wait)
+        zero = ("    add.s32 %r40, %r10, 8192;\n    shl.b32 %r41, %r1, 2;\n"
+                "    add.s32 %r42, %r40, %r41;\n    mov.b32 %r43, 0;\n"
+                "    st.shared.b32 [%r42], %r43;\n    bar.warp.sync -1;\n")  # fmt: skip
+        replace = ("    setp.eq.s32 %p20, %r1, 1;\n    @!%p20 bra SKIPR;\n"
+                   "    cvt.u64.u32 %rd15, %r40;\n"
+                   "    tensormap.replace.tile.global_address.shared::cta.b1024.b64 [%rd15], %rd1;\n"
+                   "SKIPR:\n")  # fmt: skip
+        # (lane 0's mbarrier init and arrive before the zeroing: an mbarrier arrive closes
+        # the open staging buffers, tma.py close_staging)
+        head = ("    setp.eq.s32 %p12, %r1, 0;\n"
+                "    @%p12 mbarrier.init.shared::cta.b64 [%r10+4096], 1;\n"
+                "    @%p12 mbarrier.arrive.shared::cta.b64 _, [%r10+4096];\n")  # fmt: skip
+        assert LANE0.startswith("\n" + head)
+        body = (
+            head
+            + zero
+            + LANE0[len(head) + 1 :]
+            + replace
+            + "    bar.warp.sync -1;\n"
+            + WRITE
+        )
+        self.assertIn(
+            "is followed by tensormap.replace", refusal(p12(body, threads=32))
+        )
+
+    def test_cluster_wait_of_a_lane_subset(self) -> None:
+        # lane 0 alone waits at the cluster barrier, before its partial wait (for the phase of
+        # every lane's arrive before it) or inside the window: the other lanes' later cluster
+        # wait could complete with a phase lane 0 waited for alone (the barrier pairs by count)
+        # and be no rendezvous. Refused at lane 0's wait itself: a cluster barrier operation of
+        # part of the role (cluster.py _cluster_barrier), so the window's rendezvous rule never
+        # sees a subset's cluster wait (and needs no rendezvous kind for it)
+        lane0 = ("    setp.eq.s32 %p13, %r1, 0;\n    @!%p13 bra SKIPC;\n"
+                 "    barrier.cluster.wait.acquire;\nSKIPC:\n")  # fmt: skip
+        arrive = "    barrier.cluster.arrive.release.aligned;\n"
+        for name, body in (("before", arrive + lane0 + LANE0 + CLUSTER),
+                           ("inside", LANE0 + arrive + lane0 + CLUSTER)):  # fmt: skip
+            with self.subTest(name):
+                f = p12(body + WRITE, threads=32)
+                self.assertIn(
+                    "barrier.cluster reached by only part of the role", refusal(f)
+                )
+        # (every lane's wait instead of lane 0's: a rendezvous before the window, accepted)
+        f = p12(CLUSTER + LANE0 + CLUSTER + WRITE, threads=32)
+        self.assertEqual(f.refusals, [])
+
+    def test_wait_in_a_loop_with_other_lanes(self) -> None:
+        body = """
+    setp.eq.s32 %p12, %r1, 0;
+    @%p12 mbarrier.init.shared::cta.b64 [%r10+4096], 1;
+    @%p12 mbarrier.arrive.shared::cta.b64 _, [%r10+4096];
+    mov.u32 %r20, 0;
+LOOP:
+    st.shared.v4.b32 [%r6+8192], {%r1, %r1, %r1, %r1};
+    bar.warp.sync -1;
+    @!%p12 bra NEXT;
+WAIT:
+    mbarrier.try_wait.parity.shared::cta.b64 %p5, [%r10+4096], 0;
+    @!%p5 bra WAIT;
+    cp.async.bulk.global.shared::cta.bulk_group [%rd1], [%r10+8192], 512;
+    cp.async.bulk.commit_group;
+    cp.async.bulk.wait_group.read 0;
+NEXT:
+    add.s32 %r20, %r20, 1;
+    setp.lt.s32 %p8, %r20, 2;
+    @%p8 bra LOOP;
+"""  # fmt: skip
+        f = p12(body, threads=32)
+        self.assertIn(
+            "in a loop whose body runs instructions on other threads", refusal(f)
+        )
+
+    def test_lanes_that_are_not_fixed(self) -> None:
+        elected = LANE0.replace("@!%p12 bra DONE", "@!%p3 bra DONE")
+        self.assertIn(
+            "part of a warp under elect.sync", refusal(p12(elected, threads=32))
+        )
+        runtime = ("    ld.param.u32 %r20, [k_param_1];\n    setp.lt.u32 %p13, %r1, %r20;\n"
+                   + LANE0.replace("@!%p12 bra DONE", "@!%p13 bra DONE"))  # fmt: skip
+        self.assertIn("wait under a lane condition that depends on runtime values",
+                      refusal(p12(runtime, threads=32)))  # fmt: skip
+        other = LANE0 + """
+    setp.eq.s32 %p14, %r1, 1;
+    @!%p14 bra D2;
+W2:
+    mbarrier.try_wait.parity.shared::cta.b64 %p7, [%r10+4096], 0;
+    @!%p7 bra W2;
+D2:
+"""  # fmt: skip
+        self.assertIn("part of a warp", refusal(p12(other, threads=32)))
+
+
 # In-kernel descriptor (tests/ptx/test_tma.py's): warp 0 zeroes the staging buffer
 # smem+4096, thread 0 replaces the fields, the warp copies it to this CTA's scratch slot,
 # the elected lane stores the box from smem+8192 through it, twice (two work items), the

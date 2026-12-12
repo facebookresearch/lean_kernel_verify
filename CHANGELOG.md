@@ -24,6 +24,15 @@ First public release.
   pointer into the tensor points at the region holding it, a 1-D tensor of the region's
   dtype, so P0-1 checks the accesses through it against its region and the other checks
   see one tensor per region; an earlier write of any region makes all of them stale.
+- PTX translation (P1-2, P1-3): an mbarrier wait executed by a fixed set of lanes (e.g. a
+  producer loop under `if lane == 0:`) is checked when no other thread of the role issues an
+  event or synchronization before the role meets those lanes again: at a full-mask warp sync,
+  or at a cluster barrier every thread arrives at after the wait, on every path. Before,
+  every wait by part of a warp was refused. A wait whose lanes depend on a runtime value
+  (e.g. `lane < n`), or that `elect.sync` picks, is now refused; before, a role of one warp
+  took one under a runtime condition as every thread's (`references/frontend_ptx.md`,
+  "Partial waits").
+
 - PTX translation (P1-2, P1-3): an arrive of one lane of each warp right after a warp sync
   gets `every` also when the `let`s of its fields (e.g. a remote arrive's CTA rank) lie
   between them: they are no events. Before, such an arrive (CUTLASS's elected release to the

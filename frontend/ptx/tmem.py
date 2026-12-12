@@ -70,6 +70,24 @@ Events (the CuTe P1 pass's rules, ops_tmem.py, on PTX):
   _p1_split_by_issuers of the CuTe frontend), as P1-1 takes a role's event as every
   warp's.
 
+Partial waits (P1-2, P1-3): those specs take a role's mbarrier wait as every thread's: a
+thread that passed a position passed the waits before it, and they returned
+(references/specs.md, P1-2 "Happens-before"). A wait executed by a fixed set S of lanes
+(no runtime value or elect.sync decides which: `if lane == 0:` around a producer loop)
+keeps that reading if no other thread of the role issues an instruction that may order or
+be ordered (_may_order) after it, until the role synchronizes S with them (_window): a
+thread outside S then passes the wait's position only after S's threads passed it. That
+rendezvous is a full-mask bar.warp.sync or elect.sync, or a barrier.cluster.wait after a
+barrier.cluster.arrive since the wait (S's latest one: a later wait of S restarts the
+window, its arrive too), each executed by every thread of the role, outside
+any loop and uniform branch (it follows the wait on every path) and of a kind no thread
+subset of the role executed alone (such a rendezvous pairs by count: an earlier one of S
+alone would pair with the others' later one). Before it, a thread outside S may issue such
+an every-thread barrier.cluster.arrive (a phase completes only when S's threads arrived
+too, after the wait) and the tcgen05.fence::* that P1-2 and P1-3 do not model. A wait
+inside a loop also needs the instructions of the loop body before it to be S's (the next
+iteration runs them after it).
+
 TMEM addresses are absolute (the CuTe DSL's fake-zero-base idiom: constants and the
 integer arithmetic on them), KIR `tmem.base` "zero" with a 512-column allocation, or
 relative to the allocation, `tmem.base` "relative" (Triton's): an ld.shared.b32 of the slot
@@ -113,7 +131,9 @@ several warps, issued by several threads or with a lane-varying operand; R7 a na
 barrier or tcgen05.wait reached by part of the role, a named barrier id or count that is
 not a constant (one uniform per warp splits the role) or a count that is not a positive
 multiple of 32, an mbarrier wait, arrive or commit under a runtime lane condition in a
-role of several warps; R10 a role whose cp/mma and commits are not all issued alike
+role of several warps; for P1-2 and P1-3, an mbarrier wait under a lane condition that
+depends on runtime values or elect.sync, or a partial wait whose window (above) another
+thread's instruction or another lane's partial wait enters; R10 a role whose cp/mma and commits are not all issued alike
 (elected lane, or one fixed thread; the other lanes of an elect.sync are a kind of their
 own): P1-1 takes a commit as covering the same thread's earlier cp/mma.
 """
@@ -127,6 +147,14 @@ from typing import NoReturn
 from . import bulk, cluster, expr as E, interp, ops, proxy
 
 _SYNC_EVENTS = ("arrive", "wait", "commit_arrive")  # order TMEM accesses in P1-1
+# Partial waits (module doc): the instructions that may be an event of P1-2 or P1-3 or
+# order one (memory accesses other than of global, local, param or const memory, bulk
+# copies, barriers, fences, tcgen05, warp-level synchronization and the tensormap
+# instructions: a copy is a P1-2 `tmap_write`, a field replace writes a staging buffer)
+_MAY_ORDER = ("cp.", "mbarrier.", "barrier.", "bar.", "fence.", "membar.", "tcgen05.",
+              "elect.", "ldmatrix", "stmatrix", "multimem.", "wgmma.",
+              "clusterlaunchcontrol.", "tensormap.")  # fmt: skip
+_OTHER_SPACES = (".global", ".local", ".param", ".const")
 _NAMED_BARS = ("bar.sync", "bar.arrive", "barrier.sync", "barrier.arrive",
                "barrier.sync.aligned", "barrier.arrive.aligned")  # fmt: skip
 _CP_COLS = {"128x256b": 8, "128x128b": 4, "64x128b": 4, "32x128b": 4}
@@ -167,6 +195,16 @@ class _Role:
     # (base_load): (slot, id(the barrier instruction), loc), checked by top (_published)
     published: list = field(default_factory=list)
     threads: int = 0  # the role's threads
+    # P1-2, P1-3 partial waits (module doc): the lanes (threads() indices) of the waits by
+    # part of a warp since the role last synchronized them with its other threads, the
+    # first one's loc, whether every thread issued a barrier.cluster.arrive since
+    partial: frozenset | None = None
+    partial_loc: str = ""
+    cluster_arrived: bool = False
+    # rendezvous kinds some but not every thread of the role executed
+    uneven: set = field(default_factory=set)
+    # id(loop) -> (the loop, the threads of its body's instructions that _may_order)
+    loop_threads: dict = field(default_factory=dict)
 
 
 class P1:
@@ -191,6 +229,7 @@ class P1:
         """`maybe`: i is under a predicate that depends on data (P1-2's and P1-3's events
         only)."""
         if self.bulk is not None:
+            self._window(tr, i, mn)
             bulk.execute(self.bulk, tr, i, mn, maybe)
         if "P1-3" in self.specs:
             proxy.execute(tr, i, mn, maybe)
@@ -395,13 +434,8 @@ class P1:
         arrive or commit is split (SplitWarps), refused under a runtime condition (R7)."""
         if ev == "commit_arrive":
             self._role(tr).issuers.setdefault(_issuer(var, act), tr.loc())
-        if ev == "wait" and self.bulk is not None and act is not None:
-            per = {}
-            for t in act:
-                per[t // 32] = per.get(t // 32, 0) + 1
-            if any(n != 32 for n in per.values()):
-                tr.fail(tr.cur, f"{bulk.tag(self.bulk)}an mbarrier wait executed by part of a "
-                                "warp (P1-2 and P1-3 take a role's wait as every thread's)")  # fmt: skip
+        if ev == "wait" and self.bulk is not None:
+            self._partial_wait(tr, var, act)
         if ev not in _SYNC_EVENTS or tr.nw == 1:
             return
         if act is None:
@@ -416,6 +450,76 @@ class P1:
                 groups.append((tr.w0 + start, w - start))
                 start = w
         raise interp.SplitWarps(groups)
+
+    def _partial_wait(self, tr: interp.Translator, var, act) -> None:
+        """P1-2, P1-3: an mbarrier wait issued by the threads `act` under the thread-varying
+        mask `var`. One by part of a warp opens (or narrows) the role's window, or is
+        refused (module doc, "Partial waits")."""
+        why = "(P1-2 and P1-3 take a role's wait as every thread's)"
+        tag = bulk.tag(self.bulk)
+        if act is None:
+            tr.fail(tr.cur, f"{tag}an mbarrier wait under a lane condition that depends on "
+                            f"runtime values {why}")  # fmt: skip
+        per = {}
+        for t in act:
+            per[t // 32] = per.get(t // 32, 0) + 1
+        if all(n == 32 for n in per.values()):
+            return
+        r, lanes = self._role(tr), frozenset(act)
+        head = f"{tag}an mbarrier wait executed by part of a warp"
+        if interp._has_elect(var):
+            tr.fail(tr.cur, f"{head} under elect.sync {why}")
+        if r.partial is not None and not lanes <= r.partial:
+            tr.fail(tr.cur, f"{head}, by other lanes than the one at {r.partial_loc} before "
+                            f"the role synchronizes them {why}")  # fmt: skip
+        for lp in tr.loops:
+            if not r.loop_threads.get(id(lp), (lp, set()))[1] <= lanes:
+                tr.fail(tr.cur, f"{head}, in a loop whose body runs instructions on other "
+                                f"threads {why}")  # fmt: skip
+        # (a wait opens the window, or restarts it: only a cluster arrive after the role's
+        # latest partial wait makes the next cluster wait a rendezvous for it)
+        r.partial, r.partial_loc, r.cluster_arrived = lanes, tr.loc(), False
+
+    def _window(self, tr: interp.Translator, i, mn: str) -> None:
+        """P1-2, P1-3: instruction i in the role (module doc, "Partial waits"): the
+        rendezvous kinds a thread subset executed and the threads of each open loop's
+        instructions are recorded; inside a partial wait's window, an instruction of a
+        thread outside its lanes ends the window if it is the rendezvous, else it is refused
+        unless the window allows it."""
+        if not _may_order(mn):
+            return
+        r = self._role(tr)
+        kind = _rendezvous(mn)
+        if r.partial is None and not tr.loops and kind is None:
+            return
+        uni, var = tr.split_mask()
+        act = None if interp._has_elect(var) else tr.active(var)
+        every = act is not None and len(act) == 32 * tr.nw
+        if kind is not None and not every:
+            r.uneven.add(kind)
+        for lp in tr.loops:
+            r.loop_threads.setdefault(id(lp), (lp, set()))[1].update(
+                range(32 * tr.nw) if act is None else act
+            )
+        if r.partial is None or (act is not None and r.partial.issuperset(act)):
+            return
+        top = every and E.is_const(uni, 1) and not tr.uconds and not tr.loops
+        if every and kind == "cluster" and kind not in r.uneven:
+            r.cluster_arrived = r.cluster_arrived or top
+            return
+        if mn.startswith("tcgen05.fence::"):
+            return
+        if top and (
+            (kind in bulk.WARP_SYNC and kind not in r.uneven and _full_mask(tr, i, mn))
+            or (mn.startswith("barrier.cluster.wait") and r.cluster_arrived
+                and "cluster" not in r.uneven)
+        ):  # fmt: skip
+            r.partial = None
+            return
+        tr.fail(i, f"{bulk.tag(self.bulk)}an mbarrier wait executed by part of a warp "
+                   f"(at {r.partial_loc}) is followed by {mn} on other threads of the role "
+                   "before they synchronize with its lanes (P1-2 and P1-3 take a role's "
+                   "wait as every thread's)")  # fmt: skip
 
     def every(self, tr: interp.Translator, stmt: dict, var, act) -> None:
         """P1-2 and P1-3 (kir.md changes 24, 39): an arrive about to be issued by the threads `act` under
@@ -779,6 +883,33 @@ def _field(e, lo: int, n: int):
             return None
         v |= b[2] << k
     return v
+
+
+def _may_order(mn: str) -> bool:
+    """Instruction mn may be an event of P1-2 or P1-3 or order one (_MAY_ORDER; a load,
+    store or atomic of shared memory or of a generic address)."""
+    if mn.startswith(("ld.", "st.", "atom.", "red.")):
+        return not any(s in mn for s in _OTHER_SPACES)
+    return mn.startswith(_MAY_ORDER)
+
+
+def _rendezvous(mn: str) -> str | None:
+    """The kind of rendezvous mn takes part in (its threads pair by count): a warp sync
+    (bulk.WARP_SYNC, by its mnemonic) or the cluster barrier's arrive ("cluster"). A cluster
+    wait has none: every barrier.cluster operation is one of every thread of the role
+    (cluster.py `_cluster_barrier` refuses one of part of it), so no subset's wait pairs."""
+    if mn in bulk.WARP_SYNC:
+        return mn
+    return "cluster" if mn.startswith("barrier.cluster.arrive") else None
+
+
+def _full_mask(tr: interp.Translator, i, mn: str) -> bool:
+    """bar.warp.sync / elect.sync i names every lane in its member mask (bulk.warp_sync)."""
+    k = bulk.WARP_SYNC[mn]
+    if k >= len(i.operands):
+        return False
+    m = tr.operand(i, k, 32)
+    return not isinstance(m, interp.Data) and E.is_const(m, -1)
 
 
 def _issuer(var, act):

@@ -1065,8 +1065,11 @@ thread surely passed (`done`) and the one every thread surely passed (`all`),
 saturated from the waits before a point (`StoreReuse.saturate`, the P1 ledger
 `Run.ledgersP1` as P1-1's). Every mbarrier wait and named barrier of a P1-2 role is
 executed by every thread of it (the frontend splits a role whose warps issue an
-mbarrier event in part, and refuses a wait of part of a warp), so a thread that
-passed a position passed the waits before it and they returned. A wait that returned
+mbarrier event in part), or a wait by a fixed set of lanes is passed by the role's other
+threads only after a rendezvous with those lanes (the frontend refuses any other wait of
+part of a warp: references/frontend_ptx.md, "Partial waits"). So a thread that passed a
+position passed the waits before it, or a rendezvous with the threads that did, and
+they returned. A wait that returned
 for phase k (sound lower bound) needs of each arriving role `k x count` minus the
 other roles' arrivals that may precede its return (`needsWith`); the arrive event
 holding the last needed arrival was issued by some thread: it raises that role's
