@@ -1080,9 +1080,22 @@ That sync is an unguarded `bar.sync` / `barrier.sync` or `bar.red` / `barrier.re
 thread count, or with a constant one (in a register: its value where the barrier reads it,
 unknown if the register is written again before the load) of at least the threads of the
 role before any split into runs of warps (a P1 split, "Roles" above, or CuTe's partition
-refinement; `tmem.py` `_orders`). After only a `bar.arrive`, a guarded barrier or a smaller
-count, or with the alloc's address register written in between, the load is a plain shared
-load: a TMEM address from it is data (R1). A TMEM address is that base plus an offset,
+refinement; `tmem.py` `_orders`). So does such a load in another block or role that a named
+barrier B publishes (CuTe's TmemAllocator: warp 0 allocates in a block of its own, then
+every warp of the epilogue and the MMA warp runs `bar.sync 2, 160` and loads the slot):
+every path to the load runs a sync of B, outside loops, with no shared write after it
+(back through each block's one predecessor); the allocation runs on every run of its warp,
+no runtime condition around it, and the first named barrier after it on its path, before
+any shared write, is a sync of B; both syncs are their roles' first named barriers of B;
+every named barrier of B any role runs has one count, each role's first one is a sync
+outside loops, and exactly that many threads run B (`tmem.P1._published`, checked once
+every role is translated; quack's MMA warp later arrives on the same barrier). B's first
+phase then holds every thread's first sync of B, the allocating warp's after its
+allocation (a sync blocks until its phase completes, so no thread's later arrive or sync
+can count toward the first). Else it is refused (R1, "tcgen05.alloc's address read back after a named
+barrier: ..."). After only a `bar.arrive`, a guarded barrier or a smaller count, or with
+the alloc's address register written in between, the load is a plain shared load: a TMEM
+address from it is data (R1). A TMEM address is that base plus an offset,
 carried through loop-carried slots like any address and forwarded whole through
 warp-specialize captures; a 32-bit address LLVM computes with 64-bit arithmetic on it,
 `trunc(zext(base + o) + p)`, is read as `base + o + trunc(p)` (the same 32 bits:
@@ -1688,7 +1701,7 @@ the all-preferred geometry.
   refused (gap): what the device runs then is not modeled.
 * Refused by design: TMEM addresses relative to the allocation other than its
   address read from `tcgen05.alloc`'s slot in the alloc's basic block after a role-wide
-  barrier (P1-1, "P1-1 pass"), multicast bulk copies, multicast or cta_group::2 TMA loads
+  barrier or after a named barrier that publishes it (P1-1, "P1-1 pass"), multicast bulk copies, multicast or cta_group::2 TMA loads
   and shared::cluster bulk copies and reduces that several lanes of a warp may execute
   (issuing not measured, `ir_ops_ptx.md`), im2col TMA, packed sub-byte TLX descriptors,
   descriptors edited in global memory, `mbarrier.inval` at a dynamic slot or under a

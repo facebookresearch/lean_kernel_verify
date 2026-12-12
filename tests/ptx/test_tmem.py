@@ -24,7 +24,12 @@ register's value where the barrier reads it), in the alloc's block, with no rede
 the alloc's address register (scalar, vector, pair destination) or a read wider than the
 slot, and in P1-1 passes only, as the shuffle's broadcast (the P0 pass and a P1-2 pass alone
 keep data and lane tables); with a 512-column allocation (address 0) absolute addresses
-mix with relative ones. tcgen05.ld.red: the load's event, its reduction register data.
+mix with relative ones. The read in another block or role after the first sync of a named
+barrier that exactly its count of threads run, each role's first one of it a sync (a later
+arrive too, quack's), the allocating warp's first after its allocation too (CuTe's
+TmemAllocator); refused for a smaller count, an earlier phase, a first arrive, a guard the
+reader may skip or a shared write in between. tcgen05.ld.red: the load's event, its reduction
+register data.
 Refusals R1, R2, R3, R5, R6, R7 and R10 (also an elected lane's MMA with a commit by the
 other lanes, under the negated elect symbol; their commits alone pass), and the P0 pass
 unchanged.
@@ -661,7 +666,8 @@ class RelativeAddresses(unittest.TestCase):
                 self.check(f)
         f = p1(self.READ.replace("bar.sync 0;", "bar.sync 0, 96;"),
                alloc=arrive + self.ALLOC128, threads=128)  # fmt: skip
-        self.assertIn("R1: tcgen05.ld: data value from ld.shared.b32", refusal(f))
+        self.assertIn("R1: tcgen05.alloc's address read back after a named barrier: 128 "
+                      "threads run named barrier 0, of count 96", refusal(f))  # fmt: skip
 
     def test_slot_read_in_p1_1_passes_only(self):
         # the slot gives the allocation's address in a P1-1 pass only: in the P0 pass and
@@ -823,6 +829,96 @@ L:
         )
         f = p1(self.READ, alloc=skip, threads=128, family="ttgir")
         self.assertIn("R1: tcgen05.ld: data value from ld.shared.b32", refusal(f))
+
+
+class PublishedSlot(unittest.TestCase):
+    # CuTe's TmemAllocator: warp 0 allocates in a block of its own, then every warp of the
+    # CTA (5 warps: the epilogue's 4 and the MMA warp) runs `bar.sync 2, 160` and reads the
+    # slot back; a thread-0 arrive splits warp 0 off (P1 roles warps0_0, warps1_4), so the
+    # other role reads what warp 0's allocation wrote
+    BODY = """
+    @%p12 mbarrier.arrive.shared::cta.b64 _, [%r10];
+    setp.ne.s32 %p30, %r3, 0;
+    @%p30 bra L100;
+    mov.b32 %r9, 128;
+    tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%r10+16], %r9;
+L100:
+    BAR
+    ld.shared.b32 %r40, [smem+16];
+    add.s32 %r41, %r40, 64;
+    and.b32 %r20, %r3, 3;
+    shl.b32 %r21, %r20, 21;
+    add.s32 %r22, %r41, %r21;
+    tcgen05.ld.sync.aligned.32x32b.x2.b32 {%r30, %r31}, [%r22];
+    tcgen05.wait::ld.sync.aligned;"""
+
+    def translate(self, bar="bar.sync 2, 160;", body=None):
+        body = (body or self.BODY).replace("BAR", bar)
+        return p1(body, alloc="", threads=160)
+
+    def test_read_in_another_role_after_the_first_sync(self):
+        f = self.translate()
+        self.assertEqual([r["name"] for r in f.roles], ["warps0_0", "warps1_4"])
+        self.assertEqual((f.refusals, f.tmem), ([], {"cols": 128, "base": "relative"}))
+        self.assertEqual(kir_errors(f), [])
+        # also with the barrier's id and count in registers, and no count (every thread)
+        regs = "mov.b32 %r50, 2;\n    mov.b32 %r51, 160;\n    bar.sync %r50, %r51;"
+        for bar in (regs, "bar.sync 0;", "barrier.sync.aligned 2, 160;"):
+            with self.subTest(bar=bar):
+                self.assertEqual(self.translate(bar).refusals, [])
+
+    def test_refusals(self):
+        why = "R1: tcgen05.alloc's address read back after a named barrier: "
+        data = "R1: tcgen05.ld: data value from ld.shared.b32"
+        early = self.BODY.replace("    @%p12 mbarrier.arrive", "    bar.sync 2, 160;\n"
+                                  "    @%p12 mbarrier.arrive")  # fmt: skip
+        cases = {
+            # a phase of 128 threads may complete without warp 0
+            ("bar.sync 2, 128;", None): why + "160 threads run named barrier 2, of count 128",
+            # an earlier phase of the barrier: not the first sync after the allocation
+            ("bar.sync 2, 160;", early): why + "the reader's and the allocating warp's syncs "
+                                         "are not their roles' first named barriers 2",
+            # an arrive: no phase this read can rest on
+            ("bar.arrive 2, 160;", None): data,
+            # a shared write between the barrier and the read
+            ("bar.sync 2, 160;\n    st.shared.u32 [smem+32], %r1;", None): data,
+            # a barrier the reader may skip (a uniform runtime guard)
+            ("setp.ne.s32 %p13, %r2, 0;\n    @%p13 bar.sync 2, 160;", None): data,
+        }  # fmt: skip
+        for (bar, body), want in cases.items():
+            with self.subTest(bar=bar, early=body is not None):
+                self.assertIn(want, refusal(self.translate(bar, body)))
+        # warp 0 allocates, syncs and reads in a block of its own; the other warps sync
+        # under a runtime guard they may skip, then read: not published
+        split = """
+    @%p12 mbarrier.arrive.shared::cta.b64 _, [%r10];
+    setp.ne.s32 %p30, %r3, 0;
+    @%p30 bra READERS;
+    mov.b32 %r9, 128;
+    tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%r10+16], %r9;
+    bar.sync 2, 160;
+    ld.shared.b32 %r40, [smem+16];
+    bra.uni USE;
+READERS:
+    GUARDbar.sync 2, 160;
+    ld.shared.b32 %r40, [smem+16];
+USE:
+    add.s32 %r41, %r40, 64;
+    and.b32 %r20, %r3, 3;
+    shl.b32 %r21, %r20, 21;
+    add.s32 %r22, %r41, %r21;
+    tcgen05.ld.sync.aligned.32x32b.x2.b32 {%r30, %r31}, [%r22];
+    tcgen05.wait::ld.sync.aligned;"""
+        self.assertEqual(self.translate(body=split.replace("GUARD", "")).refusals, [])
+        guarded = split.replace("GUARD", "setp.ne.s32 %p13, %r2, 0;\n    @%p13 ")
+        self.assertIn(data, refusal(self.translate(body=guarded)))
+        # a later arrive of barrier 2 (quack's MMA warp, after its first sync): published
+        later = self.BODY + "\n    bar.arrive 2, 160;"
+        self.assertEqual(self.translate(body=later).refusals, [])
+        # the MMA warp arrives instead of syncing: barrier 2 is no sync of every thread
+        mma = self.BODY.replace("    BAR\n", "    setp.eq.s32 %p31, %r3, 4;\n"
+                                "    @%p31 bar.arrive 2, 160;\n    @!%p31 bar.sync 2, 160;\n")  # fmt: skip
+        self.assertIn("R1", refusal(self.translate(body=mma)))
 
 
 class NamedBarriers(unittest.TestCase):

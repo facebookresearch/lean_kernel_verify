@@ -78,8 +78,17 @@ every thread running the block must reach (no thread count, or one of at least t
 threads before a P1 split) and nothing there that may write shared memory or the alloc's
 address register (_after_alloc), reads
 the allocation's address TMEM_BASE (mem.py's base %T:), and an address is TMEM_BASE plus
-an offset (peeled as any address; forwarded whole through captures, interp._whole).
-That the slot holds the address is trust: no other role writes it. In a P1-1 pass a
+an offset (peeled as any address; forwarded whole through captures, interp._whole). So does
+a read in another block or role that a named barrier B publishes (CuTe's TmemAllocator:
+warp 0 allocates in a block of its own, then every warp runs `bar.sync 2, 160` and reads the
+slot): the read follows a sync of B on every path, outside loops, with no shared write
+between (_barrier_before); the allocation runs on every run of its warp (no runtime
+condition) and the first named barrier after it on its path, before any shared write, is a
+sync of B (_barrier_after); both syncs are their roles' first of B, every named barrier of
+B has one count, each role's first one is a sync outside loops, and exactly that many
+threads run B (P1._published, at top: B's first phase then holds every thread's first sync,
+the allocating warp's after its allocation; quack's MMA warp arrives on B again later). That the slot holds the address is trust: no other
+role writes it, and the sync orders the allocation's write before the read, as a store's. In a P1-1 pass a
 shuffle broadcasting one source lane gives that lane's value, an expression of the warp
 (interp._shfl), so a TMEM address of each warp's lane quarter carried by a loop stays a
 uniform slot plus its warp part. An address
@@ -113,6 +122,7 @@ import collections
 import re
 import weakref
 from dataclasses import dataclass, field
+from typing import NoReturn
 
 from . import bulk, cluster, expr as E, interp, ops, proxy
 
@@ -147,6 +157,16 @@ class _Role:
     issuers: dict = field(default_factory=dict)  # cp/mma/commit issuer -> loc
     async_ops: bool = False  # a cp, shift or mma
     bases: set = field(default_factory=set)  # TMEM address kinds: "zero", "relative"
+    # id(tcgen05.alloc) -> (its slot, the named barrier sync after it on its path: the
+    # instruction, or None) (_barrier_after)
+    alloc_at: dict = field(default_factory=dict)
+    # the named barriers the role ran, in translation order: (id(instruction), id,
+    # count, sync, in a loop) (_named_bar)
+    bars: list = field(default_factory=list)
+    # ld.shared reads of a tcgen05.alloc slot a named barrier sync before them publishes
+    # (base_load): (slot, id(the barrier instruction), loc), checked by top (_published)
+    published: list = field(default_factory=list)
+    threads: int = 0  # the role's threads
 
 
 class P1:
@@ -163,7 +183,7 @@ class P1:
     def _role(self, tr: interp.Translator) -> _Role:
         r = self._roles.get(tr)
         if r is None:
-            r = self._roles[tr] = _Role()
+            r = self._roles[tr] = _Role(threads=32 * tr.nw)
         return r
 
     # ------------------------------------------------------------- dispatch
@@ -207,10 +227,137 @@ class P1:
         if not _BASE_LOAD.fullmatch(i.opcode) or dst[0] != "reg" or op is None:
             return False
         slot = _slot(tr, op)
-        if slot is None or not self._after_alloc(tr, i, slot):
+        if slot is None:
             return False
+        if not self._after_alloc(tr, i, slot):
+            x = None if tr.loops else self._barrier_before(tr, i)
+            if x is None or not self._may_publish(tr, slot, x):
+                return False
+            self._role(tr).published.append((slot, id(x), tr.loc()))
         tr.write(dst[1], E.var(TMEM_BASE, 32))
         return True
+
+    def _may_publish(self, tr: interp.Translator, slot, x) -> bool:
+        """What base_load can tell of a read after the named barrier sync x before top's
+        checks (_published) see every role: x, as the role ran it, is a sync outside loops
+        of at least the role's threads, and an allocation already translated writes this
+        slot with a sync after it."""
+        r = self._role(tr)
+        rec = next((b for b in reversed(r.bars) if b[0] == id(x)), None)
+        if rec is None or not rec[3] or rec[4] or rec[2] < r.threads:
+            return False
+        known = [a for q in self._roles.values() for a in q.alloc_at.values()]
+        return all(a == slot and after is not None for a, after in known)
+
+    def _block_of(self, tr: interp.Translator, i):
+        """(the name of i's basic block, its instructions, i's index there)."""
+        blocks = tr.k.mem.cfg.blocks
+        for name, b in blocks.items():
+            for k, x in enumerate(b.instrs):
+                if x is i:
+                    return name, b.instrs, k
+        return None, [], 0
+
+    def _barrier_before(self, tr: interp.Translator, i):
+        """The unguarded named barrier sync on every path to i, outside loops, with
+        nothing between it and i that may write shared memory (whichever threads execute
+        it) or the barrier's id or count registers: scanning back from i through its basic
+        block and then through each block's one predecessor (no merge). None otherwise."""
+        cfg = tr.k.mem.cfg
+        looped = {b for blocks in cfg.loops.values() for b in blocks}
+        name, instrs, k = self._block_of(tr, i)
+        dests: set = set()
+        while name is not None and name not in looped:
+            for x in reversed(instrs[:k]):
+                mn = ops.mnemonic(x.opcode)
+                if mn in _NAMED_BARS or mn.startswith(("bar.red.", "barrier.red.")):
+                    regs = {o[1] for o in x.operands if o[0] == "reg"}
+                    ok = ".sync" in mn and x.guard is None and not regs & dests
+                    return x if ok else None
+                if interp.shared_write(mn) is not None:
+                    return None
+                dests.update(interp.R.dests(x))
+            preds = cfg.blocks[name].preds
+            if len(preds) != 1:
+                return None
+            name = next(iter(preds))
+            instrs = cfg.blocks[name].instrs
+            k = len(instrs)
+        return None
+
+    def _barrier_after(self, tr: interp.Translator, i):
+        """The first named barrier instruction after the tcgen05.alloc i on its path, if a
+        sync with nothing before it that may write shared memory: scanning on through i's
+        basic block and then each block's one successor. None otherwise."""
+        cfg = tr.k.mem.cfg
+        name, instrs, k = self._block_of(tr, i)
+        seen: set = set()
+        while name is not None and name not in seen:
+            seen.add(name)
+            for x in instrs[k + 1 :]:
+                mn = ops.mnemonic(x.opcode)
+                if mn in _NAMED_BARS or mn.startswith(("bar.red.", "barrier.red.")):
+                    return x if ".sync" in mn and x.guard is None else None
+                if interp.shared_write(mn) is not None or mn in ("ret", "exit"):
+                    return None
+            succs = cfg.blocks[name].succs
+            if len(succs) != 1:
+                return None
+            name = succs[0]
+            instrs, k = cfg.blocks[name].instrs, -1
+        return None
+
+    def _published(self, roles: list, alloc: int) -> None:
+        """The reads of tcgen05.alloc's slot that a named barrier sync B before them
+        publishes (base_load) read what the allocation wrote: each reads the allocation's
+        slot; the barrier sync after the allocation on its path (_barrier_after) and the
+        reader's are of B, each the first named barrier of B its role ran; every named
+        barrier of B any role runs has one count, each role's first one is a sync outside
+        loops, and exactly that many threads run B (each role runs its named barriers
+        whole: _role_event). A sync blocks until its phase completes, so no thread's later
+        arrive or sync of B can count toward B's first phase, which then holds every
+        thread's first sync and completes only once every such thread arrived, the
+        allocating warp after its allocation too (bar.sync orders the shared memory
+        accesses of the threads it synchronizes; that the slot holds the address is trust,
+        as for base_load's other reads). Else refused (R1)."""
+        r_alloc = next(r for r in roles if alloc in r.alloc_at)
+        slot, after = r_alloc.alloc_at[alloc]
+
+        def first(r, bid):
+            return next((b for b in r.bars if b[1] == bid), None)
+
+        def fail(loc, why) -> NoReturn:
+            raise interp.Unsupported("ld.shared", loc, "R1: tcgen05.alloc's address read back "
+                                     f"after a named barrier: {why}")  # fmt: skip
+
+        mine = next((b for b in r_alloc.bars if b[0] == after), None)
+        for r in roles:
+            for s, x, loc in r.published:
+                if s != slot:
+                    fail(loc, f"the slot read is not the allocation's {slot}")
+                if mine is None:
+                    fail(loc, "no named barrier sync follows the allocation on its path "
+                              "before any shared write")  # fmt: skip
+                bid, count = mine[1], mine[2]
+                got = first(r, bid)
+                if first(r_alloc, bid) is not mine or got is None or got[0] != x:
+                    fail(loc, f"the reader's and the allocating warp's syncs are not their "
+                              f"roles' first named barriers {bid}")  # fmt: skip
+                n = 0
+                for q in roles:
+                    ops_b = [b for b in q.bars if b[1] == bid]
+                    if not ops_b:
+                        continue
+                    if (
+                        any(b[2] != count for b in ops_b)
+                        or not ops_b[0][3]
+                        or ops_b[0][4]
+                    ):
+                        fail(loc, f"named barrier {bid} has another count, or a role's first "
+                                  "one is an arrive or in a loop")  # fmt: skip
+                    n += q.threads
+                if n != count:
+                    fail(loc, f"{n} threads run named barrier {bid}, of count {count}")
 
     def _after_alloc(self, tr: interp.Translator, i, slot) -> bool:
         """A tcgen05.alloc of `slot` precedes i in i's basic block, a barrier sync that
@@ -318,6 +465,8 @@ class P1:
         cols, loc = allocs[0]
         if cols not in _ALLOC_COLS:
             raise interp.Unsupported("tcgen05.alloc", loc, f"R2: {cols} columns")
+        if any(r.published for r in roles):
+            self._published(roles, next(a for r in roles for a in r.allocs))
         bases = {b for r in roles for b in r.bases}
         # A 512-column allocation spans every column, so its address is 0 (lane 0, column
         # 0): an address relative to it is the absolute one (the reading absolute addresses
@@ -435,14 +584,19 @@ class P1:
             tr.fail(i, "R2: tcgen05.alloc with a non-constant column count")
         if tr.loops:
             tr.fail(i, "R2: tcgen05.alloc inside a loop")
-        _uni, var = tr.split_mask()
+        uni, var = tr.split_mask()
         act = tr.active(var)
         if act is None:
             tr.fail(i, "R2: tcgen05.alloc under a runtime lane condition")
         if act:  # warp-collective: one allocation per issuing warp (top())
-            prev = self._role(tr).allocs.get(id(i))
+            r = self._role(tr)
+            prev = r.allocs.get(id(i))
             threads = frozenset(act) | (prev[0] if prev else frozenset())
-            self._role(tr).allocs[id(i)] = (threads, u[2], tr.loc(), tr.w0)
+            r.allocs[id(i)] = (threads, u[2], tr.loc(), tr.w0)
+            # (an allocation under a runtime condition publishes nothing: P1._published)
+            on_every_run = E.is_const(uni, 1) and not tr.uconds
+            after = self._barrier_after(tr, i) if on_every_run else None
+            r.alloc_at[id(i)] = (_slot(tr, i.operands[0]), _id(after))
 
     def _addr(
         self, tr: interp.Translator, i, op, what: str, sf: bool = False, plus: int = 0
@@ -561,6 +715,10 @@ def _r10(translators: list, roles: list) -> None:
 
 def _mem(i):
     return next(op for op in i.operands if op[0] == "mem")
+
+
+def _id(x):
+    return None if x is None else id(x)
 
 
 def _slot(tr: interp.Translator, op):
@@ -730,6 +888,9 @@ def _named_bar(tr: interp.Translator, i, mn: str) -> None:
             f"R7: named barrier thread count {count} is not a positive multiple of 32",
         )
     sync = red or ".sync" in mn
+    p1 = tr.k.p1
+    if p1 is not None and tr.active(tr.split_mask()[1]):  # (P1._published)
+        p1._role(tr).bars.append((id(i), bid, count, sync and not red, bool(tr.loops)))
     _role_event(tr, {"op": "event", "ev": "named_bar", "id": interp._c32(bid),
                      "count": interp._c32(count), "sync": sync, "loc": tr.loc()},
                 f"{mn.split('.')[0]}.{'sync' if sync else 'arrive'}")  # fmt: skip

@@ -352,8 +352,11 @@ A verdict depends on exactly these items (`design.md`, "Trust base"):
    `tcgen05.alloc`'s slot (in its basic block, after an unguarded barrier sync without
    a thread count or with a constant one of at least the role's threads before it is
    split by warps, with no shared-memory write and no write of the alloc's address
-   register between: checked) reads the allocation's address, i.e. that no other role
-   writes the slot (not checked).
+   register between; or in another block or role after the first sync of a named
+   barrier that exactly its count of threads run, each role's first one of it a sync,
+   the allocating warp's first one after its allocation too: checked) reads the allocation's address, i.e. that no
+   other role writes the slot and that the sync orders the allocation's write of it
+   before the load as it orders a store (not checked).
 6. **P1-1 (and P1-2, item 8):** the P1 ledger (the ledger of item 4 with per-wait needs from
    the arrivals that may precede a wait's return, argued sound in Ledger.lean,
    not proved), named-barrier semantics, and the reading of a role of several

@@ -1037,3 +1037,9 @@ First public release.
   destination CTAs and its words are values of the model; any other st.async or red.async
   that may touch a channel is refused (`tests/ptx/test_handoffs.py` `AsyncPuts`,
   `tests/ptx/test_cluster.py` `test_a_rank_per_lane_arrives_per_thread`).
+- P1-1: the TMEM allocation's address read back from tcgen05.alloc's slot in another block
+  or role after the named barrier that publishes it (CuTe's TmemAllocator: warp 0 allocates,
+  then every warp syncs a named barrier and reads the slot): checked once every role is
+  translated (the barrier's syncs, each role's first of it, exactly its count of threads,
+  the allocating warp's first after its allocation); it was data, R1
+  (`tests/ptx/test_tmem.py` `PublishedSlot`).
