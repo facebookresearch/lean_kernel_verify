@@ -48,13 +48,18 @@ def main() -> None:
     ap.add_argument(
         "--src", type=Path, help="exported source root (overrides src_root)"
     )
+    ap.add_argument("--save-args", type=Path,
+                    help="save each input's entry arguments here (rawptx record)")  # fmt: skip
     args = ap.parse_args()
     case = json.loads(args.case.read_text())
     if args.src:
         case["src_root"] = str(args.src.resolve())
+    if case.get("recorded") and not Path(case["recorded"]).is_absolute():
+        case["recorded"] = str((args.case.parent / case["recorded"]).resolve())
     out = args.out or DEFAULT_OUT / case["name"]
     try:
-        run(case, out, set(args.inputs.split(",")) if args.inputs else None)
+        run(case, out, set(args.inputs.split(",")) if args.inputs else None,
+            args.save_args)  # fmt: skip
     finally:
         host_env.release()
 
@@ -66,7 +71,9 @@ def target_of(case: dict) -> str:
     return f"sm_{m[1]}"
 
 
-def run(case: dict, out: Path, wanted: set | None = None) -> dict:  # noqa: C901
+def run(
+    case: dict, out: Path, wanted: set | None = None, save_args: Path | None = None
+) -> dict:  # noqa: C901
     out.mkdir(parents=True, exist_ok=True)
     root = Path(case["src_root"]).resolve()
     target = target_of(case)
@@ -102,6 +109,17 @@ def run(case: dict, out: Path, wanted: set | None = None) -> dict:  # noqa: C901
                 ptxas.install(stand_in)]  # fmt: skip
     reads = host.RawReads(root)
     rec = Recorder(model, reads, case.get("family"), regions_of(case))
+    from . import record as recording  # noqa: PLC0415
+
+    replay = (
+        json.loads(Path(case["recorded"]).read_text()) if case.get("recorded") else None
+    )
+    if replay is not None and (replay.get("kind"), replay.get("version")) != (
+        recording.KIND,
+        recording.VERSION,
+    ):
+        raise SystemExit(f"case recorded {case['recorded']}: not a rawptx recording")
+    saved: dict = {}  # input -> digests of its entry arguments (save_args)
     model.on_launch = rec.on_launch
     try:
         module, entry = tdump.load_entry(case, mode)
@@ -112,8 +130,15 @@ def run(case: dict, out: Path, wanted: set | None = None) -> dict:  # noqa: C901
             rec.begin(inp["name"])
             rejected = None
             with mode, reads:
-                call = case_args.build_call(case, inp, module)
+                call = (
+                    _recorded_call(case, replay, inp["name"])
+                    if replay is not None and inp["name"] in replay.get("inputs", {})
+                    else case_args.build_call(case, inp, module)
+                )
                 reads.register_case(call)
+                if save_args is not None or replay is not None:
+                    with reads.paused():  # (the dump's own reads of the arguments)
+                        _arguments(inp["name"], call, save_args, replay, saved)
                 try:
                     entry(**call)
                 except driver.Unmodeled:
@@ -141,8 +166,113 @@ def run(case: dict, out: Path, wanted: set | None = None) -> dict:  # noqa: C901
     finally:
         for r in reversed(restores):
             r()
+    if save_args is not None:
+        (save_args / "digests.json").write_text(json.dumps(saved, indent=1))
     env = host_env.record(pinned)
-    return write(case, out, model, stand_in, inputs, env, target, rec.records)
+    return write(case, out, model, stand_in, inputs, env, target, rec.records, replay)
+
+
+def _recorded_call(case: dict, replay: dict, name: str) -> dict:
+    """The entry arguments a recording was made from (record.py saves them; the case's
+    setup steps may draw random values, which this process would draw otherwise): the
+    tensors that stand for CUDA tensors marked so (gpu_free.mark_on_device)."""
+    import torch  # noqa: PLC0415
+
+    from ..ttgir import gpu_free  # noqa: PLC0415
+    from . import record as recording  # noqa: PLC0415
+
+    path = Path(case["recorded"]).parent / replay.get("args", "") / f"{name}.pt"
+    if "args" not in replay or not path.is_file():
+        raise SystemExit(f"input {name}: the recording's arguments {path} are missing")
+    return recording.restore(
+        torch.load(path, weights_only=False), None, gpu_free.mark_on_device
+    )
+
+
+def _arguments(
+    name: str, call: dict, save_args: Path | None, replay, saved: dict
+) -> None:
+    """Save an input's entry arguments for the GPU runs (record.py) and their digests, and
+    check them against a recording's: a recording replays the contents the GPU computed from
+    these arguments only."""
+    import torch  # noqa: PLC0415
+
+    from ..ttgir import gpu_free  # noqa: PLC0415
+    from . import record as recording  # noqa: PLC0415
+
+    portable = recording.portable(call, gpu_free.on_device)
+    got = recording.digests(portable)
+    if save_args is not None:
+        save_args.mkdir(parents=True, exist_ok=True)
+        torch.save(portable, save_args / f"{name}.pt")
+        saved[name] = got
+    if replay is not None and name in replay.get("inputs", {}):
+        want = (replay.get("arg_digests") or {}).get(name)
+        if want != got:
+            diff = sorted(
+                k
+                for k in set(got) | set(want or {})
+                if got.get(k) != (want or {}).get(k)
+            )
+            raise SystemExit(f"input {name}: the recording was made from other entry arguments "
+                             f"({', '.join(diff) or 'none recorded'})")  # fmt: skip
+
+
+def apply_recording(records: list, inputs: list, replay: dict, modules: dict) -> set:
+    """The recording's contents (record.py) in the launches' snapshots, in place: per input
+    and launch position, each recorded tensor's `values` (and `recorded`). A launch whose
+    entry, PTX (sha256; `modules`: the run's modules by handle), scalar parameters, grid,
+    block or dynamic shared memory differs from the recording's, a recording that names no
+    PTX (older than version 2), a recorded tensor the launch does not pass or one of
+    another size fails the dump. Returns the (launch index, tensor) pairs recorded: their
+    contents are the GPU's, not stale."""
+    from . import record as recording  # noqa: PLC0415
+
+    pos = {
+        la["index"]: (inp["name"], k)
+        for inp in inputs
+        for k, la in enumerate(inp["launches"])
+    }
+    done = set()
+    for e in records:
+        name, k = pos[e["index"]]
+        got = (replay["inputs"].get(name) or {}).get("launches") or []
+        if not got:
+            continue
+        if k >= len(got):
+            raise SystemExit(
+                f"input {name}: launch {k} is not in the recording ({len(got)} launches)"
+            )
+        r, rec = got[k], e["record"]
+        if r.get("ptx_sha256") is None:
+            raise SystemExit(f"input {name}: the recording names no PTX for launch {k} (a "
+                             "recording older than version 2): record it again")  # fmt: skip
+        scalars = {str(p["i"]): p.get("bytes") for p in rec.get("params", ())
+                   if p.get("kind") == "scalar"}  # fmt: skip
+        for i in sorted(set(scalars) | set(r.get("params") or {}), key=int):
+            mine, theirs = scalars.get(i), (r.get("params") or {}).get(i)
+            if mine != theirs:
+                raise SystemExit(f"input {name}: launch {k} has parameter {i} {mine}, the "
+                                 f"recording's {theirs}: the recording is not of this run")  # fmt: skip
+        for key, mine in (("entry", rec["entry"]), ("ptx_sha256", modules[rec["module"]].sha256),
+                          ("grid", rec["grid"]), ("block", rec["block"]),
+                          ("smem", rec["smem_dynamic"])):  # fmt: skip
+            if r[key] != mine:
+                raise SystemExit(f"input {name}: launch {k} has {key} {mine}, the recording's "
+                                 f"{r[key]}: the recording is not of this run")  # fmt: skip
+        for t, packed in r["contents"].items():
+            vals = recording.unpack(packed)
+            a = e["args"].get(t) or {}
+            numel = 1
+            for d in a.get("shape", ()):
+                numel *= int(d)
+            if a.get("kind") != "tensor" or numel != len(vals):
+                raise SystemExit(f"input {name}: launch {k} ({rec['entry']}): the recording "
+                                 f"has {len(vals)} elements of {t}, the launch "
+                                 f"{'a tensor of ' + str(numel) if a.get('kind') == 'tensor' else 'no such tensor'}")  # fmt: skip
+            a["values"], a["recorded"] = vals, True
+            done.add((e["index"], t))
+    return done
 
 
 def _torch_extras(torch) -> None:
@@ -441,10 +571,18 @@ def write(
     env: dict,
     target: str,
     records: list,
+    replay: dict | None = None,
 ) -> dict:
-    """dump.json of the run and one TLX-format dump per kernel (module doc)."""
+    """dump.json of the run and one TLX-format dump per kernel (module doc); a recording's
+    contents replace stale ones (apply_recording)."""
     from ..ptx import translate as T  # noqa: PLC0415
     from . import assemble  # noqa: PLC0415
+
+    recorded = (
+        apply_recording(records, inputs, replay, model.modules)
+        if replay is not None
+        else set()
+    )
 
     kernels: dict = {}  # entry -> {key -> spec}
     order: list = []
@@ -486,7 +624,9 @@ def write(
         )
         # (contents an earlier launch may write are not the recorded ones)
         plain = assemble.plain_tensors(e["args"]) - {
-            n for n, src in e["sources"].items() if writers(src)
+            n
+            for n, src in e["sources"].items()
+            if writers(src) and (e["index"], n) not in recorded
         }
         k = (*k, tuple(sorted(plain)))
         if k not in cache:
@@ -547,7 +687,9 @@ def write(
                 las.append({
                     "spec": e["spec"], "index": e["index"], "grid": e["record"]["grid"],
                     "config": None, "args": e["args"],
-                    "stale": {n: w for n, src in e["sources"].items() if (w := writers(src))},
+                    "stale": {n: w for n, src in e["sources"].items()
+                              if (w := writers(src)) and (e["index"], n) not in recorded},
+                    "recorded": sorted(n for i, n in recorded if i == e["index"]),
                     "launch": launch, "written": e["written"],
                 })  # fmt: skip
             others = sorted(

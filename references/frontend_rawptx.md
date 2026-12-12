@@ -63,6 +63,8 @@ A TLX case (`cases.md`) plus the device the PTX targets:
   `analyze: [entry prefixes]` restricts the KIR translation to those kernels.
 * `work` anchors are load anchors on PTX lines only: `{"field": [{"load": "<tensor>",
   "where": "<text of the PTX line, or <spec>.ptx:<line>>"}]}`.
+* `recorded` (case level): the path of a GPU recording (`recorded.json`, relative to the
+  case file) whose contents replace stale ones ("Recordings" below).
 * `regions` (case level): `{"<tensor>": [{"name", "lo", "hi", "dtype"}, ...]}`, byte ranges
   `[lo, hi)` from the tensor's data pointer into which the host lays out data of its own
   kind, e.g. one scratch buffer holding counts, prefix sums and records ("Regions" below).
@@ -197,6 +199,55 @@ bundled `ptxas` and `cuobjdump`). Around it:
   its entries. E.g. a launch whose TMA store goes through a descriptor address the kernel
   reads back from the warp-specialize captures, which `translate.writes` cannot bound, no
   longer makes every argument of a later launch stale.
+
+## Recordings
+
+The CPU run skips every launch it records, so a tensor an earlier launch of the host call
+writes (counts, prefix sums, offsets the GPU computes) holds stale data in it: a kernel
+whose metadata it is, or whose addresses or predicates depend on it, is refused. `rawptx
+record` makes those contents known, run once on a machine with the case's GPU (`record.py`):
+
+```
+buck2 run fbcode//lean_kernel_verify/frontend/rawptx:rawptx -- record --case CASE.json \
+    --out DIR [--src SRC] [--inputs a,b] [--repeats 2] [--max-elements N]
+```
+
+1. The CPU dump of the case into `DIR/cpu`, saving each input's entry arguments
+   (`DIR/cpu/args/<input>.pt`) and their digests.
+2. The plan (`DIR/plan.json`): per input and launch its identity in the CPU run (entry,
+   the sha256 of its PTX, grid, block, dynamic shared memory, the bytes of its scalar
+   parameters) and the integer tensors and regions it reads stale and does not write (its
+   write set), at most N elements each (2^24), each with the parameter or field that points
+   into it. A launch whose write set is unknown records nothing: it may write them.
+3. `repeats` runs of the real host on the GPU, each in a fresh process (host state, e.g. a
+   one-time setup launch, as in the CPU run), with those arguments.
+   * `cuModuleGetFunction` and `cuLaunchKernel(Ex)` of `cuda.bindings.driver` and of
+     ctypes `libcuda` are hooked and the real functions run after the hook.
+   * Each launch must be the CPU run's (in order), and all launches of an input must use
+     one stream.
+   * Before a launch with reads, the context is synchronized and each tensor's bytes are
+     copied from the address its parameter holds.
+   * An 8-byte tensor holding an address in torch's CUDA allocator is not recorded:
+     device addresses do not replay on the CPU.
+4. `DIR/recorded.json` (version 2): per input and launch its identity (as in the plan)
+   and the contents every run recorded alike (a difference is reported and that tensor not
+   recorded), with the arguments' directory and digests.
+
+A case replays it with `"recorded": "<path>"`:
+* Its inputs take the saved arguments, not the case's setup steps: those may draw random
+  values, which another process draws otherwise. The arguments' digests must be the
+  recording's.
+* Each launch must have the recording's identity: entry, PTX (sha256), scalar parameters,
+  grid, block and dynamic shared memory. Another kernel's PTX, other scalars or a
+  recording that names no PTX (version 1) fail the dump: the recording is not of this run.
+* Each recorded tensor's contents replace the snapshot's (`recorded` in the kernel
+  dump), and it is no longer stale. Its loads are then metadata loads like any recorded
+  tensor's.
+
+The recording is trusted: the host's real run on the case's GPU, whose contents before
+each launch, with the device synchronized and one stream, are what that launch reads.
+Nondeterministic contents show as runs that differ. A host that sizes its launches from
+the device (an SM count other than the case's `num_sms`) fails the launch check.
 
 ## Limits
 

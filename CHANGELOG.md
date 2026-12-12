@@ -11,6 +11,14 @@ First public release.
   LLVM's `x srem 8` idiom) is exact when every thread's value has no bit at or above the
   symbol's alignment (`bulk._per_thread_below`). Before, such an address was data, so a P1-3
   read through it was refused.
+- Raw-PTX frontend: `rawptx record`, run once on the case's GPU, records the contents that
+  each launch reads stale (data an earlier launch of the host call writes, which the CPU run
+  skips). It runs the CPU dump and its plan, then the real host twice on the GPU with the
+  CPU run's arguments and checks each launch against the CPU run's. A case's `recorded`
+  replays them: those tensors are no longer stale, so their loads are metadata loads
+  (`references/frontend_rawptx.md`, "Recordings"). The recording names each launch's PTX
+  (sha256) and scalar parameters, and a replay whose launch differs fails the dump.
+
 - Raw-PTX frontend: a case's `regions` lays out byte ranges of one tensor (a scratch buffer
   holding counts, prefix sums and records) as tensors of their own, `<tensor>_<name>`: each
   pointer into the tensor points at the region holding it, a 1-D tensor of the region's
