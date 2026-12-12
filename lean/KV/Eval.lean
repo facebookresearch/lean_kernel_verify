@@ -2213,16 +2213,17 @@ def execStmt : Stmt → M Unit
     if lazy then
       -- KIR change 42: evaluated here, with the values its variables have here, but its events
       -- and failure wait for the first read of `x` (forceLazy): nothing happens here
-      let st0 ← get
-      let n := st0.trace.size
+      -- (only the trace's size is kept, not the state: the trace, not shared, grows and shrinks
+      -- in place instead of being copied whole at each lazy `let`)
+      let (n, reads0) ← do let st ← get; pure (st.trace.size, st.metaReads)
       let r ← tryCatch (Except.ok <$> withReader (fun c => { c with spec := true }) (evalExpr loc e))
         fun err => pure (Except.error err)
       -- (KIR change 41: the metadata reads of its loads wait for the read too)
       modify fun s =>
-        let reads := s.metaReads.toArray.filter fun (k, _) => !st0.metaReads.contains k
-        { s with trace := s.trace.extract 0 n, env := s.env.erase x, poison := s.poison.erase x,
-                 metaReads := st0.metaReads,
-                 lazy := s.lazy.insert x ⟨r, s.trace.extract n s.trace.size, reads⟩ }
+        let reads := s.metaReads.toArray.filter fun (k, _) => !reads0.contains k
+        let events := s.trace.extract n s.trace.size
+        { s with trace := s.trace.shrink n, env := s.env.erase x, poison := s.poison.erase x,
+                 metaReads := reads0, lazy := s.lazy.insert x ⟨r, events, reads⟩ }
     -- KIR change 23: in a witness KIR a value made from one the run does not fix has none
     -- either; the role stops only where such a value is used (a condition, an event)
     else if (← read).host.kernel.witness || (← read).host.cursor.isSome then
