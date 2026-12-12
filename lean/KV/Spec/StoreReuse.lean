@@ -859,10 +859,11 @@ def crossPairs (Cs : Array Ctx) : Array (Nat × Nat × Nat × Nat) := Id.run do
 
 /-! ## Decision -/
 
-/-- The P1-2 view of every complete cluster (`ref`: the closures by the reference). -/
+/-- The P1-2 view of every complete cluster, the clusters in parallel tasks (`ref`: the closures
+by the reference). -/
 def ctxs (r : Run) (Ls : Ledgers) (ref : Bool := false) : Array Ctx :=
   let kroles := r.host.kernel.roles.toArray
-  (r.clusters.zip Ls).map fun (c, (_, L)) => build c L kroles r.host.kernel.cta_threads ref
+  parMap (fun (c, (_, L)) => build c L kroles r.host.kernel.cta_threads ref) (r.clusters.zip Ls)
 
 /-- In every cluster of `Cs` every conflicting pair is ordered in the sound reading and no
 store's bytes meet a run of its `misses` (U5), and no tensormap a store of one cluster reads is

@@ -923,9 +923,11 @@ def ctaOkWith (cols : Nat) (C : P1Cta) (ps : Pairs) : Bool :=
 /-- Every access is in range and every conflicting cross-role pair is ordered under `sound`. -/
 def ctaOk (cols : Nat) (C : P1Cta) : Bool := ctaOkWith cols C (pairs C cols)
 
+/-- The P1-1 view of every complete cluster, the clusters in parallel tasks (`ref`: the closures by
+the reference). -/
 def p1Ctas (r : Run) (Ls : Ledgers) (ref : Bool := false) : Array P1Cta :=
   let warps := r.host.kernel.roles.toArray.map (·.warps)
-  (r.clusters.zip Ls).map fun (c, (_, L)) => build c L warps r.host.kernel.cta_threads ref
+  parMap (fun (c, (_, L)) => build c L warps r.host.kernel.cta_threads ref) (r.clusters.zip Ls)
 
 def cols (r : Run) : Nat := allocCols r.host.kernel.tmem
 
