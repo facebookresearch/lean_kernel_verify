@@ -130,6 +130,7 @@ from dataclasses import dataclass, field
 from . import bulk, cluster, expr as E, regions as R
 from .interp import (
     _conjuncts as interp_conjuncts,
+    bounds_with,
     Conditional,
     Data,
     Translator,
@@ -1082,29 +1083,63 @@ def wait_reaches(translators: list, arrays: list, params) -> None:
             continue
         env, defs = _var_ranges(tr.stmts)
         counted = _counted_whiles(tr.stmts)
-        anchors = _anchors(tr.stmts)
+        anchors, places = _anchors(tr.stmts), _places(tr.stmts)
         by: dict = {}
         for x in waits:
             by.setdefault(x["bar"], []).append(x)
         out, seen = [], set()
         for bar, evs in by.items():
             num = nums.get(bar)
+            assumed = [[] for _x in evs]
             got = [None if num is None or x.get("cta") is not None
-                   else _reach(x["idx"], {**env, **counted.get(id(x), {})}, defs, params, num)
-                   for x in evs]  # fmt: skip
+                   else _reach(x["idx"], {**env, **counted.get(id(x), {})}, defs, params, num, a)
+                   for x, a in zip(evs, assumed)]  # fmt: skip
             bounds = [g for g in got if g is not None]
             if len(bounds) < len(got):
                 continue
-            for (lo, hi), x in zip(bounds, evs):
+            for (lo, hi), x, a in zip(bounds, evs, assumed):
+                if a:  # (before the wait itself: the counters as its index reads them)
+                    ss, k = places[id(x)]
+                    out.append((ss, k, 0, _assume_counters(a, x["loc"])))
                 ss, k = anchors[id(x)]
                 key = (id(ss), k, json.dumps([bar, lo, hi], sort_keys=True))
                 if key not in seen:
                     seen.add(key)
-                    out.append((ss, k, {"op": "event", "ev": "wait_reach", "bar": bar,
-                                        "lo": lo, "hi": hi, "loc": x["loc"]}))  # fmt: skip
-        # (from the last place in each list, so the earlier indices stay valid)
-        for ss, k, ev in sorted(out, key=lambda t: -t[1]):
-            ss.insert(k, ev)
+                    out.append((ss, k, 1, {"op": "event", "ev": "wait_reach", "bar": bar,
+                                           "lo": lo, "hi": hi, "loc": x["loc"]}))  # fmt: skip
+        # (from the last place in each list, so the earlier indices stay valid; at one
+        # place the assume first, so that it stays right before its wait)
+        for ss, k, _n, st in sorted(out, key=lambda t: (-t[1], t[2])):
+            ss.insert(k, st)
+
+
+def _assume_counters(names: list, loc: str) -> dict:
+    """The KIR `assume` that each variable of `names` lies in [0, _COUNTER_CAP], which a
+    wait's bound took them in (_reach)."""
+    cond = None
+    for n in names:
+        v = _j("var", name=n)
+        c = _j("bin", w=1, o="and", a=_j("cmp", w=1, o="sge", a=v, b=_c(0)),
+               b=_j("cmp", w=1, o="sle", a=v, b=_c(_COUNTER_CAP)))  # fmt: skip
+        cond = c if cond is None else _j("bin", w=1, o="and", a=cond, b=c)
+    msg = (f"a wait's slot bound (KIR change 37) takes {', '.join(names)} in "
+           f"[0, {_COUNTER_CAP}]")  # fmt: skip
+    return {"op": "assume", "cond": cond, "msg": msg, "loc": loc}
+
+
+def _places(stmts: list) -> dict:
+    """{id(event): (statement list, index)} of every event."""
+    out: dict = {}
+
+    def walk(ss):
+        for k, s in enumerate(ss):
+            if s.get("op") == "event":
+                out[id(s)] = (ss, k)
+            for key in ("then", "else", "body"):
+                walk(s.get(key) or [])
+
+    walk(stmts)
+    return out
 
 
 def _anchors(stmts: list) -> dict:
@@ -1135,41 +1170,159 @@ def _events(stmts: list):
             yield from _events(x.get(k) or [])
 
 
-def _reach(idx: dict, env: dict, defs: dict, params, num: int) -> tuple | None:
+# A variable of a wait's index without a range (a counter of a loop whose trips the
+# translation does not bound) is taken in [0, _COUNTER_CAP] where that bounds the index, and
+# a KIR `assume` before the wait checks it (_reach, wait_reaches).
+_COUNTER_CAP = 1 << 30
+
+
+def _reach(idx: dict, env: dict, defs: dict, params, num: int,
+           assumed: list | None = None) -> tuple | None:  # fmt: skip
     """(lo, hi) KIR Exprs bounding a wait's index in each CTA, or None: its terms (the
     top-level sum, its variables' lets inlined) that read only the CTA's position, kernel
     parameters and constants, which a CTA evaluates, plus the sum of the bounds of its
-    other terms over the role's variables' ranges. None unless the index lies in its array
-    in every CTA (its own bounds, the array's `num` slots)."""
+    other terms over the role's variables' ranges (sync's, and the translation's,
+    _e_bounds). None unless the index lies in its array in every CTA (its own bounds, the
+    array's `num` slots). Where that leaves it unbounded or wider, a list `assumed` takes
+    the index's variables without a range in [0, _COUNTER_CAP] (LLVM's signed remainder of
+    a counter: its sign) and gets their names when that bounds it narrower."""
     e = _inlined(idx, defs, params, set(), [0])
     if e is None:
         return None
+    got = _reach_in(idx, e, env, defs, params, num)
+    free = sorted(n for n, w in _var_widths(e).items()
+                  if w == 32 and n not in params and env.get(n) is None)  # fmt: skip
+    if assumed is None or not free:
+        return got
+    nonneg = {**env, **{n: (0, _COUNTER_CAP) for n in free}}
+    taken = _reach_in(idx, e, nonneg, defs, params, num)
+    if taken is None or (got is not None and _span(taken) >= _span(got)):
+        return got
+    assumed.extend(free)
+    return taken
+
+
+def _span(bounds: tuple) -> int:
+    """hi - lo of a _reach result (its bounds share their CTA-evaluated base, if any)."""
+    lo, hi = bounds
+    if lo.get("e") == "const":
+        return hi["v"] - lo["v"]
+    return hi["b"]["v"] - lo["b"]["v"]
+
+
+def _reach_in(
+    idx: dict, e: dict, env: dict, defs: dict, params, num: int
+) -> tuple | None:
+    """_reach for the inlined index e over the ranges env gives."""
     # (the inlined index's values: a counter's range inside its loop, _counted_whiles, holds
     # there only, so the lets reading it may have no range of their own)
-    full = _meet(_meet(_range(idx, env, defs), _boxed(idx, env)), _boxed(e, env))
-    if full in (None, _BOTTOM) or full[0] < 0 or full[1] >= num:
+    full = _meet(
+        _meet(_range(idx, env, defs), _boxed(idx, env)), _bounds_of(e, env, defs)
+    )
+    if not isinstance(full, tuple) or full[0] < 0 or full[1] >= num:
         return None
-    uni, lo, hi = [], 0, 0
+    uni, rest, lo, hi = [], [], 0, 0
     for sign, t in _terms(e, 1):
         if t.get("e") == "const":
             lo, hi = lo + sign * t["v"], hi + sign * t["v"]
-            continue
-        if _closed(t, params):
-            uni.append((sign, t))
-            continue
-        r = _meet(_range(t, env, defs), _boxed(t, env))
-        if r in (None, _BOTTOM):
+        else:
+            (uni if _closed(t, params) else rest).append((sign, t))
+    if rest:
+        # (term by term, else the terms' sum whole: a remainder the sum splits)
+        rs = [_bounds_of(t, env, defs) for _sign, t in rest]
+        signs = [sign for sign, _t in rest]
+        if not all(isinstance(r, tuple) for r in rs):
+            rs, signs = [_bounds_of(_sum(rest), env, defs)], [1]
+        known = [r for r in rs if isinstance(r, tuple)]
+        if len(known) < len(rs):
             return None
-        lo, hi = (lo + r[0], hi + r[1]) if sign > 0 else (lo - r[1], hi - r[0])
+        for sign, r in zip(signs, known):
+            lo, hi = (lo + r[0], hi + r[1]) if sign > 0 else (lo - r[1], hi - r[0])
     if not uni:
         return _c(max(lo, full[0])), _c(min(hi, full[1]))
-    base = None
-    for sign, t in uni:
-        if base is None:
-            base = t if sign > 0 else _j("bin", o="sub", a=_c(0), b=t)
-        else:
-            base = _j("bin", o="add" if sign > 0 else "sub", a=base, b=t)
+    base = _sum(uni)
     return (_j("bin", o="add", a=base, b=_c(lo)), _j("bin", o="add", a=base, b=_c(hi)))
+
+
+def _sum(terms: list) -> dict:
+    """The KIR Expr of a signed sum of terms (_terms), at least one."""
+    sign, t = terms[0]
+    base = t if sign > 0 else _j("bin", o="sub", a=_c(0), b=t)
+    for sign, t in terms[1:]:
+        base = _j("bin", o="add" if sign > 0 else "sub", a=base, b=t)
+    return base
+
+
+def _bounds_of(e: dict, env: dict, defs: dict):
+    """Bounds of a term of an inlined index: sync's own (_range, _boxed), the
+    translation's (_e_bounds), and for a node with a constant operand its other operand's
+    bounds through it (add, sub, mul, shl, sdiv, ashr), so that either bounding a subterm
+    bounds the term (a remainder shifted to a byte offset and back)."""
+    r = _meet(_meet(_range(e, env, defs), _boxed(e, env)), _e_bounds(e, env))
+    if r not in (None, _BOTTOM) or e.get("e") != "bin" or e["w"] != 32:
+        return r
+    o, x, k = e["o"], e["a"], e["b"]
+    if o in ("add", "mul") and x.get("e") == "const":
+        x, k = k, x
+    if k.get("e") != "const":
+        return None
+    a = _bounds_of(x, env, defs)
+    if a in (None, _BOTTOM):
+        return None
+    c, w = k["v"], e["w"]
+    if o == "add":
+        r = a[0] + c, a[1] + c
+    elif o == "sub":
+        r = a[0] - c, a[1] - c
+    elif o == "mul":
+        r = min(a[0] * c, a[1] * c), max(a[0] * c, a[1] * c)
+    elif o == "shl" and 0 <= c < w:
+        r = a[0] << c, a[1] << c
+    elif o == "sdiv" and c > 0:
+        r = _tdiv(a[0], c), _tdiv(a[1], c)
+    elif o == "ashr" and 0 <= c < w:
+        r = a[0] >> c, a[1] >> c
+    else:
+        return None
+    return _fit(r, w)
+
+
+def _tdiv(x: int, c: int) -> int:
+    """x / c rounded toward zero (`sdiv`), c > 0."""
+    return -(-x // c) if x < 0 else x // c
+
+
+def _e_bounds(e: dict, env: dict):
+    """The translation's bounds of a KIR Expr (interp.bounds_with on expr.from_json's
+    expression, env's ranges of its variables known): LLVM's remainders by constants
+    among them (interp._rem_pow2, interp._rem_magic, with the dividend's sign where its
+    bounds show it). None if e has a node from_json does not read, or no bounds."""
+    x = E.from_json(e)
+    if x is None:
+        return None
+    known = {n: r for n in _var_names(e) if isinstance(r := env.get(n), tuple)}
+    try:
+        return bounds_with(x, known)
+    except E.ExprError:
+        return None
+
+
+def _var_names(e: dict) -> set:
+    """The names of the variables a KIR Expr reads."""
+    return set(_var_widths(e))
+
+
+def _var_widths(e: dict) -> dict:
+    """{name: width} of the variables a KIR Expr reads."""
+    if e.get("e") == "var":
+        return {e["name"]: e["w"]}
+    out: dict = {}
+    for k in ("a", "b", "c"):
+        if isinstance(e.get(k), dict):
+            out.update(_var_widths(e[k]))
+    for x in e.get("index") or ():
+        out.update(_var_widths(x))
+    return out
 
 
 def _c(v: int) -> dict:

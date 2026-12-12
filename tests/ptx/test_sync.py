@@ -1607,6 +1607,63 @@ def _cmp(o, a, b):
     return {"e": "cmp", "o": o, "a": a, "b": b, "w": 1}
 
 
+class Remainders(unittest.TestCase):
+    """LLVM's signed remainders in a wait's index (S._reach through S._e_bounds, the
+    translation's interp.bounds_with)."""
+
+    @staticmethod
+    def _magic3(x):
+        # x srem 3: q = mul.hi(x, 0x55555556) plus its sign bit; x - 3 q
+        hi = {"e": "trunc", "w": 32, "a": {"e": "bin", "w": 64, "o": "lshr", "a": {
+            "e": "bin", "w": 64, "o": "mul", "a": {"e": "ext", "w": 64, "signed": True, "a": x},
+            "b": {"e": "const", "w": 64, "v": 1431655766}}, "b": {"e": "const", "w": 64, "v": 32}}}  # fmt: skip
+        q = _b("add", hi, _b("lshr", hi, _c(31)))
+        return _b("sub", x, _b("mul", q, _c(3)))
+
+    def test_power_of_two_remainder(self):
+        # [-1, 1] whatever c is, so in the array without an assumption; [0, 1] for c >= 0,
+        # narrower, which the bound takes where the caller can assume it
+        x = _v("c")
+        rem = _b("sub", x, _b("and", _b("add", x, _b("lshr", x, _c(31))), _c(-2)))
+        idx = _b("add", rem, _c(2))
+        got = S._reach(idx, {"c": None}, {}, set(), 4)
+        self.assertEqual([b["v"] for b in got], [1, 3])
+        assumed = []
+        got = S._reach(idx, {"c": None}, {}, set(), 4, assumed)
+        self.assertEqual(([b["v"] for b in got], assumed), ([2, 3], ["c"]))
+
+    def test_magic_remainder_takes_its_counter_nonnegative(self):
+        # [-2, 2] whatever c is: in the array only with c >= 0, assumed (the caller writes
+        # the assume); with c's range known >= 0, nothing to assume; no list: no bound
+        idx = self._magic3(_v("c"))
+        assumed = []
+        got = S._reach(idx, {"c": None}, {}, set(), 4, assumed)
+        self.assertEqual(([b["v"] for b in got], assumed), ([0, 2], ["c"]))
+        assumed = []
+        got = S._reach(idx, {"c": (0, 100)}, {}, set(), 4, assumed)
+        self.assertEqual(([b["v"] for b in got], assumed), ([0, 2], []))
+        self.assertIsNone(S._reach(idx, {"c": None}, {}, set(), 4))
+        # in the array either way (+ 3 of 6 slots: [1, 5]), narrower with c >= 0: [3, 5]
+        assumed = []
+        got = S._reach(_b("add", idx, _c(3)), {"c": None}, {}, set(), 6, assumed)
+        self.assertEqual(([b["v"] for b in got], assumed), ([3, 5], ["c"]))
+        got = S._reach(_b("add", idx, _c(3)), {"c": None}, {}, set(), 6)
+        self.assertEqual([b["v"] for b in got], [1, 5])
+        # a counter whose range shows it may be negative stays as it is (+ 3 of 4: none)
+        self.assertIsNone(
+            S._reach(_b("add", idx, _c(3)), {"c": (-5, 5)}, {}, set(), 4, [])
+        )
+        # a kernel parameter is no counter: never assumed
+        self.assertIsNone(
+            S._reach(self._magic3(_v("n")), {"n": None}, {}, {"n"}, 4, [])
+        )
+
+    def test_assume_reads_each_counter(self):
+        a = S._assume_counters(["c", "d"], "k.py:3")
+        self.assertEqual((a["op"], a["loc"], a["cond"]["w"]), ("assume", "k.py:3", 1))
+        self.assertEqual(S._var_names(a["cond"]), {"c", "d"})
+
+
 def _counting(
     test=("ne", 6), c0=None, step=1, on="then", body=(), stop_flag=True, flag="go"
 ):

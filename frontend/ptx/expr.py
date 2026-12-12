@@ -970,6 +970,37 @@ def _lower_ext(a, wa: int, w: int, signed: bool):
     return v if w == 32 else ext(v, w, signed)
 
 
+def from_json(d: dict):
+    """The expression of a KIR JSON Expr, node for node as to_json writes them (no
+    simplification), or None for a node to_json does not write."""
+    k, w = d.get("e"), d.get("w", 32)
+    if not isinstance(w, int):
+        return None
+    if k == "const":
+        return const(d["v"], w)
+    if k == "var":
+        return var(d["name"], w)
+    if k in ("pid", "nprog"):
+        return _mk(k, w, d["axis"])
+    if k == "load":
+        i = from_json(d["index"][0]) if len(d.get("index", ())) == 1 else None
+        return None if i is None else _mk("load", w, d["tensor"], (i,))
+    parts = {x: from_json(d[x]) for x in ("a", "b", "c") if isinstance(d.get(x), dict)}
+    if any(v is None for v in parts.values()):
+        return None
+    if k == "bin" and d["o"] in BIN_OPS and set(parts) == {"a", "b"}:
+        return _mk("bin", w, d["o"], parts["a"], parts["b"])
+    if k == "cmp" and d["o"] in CMP_OPS and set(parts) == {"a", "b"}:
+        return _mk("cmp", d["o"], parts["a"], parts["b"])
+    if k == "select" and set(parts) == {"a", "b", "c"}:
+        return _mk("select", w, parts["c"], parts["a"], parts["b"])
+    if k == "ext" and set(parts) == {"a"}:
+        return _mk("ext", w, d["signed"], parts["a"])
+    if k == "trunc" and set(parts) == {"a"}:
+        return _mk("trunc", w, parts["a"])
+    return None
+
+
 def to_json(e, names: dict | None = None, defining: str | None = None) -> dict:
     """KIR JSON of a thread-uniform expression. A `table` with a non-constant key (thread
     loops) becomes a select chain over its entries. `names` maps shared nodes to the

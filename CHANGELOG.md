@@ -49,6 +49,13 @@ First public release.
   per-rank roles) or on the stages of a counted loop is no static waiter of the other
   slots (`tests/ptx/test_sync.py` `CountedWhiles`, `tests/ptx/test_mem.py`,
   `tests/lean/wait_reach` `gate`, `early`, `third`).
+- KIR change 37, remainders: a wait's slot bound also uses the PTX translation's bounds of
+  LLVM's signed remainders by a constant (by a power of two in (-2^k, 2^k) for any
+  dividend; by another constant through a mul.hi magic number, in [0, d) for a dividend
+  >= 0), through the constant shifts and divisions around them; a counter without bounds
+  is taken nonnegative (at most 2^30) where that bounds the index (or bounds it
+  narrower), checked by a KIR
+  `assume` before the wait (`tests/ptx/test_sync.py` `Remainders`, `tests/ptx/test_mem.py`).
 - KIR changes 14 (the P0-6 KIR: top-level `nbar`, events `named_bar`, `nb_open`,
   `nb_rep`), 15 (P1-2: top-level `p1` and `cta_threads`, events `bulk_store`,
   `bulk_commit`, `bulk_wait`, `smem_write`, `tmap_write`), 16 (the statement

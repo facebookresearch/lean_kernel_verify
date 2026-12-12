@@ -35,7 +35,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 
 if __package__ in (None, ""):
     sys.dont_write_bytecode = True
@@ -965,6 +965,69 @@ WAIT:
     setp.ne.s32 %p14, %r21, 6;
     @%p14 bra LOOP;
 """
+
+    def _wait_slot(self, ptx: str) -> str:
+        """WAIT_PAIR waiting on slot `ptx` computes into %r44 from the counter %r21."""
+        return self.WAIT_PAIR.replace(
+            "    and.b32 %r22, %r21, 1;\n    shl.b32 %r23, %r22, 3;\n    add.s32 %r24, %r33, %r23;\n",
+            ptx + "    shl.b32 %r23, %r44, 3;\n    add.s32 %r24, %r10, %r23;\n")  # fmt: skip
+
+    @staticmethod
+    def _assume_holds(assume: dict, value: int) -> bool:
+        """The counter assume `assume` at counter value `value` (its one variable)."""
+
+        def names(e):
+            if e.get("e") == "var":
+                yield e["name"]
+            for v in e.values():
+                if isinstance(v, dict):
+                    yield from names(v)
+
+        (name,) = set(names(assume["cond"]))
+        facts = SimpleNamespace(roles=[{"body": [assume]}])
+        return not [t for t in evaluate(facts, {name: value}) if t[0] == "assume"]
+
+    def _check_counter_cap(self, assume: dict) -> None:
+        # both halves: 0 <= c (a negative counter's remainder leaves the bound) and
+        # c <= 2^30 (c + 1 wraps at 2^31 - 1: 3 + srem(c + 1, 3) is then 1, below [3, 5])
+        for value, holds in ((0, True), (1 << 30, True), (-1, False), ((1 << 30) + 1, False),
+                             ((1 << 31) - 1, False), (-(1 << 31), False)):  # fmt: skip
+            self.assertEqual(self._assume_holds(assume, value), holds, value)
+
+    def test_wait_reach_through_a_signed_remainder(self):
+        # slot 2 + (i srem 2) of 4, i a counter without bounds (the loop runs n times):
+        # LLVM's i - ((i + (i >>u 31)) & -2) is in [-1, 1] whatever i is (interp._rem_pow2,
+        # through sync._e_bounds), [0, 1] for i >= 0, which the bound takes with an assume
+        f = bars(self._wait_slot(
+            "    shr.u32 %r40, %r21, 31;\n    add.s32 %r41, %r21, %r40;\n    and.b32 %r42, %r41, -2;\n"
+            "    sub.s32 %r43, %r21, %r42;\n    add.s32 %r44, %r43, 2;\n"))  # fmt: skip
+        self.assertEqual((f.refusals, kir_errors(f)), ([], []))
+        (reach,) = events(f, "wait_reach")
+        self.assertEqual((reach["lo"]["v"], reach["hi"]["v"]), (2, 3))
+        (assume,) = [s for s in statements(f.roles[0]["body"]) if s["op"] == "assume"]
+        self.assertIn("[0, 1073741824]", assume["msg"])
+        self._check_counter_cap(assume)
+
+    def test_wait_reach_through_a_magic_remainder(self):
+        # slot i srem 3 of 4 by LLVM's mul.hi magic: in [-2, 2] for any i, so in the array
+        # only for i >= 0: the bound takes the counter in [0, 2^30] and an assume before
+        # the wait checks it (sync._reach, interp._rem_magic)
+        f = bars(self._wait_slot(
+            "    mul.hi.s32 %r40, %r21, 1431655766;\n    shr.u32 %r41, %r40, 31;\n"
+            "    add.s32 %r42, %r40, %r41;\n    mul.lo.s32 %r43, %r42, 3;\n"
+            "    sub.s32 %r44, %r21, %r43;\n"))  # fmt: skip
+        self.assertEqual((f.refusals, kir_errors(f)), ([], []))
+        (reach,) = events(f, "wait_reach")
+        self.assertEqual((reach["lo"]["v"], reach["hi"]["v"]), (0, 2))
+        (loop,) = [s for s in f.roles[0]["body"] if s["op"] in ("for", "while")]
+        k = next(i for i, s in enumerate(loop["body"]) if s.get("ev") == "wait")
+        assume = loop["body"][k - 1]
+        self.assertEqual(assume["op"], "assume")
+        self.assertIn("[0, 1073741824]", assume["msg"])
+        self._check_counter_cap(assume)
+        got = [t[0] for t in evaluate(f, {"n": 4}, pid=(0, 0, 0), reach=True)
+               if t[0] in ("wait_reach", "wait")]  # fmt: skip
+        self.assertEqual(got, ["wait_reach"] + ["wait"] * 4)
 
     def test_wait_reach_through_a_counting_while(self):
         # stages c = 1 .. 5 (the latch c + 1 != 6: a KIR `while`) wait on slot umin(c, c -

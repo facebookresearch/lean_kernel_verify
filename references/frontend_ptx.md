@@ -830,6 +830,16 @@ positive constant and `and` with a nonnegative operand bound whatever the other 
 An array gets the events only if every wait of the role on it has a bound, and each
 wait's bound over every CTA lies in the array (an index LLVM took into another array, as
 above, keeps the role a static waiter of every slot).
+A term's bounds are also the translation's (`interp.bounds_with` on the term, `sync._e_bounds`),
+which bound LLVM's signed remainders by a constant, `x - ((x + bias) & -2^k)` and
+`x - d (mulhi(x, M) >> s + sign)` (`interp._rem_pow2`, `_rem_magic`), carried through the
+constant shifts, scales and divisions around them (`_bounds_of`); a top-level sum that splits
+a remainder into unbounded terms is bounded whole. Where an index lies in its array only
+for nonnegative values of variables without a range (a remainder of a counter of a loop
+whose trips are not bounded: in (-d, d), in [0, d) for x >= 0), or lies in a narrower
+range for them, the bound takes those
+variables in [0, 2^30], and a KIR `assume` right before the wait checks it (an input where
+one of them is outside is undecided, never bounded wrongly).
 
 Counts must be host values. A private synchronous cycle that `mbarrier.inval` ends (TLX's `tlx.async_dot`
 without mBarriers) is removed from the P0 KIR (the P1 pass keeps it: its commit and wait
