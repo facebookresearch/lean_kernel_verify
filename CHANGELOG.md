@@ -129,6 +129,14 @@ First public release.
   is taken nonnegative (at most 2^30) where that bounds the index (or bounds it
   narrower), checked by a KIR
   `assume` before the wait (`tests/ptx/test_sync.py` `Remainders`, `tests/ptx/test_mem.py`).
+- KIR change 37, offsets beside counters: in a `while` whose latch steps a byte offset p by
+  k s and a counter i by s with p = k i + c0 on entry (LLVM's strength reduction), a wait's
+  index reads p as k i + c0, and a quotient by 2^k of a sum with factors that are multiples
+  of 2^k is the reduced sum where that fits in 32 bits, in which x minus 2^m times LLVM's
+  truncated quotient of x by 2^m is x's remainder: `(p - 16 trunc(i / 2)) / 8` with p = 8 i
+  is in [0, 1] for i >= 0 (assumed). Before, such a wait had no bound, so P0-2 counted its
+  role as a waiter of every slot (`tests/ptx/test_sync.py` `SteppingTogether`,
+  `tests/ptx/test_mem.py` `test_wait_reach_through_an_offset_beside_its_counter`).
 - KIR changes 14 (the P0-6 KIR: top-level `nbar`, events `named_bar`, `nb_open`,
   `nb_rep`), 15 (P1-2: top-level `p1` and `cta_threads`, events `bulk_store`,
   `bulk_commit`, `bulk_wait`, `smem_write`, `tmap_write`), 16 (the statement

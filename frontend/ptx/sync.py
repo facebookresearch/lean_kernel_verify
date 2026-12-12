@@ -1162,14 +1162,186 @@ def _binds_after(ss: list, var: str, entry: dict) -> bool:
     return _binds(ss[next(k for k, s in enumerate(ss) if s is entry) + 1 :], var)
 
 
+def _linked_whiles(stmts: list) -> dict:
+    """{id(event): {a: Expr}}: for each event inside the body of a `while` with variables
+    that step together (_links), each such variable a as the multiple of another the loop
+    keeps it at there."""
+    out: dict = {}
+
+    def walk(ss, inside):
+        for k, s in enumerate(ss):
+            if s.get("op") == "event" and inside:
+                out[id(s)] = inside
+            body = inside
+            if s.get("op") == "while":
+                links = _links(s, ss[:k])
+                if links:
+                    body = {**inside, **links}
+            for key in ("then", "else"):
+                walk(s.get(key) or [], inside)
+            walk(s.get("body") or [], body)
+
+    walk(stmts, {})
+    return out
+
+
+def _links(w: dict, before: list) -> dict:
+    """{a: b * k + c0} for variables a, b of `while` w that step together, as the PTX
+    translation writes LLVM's strength-reduced pointer beside its loop's counter: the body
+    binds them only in its last statement, an `if` of lets only (its arms: the latch), each
+    arm steps a by k s and b by s (constants, s = 0 where the arm leaves both; _arm_steps),
+    and the statements before w in its block leave a = k b + c0 on entry (_entry_values,
+    _affine). Then a = k b + c0 (mod 2^32) whenever the body starts (induction over the
+    trips), so every event of the body, none of which is in the latch, reads a as k b + c0."""
+    body = w.get("body") or []
+    if not body or body[-1].get("op") != "if":
+        return {}
+    arms = [body[-1].get(key) or [] for key in ("then", "else")]
+    if not all(s["op"] == "let" for ss in arms for s in ss):
+        return {}
+    once = collections.Counter(s["var"] for s in body[:-1] if s["op"] == "let")
+    pre = {s["var"]: s["expr"] for s in body[:-1] if s["op"] == "let" and once[s["var"]] == 1
+           and not _binds([x for x in body[:-1] if x["op"] != "let"], s["var"])}  # fmt: skip
+    steps = [_arm_steps(ss, pre) for ss in arms]
+    entry = _entry_values(before)
+    names = sorted(n for n in set(steps[0]) | set(steps[1])
+                   if n in entry and not _binds(body[:-1], n))  # fmt: skip
+    out = {}
+    for a in names:
+        for b in names:
+            if a == b or b in out:
+                continue
+            got = _affine(
+                entry[a], entry[b], [(st.get(a, 0), st.get(b, 0)) for st in steps]
+            )
+            if got is not None:
+                k, c0 = got
+                out[a] = _j("bin", o="mul", a=_j("var", name=b), b=_c(k))
+                if c0:
+                    out[a] = _j("bin", o="add", a=out[a], b=_c(c0))
+                break
+    return out
+
+
+def _arm_steps(ss: list, pre: dict) -> dict:
+    """{v: s} for each variable the lets ss (an arm of a latch) bind: s (a constant, as a
+    signed 32-bit value) where the arm's one let of v gives it v + s, read through another
+    let of the arm or one `pre` of the body before the latch (`let t = v + 1; ...; let v =
+    t`), None where it binds v otherwise."""
+    lets, count = {}, collections.Counter(s["var"] for s in ss)
+    for s in ss:
+        lets[s["var"]] = s["expr"]
+    out: dict = {}
+    for v, n in count.items():
+        e = lets[v]
+        if e.get("e") == "var" and e["name"] != v and count[e["name"]] <= 1:
+            e = lets.get(e["name"]) or pre.get(e["name"], e)
+        ok = (
+            n == 1 and e.get("e") == "bin" and e["w"] == 32 and e["o"] in ("add", "sub")
+        )
+        if (
+            ok
+            and e["a"] == {**e["a"], "e": "var", "name": v}
+            and e["b"].get("e") == "const"
+        ):
+            out[v] = _s32(e["b"]["v"] if e["o"] == "add" else -e["b"]["v"])
+        elif (
+            ok
+            and e["o"] == "add"
+            and e["b"] == {**e["b"], "e": "var", "name": v}
+            and (e["a"].get("e") == "const")
+        ):
+            out[v] = _s32(e["a"]["v"])
+        else:
+            out[v] = None
+    return out
+
+
+def _entry_values(before: list) -> dict:
+    """{v: Expr}: the value each variable a top-level let of `before` binds has at its end,
+    over the values the block's other variables have where it starts (the lets' expressions
+    with the earlier lets' values put in); none for a variable a nested statement binds, nor
+    for one whose let reads a variable `before` binds elsewhere."""
+    vals: dict = {}
+    for s in before:
+        if s.get("op") == "let":
+            if any(n not in vals and _binds(before, n) for n in _var_names(s["expr"])):
+                vals.pop(s["var"], None)
+                continue
+            vals[s["var"]] = _put(s["expr"], vals)
+            continue
+        for n in list(vals):
+            if _binds([s], n):
+                vals.pop(n)
+    return vals
+
+
+def _affine(ea: dict, eb: dict, steps: list) -> tuple | None:
+    """(k, c0) with ea = k eb + c0 (mod 2^32) and every (step of a, step of b) of `steps`
+    (None: a let that is no step) a = k b, or None: ea eb's shift or product by a constant,
+    plus a constant or not, or both constants (k from the steps)."""
+    if any(sa is None or sb is None for sa, sb in steps):
+        return None
+    got = None
+    if ea.get("e") == eb.get("e") == "const":
+        k = next((sa // sb for sa, sb in steps if sb and sa % sb == 0), None)
+        got = None if k is None else (k, _s32(ea["v"] - k * eb["v"]))
+    else:
+        c0 = 0
+        if ea.get("e") == "bin" and ea["o"] == "add" and ea != eb:
+            for x, c in ((ea["a"], ea["b"]), (ea["b"], ea["a"])):
+                if c.get("e") == "const":
+                    ea, c0 = x, _s32(c["v"])
+                    break
+        k = _factor(ea, eb)
+        got = None if k is None else (k, c0)
+    if got is None or not all((sa - got[0] * sb) % (1 << 32) == 0 for sa, sb in steps):
+        return None
+    return got
+
+
+def _factor(ea: dict, eb: dict) -> int | None:
+    """k if ea is eb (k = 1), eb shifted left by a constant (2^c) or eb times a constant."""
+    if ea == eb:
+        return 1
+    if ea.get("e") != "bin":
+        return None
+    if (
+        ea["o"] == "shl"
+        and ea["a"] == eb
+        and ea["b"].get("e") == "const"
+        and 0 <= ea["b"]["v"] < 32
+    ):
+        return 1 << ea["b"]["v"]
+    if ea["o"] == "mul":
+        for x, c in ((ea["a"], ea["b"]), (ea["b"], ea["a"])):
+            if x == eb and c.get("e") == "const":
+                return _s32(c["v"])
+    return None
+
+
+def _put(e: dict, vals: dict) -> dict:
+    """e with each variable of `vals` replaced by its value there."""
+    if e.get("e") == "var":
+        return vals.get(e["name"], e)
+    out = dict(e)
+    for k in ("a", "b", "c"):
+        if isinstance(e.get(k), dict):
+            out[k] = _put(e[k], vals)
+    if "index" in e:
+        out["index"] = [_put(x, vals) for x in e["index"]]
+    return out
+
+
 def wait_reaches(translators: list, arrays: list, params) -> None:
     """KIR change 37: per role and barrier array its `wait` events name, `wait_reach`
     events that bound the indices those waits take in each CTA (_reach; in a counting loop
-    with its counter's values there, _counted_whiles), each before the outermost loop around
-    its wait, in the block holding that loop, or before the wait outside loops (_anchors):
-    one per distinct bound and place, for an array every such wait of the role has one for;
-    none for the array otherwise (P0-2 then counts the role as a static waiter of every slot
-    of it, as without them). A role that runs none of its bounds on an array in a CTA runs
+    with its counter's values there, _counted_whiles; in a loop whose variables step
+    together, one read through the other, _linked_whiles), each before the outermost loop
+    around its wait, in the block holding that loop, or before the wait outside loops
+    (_anchors): one per distinct bound and place, for an array every such wait of the role
+    has one for; none for the array otherwise (P0-2 then counts the role as a static waiter
+    of every slot of it, as without them). A role that runs none of its bounds on an array in a CTA runs
     none of its waits on it there (one runs on every path to each), so P0-2 counts it as a
     waiter of no slot of it there (and is not decided on a data-ready slot there no role
     waits on)."""
@@ -1179,7 +1351,7 @@ def wait_reaches(translators: list, arrays: list, params) -> None:
         if not waits:
             continue
         env, defs = _var_ranges(tr.stmts)
-        counted = _counted_whiles(tr.stmts)
+        counted, linked = _counted_whiles(tr.stmts), _linked_whiles(tr.stmts)
         anchors, places = _anchors(tr.stmts), _places(tr.stmts)
         by: dict = {}
         for x in waits:
@@ -1189,7 +1361,8 @@ def wait_reaches(translators: list, arrays: list, params) -> None:
             num = nums.get(bar)
             assumed = [[] for _x in evs]
             got = [None if num is None or x.get("cta") is not None
-                   else _reach(x["idx"], {**env, **counted.get(id(x), {})}, defs, params, num, a)
+                   else _reach(x["idx"], {**env, **counted.get(id(x), {})}, defs, params, num,
+                               a, linked.get(id(x)))
                    for x, a in zip(evs, assumed)]  # fmt: skip
             bounds = [g for g in got if g is not None]
             if len(bounds) < len(got):
@@ -1274,7 +1447,7 @@ _COUNTER_CAP = 1 << 30
 
 
 def _reach(idx: dict, env: dict, defs: dict, params, num: int,
-           assumed: list | None = None) -> tuple | None:  # fmt: skip
+           assumed: list | None = None, links: dict | None = None) -> tuple | None:  # fmt: skip
     """(lo, hi) KIR Exprs bounding a wait's index in each CTA, or None: its terms (the
     top-level sum, its variables' lets inlined) that read only the CTA's position, kernel
     parameters and constants, which a CTA evaluates, plus the sum of the bounds of its
@@ -1282,21 +1455,34 @@ def _reach(idx: dict, env: dict, defs: dict, params, num: int,
     _e_bounds). None unless the index lies in its array in every CTA (its own bounds, the
     array's `num` slots). Where that leaves it unbounded or wider, a list `assumed` takes
     the index's variables without a range in [0, _COUNTER_CAP] (LLVM's signed remainder of
-    a counter: its sign) and gets their names when that bounds it narrower."""
+    a counter: its sign) and gets their names when that bounds it narrower. `links`: the
+    variables the index reads as multiples of others there (_linked_whiles), put in after
+    the lets; the index is bounded with and without them and the narrowest bound kept, one
+    without an assume on a tie (a link can also widen it: c = 2 c' + 1 with c' taken in
+    [0, _COUNTER_CAP] may wrap where c taken so does not)."""
     e = _inlined(idx, defs, params, set(), [0])
     if e is None:
         return None
-    got = _reach_in(idx, e, env, defs, params, num)
-    free = sorted(n for n, w in _var_widths(e).items()
-                  if w == 32 and n not in params and env.get(n) is None)  # fmt: skip
-    if assumed is None or not free:
-        return got
-    nonneg = {**env, **{n: (0, _COUNTER_CAP) for n in free}}
-    taken = _reach_in(idx, e, nonneg, defs, params, num)
-    if taken is None or (got is not None and _span(taken) >= _span(got)):
-        return got
-    assumed.extend(free)
-    return taken
+    forms = [(idx, e)]
+    if links:
+        put = _put(e, links)
+        forms.append((put, put))
+    plain = [(_reach_in(ix, ex, env, defs, params, num), []) for ix, ex in forms]
+    taken = []
+    if assumed is not None:
+        for ix, ex in forms:
+            free = sorted(n for n, w in _var_widths(ex).items()
+                          if w == 32 and n not in params and env.get(n) is None)  # fmt: skip
+            if free:
+                nonneg = {**env, **{n: (0, _COUNTER_CAP) for n in free}}
+                taken.append((_reach_in(ix, ex, nonneg, defs, params, num), free))
+    best, names = None, []
+    for got, free in plain + taken:
+        if got is not None and (best is None or _span(got) < _span(best)):
+            best, names = got, free
+    if names and assumed is not None:
+        assumed.extend(names)
+    return best
 
 
 def _span(bounds: tuple) -> int:
@@ -1356,6 +1542,12 @@ def _bounds_of(e: dict, env: dict, defs: dict):
     bounds through it (add, sub, mul, shl, sdiv, ashr), so that either bounding a subterm
     bounds the term (a remainder shifted to a byte offset and back)."""
     r = _meet(_meet(_range(e, env, defs), _boxed(e, env)), _e_bounds(e, env))
+    if e.get("e") == "bin" and e["w"] == 32 and e["b"].get("e") == "const":
+        k = e["b"]["v"]
+        if e["o"] == "sdiv" and k > 1 and k & (k - 1) == 0:
+            r = _meet(r, _quotient(e["a"], k.bit_length() - 1, env, defs))
+        elif e["o"] == "ashr" and 0 < k < 32:
+            r = _meet(r, _quotient(e["a"], k, env, defs))
     if r not in (None, _BOTTOM) or e.get("e") != "bin" or e["w"] != 32:
         return r
     o, x, k = e["o"], e["a"], e["b"]
@@ -1382,6 +1574,117 @@ def _bounds_of(e: dict, env: dict, defs: dict):
     else:
         return None
     return _fit(r, w)
+
+
+def _quotient(x: dict, k: int, env: dict, defs: dict):
+    """Bounds of x / 2^k (`sdiv`, or `ashr` by k) where x, a 32-bit sum of terms with
+    constant factors (_linear), is 2^k R for R a sum whose terms all have bounds (_parts):
+    R's bounds where 2^k R fits in 32 bits (x's value is 2^k R then, which both divide
+    exactly), else None. A strength-reduced pointer minus a scaled quotient,
+    `(8 c - 16 trunc(c / 2)) / 8`, is c's remainder by 2."""
+    terms: dict = {}
+    c = _linear(x, 1, terms)
+    if c is None:
+        return None
+    d = 1 << k
+    coefs = [_s32(t[0]) for t in terms.values()]
+    if _s32(c) % d or any(f % d for f in coefs):
+        return None
+    reduced = {key: [_s32(t[0]) // d, t[1]] for key, t in terms.items()}
+    r = _parts(reduced, env, defs)
+    if r is None:
+        return None
+    lo, hi = r[0] + _s32(c) // d, r[1] + _s32(c) // d
+    if d * lo < -(1 << 31) or d * hi > (1 << 31) - 1:
+        return None
+    return lo, hi
+
+
+def _linear(e: dict, f: int, terms: dict) -> int | None:
+    """Add f e to `terms` ({key: [factor, term]}: e's terms through 32-bit adds, subtracts,
+    and products and left shifts by constants; mod 2^32) and return its constant part, or
+    None past _INLINE terms."""
+    if e.get("e") == "const":
+        return f * e["v"]
+    if e.get("e") == "bin" and e["w"] == 32:
+        o, a, b = e["o"], e["a"], e["b"]
+        if o in ("add", "sub"):
+            ca = _linear(a, f, terms)
+            cb = _linear(b, f if o == "add" else -f, terms)
+            return None if ca is None or cb is None else ca + cb
+        if o == "mul" and (a.get("e") == "const" or b.get("e") == "const"):
+            x, k = (b, a) if a.get("e") == "const" else (a, b)
+            return _linear(x, f * k["v"], terms)
+        if o == "shl" and b.get("e") == "const" and 0 <= b["v"] < 32:
+            return _linear(a, f << b["v"], terms)
+    if len(terms) > _INLINE:
+        return None
+    key = json.dumps(e, sort_keys=True)
+    terms[key] = [(terms[key][0] if key in terms else 0) + f, e]
+    return 0
+
+
+def _parts(terms: dict, env: dict, defs: dict):
+    """Bounds of the exact sum of factor x term over `terms` ({key: [factor, term]}), each
+    term's value a signed 32-bit one: a term x with x's truncated quotient by 2^m (LLVM's
+    `(x + (x >>> 31)) >> 1`, or `(x + ((x >> 31) >>> (32 - m))) >> m`) at -2^m times a
+    factor t of x's is t times x's remainder by 2^m, in t [1 - 2^m, 2^m - 1] or, where x's
+    bounds show it is not negative, t (x & (2^m - 1)), which then counts with the term of
+    that mask; every other term by its bounds. None if one has none."""
+    terms = {key: list(t) for key, t in terms.items()}
+    lo = hi = 0
+    for key in list(terms):
+        if key not in terms:
+            continue
+        got = _trunc_quotient(terms[key][1])
+        if got is None:
+            continue
+        x, m = got
+        xk = json.dumps(x, sort_keys=True)
+        fq, fx = terms[key][0], terms.get(xk, [0])[0]
+        if fq % (1 << m) or fx == 0 or -fq >> m != fx:
+            continue
+        del terms[key], terms[xk]
+        b = (x["v"], x["v"]) if x.get("e") == "const" else _bounds_of(x, env, defs)
+        if b not in (None, _BOTTOM) and b[0] >= 0:
+            mask = _j("bin", o="and", a=x, b=_c((1 << m) - 1))
+            mk = json.dumps(mask, sort_keys=True)
+            terms[mk] = [(terms[mk][0] if mk in terms else 0) + fx, mask]
+            continue
+        top = (1 << m) - 1
+        lo, hi = lo + min(-fx * top, fx * top), hi + max(-fx * top, fx * top)
+    for f, t in terms.values():
+        if f == 0:
+            continue
+        b = (t["v"], t["v"]) if t.get("e") == "const" else _bounds_of(t, env, defs)
+        if b in (None, _BOTTOM):
+            return None
+        lo, hi = lo + min(f * b[0], f * b[1]), hi + max(f * b[0], f * b[1])
+    return lo, hi
+
+
+def _trunc_quotient(e: dict) -> tuple | None:
+    """(x, m) if e is LLVM's quotient of x by 2^m rounded toward zero: `(x + (x >>> 31))
+    >> 1` for m = 1, `(x + ((x >> 31) >>> (32 - m))) >> m` (arithmetic >>), else None."""
+    if not (e.get("e") == "bin" and e["o"] == "ashr" and e["w"] == 32
+            and e["b"].get("e") == "const" and e["a"].get("e") == "bin"
+            and e["a"]["o"] == "add"):  # fmt: skip
+        return None
+    m, (a, b) = e["b"]["v"], (e["a"]["a"], e["a"]["b"])
+    if not 0 < m < 31:
+        return None
+    for x, t in ((a, b), (b, a)):
+        if not (
+            t.get("e") == "bin" and t["o"] == "lshr" and t["b"].get("e") == "const"
+        ):
+            continue
+        y, sh = t["a"], t["b"]["v"]
+        if m == 1 and y == x and sh == 31:
+            return x, m
+        sign = y.get("e") == "bin" and y["o"] == "ashr" and y["a"] == x
+        if sign and sh == 32 - m and y["b"] == {**y["b"], "e": "const", "v": 31}:
+            return x, m
+    return None
 
 
 def _tdiv(x: int, c: int) -> int:

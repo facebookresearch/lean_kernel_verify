@@ -475,7 +475,8 @@ follow items 1 to 3, 6 and 8.
     outermost loop around each wait, in the block that holds that loop (an `if` arm or
     the role's body), or before the wait outside loops (`sync.wait_reaches`,
     `frontend_ptx.md`, "Memory"), with an `assume` right before the wait where a bound
-    takes a counter without bounds as nonnegative; `frontend/kir.py` checks the fields.
+    takes a counter without bounds as nonnegative (also one that a byte offset stepping
+    beside it stands for); `frontend/kir.py` checks the fields.
 41. **Metadata the launch writes.** A metadata tensor may carry `"metadata_written": true`
     (only on a metadata tensor): the launch may also write it (`gstore`, `gatomic`) or
     synchronize on it (it may be a sync tensor, change 18, whose words its sync events name),

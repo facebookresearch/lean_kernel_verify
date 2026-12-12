@@ -1861,6 +1861,140 @@ class CountedWhiles(unittest.TestCase):
                          ({"c": (1, 5)}, {"c": (1, 5)}, None))  # fmt: skip
 
 
+def _trunc_half(x):
+    """LLVM's x / 2 rounded toward zero: (x + (x >>> 31)) >> 1."""
+    return _b("ashr", _b("add", x, _b("lshr", x, _c(31))), _c(1))
+
+
+def _stepping(p0=None, i0=None, steps=((8, 1), (8, 1)), body=(), arm=()):
+    """[i = i0 (default 0), p = p0 (default i0 << 3), go = 1, while go != 0 { body..., a wait at slot
+    (p - 16 trunc(i / 2)) / 8, t = i < m, if t { p += sa; i += sb } else { the same; go = 0
+    } }]: LLVM's byte offset stepping beside its counter, as interp.run_loop writes the loop
+    (`arm`: more statements of the first arm), and the wait."""
+    i, p, i0 = _v("i"), _v("p"), _c(0) if i0 is None else i0
+    idx = _b("sdiv", _b("sub", p, _b("shl", _trunc_half(i), _c(4))), _c(8))
+    wait = {"op": "event", "ev": "wait", "bar": "b", "idx": idx, "parity": _c(0),
+            "loc": "k.py:2"}  # fmt: skip
+    arms = []
+    for (sa, sb), stop in zip(steps, (False, True)):
+        arms.append([_let("p", _b("add", p, _c(sa))), _let("n", _b("add", i, _c(sb))),
+                     _let("i", _v("n"))] + [_let("go", _c(0))] * stop)  # fmt: skip
+    arms[0] += list(arm)
+    latch = {"op": "if", "cond": _v("t"), "then": arms[0], "else": arms[1]}
+    loop = {"op": "while", "cond": _cmp("ne", _v("go"), _c(0)), "max_iters": 99,
+            "body": [*body, wait, _let("t", _cmp("slt", i, _v("m"))), latch]}  # fmt: skip
+    p0 = _b("shl", i0, _c(3)) if p0 is None else p0
+    return [_let("i", i0), _let("p", p0), _let("go", _c(1)), loop], wait
+
+
+class SteppingTogether(unittest.TestCase):
+    """A loop's variables that step together (S._linked_whiles, _links): LLVM's byte offset
+    p = 8 i beside its counter i, read as that multiple in the body's waits, whose index (p
+    - 16 trunc(i / 2)) / 8 is then i's remainder by 2 (S._quotient)."""
+
+    def reach(self, stmts, wait, assumed=None):
+        env, defs = S._var_ranges(stmts)
+        links = S._linked_whiles(stmts).get(id(wait))
+        got = S._reach(wait["idx"], env, defs, {"m"}, 4, assumed, links)
+        return None if got is None else [b["v"] for b in got]
+
+    def test_offset_reads_as_its_counters_multiple(self):
+        # p = x << 3 and i = x on entry, p += 8 and i += 1 on both arms: p = 8 i, so the slot
+        # is i srem 2, in [0, 1] taking i >= 0 (assumed: i has no range)
+        stmts, wait = _stepping(i0=_v("x"))
+        self.assertEqual(
+            S._linked_whiles(stmts), {id(wait): {"p": _b("mul", _v("i"), _c(8))}}
+        )
+        assumed = []
+        self.assertEqual((self.reach(stmts, wait, assumed), assumed), ([0, 1], ["i"]))
+        # no counter to assume on: [-1, 1] is not in the array
+        self.assertIsNone(self.reach(stmts, wait))
+        # constant entries, p one stride ahead: p = 8 i + 8, slot 1 + i srem 2
+        stmts, wait = _stepping(p0=_c(8))
+        self.assertEqual(self.reach(stmts, wait, []), [1, 2])
+        # an arm that ends the loop without stepping either keeps p = 8 i
+        stmts, wait = _stepping(steps=((8, 1), (0, 0)))
+        self.assertEqual(self.reach(stmts, wait, []), [0, 1])
+
+    def test_no_link(self):
+        # steps not in the entry's ratio (16 and 1, or 8 and 1 on one arm only); p bound
+        # before the latch; entries of different variables; an arm that is no step (p = 0);
+        # an arm holding an event: none of these keeps p = 8 i
+        other = {
+            "op": "event",
+            "ev": "arrive",
+            "bar": "b",
+            "idx": _c(0),
+            "loc": "k.py:5",
+        }
+        for kw in ({"steps": ((16, 1), (16, 1))}, {"steps": ((8, 1), (16, 1))},
+                   {"body": [_let("p", _c(0))]}, {"p0": _b("shl", _v("y"), _c(3)), "i0": _v("x")},
+                   {"arm": [_let("p", _c(0))]}, {"arm": [other]}):  # fmt: skip
+            with self.subTest(**{k: str(v)[:40] for k, v in kw.items()}):
+                stmts, wait = _stepping(**kw)
+                self.assertEqual(S._linked_whiles(stmts), {})
+                self.assertIsNone(self.reach(stmts, wait, []))
+        # x bound again between the entries (p's x is not i's), or p after its entry
+        for k, var in ((1, "x"), (2, "p")):
+            stmts, wait = _stepping(i0=_v("x"))
+            stmts.insert(
+                k, {"op": "if", "cond": _v("z"), "then": [_let(var, _c(5))], "else": []}
+            )
+            self.assertEqual(S._linked_whiles(stmts), {}, var)
+
+    def test_link_that_wraps_under_the_assume(self):
+        # c = 2 d + 1 steps beside d (c += 2, d += 1, from x): the slot 3 + c srem 3 (LLVM's
+        # mul.hi magic) read through the link is in [1, 5] with d taken in [0, 2^30] (2 d + 1
+        # may wrap), in [3, 5] with c itself taken so: the narrower bound, assumed on c
+        c, d = _v("c"), _v("d")
+        hi = _b("lshr", _b("mul", {"e": "ext", "w": 64, "signed": True, "a": c},
+                           {"e": "const", "w": 64, "v": 1431655766}), {"e": "const", "w": 64, "v": 32})  # fmt: skip
+        q = {"e": "trunc", "w": 32, "a": hi}
+        rem = _b("sub", c, _b("mul", _b("add", q, _b("lshr", q, _c(31))), _c(3)))
+        wait = {"op": "event", "ev": "wait", "bar": "b", "idx": _b("add", _c(3), rem),
+                "parity": _c(0), "loc": "k.py:2"}  # fmt: skip
+        arms = [[_let("c", _b("add", c, _c(2))), _let("n", _b("add", d, _c(1))), _let("d", _v("n"))]
+                + [_let("go", _c(0))] * stop for stop in (False, True)]  # fmt: skip
+        latch = {"op": "if", "cond": _v("t"), "then": arms[0], "else": arms[1]}
+        loop = {"op": "while", "cond": _cmp("ne", _v("go"), _c(0)), "max_iters": 99,
+                "body": [wait, _let("t", _cmp("slt", d, _v("m"))), latch]}  # fmt: skip
+        stmts = [_let("d", _v("x")), _let("c", _b("add", _b("shl", _v("x"), _c(1)), _c(1))),
+                 _let("go", _c(1)), loop]  # fmt: skip
+        self.assertEqual(
+            S._linked_whiles(stmts),
+            {id(wait): {"c": _b("add", _b("mul", d, _c(2)), _c(1))}},
+        )
+        env, defs = S._var_ranges(stmts)
+        links = S._linked_whiles(stmts)[id(wait)]
+        assumed = []
+        got = S._reach(wait["idx"], env, defs, {"m"}, 6, assumed, links)
+        self.assertEqual(([b["v"] for b in got], assumed), ([3, 5], ["c"]))
+
+    def test_exact_quotient(self):
+        # (8 c - 16 trunc(c / 2)) / 8 is c srem 2: [-1, 1], [0, 1] for c >= 0 (sdiv by 8 or
+        # ashr by 3); minus 16 (c & 1) as well: -(c & 1) for c >= 0
+        c = _v("c")
+        num = _b("sub", _b("mul", c, _c(8)), _b("shl", _trunc_half(c), _c(4)))
+        for op, k in (("sdiv", 8), ("ashr", 3)):
+            e = _b(op, num, _c(k))
+            self.assertEqual(S._bounds_of(e, {"c": None}, {}), (-1, 1), op)
+            self.assertEqual(S._bounds_of(e, {"c": (0, 1 << 30)}, {}), (0, 1), op)
+        low = _b("sub", num, _b("shl", _b("and", c, _c(1)), _c(4)))
+        self.assertEqual(S._quotient(low, 3, {"c": (0, 1 << 30)}, {}), (-1, 0))
+        # by 4: LLVM's (c + ((c >> 31) >>> 30)) >> 2, c srem 4 in [0, 3] for c >= 0
+        q4 = _b("ashr", _b("add", c, _b("lshr", _b("ashr", c, _c(31)), _c(30))), _c(2))
+        num4 = _b("sub", _b("shl", c, _c(3)), _b("mul", q4, _c(32)))
+        self.assertEqual(S._quotient(num4, 3, {"c": (0, 1 << 30)}, {}), (0, 3))
+        # not a multiple of 8 (+ 4), or 8 c alone, which may wrap: no exact quotient
+        self.assertIsNone(
+            S._quotient(_b("add", num, _c(4)), 3, {"c": (0, 1 << 30)}, {})
+        )
+        self.assertIsNone(S._quotient(_b("mul", c, _c(8)), 3, {"c": (0, 1 << 30)}, {}))
+        # a quotient whose factor is not -2^m times the dividend's is no remainder
+        twice = _b("sub", _b("mul", c, _c(16)), _b("shl", _trunc_half(c), _c(4)))
+        self.assertIsNone(S._quotient(twice, 3, {"c": None}, {}))
+
+
 def _subst_pid(e, k):
     if not isinstance(e, dict):
         return e

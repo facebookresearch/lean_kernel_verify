@@ -1220,6 +1220,37 @@ WAIT:
         )
         self.assertEqual((f.refusals, events(f, "wait_reach")), ([], []))
 
+    def _beside(self, p0: int = 0, step: int = 8) -> str:
+        """WAIT_PAIR waiting on slot (p - 16 trunc(i / 2)) / 8, p a byte offset from p0 that
+        steps by `step` beside the counter i (LLVM's strength reduction: p = 8 i)."""
+        ptx = self.WAIT_PAIR.replace(
+            "    mov.b32 %r21, 0;\n", f"    mov.b32 %r21, 0;\n    mov.b32 %r50, {p0};\n"
+        ).replace("    add.s32 %r21, %r21, 1;\n",
+                  f"    add.s32 %r50, %r50, {step};\n    add.s32 %r21, %r21, 1;\n")  # fmt: skip
+        return ptx.replace(
+            "    and.b32 %r22, %r21, 1;\n    shl.b32 %r23, %r22, 3;\n    add.s32 %r24, %r33, %r23;\n",
+            "    shr.u32 %r40, %r21, 31;\n    add.s32 %r41, %r21, %r40;\n    shr.s32 %r42, %r41, 1;\n"
+            "    shl.b32 %r43, %r42, 4;\n    sub.s32 %r44, %r50, %r43;\n    add.s32 %r24, %r10, %r44;\n")  # fmt: skip
+
+    def test_wait_reach_through_an_offset_beside_its_counter(self):
+        # p = 8 i stepping beside the counter i (sync._links): the slot (p - 16 trunc(i /
+        # 2)) / 8 is i srem 2 (sync._quotient), [0, 1] with i >= 0 assumed; from p = 8 one
+        # slot further; p stepping by 16 is no multiple of i's step by 8 here: no bound
+        f = bars(self._beside())
+        self.assertEqual((f.refusals, kir_errors(f)), ([], []))
+        (reach,) = events(f, "wait_reach")
+        self.assertEqual((reach["lo"]["v"], reach["hi"]["v"]), (0, 1))
+        (assume,) = [s for s in statements(f.roles[0]["body"]) if s["op"] == "assume"]
+        self.assertIn("[0, 1073741824]", assume["msg"])
+        got = [t for t in evaluate(f, {"n": 3}, pid=(0, 0, 0), reach=True)
+               if t[0] in ("wait_reach", "wait")]  # fmt: skip
+        self.assertEqual([t[0] for t in got], ["wait_reach"] + ["wait"] * 3)
+        f = bars(self._beside(p0=8))
+        (reach,) = events(f, "wait_reach")
+        self.assertEqual((reach["lo"]["v"], reach["hi"]["v"]), (1, 2))
+        f = bars(self._beside(step=16))
+        self.assertEqual((f.refusals, events(f, "wait_reach")), ([], []))
+
     def test_split_by_uses_under_the_cute_policy(self):
         body = """
     @%p12 mbarrier.init.shared::cta.b64 [%r10], 1;

@@ -956,7 +956,17 @@ exit flag), from a constant c0, holds c in [c0, N - s] in its body where it goes
 `c + s != N` (N - c0 a multiple of s), in [c0, N - 1] while `c + s < N` and [c0, N] while
 `c + s <= N` (signed or unsigned, where the sum does not wrap; `sync._counted_whiles`,
 `_counter`), a stage counter LLVM turned into such a loop (c = 1 .. 5 while c + 1 != 6,
-the stage `umin(c, c - 3)`). The
+the stage `umin(c, c - 3)`). Two variables a, b of a `while` that step together, LLVM's
+strength-reduced byte offset beside its counter, read as a = k b + c0 in the body: the
+body binds them only in its latch (an `if` of lets), each arm steps a by k s and b by s
+(constants), and the lets before the loop in its block leave a = k b + c0 on entry (b's
+value shifted or multiplied by k, or both constants), so a = k b + c0 (mod 2^32) whenever
+the body starts (`sync._linked_whiles`, `_links`). A quotient by 2^k (`sdiv`, `ashr`) of a
+sum of terms with constant factors whose factors and constant are multiples of 2^k is the
+reduced sum, where its bounds times 2^k fit in 32 bits (`sync._quotient`), and in that sum
+a term x with LLVM's truncated quotient of x by 2^m at -2^m times x's factor is that factor
+times x's remainder by 2^m, `x & (2^m - 1)` for x >= 0 (`sync._parts`): a CuTe pipeline's
+`(p - 16 trunc(i / 2)) / 8` with p = 8 i is i srem 2. The
 ranges also hold an expression's value at every combination of its variables' values in
 their ranges (at most 4096; 64 within the fixed point, the lets read inlined so that
 `umin(c, c - 3)`, LLVM's `c >= 3 ? c - 3 : c`, keeps its correlation), or of the low k bits
