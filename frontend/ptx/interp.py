@@ -3172,7 +3172,7 @@ class Translator:
         for site in sites:
             name = site["field"]
             cond = self.mask
-            if site["kind"] == "load" and i.guard is not None:
+            if site["kind"] in ("load", "get") and i.guard is not None:
                 reg, neg = i.guard  # an int: predicated() refuses data for an event
                 cond = E.and1(cond, E.not1(self.env[reg]) if neg else self.env[reg])
             uni, var = self.split_mask(cond)

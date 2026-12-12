@@ -685,6 +685,45 @@ class AnchorsTest(unittest.TestCase):
                 "line_only",
             )
 
+    def test_get_anchors(self):
+        # CuTe: word `word` of a shared-memory read on a matching line (a handoff record a
+        # scheduler relays; mem.py anchor_value reads the word's register), beside loads
+        get = CUTE.replace("ld.global.u32 %r3, [%rd3+4];",
+                           "ld.shared.v4.u32 {%r5, %r6, %r7, %r8}, [smem+16];")  # fmt: skip
+        fn = self.fn(get, "kernel_cute_0", files=("cute/kern_cute.py",))
+        work = {"tile": [{"get": "seqlen.py:5", "word": 2}],
+                "batch": [{"load": "T", "where": "seqlen.py:3"}, {"get": "seqlen.py:5", "word": 0}]}  # fmt: skip
+        sites, notes = self.resolve(work, fn, "cute", "line_only")
+        self.assertEqual(notes, [])
+        got = [(s.field, s.kind, s.detail.get("word"), self.text(fn, s)) for s in sites]
+        ld = "ld.shared.v4.u32 {%r5, %r6, %r7, %r8}, [smem+16]"
+        self.assertEqual(got, [("tile", "get", 2, ld), ("batch", "load", None, "ld.global.u32 %r2, [%rd3]"),
+                               ("batch", "get", 0, ld)])  # fmt: skip
+        # no shared load on the line: a note; no such line, a get for Triton, or a word that
+        # is no index: case errors
+        sites, (note,) = self.resolve({"tile": [{"get": "seqlen.py:3", "word": 0}]}, fn, "cute",
+                                      "line_only")  # fmt: skip
+        self.assertEqual(sites, [])
+        self.assertIn("no shared load", note)
+        with self.assertRaisesRegex(anchors.AnchorError, "matches no source line"):
+            self.resolve(
+                {"tile": [{"get": "nowhere()", "word": 0}]}, fn, "cute", "line_only"
+            )
+        # a directory named like a module under a root is no source file
+        with tempfile.TemporaryDirectory() as other:
+            (Path(other) / "pkg.py").mkdir()
+            (site,), _ = anchors.resolve({"tile": [{"get": "seqlen.py:5", "word": 1}]}, "cute",
+                                         fn, [other, self.root], "line_only")  # fmt: skip
+        self.assertEqual(site.detail["word"], 1)
+        for family, entry in (("ttgir", {"get": "seqlen.py:5", "word": 0}),
+                              ("cute", {"get": "seqlen.py:5", "word": -1}),
+                              ("cute", {"get": "seqlen.py:5", "word": True})):  # fmt: skip
+            with (
+                self.subTest(family=family, entry=entry),
+                self.assertRaisesRegex(anchors.AnchorError, "neither a list of"),
+            ):
+                self.resolve({"tile": [entry]}, fn, family, "line_only")
+
     def test_triton_load_form(self):
         fn = self.fn(TILES_LB, "tiles")
         work = {"block": [{"load": "tk", "where": "tl.load(tk + i)"}]}

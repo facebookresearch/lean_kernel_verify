@@ -1241,3 +1241,8 @@ First public release.
   responses it waits for. Its readers' releases of the previous response, and so the reads,
   now order the next try_cancel's landing, and the rank-0 CTA's own responses are shown
   landed before its reads; both were not decided (`tests/lean/p1_3` `clc_relay`).
+- PTX translation: a CuTe work field may be read from a handoff record (get anchors,
+  `{"get": text, "word": n}`): word n of the shared-memory read on a matching line, the
+  variable its handoff get binds, as a scheduler relays a work item's batch index to the
+  roles that use it (`tests/ptx/test_anchors.py` `test_get_anchors`,
+  `tests/ptx/test_handoffs.py` `GetAnchors`).

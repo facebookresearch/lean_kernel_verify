@@ -129,10 +129,17 @@ def resolve(work, family, fn, sources, loc_mode):
             got = _assign_sites(kern, field, anchor, notes)
         elif isinstance(anchor, list) and anchor and all(map(_is_load, anchor)):
             got = _load_sites(flow, roots, loc_mode, field, anchor, notes)
+        elif family == "cute" and isinstance(anchor, list) and anchor \
+                and all(_is_load(a) or _is_get(a) for a in anchor):  # fmt: skip
+            got = _load_sites(flow, roots, loc_mode, field,
+                              [a for a in anchor if _is_load(a)], notes)  # fmt: skip
+            got += _get_sites(flow, roots, loc_mode, field,
+                              [a for a in anchor if _is_get(a)], notes)  # fmt: skip
         else:
             raise AnchorError(
                 f"work field {field!r}: {anchor!r} is neither a list of "
-                '{"load": tensor, "where": text} nor (Triton only) a variable name'
+                '{"load": tensor, "where": text} (CuTe: or {"get": text, "word": n}) nor '
+                "(Triton only) a variable name"
             )
         sites += got
     if kern:
@@ -145,6 +152,58 @@ def resolve(work, family, fn, sources, loc_mode):
                 + "".join(f"; {n}" for n in why)
             )
     return sites, notes
+
+
+def _is_get(a):
+    """A get anchor (CuTe): {"get": TEXT, "word": n}, word n of a handoff record read."""
+    return (
+        isinstance(a, dict)
+        and set(a) == {"get", "word"}
+        and isinstance(a["get"], str)
+        and bool(a["get"])
+        and isinstance(a["word"], int)
+        and not isinstance(a["word"], bool)
+        and a["word"] >= 0
+    )
+
+
+def _get_sites(flow, roots, loc_mode, field, anchors, notes):
+    """The shared loads (ld.shared*) on a line `get` matches, as _load_sites finds global
+    loads: one "get" site per (load, anchor entry), its detail the entry's `word`."""
+    reads = [
+        k
+        for k, i in enumerate(flow.instrs)
+        if ops.mnemonic(i.opcode).startswith("ld.shared")
+    ]
+    out = []
+    for a in anchors:
+        lines = _matching_lines(a["get"], roots)
+        if not lines:
+            raise AnchorError(
+                f"work field {field!r}: get {a['get']!r} matches no source line "
+                f"under {', '.join(roots)}"
+            )
+        hits = set()
+        for k in reads:
+            for path, line, _col in flow.frames[k]:
+                rel = _rel(path, roots)
+                src = [
+                    f"{r}:{n}"
+                    for r, n in lines
+                    if n == line and (loc_mode == "line_only" or r == rel)
+                ]
+                if src:
+                    hits.add(line)
+                    detail = {"word": a["word"], "where": a["get"],
+                              "frame": f"{rel or path}:{line}", "source": src}  # fmt: skip
+                    out.append(Site(field, "get", flow.site(k), detail))
+                    break
+        if not hits:
+            notes.append(
+                f"work field {field!r}: no shared load of {flow.fn.name} on a line "
+                f"matching {a['get']!r} ({', '.join(f'{r}:{n}' for r, n in lines)})"
+            )
+    return out
 
 
 def _is_load(a):
@@ -334,6 +393,8 @@ def _matching_lines(where, roots):
     out = []
     for root in roots:
         for p in sorted(Path(root).rglob("*.py")):
+            if not p.is_file():  # (a directory named like a module)
+                continue
             rel = str(p.relative_to(root))
             for n, text in enumerate(_lines(_real(str(p))), 1):
                 if where in text or where in f"{rel}:{n}":

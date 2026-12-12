@@ -60,6 +60,7 @@ translation with the channel, one below every ring's words does not.
 
 import json
 import sys
+import tempfile
 import unittest
 from collections.abc import Iterable, Iterator
 from pathlib import Path
@@ -74,8 +75,14 @@ if __package__ in (None, ""):
     __package__ = "lkv_root.tests.ptx"  # noqa: A001
 
 from ...frontend import kir  # noqa: E402
-from ...frontend.ptx import expr as E, interp, translate as T  # noqa: E402
-from .fixtures.kernels import run as run_family  # noqa: E402
+from ...frontend.ptx import (  # noqa: E402
+    anchors,
+    expr as E,
+    interp,
+    parse,
+    translate as T,
+)
+from .fixtures.kernels import kernel as kernel_text, run as run_family  # noqa: E402
 
 SRC = "/src"
 BODY = """
@@ -1577,6 +1584,68 @@ class AsyncPuts(unittest.TestCase):
         f = run_relay(RELAY_STORE.replace("st.async", "red.async").replace(".v4.b32", ".add.u32")
                       .replace("{%r49, %r40, %r40, %r43}", "%r49"))  # fmt: skip
         self.assertIn("reaches", refusal(f))
+
+
+class GetAnchors(unittest.TestCase):
+    """A CuTe work field read from a handoff record (anchors.py get anchors): the consumer's
+    record read at k.py:5, word `word` of it, is the field where the read binds it."""
+
+    def run_get(self, word: int, per: bool = True, skipped: bool = False) -> "T.Facts":
+        """`skipped`: the read on the anchored line is instead a predicated read that no
+        thread runs, beside the record's read on another line."""
+        extra = ".extern .shared .align 1024 .b8 smem2[];"
+        anchored = ("    .loc 1 5 0\n    setp.eq.s32 %p31, %r1, 1000;\n"
+                    "    @%p31 ld.shared.u32 %r95, [smem2+16];\n    .loc 1 1 0\n"
+                    if skipped else "    .loc 1 5 0\n")  # fmt: skip
+        body = CUTE_RELAY.replace("STORE", RELAY_STORE).replace(
+            "    ld.shared.v4.u32 {%r31", anchored + "    ld.shared.v4.u32 {%r31"
+        )
+        body = body.replace("[smem2+16];\n", "[smem2+16];\n    .loc 1 1 0\n", 1)
+        with tempfile.TemporaryDirectory() as src:
+            Path(src, "k.py").write_text(
+                "x = 1\n" * 4 + "rec = load_record(smem2 + 16)\n"
+            )
+            fn = parse.parse(
+                kernel_text(body, threads=64, extra=extra, src=src)
+            ).function("k")
+            work = {"tile": [{"get": "load_record(smem2", "word": word}]}
+            sites, _ = anchors.resolve(work, "cute", fn, [src], "line_only")
+            return run_family(body, family="cute", threads=64, cluster=(2, 1, 1), extra=extra,
+                              src=src, work={"fields": ["tile"], "mode": "each",
+                                             "per": {"tile": ["x"]} if per else {}, "sites": sites})  # fmt: skip
+
+    def test_field_from_a_record_word(self) -> None:
+        f = self.run_get(1)
+        self.assertEqual(f.refusals, [])
+        (cons,) = [r for r in f.roles if r["name"] == "warps0_0"]
+        stmts = list(_statements(cons["body"]))
+        gets = [s for s in stmts if s.get("ev") == "handoff_get"]
+        # the field starts at -1; the anchor sets it to the get's variable of word 1 (index 1),
+        # the work event right after
+        init, let = [s for s in stmts if s["op"] == "let" and s["var"] == "work_tile"]
+        self.assertEqual(init["expr"]["v"], -1)
+        (g1,) = [g for g in gets if g["index"].get("v") == 1]
+        self.assertIn(f'"name": "{g1["var"]}"', json.dumps(let["expr"]))
+        self.assertEqual(len([s for s in stmts if s.get("ev") == "work"]), 1)
+
+    def test_a_word_the_record_has_not(self) -> None:
+        self.assertIn("the read has no word 4", refusal(self.run_get(4)))
+
+    def test_a_read_no_thread_runs(self) -> None:
+        # the anchored read under a predicate that holds in no thread: no field set from a
+        # record word, no work event (the field's initial -1, read by nothing, may be dropped)
+        f = self.run_get(0, skipped=True)
+        self.assertEqual(f.refusals, [])
+        (cons,) = [r for r in f.roles if r["name"] == "warps0_0"]
+        stmts = list(_statements(cons["body"]))
+        lets = [s for s in stmts if s["op"] == "let" and s["var"] == "work_tile"]
+        gets = {s["var"] for s in stmts if s.get("ev") == "handoff_get"}
+        self.assertTrue(gets)
+        self.assertEqual([x for x in lets if x["expr"].get("v") != -1], [])
+        self.assertFalse(
+            any(f'"name": "{g}"' in json.dumps(x["expr"]) for x in lets for g in gets)
+        )
+        self.assertEqual([s for s in stmts if s.get("ev") == "work"], [])
 
 
 if __name__ == "__main__":

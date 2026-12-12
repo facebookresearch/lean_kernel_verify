@@ -852,12 +852,26 @@ class Memory:
     # ------------------------------------------------------------------ anchors
     def anchor_value(self, tr: Translator, i, site):
         """The value a work anchor reads at instruction i: an assignment anchor's
-        register, or a load anchor's element index (None if i loads another tensor)."""
+        register, a load anchor's element index (None if i loads another tensor), or a get
+        anchor's word of the record i reads (the handoff get's variable)."""
         if site["kind"] == "load":
             got = self.loads.get(id(i))
             if got is None or got[0] != site.get("tensor", got[0]):
                 return None
             return got[1]
+        if site["kind"] == "get":  # word `word` of a handoff record read: its register
+            dst = i.operands[0] if i.operands else None
+            regs = (dst[1] if dst[0] == "vec" else [dst]) if dst is not None else []
+            w = site["word"]
+            if w >= len(regs) or regs[w][0] != "reg":
+                tr.fail(
+                    i,
+                    f"work field '{site['field']}': the read has no word {w}",
+                    "error",
+                )
+            # the value a handoff get bound (Data before the translation with channels:
+            # a data root, so the channels are looked for)
+            return tr.as_int(tr.env.get(regs[w][1]), f"work field '{site['field']}'")
         reg = site.get("reg")
         if reg is None:
             dst = i.operands[0] if i.operands else None

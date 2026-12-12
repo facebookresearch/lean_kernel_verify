@@ -140,7 +140,10 @@ def metadata_value(tr, op, ptr: Ptr, idx, w: int):
     value = tr.bind(E.load(ptr.base, tr.guard(flat, 0), w), op, "ld")
     where = f"{tr.loc(op)} {tr.k.loc_text(op)}"
     for name, anchors in tr.k.work.items():
-        if any(a["load"] == ptr.base and a["where"] in where for a in anchors):
+        # (get anchors are the PTX translation's: anchors.py)
+        if any(
+            a.get("load") == ptr.base and a.get("where", "\0") in where for a in anchors
+        ):
             # The work item is the role's (the index, not which threads read it).
             z = tr.uniform(flat)
             if z is None:

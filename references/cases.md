@@ -39,7 +39,9 @@ embeds PTX `frontend_rawptx.md`, "Writing a case" (a TLX/Triton case with `"fron
    output, and the report lists them (report.json `not_tensors`); a name that is no
    parameter of the kernel is an error. `tensors.<arg>.segments = {dim, offsets, per}`
    marks jagged tensors (P0-1 segments, P0-3 ownership). `work` maps batch/head/block
-   to a variable (TLX/Triton) or a `{"load", "where"}` anchor (CuTe). `elision_flags`
+   to a variable (TLX/Triton) or a list of `{"load", "where"}` anchors (CuTe; also
+   `{"get", "word"}`: a word of a handoff record a role reads, `frontend_ptx.md`, "Work
+   anchors"). `elision_flags`
    (TLX/Triton: top level; CuTe: per jit class) names the flags that select a mask-elided
    fast path; they must be flags of the variant (checked), and P0-5 judges the inputs
    that set them.

@@ -1050,6 +1050,13 @@ A case's `work` names, per work field, where its value comes from
   `<relpath>:<line>`; every global load of T located on a matching line is an anchor (DSL
   4.4.2: by line number only), and the field becomes the load's element index. A `where`
   that matches no line is a case error.
+* **Get anchor** (`[{"get": "text", "word": n}]`, CuTe only; a list may mix load and get
+  entries): every shared-memory read (`ld.shared*`) on a line `get` matches is an anchor,
+  and the field becomes word `n` of what it reads, its n-th destination register: in the
+  translation with handoff channels, the variable the read's `handoff_get` binds ("Handoffs"),
+  the value the putter recorded (a scheduler's relayed work record: its batch index, say).
+  Before that translation the word is data, a data root, so the channels are looked for; a
+  word the read does not have is a case error.
 
 Gating: TLX emits a `work` event in each region that defines every field, after the last
 definition; a role that never defines some field gets none, and no region defining all of
