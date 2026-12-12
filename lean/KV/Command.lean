@@ -9,14 +9,18 @@ LICENSE file in the root directory of this source tree.
 One evaluation per input. `#lkv_check kernel input s₁ … sₙ` (frontend/emit_lean.py writes one per
 input) evaluates `kernel` on `input` once and decides every spec `sᵢ` from that evaluation:
 
-1. it compiles and runs `checkAll [s₁, …, sₙ] 0 kernel input` (one `eval`, then the report and
-   the decision `decide (Holds sᵢ kernel input)` of every spec from the same run, computing the
-   analyses they share, e.g. the run's barrier ledgers, once for all of them: `Shared`,
-   `checkAll_snd`) and prints the report (`Report.render`, as `#eval KV.runCase` prints it);
-2. it adds the axiom `(checkAll [s₁, …, sₙ] 0 kernel input).2 = [b₁, …, bₙ]`, the decisions
-   as the compiled evaluator computed them. This is the trust of `native_decide`, which in Lean
-   4.34 evaluates its decision with `evalConst` and adds the axiom `e = true` (Lean.Meta.Native):
-   here the evaluated term is a list of decisions instead of one;
+1. it compiles and runs `checkAllKeep [s₁, …, sₙ] 0 kernel input`: `checkAll`'s report and
+   decisions (one `eval`, then the report and the decision `decide (Holds sᵢ kernel input)` of
+   every spec from the same run, computing the analyses they share, e.g. the run's barrier
+   ledgers, once for all of them: `Shared`, `checkAll_snd`) with that run and its analyses,
+   which a dedicated task then lets go of (freeing them took a third of a large check; the
+   next check waits for that task before it evaluates, `pendingFree`). It prints the report
+   (`Report.render`, as `#eval KV.runCase` prints it);
+2. it adds the axiom `(checkAllKeep [s₁, …, sₙ] 0 kernel input).1.2 = [b₁, …, bₙ]` (that is,
+   `(checkAll …).2`), the decisions as the compiled evaluator computed them. This is the trust
+   of `native_decide`, which in Lean 4.34 evaluates its decision with `evalConst` and adds the
+   axiom `e = true` (Lean.Meta.Native): here the evaluated term is a list of decisions instead
+   of one;
 3. per spec it adds a theorem, `KV.Holds sᵢ kernel input` if `bᵢ`, else
    `¬ KV.Holds sᵢ kernel input`, proved from the axiom by `holds_of_verdicts` /
    `not_holds_of_verdicts` (the kernel checks it; nothing is evaluated again), named as the
@@ -43,18 +47,24 @@ namespace KV
 def verdicts (ss : List SpecId) (k : Kernel) (i : Input) : List Bool :=
   ss.map fun s => decide (Holds s k i)
 
-/-- One evaluation of `k` on `i`: the report of the specs `ss` (`kind` 0 the P0 report, 1 the P1
-report, 2 the P0-6 report) and their decisions, both from the same run and its shared analyses
-(`Shared`: barrier ledgers, P1 ledgers, P0-1's, P0-3's and P0-5's decisions, P0-6's and P0-7's
-analyses, the P1 pair searches). -/
-def checkAll (ss : List SpecId) (kind : Nat) (k : Kernel) (i : Input) : Report × List Bool :=
+/-- `checkAll`, with the run and the shared analyses it computed them from (`none` if the
+evaluation failed): `#lkv_check` evaluates this and lets go of them in a thread of its own. -/
+def checkAllKeep (ss : List SpecId) (kind : Nat) (k : Kernel) (i : Input) :
+    (Report × List Bool) × Option (Run × Shared) :=
   match eval k i with
-  | .error e => (report kind ss k i (.error e), ss.map fun _ => false)
+  | .error e => ((report kind ss k i (.error e), ss.map fun _ => false), none)
   | .ok r =>
     let sh := Shared.of r
     match r.handoffError sh.ledgers with
-    | some e => (report.failed ss k i e, ss.map fun _ => false)
-    | none => (report.reportRun kind ss k i r sh, ss.map (·.holdsWith r sh))
+    | some e => ((report.failed ss k i e, ss.map fun _ => false), some (r, sh))
+    | none => ((report.reportRun kind ss k i r sh, ss.map (·.holdsWith r sh)), some (r, sh))
+
+/-- One evaluation of `k` on `i`: the report of the specs `ss` (`kind` 0 the P0 report, 1 the P1
+report, 2 the P0-6 report) and their decisions, both from the same run and its shared analyses
+(`Shared`: barrier ledgers, P1 ledgers, P0-1's, P0-3's and P0-5's decisions, P0-6's and P0-7's
+analyses, the P1 pair searches; `checkAllKeep`). -/
+def checkAll (ss : List SpecId) (kind : Nat) (k : Kernel) (i : Input) : Report × List Bool :=
+  (checkAllKeep ss kind k i).1
 
 theorem decide_runHolds (s : SpecId) (x : Except EvalError Run) :
     decide (RunHolds s x) = (match x with
@@ -75,7 +85,7 @@ theorem checkAll_snd (ss : List SpecId) (kind : Nat) (k : Kernel) (i : Input) :
       | .ok r => r.handoffsShown (Thunk.mk fun _ => r.ledgers) && s.holdsB r
       | .error _ => false := by
     unfold verdicts; exact List.map_congr_left fun s _ => decide_runHolds s (eval k i)
-  rw [e]; unfold checkAll
+  rw [e]; unfold checkAll checkAllKeep
   cases eval k i with
   | error _ => rfl
   | ok r =>
@@ -87,6 +97,11 @@ theorem checkAll_snd (ss : List SpecId) (kind : Nat) (k : Kernel) (i : Input) :
     | none =>
       simp only [Run.handoffsShown, h, Option.isNone_none, Bool.true_and]
       exact List.map_congr_left fun s _ => holdsWith_of s r
+
+/-- `checkAll_snd` as the axiom of `#lkv_check` states it (step 2: about the term it evaluated). -/
+theorem checkAllKeep_snd (ss : List SpecId) (kind : Nat) (k : Kernel) (i : Input) :
+    (checkAllKeep ss kind k i).1.2 = verdicts ss k i :=
+  checkAll_snd ss kind k i
 
 theorem holds_of_verdicts {ss : List SpecId} {k : Kernel} {i : Input} {bs : List Bool}
     (h : verdicts ss k i = bs) (j : Nat) (s : SpecId) (hs : ss[j]? = some s)
@@ -119,11 +134,16 @@ def specListExpr (ss : List SpecId) : Lean.Expr :=
   ss.foldr (fun s acc => mkApp3 (mkConst ``List.cons [Level.zero]) (mkConst ``SpecId) s.expr acc)
     (mkApp (mkConst ``List.nil [Level.zero]) (mkConst ``SpecId))
 
-unsafe def evalCheckUnsafe (n : Name) : CoreM (Report × List Bool) :=
-  evalConst (Report × List Bool) n
+/-- The task freeing the previous `#lkv_check`'s run and analyses, while it may still run: the
+next check waits for it before it evaluates, so that at most one free runs, never beside an
+evaluation (`lkvCheck`). -/
+initialize pendingFree : IO.Ref (Option (Task (Except IO.Error Unit))) ← IO.mkRef none
+
+unsafe def evalCheckUnsafe (n : Name) : CoreM ((Report × List Bool) × Option (Run × Shared)) :=
+  evalConst ((Report × List Bool) × Option (Run × Shared)) n
 
 @[implemented_by evalCheckUnsafe]
-opaque evalCheck (n : Name) : CoreM (Report × List Bool)
+opaque evalCheck (n : Name) : CoreM ((Report × List Bool) × Option (Run × Shared))
 
 /-- Steps 1-4 of the module doc. -/
 def lkvCheck (kind : Nat) (kId iId : Syntax) (specIds : Array Syntax) : CommandElabM Unit := do
@@ -140,27 +160,40 @@ def lkvCheck (kind : Nat) (kId iId : Syntax) (specIds : Array Syntax) : CommandE
     let p1E := mkNatLit kind
     let reportE := mkConst ``Report
     let boolsE := mkApp (mkConst ``List [Level.zero]) (mkConst ``Bool)
-    let e := mkApp4 (mkConst ``checkAll) ssE p1E kE iE
+    let pairE := mkApp2 (mkConst ``Prod [Level.zero, Level.zero]) reportE boolsE
+    let keptE := mkApp (mkConst ``Option [Level.zero])
+      (mkApp2 (mkConst ``Prod [Level.zero, Level.zero]) (mkConst ``Run) (mkConst ``Shared))
+    let e := mkApp4 (mkConst ``checkAllKeep) ssE p1E kE iE
     let noAsync (o : Options) : Options := Elab.async.set o false
     -- 1. one evaluation, as `native_decide` runs its decision (Lean.Meta.Native.nativeEqTrue)
     let (rep, bs) ← withoutModifyingEnv do
       let aux ← mkAuxDeclName `_lkv_check
       let decl := Declaration.defnDecl {
-        name := aux, levelParams := [], type := mkApp2 (mkConst ``Prod [Level.zero, Level.zero]) reportE boolsE,
+        name := aux, levelParams := [], type := mkApp2 (mkConst ``Prod [Level.zero, Level.zero]) pairE keptE,
         value := e, hints := .abbrev, safety := .safe }
       modifyEnv (markMeta · aux)
       withOptions noAsync do
       withOptions (Compiler.compiler.postponeCompile.set · false) do
       withOptions (Compiler.compiler.relaxedMetaCheck.set · true) do
         addAndCompile decl
-      evalCheck aux
+      -- the previous check's free ends before this evaluation allocates
+      if let some t ← pendingFree.get then
+        let _ ← IO.wait t
+        pendingFree.set none
+      let (res, kept) ← evalCheck aux
+      -- the run and its analyses are let go of in a thread of their own: on a large kernel,
+      -- freeing their objects one by one took a third of the check. The task is kept until the
+      -- next check waits for it (the process does not wait for it at its end).
+      pendingFree.set (some (← IO.asTask (prio := .dedicated) (Runtime.hold kept)))
+      pure res
     logInfo m!"{rep.render}"
     if bs.length != ss.length then
       throwError "#lkv_check: {bs.length} decisions for {ss.length} specs"
     -- 2. the axiom: the decisions the compiled evaluator computed
     let bsE := toExpr bs
     let axName := iName ++ `_lkv_native_ax
-    let sndE := mkApp3 (mkConst ``Prod.snd [Level.zero, Level.zero]) reportE boolsE e
+    let sndE := mkApp3 (mkConst ``Prod.snd [Level.zero, Level.zero]) reportE boolsE
+      (mkApp3 (mkConst ``Prod.fst [Level.zero, Level.zero]) pairE keptE e)
     withOptions noAsync <| addDecl (.axiomDecl {
       name := axName, levelParams := [], isUnsafe := false,
       type := mkApp3 (mkConst ``Eq [Level.one]) boolsE sndE bsE })
@@ -168,7 +201,7 @@ def lkvCheck (kind : Nat) (kId iId : Syntax) (specIds : Array Syntax) : CommandE
     let vE := mkApp3 (mkConst ``verdicts) ssE kE iE
     let h0Name := iName ++ `_lkv_verdicts
     let h0 := mkAppN (mkConst ``Eq.trans [Level.one]) #[boolsE, vE, sndE, bsE,
-      mkAppN (mkConst ``Eq.symm [Level.one]) #[boolsE, sndE, vE, mkAppN (mkConst ``checkAll_snd) #[ssE, p1E, kE, iE]],
+      mkAppN (mkConst ``Eq.symm [Level.one]) #[boolsE, sndE, vE, mkAppN (mkConst ``checkAllKeep_snd) #[ssE, p1E, kE, iE]],
       mkConst axName]
     withOptions noAsync <| addDecl (.thmDecl {
       name := h0Name, levelParams := [], type := mkApp3 (mkConst ``Eq [Level.one]) boolsE vE bsE, value := h0 })
