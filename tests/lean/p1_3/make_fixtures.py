@@ -29,7 +29,9 @@ before a TMA load into its bytes (`timed`); a landing and a store source without
 with the `misses` the frontend gives them (`misses`); a Triton TMA block of two messages whose
 one tma_load follows both landings, or a later landing that names no slot (`block_messages`);
 a 2-CTA response that a split consumer releases from one thread after a named barrier of its
-two roles (`named_release`: exact, none, not exact);
+two roles (`named_release`: exact, none, not exact); a response each CTA of a cluster arms for
+itself and rank 0 relays to both, as TLX's CLC with clusters (`clc_relay`: one round, three
+rounds fenced, unfenced, without the wait for the readers' releases);
 a slot whose mbarrier is initialized again after its inval per tile (`reinit_slot`);
 a copy into the peer CTA (`peer_copy`); three CTAs exchanging partial sums through a ring of
 two receive slots, whose reuse only the landings' phases order (`peer_rounds`: fenced,
@@ -46,6 +48,7 @@ from kirgen import (  # noqa: E402
     arrive,
     b,
     c,
+    cmp,
     ev,
     for_,
     if_,
@@ -660,6 +663,54 @@ def peer_rounds():
                   barriers=(("full", 1, 2),))  # fmt: skip
 
 
+# ------------------------------------------------- a response each CTA arms for itself
+
+
+def clc_relay():
+    """A 2-CTA cluster relaying a 16-byte response each round, as TLX's CLC with clusters does
+    (`multicast`'s producer arms both CTAs' slots; here each CTA arms its own). Role arm (1 warp)
+    of each CTA, per round i of T: in rank 0, waits `empty` (count 4: one lane of both roles of
+    both CTAs each round); expects 16 bytes on and arrives on its own `full`; in rank 0, issues
+    the response into [0, 16) of both CTAs (landings naming each CTA's `full`); then, as role
+    cons (1 warp) of each CTA: waits its `full`, every lane reads [0, 16), a proxy fence, a warp
+    sync, and lane 0 arrives on rank 0's `empty`. Rank 1's arm re-arms without waiting for rank
+    0, so its arrivals on `full` do not order its next release after rank 0's wait: only the
+    bytes of rank 1's `full` do (each phase needs the next response, issued after the wait;
+    Ledger.lean module doc, "Bytes carry order"), and with them the landing of round i + 1 after
+    rank 1's reads of round i. MODE: 0 as above (PASS); 1 no fence in the readers (F1 from round
+    2 on); 2 rank 0 issues each response without waiting `empty` (round i + 1's may overwrite
+    round i's before its reads: F2)."""
+    f = "clc_relay.py"
+    i = var("i")
+    rank0 = cmp("eq", b("urem", {"e": "pid", "axis": 0, "w": 32}, c(2)), c(0))
+    consume = [
+        wait("full", b("and", i, c(1)), f"{f}:8"),
+        ev("smem_read", f"{f}:9", sym=SYM, offsets=splat(c(0), 32), bytes=16),
+        when(mode_is(0, 2), [fence(f"{f}:10")], f"{f}:10"),
+        ev("warp_sync", f"{f}:11"),
+        {**arrive("empty", f"{f}:12"), "cta": c(0)},
+    ]
+    arm = [
+        when(b("and", rank0, mode_is(0, 1), 1), [wait("empty", prod_parity(i), f"{f}:3")], f"{f}:3"),
+        ev("expect_tx", f"{f}:4", bar="full", idx=c(0), bytes=c(16)),
+        arrive("full", f"{f}:4"),
+        when(rank0, [landing(c(0), 16, f"{f}:5", cta=c(0)), landing(c(0), 16, f"{f}:5", cta=c(1))]
+             + [ev("complete_tx", f"{f}:5", bar="full", idx=c(0), bytes=c(16), cta=c(d)) for d in (0, 1)],
+             f"{f}:5"),
+    ] + consume  # fmt: skip
+    T = var("T")
+    roles = [role("arm", 1, [for_("i", c(0), T, arm, f"{f}:2")]),
+             role("cons", 1, [for_("i", c(0), T, consume, f"{f}:7")])]  # fmt: skip
+    inputs = [
+        inp("one_round", grid=2, MODE=0, T=1),
+        inp("fenced_3", grid=2, MODE=0, T=3),
+        inp("unfenced_3", grid=2, MODE=1, T=3),
+        inp("no_wait_3", grid=2, MODE=2, T=3),
+    ]
+    return kernel("clc_relay", roles, inputs, ("MODE", "T"), grid=2, cluster=[2, 1, 1],
+                  barriers=(("full", 1), ("empty", 4)))  # fmt: skip
+
+
 # ------------------------------------------------------------- a block of messages
 
 
@@ -807,7 +858,7 @@ def reinit_slot():
 def fixtures():
     ks = (slot_reuse(), write_store(), multicast(), remote_read(), lane_identity(), blocked(),
           timed(), misses(), peer_copy(), peer_rounds(), block_messages(), named_release(), reinit_slot(),
-          elected_release(), elected_release(2))  # fmt: skip
+          elected_release(), elected_release(2), clc_relay())  # fmt: skip
     return {k["kernel"]: k for k in ks}
 
 

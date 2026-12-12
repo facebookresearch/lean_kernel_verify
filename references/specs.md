@@ -1080,7 +1080,8 @@ arrive of it is `per_warp`) or that arrive event carries the KIR's `every` (kir.
 of a role the KIR gives per thread arrives; `StoreReuse.everyAt`, as P1-3), and the phase
 needs every arrival of the role that may
 precede the wait's return (`may`, its arrivals before `returnCuts`' cut, from which
-every event surely follows the return: no slack; also on a slot the role arrives on
+every event surely follows the return, the cuts also using the bytes a phase needs,
+`Ledger.lean` "Bytes carry order": no slack; also on a slot the role arrives on
 alone): then all of those arrivals happened, each event's from every thread, so every
 thread issued the last of them and passed what precedes it, its own `wait_group`
 included. Otherwise the KIR does not say which threads issued the arrivals. A named
@@ -1286,7 +1287,11 @@ same CTA's shared memory (an `smem_write` with `proxy` `"async"`, A's landing; o
   phase completed only after every landing put in it landed. E.g. CTAs exchanging partial
   sums through a ring of receive slots, where a peer may already have copied a later round
   into another slot, so the bytes the waits see do not tell which copies landed
-  (`tests/lean/p1_3` `peer_rounds`). A role passes its k-th bar.sync of an exact named
+  (`tests/lean/p1_3` `peer_rounds`). A role passes an mbarrier wait there only while the
+  arrivals and the bytes of the loads and landings before the cuts can complete its phase
+  ("Bytes carry order": a CTA that re-arms its own slot for a peer's multicast, TLX's
+  `clc_producer` outside rank 0, runs no further than the responses it waits for). A role
+  passes its k-th bar.sync of an exact named
   barrier there only once every participant reached its own k-th bar.sync (a role released by
   another role's thread after their common bar.sync, TLX's `clc_consumer`, cannot fall a
   phase behind its releaser). A landing of a multicast load names the slot of

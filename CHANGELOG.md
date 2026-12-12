@@ -1234,3 +1234,10 @@ First public release.
   undecided); a peer that issues later rounds' copies before its waits keeps the race (the
   attribution does not hold; `tests/lean/p1_3` `peer_rounds`, `tests/lean/p1_2`
   `lander_handoff`).
+- P1-2, P1-3: the arrivals that may precede a wait's return (the closures' `may`) and P1-3's
+  landing test (`ProxyFence.returnCutsLeast`) also use the bytes a phase needs ("Bytes carry
+  order", so far only for the landers' floors): a CTA that re-arms its own slot for a peer's
+  multicast, as TLX's cluster launch control outside rank 0, runs no further than the
+  responses it waits for. Its readers' releases of the previous response, and so the reads,
+  now order the next try_cancel's landing, and the rank-0 CTA's own responses are shown
+  landed before its reads; both were not decided (`tests/lean/p1_3` `clc_relay`).

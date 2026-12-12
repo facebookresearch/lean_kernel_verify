@@ -255,11 +255,13 @@ def namedOf (croles : Array RoleTrace) (nr : Nat) : Array NamedSlot × Array (Ar
   return (named, nwaits)
 
 /-- Per role, its mbarrier waits at the phase bounds `mbar` with the arrivals that may precede
-their returns (`mayBeforeReturn`, also on the slots `keep` names), merged with its bar.sync
-waits `nwaits`, in program order. -/
+their returns (`mayBeforeReturn`, also on the slots `keep` names; `known`: those the ledger
+kept, `keptMay`, where it kept them), merged with its bar.sync waits `nwaits`, in program
+order. -/
 def mergedWaits (L : Array SlotLedger) (sizes : Array Nat) (nwaits : Array (Array PWait))
-    (mbar : Array (Array WaitPos)) (keep : SlotLedger → Bool := fun _ => false) : Array (Array PWait) :=
-  let may := mayBeforeReturn L mbar sizes (keep := keep)
+    (mbar : Array (Array WaitPos)) (keep : SlotLedger → Bool := fun _ => false)
+    (known : Option (Nat → Nat → Array Int) := none) : Array (Array PWait) :=
+  let may := mayBeforeReturn L mbar sizes (keep := keep) (known := known)
   (Array.range sizes.size).map fun r =>
     let mine : Array (Array Int) := may[r]!
     ((mbar[r]!.zipIdx.map fun (xi : WaitPos × Nat) =>

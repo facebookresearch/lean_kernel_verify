@@ -71,3 +71,7 @@ elected_release not_every_3                PASS
 elected_release_2w every_3                 PASS
 elected_release_2w not_every_3             UNDECIDED
 elected_release_2w one_warp_3              UNDECIDED
+clc_relay       one_round                  PASS
+clc_relay       fenced_3                   PASS
+clc_relay       unfenced_3                 FAIL
+clc_relay       no_wait_3                  FAIL
