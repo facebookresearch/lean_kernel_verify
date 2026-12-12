@@ -891,8 +891,9 @@ structure Ctx where
   prof : Bool := false
   /-- Evaluate the lane loops of tensor expressions and masks with the reference loops their
   fast versions replace (`mapBinRef`, the zipped comparison, `bcastDataRef`, the zipped filter),
-  and a global access's offsets and mask lane by lane (not `affineOffsets`, `maskBox`):
-  KV/SelfCheck.lean compares the two runs; no verdict uses this. -/
+  a global access's offsets and mask lane by lane (not `affineOffsets`, `maskBox`), and every
+  scalar expression with `evalExpr` (not `evalPure`): KV/SelfCheck.lean compares the two runs; no
+  verdict uses this. -/
   ref : Bool := false
   /-- Record no `overflow` events: the scalar operand of a `splat` none of whose lanes an
   access uses (`evalTExprC`). -/
@@ -1210,9 +1211,81 @@ def evalExprs (loc : Loc) : List Expr → M (List Val)
   | e :: es => return (← evalExpr loc e) :: (← evalExprs loc es)
 end
 
-def evalInt (loc : Loc) (e : Expr) : M Int := return (← evalExpr loc e).int
+/-! ## Scalar fast path
 
-def evalCond (loc : Loc) (e : Expr) : M Bool := return (← asW loc (← evalExpr loc e) 1) = 1
+Most of a role's evaluation is scalar expressions, a few nodes each: its `let`s and the operands
+of its events, many of them in loops over threads. `evalExpr` passes the state through every
+node and returns a new result object from each. `evalPure` computes the same values without the
+monad, for the nodes on which `evalExpr` has no effect; `evalExprP` uses it where it applies and
+`evalExpr` elsewhere. -/
+
+/-- `evalExpr loc e`'s value where evaluating `e` has no effect: `e` made of constants, variables
+bound in `env`, program ids and grid extents (on the device), and arithmetic, comparison, select,
+extension and truncation nodes with the widths `evalExpr` requires, no division by zero, no wrap
+or lossy truncation that `evalExpr` reports (an address node outside `Ctx.quiet`), and no
+comparison that may record a ticket's operand (KIR change 38); else `none`. -/
+def evalPure (c : Ctx) (env : Std.HashMap String Val) : Expr → Option Val
+  | .const v w => some ⟨w, BV.ofInt w v⟩
+  | .var x w => match env[x]? with
+    | some v => if v.w = w then some v else none
+    | none => none
+  | .pid a w => if c.device then some ⟨w, BV.ofNat w (axisOf c.pid a)⟩ else none
+  | .nprog a w => if c.device then some ⟨w, BV.ofNat w (axisOf c.host.grid a)⟩ else none
+  | .bin o a b w addr =>
+    match evalPure c env a, evalPure c env b with
+    | some x, some y =>
+      if hx : x.w = w then
+        if hy : y.w = w then
+          let x' : BitVec w := hx ▸ x.bv
+          let y' : BitVec w := hy ▸ y.bv
+          match binBV o x' y' with
+          | some r => if addr.on && !c.quiet && wraps o x' y' r then none else some ⟨w, r⟩
+          | none => none
+        else none
+      else none
+    | _, _ => none
+  | .cmp o a b w =>
+    if w != 1 then none
+    else if !c.host.ticketAlias.isEmpty && (match o with | .eq | .ne => true | _ => false) then none
+    else match evalPure c env a, evalPure c env b with
+      | some x, some y => if h : y.w = x.w then some ⟨1, ofBool (cmpBV o x.bv (h ▸ y.bv))⟩ else none
+      | _, _ => none
+  | .select cnd a b w =>
+    match evalPure c env cnd with
+    | some k =>
+      if h : k.w = 1 then
+        let x := if (h ▸ k.bv : BitVec 1) = 1 then evalPure c env a else evalPure c env b
+        match x with
+        | some x => if x.w = w then some x else none
+        | none => none
+      else none
+    | none => none
+  | .ext signed a w =>
+    match evalPure c env a with
+    | some x => if x.w < w then some ⟨w, if signed then BV.signExtend w x.bv else x.bv.setWidth w⟩ else none
+    | none => none
+  | .trunc a w addr =>
+    match evalPure c env a with
+    | some x =>
+      if w < x.w then
+        let r := BV.trunc w x.bv
+        if addr.on && !c.quiet && truncLoses x.bv r then none else some ⟨w, r⟩
+      else none
+    | none => none
+  | .load .. => none
+
+/-- `evalExpr loc e`, through `evalPure` where that has a value; not under `Ctx.prof` (whose
+counts it would skip) nor `Ctx.ref` (KV/SelfCheck.lean compares the two). -/
+def evalExprP (loc : Loc) (e : Expr) : M Val := do
+  let c ← read
+  if c.prof || c.ref then return ← evalExpr loc e
+  match evalPure c (← get).env e with
+  | some v => pure v
+  | none => evalExpr loc e
+
+def evalInt (loc : Loc) (e : Expr) : M Int := return (← evalExprP loc e).int
+
+def evalCond (loc : Loc) (e : Expr) : M Bool := return (← asW loc (← evalExprP loc e) 1) = 1
 
 /-- Elementwise `o`; also returns operands and result of the first lane that wraps (if `addr`). -/
 def mapBinRef {w : Nat} (o : BinOp) (addr : Bool) (xs ys : Array (BitVec w)) :
@@ -1350,8 +1423,8 @@ def evalTExprC (loc : Loc) (care : Option (Array Bool)) : TExpr → M TVal
     pure ⟨w, shape, (Array.range (e - s).toNat).map fun i => BV.ofInt w (s + Int.ofNat i)⟩
   | .splat a shape w => do
     let v ← if care.any (fun c => !c.any id) then
-        withReader (fun c => { c with quiet := true }) (evalExpr loc a)
-      else evalExpr loc a
+        withReader (fun c => { c with quiet := true }) (evalExprP loc a)
+      else evalExprP loc a
     let b ← asW loc v w
     pure ⟨w, shape, Array.replicate (numel shape) b⟩
   | .bcast a axis shape w => do
@@ -1625,7 +1698,7 @@ soon as a node's lanes may leave its width's signed range (`Aff.fits`), where a 
 def affEval (loc : Loc) (quiet : Bool) : TExpr → M (Option Aff)
   | .range s _ shape w => pure (ok { base := s, coefs := #[1], shape := shape.toArray } w)
   | .splat a shape w => do
-    let v ← if quiet then withReader (fun c => { c with quiet := true }) (evalExpr loc a) else evalExpr loc a
+    let v ← if quiet then withReader (fun c => { c with quiet := true }) (evalExprP loc a) else evalExprP loc a
     let b ← asW loc v w
     pure (ok { base := bvInt b, coefs := Array.replicate shape.length 0, shape := shape.toArray } w)
   | .full v shape w => pure (ok { base := v, coefs := Array.replicate shape.length 0, shape := shape.toArray } w)
@@ -2240,7 +2313,7 @@ def execStmt : Stmt → M Unit
       tryCatch (do setVar x (← evalExpr loc e)) fun err => do
         unless err.poisoned do throw err
         modify fun st => { st with env := st.env.erase x, poison := st.poison.insert x err.msg }
-    else setVar x (← evalExpr loc e)
+    else setVar x (← evalExprP loc e)
   | .«for» x lb ub step body loc => do
     let (l, ui, si) ← profiled loc do
       let l ← evalExpr loc lb
