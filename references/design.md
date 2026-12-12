@@ -341,7 +341,9 @@ with a bi-directional `fence.proxy.async` of the right scope on a happens-before
 between them (P1-2's happens-before, `StoreReuse.Core`, plus the arrives a KIR `every`
 marks as every thread's). A generic write before a bulk store needs the fence (P1-3); a
 store's read before the write, or a pair unordered both ways, stays P1-2's. The Prop is
-stated over the bucketed pair search (`ProxyFence.pairs`), argued and tested as P1-2's
+stated over the bucketed pair search (`ProxyFence.pairs`: per (CTA, symbol), role and block
+of the symbol's async bytes, so an async access reads the blocks of its own bytes and takes a
+pair in the block where the two byte hulls first meet), argued and tested as P1-2's
 (trust item 10). FAIL F1 (unfenced: the generic access happens before, no fence on any
 path even in the lockstep reading) and F2 (a landing whose load the KIR names and a generic
 access unordered both ways even there); undecided U1 (only the lockstep reading orders), U2 (a

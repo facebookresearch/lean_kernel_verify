@@ -585,6 +585,22 @@ def landCut (C : Ctx) (r : Nat) (shown : Array (Nat × Nat)) : Option Nat := Id.
       best := some (match best with | some b => min b k | none => k)
   return best.map fun k => if k == 0 then 0 else (C.waits[r]!)[k - 1]!.1
 
+/-- The generic accesses of one (CTA, symbol) and role, in program order: their index in
+`C.gens`, their position and their byte hull, each in an array of its own. The inner loop of
+the search reads them as scalars, where one array of tuples costs a heap object per access
+(a cluster of a large kernel holds millions of them). -/
+structure GenRun where
+  idx : Array Nat := #[]
+  pos : Array Nat := #[]
+  lo : Array Int := #[]
+  hi : Array Int := #[]
+  deriving Inhabited
+
+def GenRun.push (g : GenRun) (j p : Nat) (lo hi : Int) : GenRun :=
+  { idx := g.idx.push j, pos := g.pos.push p, lo := g.lo.push lo, hi := g.hi.push hi }
+
+def GenRun.size (g : GenRun) : Nat := g.pos.size
+
 /-- The conflicting pairs not ordered in the sound reading, (generic access, async access,
 kind), by async access then generic access: those `classify` gives a kind (the reference
 search tries every pair, `KV.SelfCheck.proxyPairsRef`). Per async access `a` and role `r`, the
@@ -601,49 +617,90 @@ access of the symbol (all tiles) for every async access. -/
 def pairs (C : Ctx) : Array (Nat × Nat × PairKind) := Id.run do
   if C.gens.isEmpty || C.asys.isEmpty then return #[]
   let n := C.roles.size
-  -- the generic accesses by (CTA, symbol), per role in program order: (index, position, hull);
-  -- those that land later (`timed`) also on their own
+  -- The (CTA, symbol) of the async accesses, with the bytes they touch as `blocks` blocks of
+  -- the hull of each key's accesses: a generic access of another key, or outside every block
+  -- of its key, overlaps no async access of the cluster, so it enters no bucket below (the
+  -- search would drop it at its byte test; a kernel's generic accesses outnumber its async
+  -- ones by orders of magnitude).
+  let blocks := 64
   let mut keys : Array (Nat × String) := #[]
-  let mut buckets : Array (Array (Array (Nat × Nat × Int × Int))) := #[]
-  let mut timed : Array (Array (Array (Nat × Nat × Int × Int))) := #[]
+  let mut at_ : Std.HashMap (Nat × String) Nat := {}
+  let mut span : Array (Int × Int) := #[]
+  for a in C.asys do
+    let (lo, hi) := hull a.ranges
+    match at_[(a.cta, a.sym)]? with
+    | some b => span := span.modify b fun (x, y) => (min x lo, max y hi)
+    | none =>
+      at_ := at_.insert (a.cta, a.sym) keys.size
+      keys := keys.push (a.cta, a.sym)
+      span := span.push (lo, hi)
+  let blockOf (b : Nat) (x : Int) : Nat :=
+    let (lo, hi) := span[b]!
+    if hi ≤ lo then 0 else min (blocks - 1) (((max 0 (x - lo)) * blocks / (hi - lo)).toNat)
+  let mut mask : Array UInt64 := Array.replicate keys.size 0
+  for a in C.asys do
+    let b := at_[(a.cta, a.sym)]!
+    for (lo, hi) in a.ranges do
+      if lo < hi then
+        for g in [blockOf b lo : blockOf b (hi - 1) + 1] do
+          mask := mask.modify b (· ||| (1 <<< (UInt64.ofNat g)))
+  -- The generic accesses by (CTA, symbol), role and block of the bytes they touch, in program
+  -- order (index, position, hull); those that land later (`timed`) also on their own. An async
+  -- access reads only the blocks of its own bytes, where a role's accesses to a symbol are one
+  -- list in program order and almost all of them lie outside the bytes of a given async access.
+  let slot (b r blk : Nat) : Nat := (b * n + r) * blocks + blk
+  let mut buckets : Array GenRun := Array.replicate (keys.size * n * blocks) {}
+  let mut timed : Array GenRun := Array.replicate (keys.size * n * blocks) {}
   for (g, j) in C.gens.zipIdx do
+    let some b := at_[(g.cta, g.sym)]? | continue
     let (lo, hi) := hull g.ranges
-    let b ← match keys.findIdx? (· == (g.cta, g.sym)) with
-      | some b => pure b
-      | none =>
-        keys := keys.push (g.cta, g.sym)
-        buckets := buckets.push (Array.replicate n #[])
-        timed := timed.push (Array.replicate n #[])
-        pure (keys.size - 1)
-    buckets := buckets.modify b fun rs => rs.modify g.role (·.push (j, g.pos, lo, hi))
-    if g.timed then
-      timed := timed.modify b fun rs => rs.modify g.role (·.push (j, g.pos, lo, hi))
+    let (slo, shi) := span[b]!
+    if hi ≤ slo || shi ≤ lo then continue
+    let m := mask[b]!
+    let gl := blockOf b (max lo slo)
+    let gh := blockOf b (min hi shi - 1)
+    if (m >>> (UInt64.ofNat gl)) &&& ((1 <<< (UInt64.ofNat (gh - gl + 1))) - 1) == 0 && gh - gl + 1 < 64 then continue
+    for blk in [gl:gh + 1] do
+      buckets := buckets.modify (slot b g.role blk) (·.push j g.pos lo hi)
+      if g.timed then
+        timed := timed.modify (slot b g.role blk) (·.push j g.pos lo hi)
   let mut out : Array (Nat × Nat × PairKind) := #[]
   for (a, i) in C.asys.zipIdx do
-    let some b := keys.findIdx? (· == (a.cta, a.sym)) | continue
+    let some b := at_[(a.cta, a.sym)]? | continue
     let (alo, ahi) := hull a.ranges
     let load := landingLoadOf C a
     let ba := C.before C.sound a.role a.pos
     let shown := a.shown
+    let (sl, sh) := span[b]!
+    let al := blockOf b (max alo sl)
+    let ah := blockOf b (min ahi sh - 1)
     let mut found : Array (Nat × Nat × PairKind) := #[]
     for r in [0:n] do
-      let gs := buckets[b]![r]!
-      if gs.isEmpty then continue
       let lo := fenceCut C ba r a.cta
       let hi := if a.landing then (landCut C r shown).getD (C.sizes[r]! + 1)
         else if r == a.role then max ba.all[r]! a.pos else ba.all[r]!
-      -- below the fence cut only the accesses that land later (a landing's pairs), then the window
-      let ts := if a.landing then timed[b]![r]! else #[]
-      let nt := searchFirst ts fun (_, p, _, _) => p ≥ lo
-      let start := searchFirst gs fun (_, p, _, _) => p ≥ lo
-      for k in [0:nt + (gs.size - start)] do
-        let (j, p, glo, ghi) := if k < nt then ts[k]! else gs[start + (k - nt)]!
-        if p ≥ hi then break
-        if max glo alo ≥ min ghi ahi then continue
-        let g := C.gens[j]!
-        if !conflicts g a then continue
-        if let some kd := classifyRest C g a load then
-          found := found.push (j, i, kd)
+      for blk in [al:ah + 1] do
+        let gs := buckets[slot b r blk]!
+        if gs.size == 0 then continue
+        -- below the fence cut only the accesses that land later (a landing's pairs), then the window
+        let ts := if a.landing then timed[slot b r blk]! else {}
+        let nt := searchFirst ts.pos (· ≥ lo)
+        let start := searchFirst gs.pos (· ≥ lo)
+        for k in [0:nt + (gs.size - start)] do
+          let early := k < nt
+          let u := if early then k else start + (k - nt)
+          let p := if early then ts.pos[u]! else gs.pos[u]!
+          if p ≥ hi then break
+          let glo := if early then ts.lo[u]! else gs.lo[u]!
+          let ghi := if early then ts.hi[u]! else gs.hi[u]!
+          if max glo alo ≥ min ghi ahi then continue
+          -- the pair is this block's if the first byte where the two hulls meet is in it
+          if blockOf b (max glo alo) != blk then continue
+          let j := if early then ts.idx[u]! else gs.idx[u]!
+          let g := C.gens[j]!
+          if !conflicts g a then continue
+          if let some kd := classifyRest C g a load then
+            found := found.push (j, i, kd)
     out := out ++ found.qsort fun x y => x.1 < y.1
   return out
 

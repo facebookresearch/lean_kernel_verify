@@ -428,7 +428,11 @@ First public release.
   mostly N1 notes); the pair lines group through a hash map (`groupPairsWith`); P1-3's
   landing waits get their cuts from below per role in one least-fixpoint chain
   (`returnCutsLeastChain`), the clusters' contexts in parallel. The self-check compares the
-  landing waits with one `returnCutsLeast` per wait (`withShown` with `ref`).
+  landing waits with one `returnCutsLeast` per wait (`withShown` with `ref`). P1-3's pair
+  search keeps a role's generic accesses to a symbol per block of the bytes they touch and
+  reads only the blocks of the async access's own bytes, and keeps their indices, positions
+  and byte hulls in arrays of scalars (the same kernel has 15M generic accesses per cluster
+  against 27K async ones).
 - Lean: P0-1's decision computes a tensor's span and the work item's segment once per
   access instead of once per lane (`Bounds.eventOkB_eq`); P1-1's and P1-2's pair
   searches run per CTA or cluster in parallel and serve the decision and the report alike
