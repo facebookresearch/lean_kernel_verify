@@ -1677,3 +1677,7 @@ First public release.
   waits with a merge sort (`Array.qsort` is quadratic on a role's slot-by-slot runs). Same
   verdicts and lines; the self-check compares `Handoff.problem` with the reference
   (`problemRef`).
+- `KV.Profile.run` evaluates a kernel with asynchronous handoff puts (KIR change 36) a cluster
+  at a time, its putter roles first, as `evalAllAsync` does (`evalClusterWith`, which both
+  share), where its readers of another CTA's puts stopped at the second CTA, and prints the
+  resident memory after each phase.

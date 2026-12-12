@@ -284,6 +284,22 @@ python3 -I "$T/cursors/enumerate.py" >"$OUT/cursors_enumerate.out" 2>&1 ||
 # verdicts per input against handoff/expected.txt.
 check_fixtures handoff "$OUT/gen/handoff" P0-1 P0-2 P0-3 P0-4 P0-5
 
+# KV.Profile on a kernel with asynchronous handoff puts (async_relay's first input, t3): a
+# cluster at a time, its putters first, every CTA and every phase after the CTA loop.
+python3 -I - "$OUT/gen/handoff/async_relay.kir.json" "$OUT/profile_async.kir.json" <<'PY' || bad "profile: no async_relay fixture"
+import json, sys
+k = json.load(open(sys.argv[1]))
+k["case"]["inputs"] = k["case"]["inputs"][:1]
+json.dump(k, open(sys.argv[2], "w"))
+PY
+rm -f "$OUT/profile_async.log"
+python3 -I "$S/frontend/emit_lean.py" "$OUT/profile_async.kir.json" --profile "$OUT/profile_async.log" \
+  -o "$OUT/profile_async.lean" && "$S/scripts/run_lean_check.sh" "$OUT/profile_async.lean" >"$OUT/profile_async.out" 2>&1 ||
+  bad "profile of async_relay: lean failed (output in $OUT/profile_async.out)"
+grep -q '^PHASE ctas .* (2 of 2) rss=' "$OUT/profile_async.log" && grep -q '^PHASE decide.P0-5 ' "$OUT/profile_async.log" &&
+  ! grep -q '^ERROR' "$OUT/profile_async.log" ||
+  bad "profile of async_relay: not every CTA and phase (log in $OUT/profile_async.log)"
+
 # 8. self-checks
 "$S/scripts/run_lean_check.sh" "$T/fast_paths.lean" >"$OUT/fast_paths.out" 2>&1 || bad "fast_paths.lean (output in $OUT/fast_paths.out)"
 grep -q "error" "$OUT/fast_paths.out" && bad "fast_paths.lean: errors (output in $OUT/fast_paths.out)"

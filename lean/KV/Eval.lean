@@ -2861,16 +2861,10 @@ def ctaRuns (n : Nat) : Array (Nat × Nat) :=
   let size := (n + 15) / 16
   (Array.range ((n + size - 1) / size)).map fun j => (j * size, min n ((j + 1) * size))
 
-/-- `evalAll` for a kernel with asynchronous handoff puts (KIR change 36): per cluster, the
-putter roles (`isPutter`) of every CTA of the cluster run before any other role of it, so that
-an asynchronous put's record exists in the CTA it lands in when that CTA's readers run; the
-handoff records are carried across the cluster's CTAs (slot keys hold their CTA's rank, so the
-records of different CTAs do not mix) and each CTA's relay slots from role to role, as
-`evalCtaWith`; the clusters in parallel, as `evalAll` runs CTAs: in threads of consecutive
-clusters (`ctaRuns`), each on its own copy of the host (`ref`: a task per cluster, on `h`); the
-first error in cluster order (by first CTA), then in run order, stands. -/
-def evalAllAsync (h : Host) (order : List Nat) (isPutter : Nat → Bool) (ref : Bool := false) :
-    Except EvalError (Array CtaTrace) := do
+/-- The CTAs of a kernel with asynchronous handoff puts by cluster (KIR change 36): the clusters'
+coordinates in the order of their first CTA (x-fastest), and each cluster's CTAs (linear
+indexes, ascending). -/
+def clusterCtas (h : Host) : Array (Nat × Nat × Nat) × Std.HashMap (Nat × Nat × Nat) (Array Nat) := Id.run do
   let (gx, gy, gz) := h.grid
   let n := gx * gy * gz
   let mut byCluster : Std.HashMap (Nat × Nat × Nat) (Array Nat) := {}
@@ -2879,32 +2873,56 @@ def evalAllAsync (h : Host) (order : List Nat) (isPutter : Nat → Bool) (ref : 
     let cid := h.clusterOf (h.pidAt ci)
     unless byCluster.contains cid do keys := keys.push cid
     byCluster := byCluster.insert cid ((byCluster.getD cid #[]).push ci)
+  return (keys, byCluster)
+
+/-- The roles of the CTAs `cs` of one cluster of a kernel with asynchronous handoff puts (KIR
+change 36), each run by `run ci ri role records relay`: the putter roles (`isPutter`) of every
+CTA of the cluster before any other role of it, so that an asynchronous put's record exists in
+the CTA it lands in when that CTA's readers run; the handoff records carried across the
+cluster's CTAs (slot keys hold their CTA's rank, so the records of different CTAs do not mix)
+and each CTA's relay slots from role to role, as `evalCtaWith`. -/
+def evalClusterWith {m : Type → Type} [Monad m] (h : Host) (order : List Nat) (isPutter : Nat → Bool)
+    (cs : Array Nat) (run : Nat → Nat → Role → Handoffs → Relay → m RoleRun) :
+    ExceptT EvalError m (Array (Nat × CtaTrace)) := do
   let empty : RoleTrace := { role := 0, events := #[], stopped := false }
-  let runCluster (h : Host) (cs : Array Nat) : Except EvalError (Array (Nat × CtaTrace)) := do
-    let roles := h.kernel.roles.toArray
-    let mut traces : Array (Array RoleTrace) := cs.map fun _ => Array.replicate roles.size empty
-    let mut relays : Array Relay := cs.map fun _ => {}
-    let mut records : Handoffs := {}
-    for pass in [true, false] do
-      for (ci, j) in cs.zipIdx do
-        let pid := h.pidAt ci
-        for ri in order do
-          if isPutter ri != pass then continue
-          if let some role := roles[ri]? then
-            let rr := runRoleRun h pid ri role (h.rankOf pid) records ci relays[j]! (ref := ref)
-            match rr.trace with
-            | .error e =>
-              let named := (traces.zip cs).flatMap fun (ts, c) => ts.map fun t =>
-                (t, s!"cta {pidStr (h.pidAt c)} role {(roles[t.role]?.map (·.name)).getD "?"}")
-              throw (withCertainStop named e)
-            | .ok t =>
-              traces := traces.modify j (·.set! ri t)
-              records := rr.records
-              -- a putter blocked at a take never writes its later slots
-              relays := relays.set! j (if t.blocked then
-                (relayChans false role.body).foldl (fun m c => m.insert (blockedKey c) 1) rr.relay
-                else rr.relay)
-    return cs.zipIdx.map fun (ci, j) => (ci, { pid := h.pidAt ci, roles := traces[j]!, rank := h.rankOf (h.pidAt ci) })
+  let roles := h.kernel.roles.toArray
+  let mut traces : Array (Array RoleTrace) := cs.map fun _ => Array.replicate roles.size empty
+  let mut relays : Array Relay := cs.map fun _ => {}
+  let mut records : Handoffs := {}
+  for pass in [true, false] do
+    for (ci, j) in cs.zipIdx do
+      for ri in order do
+        if isPutter ri != pass then continue
+        if let some role := roles[ri]? then
+          let rr ← (run ci ri role records relays[j]! : m RoleRun)
+          match rr.trace with
+          | .error e =>
+            let named := (traces.zip cs).flatMap fun (ts, c) => ts.map fun t =>
+              (t, s!"cta {pidStr (h.pidAt c)} role {(roles[t.role]?.map (·.name)).getD "?"}")
+            throw (withCertainStop named e)
+          | .ok t =>
+            traces := traces.modify j (·.set! ri t)
+            records := rr.records
+            -- a putter blocked at a take never writes its later slots
+            relays := relays.set! j (if t.blocked then
+              (relayChans false role.body).foldl (fun m c => m.insert (blockedKey c) 1) rr.relay
+              else rr.relay)
+  return cs.zipIdx.map fun (ci, j) => (ci, { pid := h.pidAt ci, roles := traces[j]!, rank := h.rankOf (h.pidAt ci) })
+
+/-- `evalAll` for a kernel with asynchronous handoff puts (KIR change 36): each cluster's roles
+as `evalClusterWith` runs them (`runRoleRun`), the clusters in parallel, as `evalAll` runs CTAs:
+in threads of consecutive clusters (`ctaRuns`), each on its own copy of the host (`ref`: a task
+per cluster, on `h`); the first error in cluster order (by first CTA), then in run order,
+stands. -/
+def evalAllAsync (h : Host) (order : List Nat) (isPutter : Nat → Bool) (ref : Bool := false) :
+    Except EvalError (Array CtaTrace) := do
+  let (gx, gy, gz) := h.grid
+  let n := gx * gy * gz
+  let (keys, byCluster) := clusterCtas h
+  let runCluster (h : Host) (cs : Array Nat) : Except EvalError (Array (Nat × CtaTrace)) :=
+    Id.run (evalClusterWith h order isPutter cs fun ci ri role records relay =>
+      let pid := h.pidAt ci
+      pure (runRoleRun h pid ri role (h.rankOf pid) records ci relay (ref := ref))).run
   -- `ref`: a task per cluster on `h`; else threads of consecutive clusters, each on its own copy
   -- of `h` (`evalAll`'s runs)
   let xs := if ref then parMap (fun cid => runCluster h (byCluster.getD cid #[])) keys
