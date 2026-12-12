@@ -3302,10 +3302,11 @@ def claimStoreProblems (r : Run) : Array (Word × String) := Id.run do
     for t in c.roles do
       for (w, old, _) in t.claimed do
         top := top.insert w (max old (top.getD w old))
+  if top.isEmpty then return #[]
   let mut out := #[]
   for c in r.ctas do
     for t in c.roles do
-      for (e, j) in t.events.zipIdx do
+      for e in t.events, j in [0:t.events.size] do
         let .gsig w _ := e.ev | continue
         let some last := top[w]? | continue
         if out.any (·.1 == w) then continue
