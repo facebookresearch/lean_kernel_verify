@@ -54,16 +54,19 @@ input:
    from every cluster's view and pairs (`StoreReuse.analyze`, `ProxyFence.analyze`);
 
 4. every complete cluster's barrier ledger, P0's and the P1 specs' (`Run.ledgers`,
-   `Run.ledgersP1`), its landing runs one landing each (`RoleSlot.expandTx`), against the
+   `Run.ledgersP1`; their arrivals bisected as scalars, `ArrIx`, in `saturate`, `groupStep` and
+   `mayBeforeReturn`), its landing runs one landing each (`RoleSlot.expandTx`), against the
    ledger computed with the reference helpers and without landing runs (`ledger` with `ref`:
+   `RoleSlot.arrivals` and `creditArrivals` for the arrivals;
    `mayBeforeReturnRef`, one `returnCuts` per wait in sequence; `completedIn` and
    `completedUpTo`, which scan the waits; `arrivalsMayPrecede` with a copy of the cuts per wait
    checked; a closure per landing), slot by slot, and on a slot left not decided the candidate
    phases of its landings (`roundPuts`), landing by landing;
 5. if SPECS has P1-1, P1-2 or P1-3, every complete cluster's closures of that spec, sound and
    lock (`TmemReuse.closures`, `StoreReuse.closures`: `closuresScc`, one value per wait for all
-   roles at once), against those of the reference (`closuresWith` with the spec's saturation,
-   role by role), `thr` as a map (`StoreReuse.Hb.same`: its list order follows the order of the
+   roles at once, P1-2's and P1-3's credits bisecting the arrivals as scalars, `ArrIx`), against
+   those of the reference (`closuresWith` with the spec's saturation, role by role, the credits
+   bisecting `RoleSlot.arrivals`), `thr` as a map (`StoreReuse.Hb.same`: its list order follows the order of the
    credits);
 
 6. on a run with open handoff reads, the first one the barrier ledgers do not show

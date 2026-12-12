@@ -14,6 +14,8 @@ The P1 closures `TmemReuse.closuresScc` against the reference `closuresWith` on 
 The affine form of offsets (`Aff`: its lanes, bounds, `expand` and `bcast`) against the lanes
 one by one and `bcastData`, and boxes of lanes (`Box`, `Aff.restrict`, `monoRange`) against
 every lane.
+The scalar arrivals of the barrier ledgers (`ArrIx`) against `RoleSlot.arrivals`' bisections and
+`creditArrivals`, and `saturate`'s closures with them against those without.
 Also P0-3's interval helpers for the report (lean/KV/Spec/Coverage.lean), which no theorem covers,
 against the sets of integers they stand for: union, cover counts of two or more, intersection,
 difference, membership, runs and the rows of a layout (`IvLayout.rows`, also over its cap).
@@ -183,6 +185,49 @@ def cutsAgree (nr size count seed : Nat) : Bool :=
 #guard (List.range 40).all fun seed => cutsAgree 3 10 6 (seed + 300)
 #guard (List.range 40).all fun seed => cutsAgree 4 12 8 (seed + 400)
 #guard (List.range 40).all fun seed => cutsAgree 2 16 4 (seed + 500)
+
+/-- `slotsOf`'s ledgers with arrive events that bring 1 to 3 arrivals each (the running totals
+recomputed), so that a multi-warp role's partial credit (`creditArrivals`' `every`) takes both
+branches. -/
+def slotsVaried (nr size count seed : Nat) : Array SlotLedger × Array (Array (Nat × Nat × Int)) :=
+  let (Ls, waits) := slotsOf nr size count seed
+  let vary (rs : RoleSlot) : RoleSlot := Id.run do
+    let mut as : Array (Nat × Int) := #[]
+    let mut n : Int := 0
+    for (p, _) in rs.arrivals do
+      n := n + 1 + ((p % 3 : Nat) : Int)
+      as := as.push (p, n)
+    return { rs with arrivals := as }
+  (Ls.map fun l =>
+    let roles := l.roles.map vary
+    { l with roles, arrivals := roles.foldl (fun a rs => a + rs.total) 0 }, waits)
+
+/-- `ArrIx` gives `RoleSlot.arrivedBefore`, `SlotLedger.arrivedBefore` and `creditArrivals`' answers
+on the ledgers of `seed`, for every entry, cut, need, warp count and share; and `saturate`,
+`surelyBeforeAll` with it give what they give with `RoleSlot.arrivals`, sound and lockstep, with
+and without warps. -/
+def arrIxAgrees (seed : Nat) : Bool :=
+  let (Ls, waits) := slotsVaried 3 10 2 seed
+  let x := ArrIx.of Ls
+  let entries := (List.range Ls.size).all fun s =>
+    let l := Ls[s]!
+    (List.range l.roles.size).all fun j =>
+      let rs := l.roles[j]!
+      let e := x.slotBase[s]! + j
+      x.role[e]! == rs.role &&
+        ((List.range 14).all fun cut => x.before e cut == rs.arrivedBefore cut) &&
+        ((List.range 24).all fun m => [1, 2, 3, 4].all fun w => [true, false].all fun ls =>
+          x.credit e w (warpShare w ls) ((m : Int) - 2) == creditArrivals rs.arrivals w (warpShare w ls) ((m : Int) - 2))
+  let slots := (List.range Ls.size).all fun s => (List.range 12).all fun c =>
+    let cuts := nats 3 14 (seed + 31 * c)
+    x.slotBefore s cuts == Ls[s]!.arrivedBefore cuts
+  let n := waits.size
+  let closures := [(#[] : Array Nat), #[1, 2, 4]].all fun warps => [false, true].all fun ls => (List.range n).all fun r =>
+    let ps := ((waits[r]!.map fun (w : Nat × Nat × Int) => w.1) ++ #[3, 9]).qsort (· < ·)
+    surelyBeforeAll Ls waits ls r ps (warps := warps) (ai := some x) == surelyBeforeAll Ls waits ls r ps (warps := warps)
+  entries && slots && closures
+
+#guard (List.range 40).all fun seed => arrIxAgrees (seed + 600)
 
 /-- `TxIndex.landed` of a landing run gives, at every position, the bytes of the landings of
 the run before it: the same as the index of the expanded records (`TxRec.units`, one landing

@@ -307,7 +307,7 @@ every thread of role `r` issues its arrive at trace position `p`; P1-2: `Ctx.eve
 `proven`: per ledger slot, `SlotLedger.landersProven`; `whoAt r p`: the one thread that issues it,
 KIR change 46). Each bound depends on the wait only, and `h` only rises to it. -/
 def credit (named : Array NamedSlot) (exact : Array Bool) (ledger : Array SlotLedger) (everyAt : Nat → Nat → Bool)
-    (proven : Array Bool) (whoAt : Nat → Nat → Option Who) (lockstep : Bool) (h : Hb) : PWait → Hb
+    (proven : Array Bool) (whoAt : Nat → Nat → Option Who) (lockstep : Bool) (ai : Option ArrIx) (h : Hb) : PWait → Hb
   | (_, isNamed, s, k, may) => Id.run do
     let mut done := h.done
     let mut all := h.all
@@ -327,20 +327,23 @@ def credit (named : Array NamedSlot) (exact : Array Bool) (ledger : Array SlotLe
           all := all.modify nr.role (max · one)
     else
       let l := ledger[s]!
-      for (rs, j) in l.roles.zipIdx do
+      for j in [0:l.roles.size] do
         let m := l.needsWith j k false may
         let m := if lockstep then max m (l.lockNeeds j k) else m
-        let (one, _) := creditArrivals rs.arrivals 1 (fun _ => 1) m
-        done := done.modify rs.role (max · one)
+        -- (`ai`: the slot's arrivals bisected as scalars, `ArrIx.credit`)
+        let (q, one) := match ai with
+          | some x => let e := x.slotBase[s]! + j; (x.role[e]!, (x.credit e 1 (fun _ => 1) m).1)
+          | none => let rs := l.roles[j]!; (rs.role, (creditArrivals rs.arrivals 1 (fun _ => 1) m).1)
+        done := done.modify q (max · one)
         -- the arrive event at `one - 1` holds a needed arrival: if one thread alone issues it,
         -- that thread passed what precedes it (module doc)
         if one > 0 then
-          if let some w := whoAt rs.role (one - 1) then
-            thr := raiseThr thr rs.role w one
+          if let some w := whoAt q (one - 1) then
+            thr := raiseThr thr q w one
         -- with no slack (module doc): every thread of the role issued the arrivals up to `one`
         -- (the arrive event at `one - 1` holds the last of them)
-        if lockstep || (everyAt rs.role (one - 1) && may.size == l.roles.size && may[j]! ≤ m) then
-          all := all.modify rs.role (max · one)
+        if lockstep || (everyAt q (one - 1) && may.size == l.roles.size && may[j]! ≤ m) then
+          all := all.modify q (max · one)
       -- landings carry order (module doc): phases 1..k of a proven slot received every landing
       -- put in them, so each was issued before the wait returned
       if 0 < k && proven[s]! then
@@ -364,7 +367,7 @@ def saturate (named : Array NamedSlot) (exact : Array Bool) (ledger : Array Slot
     (proven : Array Bool) (whoAt : Nat → Nat → Option Who) (waits : Array (Array PWait)) (lockstep : Bool) (h : Hb)
     (applied : Array Nat) :
     Hb × Array Nat :=
-  saturateWith (·.done) (credit named exact ledger everyAt proven whoAt lockstep) waits h applied
+  saturateWith (·.done) (credit named exact ledger everyAt proven whoAt lockstep none) waits h applied
 
 /-- Per role the larger prefixes of `a` and `b`, and each thread of either past the farther of
 its prefixes (`closuresScc`'s join). -/
@@ -383,13 +386,13 @@ k = 0 .. its waits (`closuresScc`; `ref`: by `closuresWith` with `saturate`, inc
 from the one before, the reference). -/
 def closures (named : Array NamedSlot) (exact : Array Bool) (ledger : Array SlotLedger) (everyAt : Nat → Nat → Bool)
     (proven : Array Bool) (whoAt : Nat → Nat → Option Who) (waits : Array (Array PWait)) (lockstep : Bool)
-    (wanted : Array Bool) (ref : Bool := false) : Array (Array Hb) :=
+    (wanted : Array Bool) (ref : Bool := false) (ai : Option ArrIx := none) : Array (Array Hb) :=
   let bot : Hb := { done := Array.replicate waits.size 0, all := Array.replicate waits.size 0 }
   let raise (h : Hb) (r p : Nat) : Hb := { h with done := h.done.modify r (max · p) }
   if ref then
     closuresWith bot (fun h r p applied =>
       saturate named exact ledger everyAt proven whoAt waits lockstep (raise h r p) applied) waits wanted
-  else closuresScc bot (credit named exact ledger everyAt proven whoAt lockstep) Hb.join (·.done) raise waits wanted
+  else closuresScc bot (credit named exact ledger everyAt proven whoAt lockstep ai) Hb.join (·.done) raise waits wanted
 
 /-- The closure before position `q` of role `r`: after the role's waits before `q`. -/
 def Core.before (C : Core) (H : Array (Array Hb)) (r q : Nat) : Hb := TmemReuse.before C.waits H r q
@@ -523,12 +526,14 @@ def Core.build (cl : ClusterTrace) (croles : Array RoleTrace) (L : Array SlotLed
   -- `keep` adds, by arrivals alone
   let waits := mergedWaits L sizes nwaits mbar keep (known := some (keptMay L).get)
   let proven := L.map (·.landersProven)
+  -- (the closures' arrivals bisected as scalars, `ArrIx`; the reference's as `RoleSlot.arrivals`)
+  let ai := if ref then none else some (ArrIx.of L)
   { pid := cl.cid, roles := croles, ledger := L, named, exact, waits, ws := WaitsBySlot.of mbar, ix := L.map (·.txIndex),
     proven, sizes, wsyncs, blocked := blockedWaits L, firstBlocked := firstBlockedOf L sizes,
-    sound := closures named' exact' L everyAt proven (whoAt croles) waits false wanted ref,
+    sound := closures named' exact' L everyAt proven (whoAt croles) waits false wanted ref ai,
     lock := Thunk.mk fun _ =>
       closures named' exact' L everyAt proven (whoAt croles) (mergedWaits L sizes nwaits (waitBounds L n (·.lockPhase))) true
-        wanted ref }
+        wanted ref ai }
 
 /-- The P1-2 view of cluster `cl` with its P1 ledger `L` (`kroles`: the kernel's roles; `ref`: the
 closures by the reference). -/

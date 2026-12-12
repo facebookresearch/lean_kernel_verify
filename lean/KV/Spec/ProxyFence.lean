@@ -167,7 +167,8 @@ def accessesOf (croles : Array RoleTrace) (nr : Nat) : Array Gen × Array Asy ×
   let mut fences : Array Fence := #[]
   for rt in croles do
     let r := rt.role
-    for (e, pos) in rt.events.zipIdx do
+    -- (with its index alongside: `zipIdx` would copy the trace into pairs)
+    for e in rt.events, pos in [0:rt.events.size] do
       match e.ev with
       | .smemRead who cta sym ranges =>
         gens := gens.push { role := r, pos, who, sync := false, write := false, timed := false, cta, sym, ranges,
@@ -217,8 +218,13 @@ def build (cl : ClusterTrace) (L : Array SlotLedger) (kroles : Array Role) (ctaT
   let anyEvery := anyEveryOf croles every
   let (gens, asys, fences) := accessesOf croles nr
   let both := !gens.isEmpty && !asys.isEmpty
-  let wanted := (Array.range n).map fun r =>
-    both && (gens.any (·.role == r) || asys.any (·.role == r) || fences.any (·.role == r))
+  -- the roles with an access or a fence, in one pass over each array
+  let wanted : Array Bool := if !both then Array.replicate n false else Id.run do
+    let mut out := Array.replicate n false
+    for g in gens do out := out.set! g.role true
+    for a in asys do out := out.set! a.role true
+    for f in fences do out := out.set! f.role true
+    return out
   -- the arrivals that may precede a return also where a role whose arrives are every thread's
   -- arrives alone (`saturate`)
   let core := Core.build cl croles L kroles ctaThreads (everyAt croles every)
@@ -379,7 +385,8 @@ the same fixpoint (iterating the monotone rounds from below it), and each role p
 waits once for all of `ps` instead of once per position. -/
 def returnCutsLeastChain (L : Array SlotLedger) (named : Array TmemReuse.NamedSlot)
     (mw : Array (Array (Nat × Bool × Nat × Int))) (sizes : Array Nat) (role : Nat) (ps : Array Nat)
-    (ix : Array TxIndex := #[]) : Array (Array Nat) := Id.run do
+    (ix : Array TxIndex := #[]) (ai : ArrIx := default) : Array (Array Nat) := Id.run do
+  -- (`ai`: `SlotLedger.arrivedBefore` by `ArrIx.slotBefore`)
   let n := sizes.size
   let mut at_ : Array Nat := Array.replicate n 0
   let mut out : Array (Array Nat) := Array.emptyWithCapacity ps.size
@@ -400,7 +407,8 @@ def returnCutsLeastChain (L : Array SlotLedger) (named : Array TmemReuse.NamedSl
             if !(named[s]!.roles.all fun nr => match nr.syncs[(k - 1).toNat]? with
                 | some q => q ≤ cuts[nr.role]!
                 | none => false) then break
-          else if 0 < k && L[s]!.arrivedBefore cuts < k * L[s]!.count then break
+          else if 0 < k && (if ai.slotBase.isEmpty then L[s]!.arrivedBefore cuts else ai.slotBefore s cuts)
+              < k * L[s]!.count then break
           else if 0 < k && L[s]!.expectBytes > 0 && s < ix.size
               && L[s]!.landedBefore ix[s]! cuts < L[s]!.bytesNeeded ix[s]! k then break
           i := i + 1
@@ -1002,9 +1010,10 @@ def withShown (C : Ctx) (ref : Bool := false) : Ctx := Id.run do
     | some (si, _) => s.insert si
     | none => s
   let least : Std.HashMap (Nat × Nat) (Array Nat) := if ref then {} else
+    let ai := ArrIx.of C.ledger
     let per := parMap (fun r' =>
       let ps := ((C.ws[r']!.filter fun (s', _) => slots.contains s').flatMap (·.2.map (·.1))).qsort (· < ·)
-      (ps.zip (returnCutsLeastChain C.ledger C.named C.mwaits C.sizes r' ps C.ix)).map fun (p, c) => ((r', p), c))
+      (ps.zip (returnCutsLeastChain C.ledger C.named C.mwaits C.sizes r' ps C.ix ai)).map fun (p, c) => ((r', p), c))
       (Array.range C.ws.size)
     per.foldl (init := {}) fun m xs => xs.foldl (init := m) fun m (key, c) => m.insert key c
   let mut memo : Std.HashMap (Nat × Nat) (Array Nat × Bool) := {}

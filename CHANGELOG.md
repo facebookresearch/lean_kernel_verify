@@ -6,6 +6,17 @@ All notable changes to this project are documented in this file.
 
 First public release.
 
+- Barrier ledgers and the P1-2/P1-3 views: the arrivals of every slot's roles are also kept as flat
+  arrays of scalars (`ArrIx`), which the bisections of `saturate`, `groupStep`,
+  `returnCutsBelowChain`, `mayBeforeReturn`, the P1-2/P1-3 credits and P1-3's
+  `returnCutsLeastChain` read. `RoleSlot.arrivals` holds pairs, heap objects that each probe
+  dereferences and reference-counts, which the threads sharing a ledger contend for. Also:
+  - `returnCutsChain` reuses its queue's membership array across positions;
+  - P1-3's `accessesOf` no longer copies each trace into pairs (`zipIdx`), and its roles with
+    an access are found in one pass.
+  Verdicts and reports are unchanged. The references (`ledger` with `ref`, the closures by
+  `closuresWith`, `withShown` with `ref`) keep `RoleSlot.arrivals`, and
+  tests/lean/fast_paths.lean compares `ArrIx` with them.
 - P0-6: the named-barrier pairing indexes each role's operations per barrier once
   (`NamedBarriers.Uses`). Before, every instance that completed scanned, and copied, the
   remaining operations of every other role to ask whether it uses the barrier later, and
