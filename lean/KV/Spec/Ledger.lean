@@ -1246,10 +1246,13 @@ def mayBeforeReturn (L : Array SlotLedger) (waits : Array (Array WaitPos)) (size
 /-- The arrivals that may precede each wait's return that `ledger` with `precise` kept
 (`WaitRec.may`), by (role, trace position), for `mayBeforeReturn`'s `known`. -/
 def keptMay (L : Array SlotLedger) : Nat → Nat → Array Int :=
-  let m : Std.HashMap (Nat × Nat) (Array Int) := L.foldl (init := {}) fun m l =>
+  -- one `Nat` key per (role, position), where a pair would be a heap object per wait of the
+  -- cluster, built and looked up for every one of them
+  let key (r p : Nat) : Nat := r * 1099511627776 + p
+  let m : Std.HashMap Nat (Array Int) := L.foldl (init := {}) fun m l =>
     l.roles.foldl (init := m) fun m rs => rs.waits.foldl (init := m) fun m w =>
-      if w.may.isEmpty then m else m.insert (rs.role, w.pos) w.may
-  fun r p => m.getD (r, p) #[]
+      if w.may.isEmpty then m else m.insert (key rs.role w.pos) w.may
+  fun r p => m.getD (key r p) #[]
 
 /-- Grow per-role trace prefixes `done` that surely happened before some event to a
 fixpoint: a wait inside them returned, so its slot completed its phase bound k, and every
