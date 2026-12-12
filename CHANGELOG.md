@@ -1133,3 +1133,12 @@ First public release.
   the second lap's write of a slot was a second write of one key, and the input not decided.
   A signed remainder needs the counter not negative: its bounds where they show it, else a KIR
   assume (`tests/ptx/test_proto.py` `RelayRing`, `RingRemainder`).
+- PTX translation, handoff rings of several putters: a ring load that may read rings of one
+  putter each that follow one another (consumer groups that each fill their part of a staging
+  array a store role reads with one index) makes each of them a channel and is a get of the one
+  holding its element, under a KIR assume that it holds one; a putter's store at an offset
+  without bounds (the slot of a counter after its loop) is a put into its ring under a KIR
+  assume that it writes one of its elements. Before, only the first ring was a channel, the
+  read assumed it stayed there, and the other putters' writes assumed they missed it, so an
+  input that reached the other rings was not decided (`tests/ptx/test_handoffs.py`
+  `test_rings_of_two_putters_read_as_one_array`).

@@ -569,14 +569,39 @@ def _channels(k: interp.Kernel, extern: set) -> dict:
     """The handoff channels of interp.Kernel.handoff_cands: the bytes one role stores that
     overlap no other candidate's and that another role loads after a wait
     (Kernel.handoff_loads; a ring's, Kernel.handoff_rings, also the loads of
-    Kernel.handoff_ring_loads), by name: `<region>+<offset>`, the region of the .extern
-    variables (interp._region: their first symbol, `extern` the .extern symbols) named
-    `%extern`, the dynamic shared memory they all start at -> (region, lo, hi, putter, n),
-    n the elements of a ring (0: one value in every word)."""
+    Kernel.handoff_ring_loads, and the rings of one putter each that follow one another
+    from the one holding the start of a ring load's bounds, or of the constant of its
+    offset without bounds, inside them: Kernel.handoff_ring_spans, handoff_ring_open), by
+    name: `<region>+<offset>`, the region of the
+    .extern variables (interp._region: their first symbol, `extern` the .extern symbols)
+    named `%extern`, the dynamic shared memory they all start at -> (region, lo, hi,
+    putter, n), n the elements of a ring (0: one value in every word)."""
     out, cands = {}, k.handoff_cands
     named = {
         ("%extern" if r in extern else r, lo, hi): (r, lo, hi) for r, lo, hi in cands
     }
+
+    def reached(region: str, lo: int, hi: int, roles: set) -> bool:
+        # a ring load another role makes may read the rings of one putter each that
+        # follow one another from the one holding the start of its bounds (or without
+        # bounds, the constant of its offset) inside them: Kernel.handoff_ring_spans,
+        # handoff_ring_open
+        rings = sorted((x, y) for (rr, x, y), ps in cands.items()
+                       if rr == region and len(ps) == 1 and (rr, x, y) in k.handoff_rings)  # fmt: skip
+        starts = [(r, a, b, rd) for (r, a, b), rd in k.handoff_ring_spans.items()]
+        starts += [(r, c, None, rd) for (r, c), rd in k.handoff_ring_open.items()]
+        for r, a, b, readers in starts:
+            if r != region or not readers - roles:
+                continue
+            run = [x for x in rings if x[0] <= a < x[1]]
+            while run and (nxt := next((x for x in rings if x[0] == run[-1][1]), None)):
+                if b is not None and nxt[1] > b:
+                    break
+                run.append(nxt)
+            if (lo, hi) in run:
+                return True
+        return False
+
     for (name, lo, hi), (region, _lo, _hi) in sorted(named.items()):
         roles = cands[region, lo, hi]
         ring = (region, lo, hi) in k.handoff_rings
@@ -587,8 +612,9 @@ def _channels(k: interp.Kernel, extern: set) -> dict:
         if len(roles) == 1 and not any(
             r == region and a < hi and lo < b and (a, b) != (lo, hi)
             for r, a, b in cands
-        ) and any(r == region and lo <= a and b <= hi and readers - roles
-                  for (r, a, b), readers in loads):  # fmt: skip
+        ) and (any(r == region and lo <= a and b <= hi and readers - roles
+                   for (r, a, b), readers in loads)
+               or (ring and reached(region, lo, hi, roles))):  # fmt: skip
             out[f"{name}+{lo}"] = (
                 region,
                 lo,

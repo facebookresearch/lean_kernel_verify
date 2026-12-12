@@ -526,6 +526,20 @@ store of exactly its bytes by its putter is a `handoff_put` with `index` (offset
 that it lies in [0, n) (a read outside the ring stops the role: UNDECIDED). Lean keys a
 ring's values by element, so a put of one element needs no order with a read of another.
 
+Rings of **several putters read as one array** (the staging rings of consumer groups, each
+filling its own part of one array a store role reads with one index): a ring load may also
+read the rings of one putter each that follow one another (each starting where the last
+ends) from the one holding the start of its bounds, inside them, or, where its offset has no
+bounds, from the one holding the constant of its offset (`Kernel.handoff_ring_spans`,
+`handoff_ring_open`). Each of them is then a channel, and in the second translation the load
+is the `handoff_get` of the channel holding its element (offset - lo) / 4 of their bytes,
+under the condition that it does, after a KIR `assume` that the element is one of theirs; the
+value is bound before the gets (`Translator._ring_chain`). A putter's store of one value at an
+offset without bounds (a ring slot of a counter after the loop that stepped it, merged with
+its entry) is a `handoff_put` into its role's ring, when the role puts exactly one ring of
+that region, after a KIR `assume` that it writes one of its elements
+(`Translator._unbounded_put`).
+
 A **record** (several words a putter writes together, e.g. a tile's coordinates; a ring of
 records): `st.shared.v{2,4}.{b,u,s}32` at an offset the same in every thread whose source
 registers each hold one value over the role, or a `stmatrix.m8n8.x1.shared.b16` (not

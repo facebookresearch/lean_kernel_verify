@@ -335,6 +335,14 @@ class Kernel:
     gring_cands: dict = field(default_factory=dict)
     gring_loads: dict = field(default_factory=dict)
     gring_grids: list = field(default_factory=list)
+    # the bytes (region, lo, hi) a ring load at a dynamic offset may read by its bounds
+    # (Translator._ring_bounds) -> the roles loading them, and (region, c) of one without
+    # bounds (c the constant of its offset) -> the roles loading it: the rings of one
+    # putter each that follow one another from the one holding lo (or c), inside those
+    # bytes, are each a channel (translate._channels), read through the one holding the
+    # load's element (Translator._ring_chain)
+    handoff_ring_spans: dict = field(default_factory=dict)
+    handoff_ring_open: dict = field(default_factory=dict)
     # id of a regions.Loop -> {register: the loop's instructions that write it}
     # (Translator._syntactic_step)
     loop_defs: dict = field(default_factory=dict)
@@ -2146,18 +2154,21 @@ class Translator:
 
     def _handoff_candidates(self, saved: tuple | None = None) -> tuple:
         """A copy of the kernel's handoff candidates (Kernel.handoff_cands, handoff_rings,
-        handoff_loads, handoff_ring_loads), or with `saved` those set back to it: a loop
+        handoff_loads, handoff_ring_loads, handoff_ring_spans, handoff_ring_open), or with
+        `saved` those set back to it: a loop
         translated again (run_loop) drops what its aborted attempt recorded under the
         assumptions it refuted (a ring's bounds from a refuted induction variable)."""
         k = self.k
         if saved is not None:
             (k.handoff_cands, k.handoff_rings, k.handoff_loads, k.handoff_ring_loads,
-             k.gring_cands, k.gring_loads) = saved  # fmt: skip
+             k.gring_cands, k.gring_loads, k.handoff_ring_spans, k.handoff_ring_open) = saved  # fmt: skip
         return ({r: set(v) for r, v in k.handoff_cands.items()}, set(k.handoff_rings),
                 {r: set(v) for r, v in k.handoff_loads.items()},
                 {r: set(v) for r, v in k.handoff_ring_loads.items()},
                 {r: set(v) for r, v in k.gring_cands.items()},
-                {r: set(v) for r, v in k.gring_loads.items()})  # fmt: skip
+                {r: set(v) for r, v in k.gring_loads.items()},
+                {r: set(v) for r, v in k.handoff_ring_spans.items()},
+                {r: set(v) for r, v in k.handoff_ring_open.items()})  # fmt: skip
 
     def _syntactic_step(self, node, reg: str) -> int | None:
         """c if the only instruction of the loop that writes `reg` is an unguarded
@@ -4059,6 +4070,8 @@ class Translator:
             return
         if rec is not None and self._record_put_event(rec):
             return
+        if rows is None and rec is None and not maybe and self._unbounded_put(i):
+            return
         for name, (region, lo, hi, putter, n) in handoffs.items():
             if val is not None and rows == (region, lo, hi) and self.hname == putter \
                     and bool(n) == (ring is not None):  # fmt: skip
@@ -4081,6 +4094,32 @@ class Translator:
         a = self.k.mem.address(self, mem) if mem is not None else None
         nb = 16 if i.opcode.startswith("stmatrix") else access_bytes(i.opcode)
         self._handoff_clobber(i, self._handoff_footprint(a, nb))
+
+    def _unbounded_put(self, i) -> bool:
+        """In the translation with channels: a 32-bit store of one value the same in every
+        thread of the role (_handoff_value), under no mask but the put's (_put_mask), at a
+        dynamic offset without bounds (a ring slot of a counter after the loop that stepped
+        it), by the putter of exactly one ring channel of its region, is a `handoff_put`
+        into that ring at element (offset - start) / 4 (exact) under a KIR assume that the
+        store writes one of its elements (it puts the channel only then; an input where it
+        does not stops there, undecided). True if emitted."""
+        got = self._ring_offset(i, r"st\.shared\.[bsu]32")
+        if got is None or not self._put_mask():
+            return False
+        chans = self.k.handoffs or {}
+        mine = [(name, lo, hi, n) for name, (r, lo, hi, putter, n) in chans.items()
+                if n and putter == self.hname and r == got[0]]  # fmt: skip
+        val = self._handoff_value(i) if len(mine) == 1 else None
+        if val is None:
+            return False
+        name, lo, hi, n = mine[0]
+        idx = self._ring_index(i, lo)
+        if idx is None:
+            return False
+        self._ring_assume(got[1], lo, hi, 4, f"a put of the handoff ring {name} is one of its {n} elements")  # fmt: skip
+        self.emit({"op": "event", "ev": "handoff_put", "chan": name, "value": self.json(val),
+                   "index": self.json(idx)})  # fmt: skip
+        return True
 
     def _handoff_footprint(self, a, nbytes: int | None):
         """_footprint of a shared write in the translation with channels; where that may
@@ -4138,12 +4177,28 @@ class Translator:
             return False
         loads = self.k.handoff_loads if ring is None else self.k.handoff_ring_loads
         loads.setdefault(rows or ring, set()).add(self.hname)
+        span = self._ring_span(i) if ring is not None else None
+        if span is not None:
+            self.k.handoff_ring_spans.setdefault(span, set()).add(self.hname)
+        elif ring is not None:
+            self.k.handoff_ring_open.setdefault(ring[:2], set()).add(self.hname)
         if handoffs is None:
             return False
         get = self._handoff_get_event(i, handoffs, rows, ring)
         if get is None:
             return False
-        self.emit(get)
+        chain = get.pop("chain", None)
+        if chain is None:
+            self.emit(get)
+        else:  # the value, bound before the gets (a KIR variable an `if` binds stays inside it)
+            self.emit(
+                {"op": "let", "var": get["var"], "expr": self.json(E.const(0, 32))}
+            )
+        for cond, g in chain or ():
+            tmp, g["var"] = g["var"], self.fresh("handoff")
+            self.emit({"op": "if", "cond": self.json(cond), "else": [], "then": [
+                g, {"op": "let", "var": tmp, "expr": self.json(E.var(g["var"], 32)),
+                    "loc": g["loc"]}]})  # fmt: skip
         signed = i.opcode.endswith(".s32")
         dst = i.operands[0]
         for op in dst[1] if dst[0] == "vec" else (dst,):
@@ -4360,6 +4415,9 @@ class Translator:
             if n and ring is None:
                 get["index"] = self.json(E.const((got[1] - lo) // 4, 32))
             elif n:
+                chain = self._ring_chain(i, handoffs)
+                if chain is not None:
+                    return chain
                 idx = self._ring_index(i, lo)
                 if idx is None:
                     return None
@@ -4373,6 +4431,57 @@ class Translator:
             get["var"] = self.fresh("handoff")
             return get
         return None
+
+    def _ring_span(self, i):
+        """(region, lo, hi): the bytes a 32-bit ring load at a dynamic offset may read, by
+        its offset's bounds (_ring_bounds); else None."""
+        got = self._ring_offset(i, r"ld\.shared\.[bsu]32")
+        b = None if got is None else self._ring_bounds(got[1], 4)
+        return None if b is None else (got[0], b[0], b[1])
+
+    def _ring_chain(self, i, handoffs: dict) -> dict | None:
+        """The `handoff_get` of a ring load that may read several ring channels, each of
+        its own putter (the staging rings of consumer groups that a store role reads as
+        one array): the channels that follow one another from the one holding the start
+        of its bounds (_ring_span) inside them, or without bounds from the one holding the
+        constant of its offset (_ring_load_rows). {"var", "chain": [(cond, get)]}: the get
+        of the channel holding element (offset - lo) / 4 of their bytes under the
+        condition that it does, under a KIR assume that the element is one of theirs (the
+        load reads them only then); None if there are not two such channels, or the
+        element is not exact."""
+        span = self._ring_span(i)
+        load = self._ring_load_rows(i)
+        if span is None and load is None:
+            return None
+        region, start = (span or load)[:2]
+        end = span[2] if span is not None else None
+        rings = sorted((lo, hi, name) for name, (r, lo, hi, _p, n) in handoffs.items()
+                       if n and r == region)  # fmt: skip
+        run = [x for x in rings if x[0] <= start < x[1]]
+        while run and (nxt := next((x for x in rings if x[0] == run[-1][1]), None)):
+            if end is not None and nxt[1] > end:
+                break
+            run.append(nxt)
+        if len(run) < 2:
+            return None
+        rings, a, b = run, run[0][0], run[-1][1]
+        idx = self._ring_index(i, a)
+        if idx is None:
+            return None
+        total = (b - a) // 4
+        self.assume(E.bin("and", E.cmp("sge", idx, E.const(0, 32)),
+                          E.cmp("slt", idx, E.const(total, 32))),
+                    f"a read of the handoff rings {', '.join(r[2] for r in rings)} is one of "
+                    f"their {total} elements")  # fmt: skip
+        var, chain = self.fresh("handoff"), []
+        for lo, hi, name in rings:
+            k0, k1 = (lo - a) // 4, (hi - a) // 4
+            cond = E.bin("and", E.cmp("sge", idx, E.const(k0, 32)),
+                         E.cmp("slt", idx, E.const(k1, 32)))  # fmt: skip
+            chain.append((cond, {"op": "event", "ev": "handoff_get", "chan": name, "var": var,
+                                 "index": self.json(E.bin("sub", idx, E.const(k0, 32))),
+                                 "loc": self.loc()}))  # fmt: skip
+        return {"var": var, "chain": chain}
 
     def _ring_rows(self, i):
         """The bytes (region, lo, hi) of a handoff ring a 32-bit st.shared may write: its

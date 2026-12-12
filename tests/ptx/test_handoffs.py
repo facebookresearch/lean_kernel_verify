@@ -26,8 +26,13 @@ KIR assume that the read's is an element); a counter that is no induction variab
 the ring to the remainder's bounds (7 words), element i itself has no static bounds (no
 ring), nor does element i of a counter whose add a back edge may skip (no induction
 variable); a put after the loop at the counter's exit value is one too; another role's write
-into a ring refuses the second translation. Chains (KIR change 28): a role that reads one
-channel and puts another, read by a third role (three translations; with two rounds the
+into a ring refuses the second translation. Rings of two putters right after one another, read
+by a third role as one array (with bounds and without): each is a channel, the read a get of
+the one holding its element, a put at an offset without bounds one into its role's ring; a
+read whose bounds stay in one ring reads it alone; rings with a gap between them are not read
+as one, nor is a put without bounds of a value that differs between threads, or of a role that
+puts two rings, a put. Chains (KIR change 28): a role that reads
+one channel and puts another, read by a third role (three translations; with two rounds the
 third role's read stays Data), and a putter's read of its own channel. Records: four (two)
 words put together by an
 st.shared.v4 (v2) or a stmatrix .x1 of one row, read by an ld.shared.v4 (v2, a part of
@@ -432,6 +437,126 @@ class Handoffs(unittest.TestCase):
         self.assertIn("a read of the handoff ring %extern+128 is one of its 4 elements",
                       [s.get("msg") for s in _exprs(role["body"]) if s.get("op") == "assume"])  # fmt: skip
         self.assertEqual([e for e in kir.validate(kir_of(f)) if "handoff" in e], [])
+
+    def test_rings_of_two_putters_read_as_one_array(self) -> None:
+        # partition1 puts the ring at 128 (4 words: element i % 4), default the one right
+        # after it at 144 (element k % 4 for k < 2, then one at element n, an offset without
+        # bounds), partition0 reads 128 + 4 j (no bounds: it may read either ring). Both are
+        # channels; the read is a get of the one holding element j of the 8, the put at
+        # element n one of default's ring, each under a KIR assume
+        second = """    mov.u32 %r80, 0;
+$DL:
+    shr.s32 %r81, %r80, 31;
+    shr.u32 %r82, %r81, 30;
+    add.s32 %r83, %r80, %r82;
+    and.b32 %r84, %r83, -4;
+    sub.s32 %r85, %r80, %r84;
+    shl.b32 %r86, %r85, 2;
+    add.s32 %r87, %r30, %r86;
+    st.shared.b32 [%r87+144], %r80;
+    add.s32 %r80, %r80, 1;
+    setp.lt.u32 %p26, %r80, 2;
+    @%p26 bra $DL;
+    shl.b32 %r88, %r20, 2;
+    add.s32 %r89, %r30, %r88;
+    st.shared.b32 [%r89+144], %r20;
+"""
+        get = """    shl.b32 %r68, %r60, 2;
+    add.s32 %r69, %r30, %r68;
+    ld.shared.b32 %r62, [%r69+128];
+"""
+        # (j + n: a read without bounds, from the ring holding the constant of its offset)
+        unbounded = get.replace("shl.b32 %r68, %r60, 2;",
+                                "add.s32 %r67, %r60, %r20;\n    shl.b32 %r68, %r67, 2;")  # fmt: skip
+        for g in (get, unbounded):
+            with self.subTest(get=g):
+                self.two_putters(run(default=second, ring="1", get=g))
+        # a read whose bounds stay in partition1's ring (element j % 4) reads that ring alone:
+        # default's is no channel, the read one get under the ring's own assume
+        f = run(default=second, ring="1")
+        self.assertEqual(f.refusals, [])
+        self.assertEqual(events(f, "handoff_put")["default"], [])
+        gets = events(f, "handoff_get")["partition0"]
+        self.assertEqual([g["chan"] for g in gets], ["%extern+128"])
+
+    def two_putters(self, f: "T.Facts") -> None:
+        self.assertEqual(f.refusals, [])
+        self.assertEqual([p["chan"] for p in events(f, "handoff_put")["partition1"]],
+                         ["%extern+128"])  # fmt: skip
+        self.assertEqual([p["chan"] for p in events(f, "handoff_put")["default"]],
+                         ["%extern+144", "%extern+144"])  # fmt: skip
+        gets = events(f, "handoff_get")["partition0"]
+        self.assertEqual([g["chan"] for g in gets], ["%extern+128", "%extern+144"])
+        msgs = {r["name"]: [s.get("msg") for s in _exprs(r["body"]) if s.get("op") == "assume"]
+                for r in f.roles}  # fmt: skip
+        self.assertIn("a read of the handoff rings %extern+128, %extern+144 is one of their 8 "
+                      "elements", msgs["partition0"])  # fmt: skip
+        self.assertIn("a put of the handoff ring %extern+144 is one of its 4 elements",
+                      msgs["default"])  # fmt: skip
+        (inside,) = [s for r in f.roles if r["name"] == "partition0" for s in _exprs(r["body"])
+                     if s.get("op") == "assume" and "rings" in s.get("msg", "")]  # fmt: skip
+        self.assertEqual(
+            (inside["cond"]["a"]["b"]["v"], inside["cond"]["b"]["b"]["v"]), (0, 8)
+        )
+        self.assertEqual([e for e in kir.validate(kir_of(f)) if "handoff" in e], [])
+
+    def test_rings_of_two_putters_limits(self) -> None:
+        # test_rings_of_two_putters_read_as_one_array's kernel, read without bounds
+        get = """    add.s32 %r67, %r60, %r20;
+    shl.b32 %r68, %r67, 2;
+    add.s32 %r69, %r30, %r68;
+    ld.shared.b32 %r62, [%r69+128];
+"""
+        loop = """    mov.u32 %r80, 0;
+$DL:
+    shr.s32 %r81, %r80, 31;
+    shr.u32 %r82, %r81, 30;
+    add.s32 %r83, %r80, %r82;
+    and.b32 %r84, %r83, -4;
+    sub.s32 %r85, %r80, %r84;
+    shl.b32 %r86, %r85, 2;
+    add.s32 %r87, %r30, %r86;
+    st.shared.b32 [%r87+START], %r80;
+EXTRA    add.s32 %r80, %r80, 1;
+    setp.lt.u32 %p26, %r80, 2;
+    @%p26 bra $DL;
+    shl.b32 %r88, %r20, 2;
+    add.s32 %r89, %r30, %r88;
+    st.shared.b32 [%r89+144], VALUE;
+"""
+
+        def second(start: int = 144, extra: str = "", value: str = "%r20") -> str:
+            out = loop.replace("START", str(start)).replace("EXTRA", extra)
+            return out.replace("VALUE", value)
+
+        def assumes(f: "T.Facts", role: str) -> list:
+            return [s.get("msg") for r in f.roles if r["name"] == role
+                    for s in _exprs(r["body"]) if s.get("op") == "assume"]  # fmt: skip
+
+        # a gap between the rings (default's at 148): no chain, default's ring no channel
+        f = run(default=second(148), ring="1", get=get)
+        self.assertEqual(f.refusals, [])
+        self.assertEqual(events(f, "handoff_put")["default"], [])
+        gets = events(f, "handoff_get")["partition0"]
+        self.assertEqual([g["chan"] for g in gets], ["%extern+128"])
+        # a put at an offset without bounds of a value that differs between threads: no put,
+        # a write that assumes it misses the channels
+        f = run(default=second(value="%r1"), ring="1", get=get)
+        self.assertEqual(f.refusals, [])
+        puts = events(f, "handoff_put")["default"]
+        self.assertEqual([p["chan"] for p in puts], ["%extern+144"])
+        self.assertIn("a shared write misses the handoff channel %extern+144",
+                      assumes(f, "default"))  # fmt: skip
+        # default puts two rings of the region (144 and 160): its put without bounds is in
+        # neither, a write that assumes it misses the channels
+        extra = "    st.shared.b32 [%r87+160], %r80;\n"
+        f = run(default=second(extra=extra), ring="1", get=get)
+        self.assertEqual(f.refusals, [])
+        self.assertEqual(sorted({p["chan"] for p in events(f, "handoff_put")["default"]}),
+                         ["%extern+144", "%extern+160"])  # fmt: skip
+        self.assertEqual(len(events(f, "handoff_put")["default"]), 2)
+        self.assertIn("a shared write misses the handoff channel %extern+144",
+                      assumes(f, "default"))  # fmt: skip
 
     def test_ring_put_after_the_loop(self) -> None:
         # BODY's putter with its puts into element i % 4: the last (-1) after the loop, at
