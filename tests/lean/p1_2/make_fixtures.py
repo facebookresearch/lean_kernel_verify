@@ -32,7 +32,7 @@ a CuTe DSL store
 epilogue whose named barrier's count changes per phase in a fixed pattern
 (`epilogue`,
 `epilogue_idle`) and a handoff where every thread of the storing role arrives
-(`every_lane`, `every_lane_mixed`).
+(`every_lane`, `every_lane_mixed`; `every_lane_flag`: that arrive's KIR `every`, change 39).
 """
 
 import sys
@@ -374,7 +374,7 @@ def _lane_writes(f, bases):
     )
 
 
-def every_lane(name="every_lane", tpi=32, per_warp=False):
+def every_lane(name="every_lane", tpi=32, per_warp=False, every=False):
     """A handoff where every thread arrives: role `st` (warp 0) per tile waits
     `full`, then each lane l stores its 64 bytes [64 l, +64) of the buffer (a CuTe TMA
     store, one per lane), commits, waits `.read` and arrives on `empty` (count 64: every
@@ -389,10 +389,16 @@ def every_lane(name="every_lane", tpi=32, per_warp=False):
     lanes are not known to have passed their waits, which only the lockstep reading
     orders (undecided). `every_lane_tpi1` (st's `threads_per_issue` 1, its arrive n = 64:
     the KIR does not say which threads arrive) and `every_lane_per_warp` (st's arrive
-    `per_warp`, n = 64: one thread of the warp): undecided."""
+    `per_warp`, n = 64: one thread of the warp): undecided. `every_lane_flag` (as
+    `every_lane_tpi1`, its arrive with the KIR's `every`, change 39: every thread of st
+    passed what precedes it once its arrivals happened, as in a CuTe P1 KIR whose per-thread
+    role every thread of which arrives): PASS, and its slack_2 undecided (the phase needs only
+    half of st's arrivals: `every` shows nothing about the other half's threads)."""
     f = f"{name}.py"
     done = arrive("empty", f"{f}:15", per_warp=per_warp)
     done["n"] = 2 if tpi == 32 and not per_warp else 64
+    if every:
+        done["every"] = True
     st = _lane_stores(
         f, 11, 0, 0, [wait("full", b("and", var("i"), c(1)), f"{f}:11")], done
     )
@@ -403,7 +409,7 @@ def every_lane(name="every_lane", tpi=32, per_warp=False):
              threads_per_issue=32),
     ]  # fmt: skip
     inputs = [inp("every_thread_2", MODE=0, T=2), inp("every_thread_3", MODE=0, T=3)]
-    if name == "every_lane":
+    if name in ("every_lane", "every_lane_flag"):
         inputs.append(inp("slack_2", MODE=1, T=2))
     return kernel(
         name, roles, inputs, ("MODE", "T"), barriers=(("full", 32), ("empty", 64))
@@ -904,6 +910,7 @@ def cluster_remote():
 def fixtures():
     ks = (staging(), staging_wide(), epilogue(), epilogue_idle(), every_lane(),
           every_lane("every_lane_tpi1", tpi=1), every_lane("every_lane_per_warp", per_warp=True),
+          every_lane("every_lane_flag", tpi=1, every=True),
           every_lane_mixed(),
           tmap_rebuild(), handoff(), same_thread(), warp_syncs(), landing(), pair_chain(),
           blocked(), blocked_cross(), cluster_remote(), assume_stop(), misses(),

@@ -24,6 +24,15 @@ First public release.
   pointer into the tensor points at the region holding it, a 1-D tensor of the region's
   dtype, so P0-1 checks the accesses through it against its region and the other checks
   see one tensor per region; an earlier write of any region makes all of them stale.
+- P1-2: an arrive's KIR `every` (every thread of the role passed the role's events before it)
+  now also orders P1-2 pairs, with P1-2's no-slack rule, as it does P1-3's (KIR change 39:
+  `every` in a KIR whose `p1` names P1-2 or P1-3; `StoreReuse.everyAt`, shared with P1-3).
+  Before, P1-2 credited every thread of a role only when its `threads_per_issue` said every
+  thread issues each arrive, so a CuTe epilogue whose every thread arrives on the buffer's
+  empty barrier after writing its part, in a role the P1 KIR gives per thread, was ordered
+  only under the lockstep reading (UNDECIDED). The PTX translation emits `every` also in a
+  KIR that names P1-2 alone (`tests/lean/p1_2` `every_lane_flag`: PASS; its slack input and
+  `every_lane_tpi1`, an arrive without `every`, stay undecided).
 
 - Six P0 safety specs, decided in Lean 4.34.0 by `native_decide` on the concrete inputs
   of a case file: global accesses in bounds (P0-1), role trip-count agreement (P0-2),

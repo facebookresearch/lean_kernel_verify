@@ -315,7 +315,7 @@ follow items 1 to 3, 6 and 8.
     another shape or width, a `lane` without `warp`, a `proxy` other than `"async"` or
     without `async`, a slot with `cta` without `proxy` or with `leader`, and `misses` on an
     `smem_write` without `proxy` (or malformed, as a `bulk_store`'s). Only P1-3 reads them:
-    P1-1 and P1-2 skip both events and ignore `every`, `proxy`, a landing's `misses` and a
+    P1-1 and P1-2 skip both events and ignore `every` (P1-2 reads it since change 39), `proxy`, a landing's `misses` and a
     slot with `cta` (P1-2 still checks a landing with `proxy` as before); P1-3 also reads a
     `bulk_store`'s `misses` (U5 where its source meets a run). IR.lean's `Event` gained
     `smem_read` and `proxy_fence`, `arrive` the field `every` and `smem_write` the fields
@@ -486,6 +486,18 @@ follow items 1 to 3, 6 and 8.
     such a tensor became a sync tensor, whose loads it refused outside a spin wait).
     IR.lean's `Tensor` gained `metadataWritten`, which `emit_lean.py` emits only where true:
     old KIR stays valid and is decided as before.
+39. **`every` for P1-2.** An arrive's `every` (change 24) may appear in a KIR whose `p1`
+    names P1-2 or P1-3 (before: P1-3 only), with the same meaning: once its arrivals
+    happened, every thread of the role passed the role's events before it (every thread
+    issues it, or one lane of each warp right after a `warp_sync`). P1-2 reads it as P1-3
+    does (`StoreReuse.everyAt`): the arrive event holding a returned wait's last needed
+    arrival raises its role's `all` if it carries `every` and the phase needs every arrival
+    of the role that may precede the return (no slack), as for a role whose
+    `threads_per_issue` says every thread issues each arrive. E.g. a CuTe epilogue whose
+    every thread arrives once on the buffer's empty barrier after writing its part, in a
+    role the P1 KIR gives per thread (`threads_per_issue` 1, `n` 32 per warp). The PTX
+    translation now also emits it in a KIR that names P1-2 but not P1-3. A KIR without it
+    is decided as before.
 
 32. **Handoff reads at the most recent recorded wait, shown by the barrier ledgers.** A
     `handoff_get` (change 17) reads the value recorded at the putters' k-th `arrive` on s for
@@ -659,8 +671,8 @@ for CuTe it is the gcd of the threads that issue the role's arrives (`n` the arr
 over it: an elected lane's arrive with count 32 is `threads_per_issue` 1, `n` 32), where
 a CuTe P0 KIR, whose arrivals alone count, takes the gcd of the arrivals; for TLX/Triton
 it is 1 (an arrive's `n` is its arrivals), so P1-2 takes no arrive as every thread's
-(frontend_ptx.md, "Family conventions"). P1-3 also takes an arrive with `every` (change 24)
-as one every thread of its role passed, whatever `threads_per_issue` says.
+(frontend_ptx.md, "Family conventions"). P1-2 and P1-3 also take an arrive with `every`
+(changes 24, 39) as one every thread of its role passed, whatever `threads_per_issue` says.
 
 `Stmt` (tagged by `"op"`):
 
@@ -733,7 +745,7 @@ Tagged by `"ev"`; all carry `loc`.
 | ------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `inval`                        | `bar`, `idx` (change 26: `mbarrier.inval` of the issuing CTA's slot, once per role: its lifetime ends; a `bar_init` of the role after it starts the next, change 33) |
 | `bar_init`                     | `bar`, `idx`, `count`                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
-| `arrive`                       | `bar`, `idx`, `n` (arrivals per issuing thread, default 1), `per_warp` (default false), `cta` (optional w=32 Expr: the slot's CTA, by rank; a remote arrive), `every` (optional bool, P1-3 only, change 24: when its arrivals happen every thread of the role passed the role's events before it) |
+| `arrive`                       | `bar`, `idx`, `n` (arrivals per issuing thread, default 1), `per_warp` (default false), `cta` (optional w=32 Expr: the slot's CTA, by rank; a remote arrive), `every` (optional bool, P1-2 and P1-3, changes 24 and 39: when its arrivals happen every thread of the role passed the role's events before it) |
 | `commit_arrive`                | `bar`, `idx` (completion of the issuing role's prior async MMAs arrives once, asynchronously: some time after the event), `cta_mask` (optional w=32 Expr: arrives once on the slot of every CTA in the mask, bit r = rank r)                                                                                                                                                                                                                                                       |
 | `expect_tx`                    | `bar`, `idx`, `bytes` (raises the expected transaction bytes; a negative count is an evaluation error; not an arrival: `mbarrier.arrive.expect_tx` is `expect_tx` then `arrive`, in the role that arrives for that phase), `cta` (optional)                                                                                                                                                                                                                                       |
 | `wait`                         | `bar`, `idx`, `parity`, `cta` (optional: the frontend-made cluster barrier)                                                                                                                                                                                                                                                                                                                                                                                                       |

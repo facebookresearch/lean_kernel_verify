@@ -1318,9 +1318,9 @@ P1_3_MUTATIONS = [
     ),
     (
         "slot_reuse",
-        "an arrive's every in a KIR whose p1 does not name P1-3",
-        lambda k: k.update(p1=["P1-2"]),
-        "an arrive's every in a KIR whose 'p1' does not name P1-3",
+        "an arrive's every in a KIR whose p1 names neither P1-2 nor P1-3 (KIR change 39)",
+        lambda k: k.pop("p1"),
+        "an arrive's every in a KIR whose 'p1' names neither P1-2 nor P1-3",
     ),
     (
         "slot_reuse",

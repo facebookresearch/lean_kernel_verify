@@ -45,11 +45,11 @@ reported twice.
 Happens-before is P1-2's (StoreReuse.lean, module doc; `Core`): per role the trace prefix some
 thread surely passed (`done`) and the one every thread surely passed (`all`), from the P1
 ledger's waits, the exact named barriers and the warp syncs; an mbarrier arrival raises its
-role's `all` only if every thread of the role issues the arrive event that holds it. P1-3 takes
-that from the KIR's `every` on the arrive (KIR change 24: every thread of the role passed the
-role's events before it, as when every thread issues it, TLX's `alloc_warp_barrier` releases, or
-one lane of each warp issues it right after a warp sync, TLX's per-warp arrive) as well as from
-P1-2's role-wide rule (`everyAt`). Within a
+role's `all` only if every thread of the role issues the arrive event that holds it, which
+both take from the KIR's `every` on the arrive (KIR changes 24 and 39: every thread of the role
+passed the role's events before it, as when every thread issues it, TLX's `alloc_warp_barrier`
+releases, or one lane of each warp issues it right after a warp sync, TLX's per-warp arrive) as
+well as from P1-2's role-wide rule (`StoreReuse.everyAt`). Within a
 role: G's thread's program order orders G before a later point of that thread (a
 warp-synchronizing write of a warp: before a later point of a lane of that warp, P1-2's trust
 item on `.sync`), and a warp sync orders the accesses of a warp's lanes before the warp's later
@@ -87,7 +87,7 @@ import KV.Spec.StoreReuse
 namespace KV.ProxyFence
 
 open TmemReuse (locAt ctxName groupPairs twoCounts failsUndecided blockedNote withUndecided)
-open StoreReuse (Hb Core everyThread kindName whoName overlaps)
+open StoreReuse (Hb Core everyThread everyAt anyEveryOf kindName whoName overlaps)
 
 /-- A generic-proxy access of shared memory: an `smem_read`, or an `smem_write` that is not an
 async-proxy write. -/
@@ -179,17 +179,6 @@ def accessesOf (croles : Array RoleTrace) (nr : Nat) : Array Gen × Array Asy ×
       | _ => pure ()
   return (gens, asys, fences)
 
-/-- Every thread of role `r` issues its arrive at trace position `p`: the arrive's KIR `every`
-(change 24), or every arrive of the role (`every`, P1-2's `everyThread`). -/
-def everyAt (croles : Array RoleTrace) (every : Array Bool) (r p : Nat) : Bool :=
-  every[r]! || match croles[r]? with
-    | some rt => match rt.events[p]? with
-      | some e => match e.ev with
-        | Ev.arrive _ _ _ ev => ev
-        | _ => false
-      | none => false
-    | none => false
-
 structure Ctx extends Core where
   gens : Array Gen
   asys : Array Asy
@@ -214,8 +203,7 @@ def build (cl : ClusterTrace) (L : Array SlotLedger) (kroles : Array Role) (ctaT
   let croles := cl.roles nr
   let n := croles.size
   let every := (Array.range n).map fun g => (kroles[g % nr]?.map everyThread).getD false
-  let anyEvery := (Array.range n).map fun r => every[r]! ||
-    ((croles[r]?.map fun rt => rt.events.any fun e => match e.ev with | Ev.arrive _ _ _ ev => ev | _ => false).getD false)
+  let anyEvery := anyEveryOf croles every
   let (gens, asys, fences) := accessesOf croles nr
   let both := !gens.isEmpty && !asys.isEmpty
   let wanted := (Array.range n).map fun r =>

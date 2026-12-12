@@ -16,7 +16,8 @@ warp with a `mask`, of the elected lane of warp 0 with `warp` and no `lane`; ldm
 rows of the address-providing lanes); a generic ld of a shared address; the proxy fences
 (`cluster` for no state
 space and .shared::cluster, none for .global, one thread's with `warp`); an arrive of every
-thread or of one lane per warp right after a warp sync `every` (not without the warp sync);
+thread or of one lane per warp right after a warp sync `every` (not without the warp sync),
+also in a KIR that names P1-2 but not P1-3 (KIR change 39);
 the load of a spin on shared memory (translated as nothing) as thread 0's smem_read;
 a read at an address swizzled by a term with one value per thread below the symbol's
 alignment exact (refused at a smaller alignment or through elect.sync);
@@ -346,6 +347,27 @@ class Events(unittest.TestCase):
         self.assertIn(no, refusal(p13_at(16)))
         elected = "    elect.sync %r51|%p21, -1;\n    shl.b32 %r77, %r51, 6;\n"
         self.assertIn(no, refusal(p13_at(1024, elected)))
+
+    def test_every_in_a_p1_2_kir(self) -> None:
+        # KIR change 39: a KIR that names P1-2 but not P1-3 (a bulk store, no P1-3 event)
+        # carries `every` too
+        init = "    @%p3 mbarrier.init.shared::cta.b64 [%r10+4104], 4;\n"
+        arrive = "mbarrier.arrive.shared::cta.b64 _, [%r10+4104];\n"
+        for body, want in (
+            ("    " + arrive, True),  # every thread
+            ("    bar.warp.sync -1;\n    @%p4 " + arrive, True),  # lane 0 per warp
+            ("    @%p4 " + arrive, None),  # no warp sync before it
+        ):
+            with self.subTest(body=body):
+                f = run(
+                    PRE + LOAD + init + body + STORE + "\n    ret;\n",
+                    threads=128,
+                    p1=["P1-2"],
+                )
+                self.assertEqual(
+                    [a.get("every") for a in events(f, "arrive", role=W13)], [want]
+                )
+                self.assertEqual(kir_errors(f), [])
 
     def test_cp_async_is_generic(self) -> None:
         f = p13(LOAD + "    cp.async.cg.shared.global [%r6], [%rd1], 16;\n")

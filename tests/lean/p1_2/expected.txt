@@ -38,6 +38,9 @@ every_lane_tpi1 every_thread_2             UNDECIDED
 every_lane_tpi1 every_thread_3             UNDECIDED
 every_lane_per_warp every_thread_2         UNDECIDED
 every_lane_per_warp every_thread_3         UNDECIDED
+every_lane_flag every_thread_2             PASS
+every_lane_flag every_thread_3             PASS
+every_lane_flag slack_2                    UNDECIDED
 every_lane_mixed every_thread_2            UNDECIDED
 every_lane_mixed every_thread_3            UNDECIDED
 tmap_rebuild    unfixed_1                  PASS

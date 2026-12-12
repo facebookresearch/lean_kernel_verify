@@ -103,11 +103,13 @@ Rules of kir.md beyond its field tables, which lean/KV relies on:
   (null or a w=1 TExpr of the offsets' shape), optional w=32 `warp` (absent: some threads of
   the role), optional w=32 `lane` (only with `warp`), optional `cta`) and `proxy_fence`
   (optional w=32 `warp` (absent: every thread of the role) and `lane` (only with `warp`),
-  optional boolean `cluster`), an arrive's optional boolean `every` (every thread of the role
-  passed the role's events before it), and an smem_write's optional `proxy`
+  optional boolean `cluster`), and an smem_write's optional `proxy`
   ("async", only with `async`: an async-proxy landing); an smem_write with `proxy` may name
   `bar` and `idx` with `cta` (no `leader`): the mbarrier slot in that CTA, and carry `misses`
   (as a bulk_store's, change 19: the byte runs it must not meet).
+* `every` (kir.md, changes 24 and 39): a KIR naming P1-2 or P1-3 may give an arrive the
+  optional boolean `every` (once its arrivals happened, every thread of the role passed the
+  role's events before it).
 * Clusters (kir.md, change 11): an optional top-level "cluster" [x, y, z] of positive ints
   (default [1, 1, 1]). Barrier events may name another CTA of the cluster: "cta" (arrive,
   expect_tx, wait, complete_tx) is a w=32 Expr, its rank in the cluster; "cta_mask"
@@ -374,6 +376,7 @@ class _Checker:
         self.tmem_events = 0  # tmem and tmem_wait events seen (P1-1)
         self.p1_2_events = 0  # P1-2 events seen
         self.p1_3_marks = []  # (path, what): P1-3 events and fields (change 24) seen
+        self.p1_2_fields = []  # paths of arrives' `every` (changes 24, 39): P1-2 or P1-3
         self.named_bars = 0  # named_bar events seen
         self.role_warps = None  # warps of the role being checked
         self.role_tpi = None  # threads_per_issue of the role being checked
@@ -855,7 +858,7 @@ class _Checker:
                 self.err(f"{path}.fields", "expected a non-empty object of Exprs")
 
     def _arrive_fields(self, path: str, s: dict) -> None:
-        """An arrive's optional `n`, `per_warp` and `every` (P1-3, change 24); in a role of
+        """An arrive's optional `n`, `per_warp` and `every` (P1-2 and P1-3, changes 24, 39); in a role of
         several warps, an arrive whose arrivals per issue are fewer than the role's warps
         (few_arrivals)."""
         if "n" in s:
@@ -864,7 +867,7 @@ class _Checker:
             self.bool_field(f"{path}.per_warp", s["per_warp"])
         if "every" in s:
             self.bool_field(f"{path}.every", s["every"])
-            self.p1_3_marks.append((f"{path}.every", "an arrive's every"))
+            self.p1_2_fields.append(f"{path}.every")
         if is_int(self.role_warps) and self.role_warps > 1:
             n, per = s.get("n", 1), s.get("per_warp", False)
             mult = self.role_warps if per is True else self.role_tpi
@@ -1190,10 +1193,16 @@ class _Checker:
                 self.err(f"{path}.mask", f"mask shape {m[0]} != offsets shape {off[0]}")
 
     def _smem_specs_named(self, specs: list, smem: bool) -> None:
-        """The P1-2 events need a `p1` naming P1-2 or P1-3 (`smem`), the P1-3 events and
-        fields one naming P1-3 (change 24)."""
+        """The P1-2 events and an arrive's `every` (change 39) need a `p1` naming P1-2 or
+        P1-3 (`smem`), the other P1-3 events and fields one naming P1-3 (change 24)."""
         if self.p1_2_events and not smem:
             self.err("$", "P1-2 events in a KIR whose 'p1' names neither P1-2 nor P1-3")
+        if not smem:
+            for path in self.p1_2_fields:
+                self.err(
+                    path,
+                    "an arrive's every in a KIR whose 'p1' names neither P1-2 nor P1-3",
+                )
         if "P1-3" not in specs:
             for path, what in self.p1_3_marks:
                 self.err(path, f"{what} in a KIR whose 'p1' does not name P1-3")

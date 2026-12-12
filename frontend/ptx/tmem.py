@@ -418,14 +418,18 @@ class P1:
         raise interp.SplitWarps(groups)
 
     def every(self, tr: interp.Translator, stmt: dict, var, act) -> None:
-        """P1-3 (kir.md change 24): an arrive about to be issued by the threads `act` under
+        """P1-2 and P1-3 (kir.md changes 24, 39): an arrive about to be issued by the threads `act` under
         the thread-varying mask `var` is `every` when it shows that every thread of the role
         passed the role's events before it: every thread issues it, or one lane of each warp
         (its elected lane, or a fixed one) issues it right after a warp sync of the role (its
         last statement a `warp_sync`, bulk.warp_sync: no lane leaves it before every lane of
         its warp arrived, the trust item P1-2's warp syncs rest on; TLX turns an arrive of
         every thread into one per warp so)."""
-        if "P1-3" not in self.specs or stmt["ev"] != "arrive" or act is None:
+        if (
+            not {"P1-2", "P1-3"} & set(self.specs)
+            or stmt["ev"] != "arrive"
+            or act is None
+        ):
             return
         if len(act) == 32 * tr.nw:
             stmt["every"] = True

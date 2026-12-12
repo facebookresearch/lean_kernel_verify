@@ -1072,7 +1072,10 @@ other roles' arrivals that may precede its return (`needsWith`); the arrive even
 holding the last needed arrival was issued by some thread: it raises that role's
 `done`. It raises the role's `all` only if every thread of the role issues each of its
 arrives (`StoreReuse.everyThread`: `threads_per_issue` is 32 x the role's warps and no
-arrive of it is `per_warp`) and the phase needs every arrival of the role that may
+arrive of it is `per_warp`) or that arrive event carries the KIR's `every` (kir.md changes
+24 and 39: every thread of the role passed the role's events before it, e.g. every thread
+of a role the KIR gives per thread arrives; `StoreReuse.everyAt`, as P1-3), and the phase
+needs every arrival of the role that may
 precede the wait's return (`may`, its arrivals before `returnCuts`' cut, from which
 every event surely follows the return: no slack; also on a slot the role arrives on
 alone): then all of those arrivals happened, each event's from every thread, so every

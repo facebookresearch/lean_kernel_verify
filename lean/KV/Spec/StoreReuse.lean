@@ -35,8 +35,12 @@ phase k (the P1 ledger's sound phase bounds, `Run.ledgersP1`) needs, of each arr
 (`SlotLedger.needsWith`); some thread of that role issued the arrive event holding the last
 needed arrival (no thread issued more than the events before it otherwise), which raises its
 `done`. Its `all` rises only if every thread of the role issues each of its arrives
-(`Ctx.every`: `threads_per_issue` is 32 x the role's warps and no arrive of it is `per_warp`)
-and the phase needs every arrival of the role that may precede the wait's return (`may`, the
+(`Ctx.every`: `threads_per_issue` is 32 x the role's warps and no arrive of it is `per_warp`),
+or the arrive event holding the last needed arrival carries the KIR's `every` (changes 24
+and 39: every thread of the role passed the role's events before it once its arrivals
+happened, e.g. an arrive every thread of a role the KIR gives per thread issues, `n` the
+warp's arrivals; `everyAt`, shared with P1-3), and the phase needs every arrival of the
+role that may precede the wait's return (`may`, the
 arrivals of its events before `returnCuts`' cut, from which every event surely follows the
 return: no slack): then all of those arrivals happened, each event's from every thread, so
 every thread issued the last of those events and passed what precedes it in its program order.
@@ -368,6 +372,23 @@ many threads of the role execute each event, 32 x its warps when every thread do
 `per_warp` arrive is one thread's per warp). -/
 def everyThread (r : Role) : Bool := r.threads_per_issue == 32 * r.warps && !perWarpArrives r.body
 
+/-- Every thread of role `r` issues its arrive at trace position `p`: the arrive's KIR `every`
+(changes 24 and 39), or every arrive of the role (`every`, `everyThread`). P1-2 and P1-3. -/
+def everyAt (croles : Array RoleTrace) (every : Array Bool) (r p : Nat) : Bool :=
+  every[r]! || match croles[r]? with
+    | some rt => match rt.events[p]? with
+      | some e => match e.ev with
+        | Ev.arrive _ _ _ ev => ev
+        | _ => false
+      | none => false
+    | none => false
+
+/-- Per role, `every` or some arrive of it with the KIR's `every` (the roles whose arrivals
+`Core.build` keeps `may` for, so that `saturate` can test for slack). -/
+def anyEveryOf (croles : Array RoleTrace) (every : Array Bool) : Array Bool :=
+  (Array.range every.size).map fun r => every[r]! ||
+    ((croles[r]?.map fun rt => rt.events.any fun e => match e.ev with | Ev.arrive _ _ _ ev => ev | _ => false).getD false)
+
 /-- The warp syncs `wsyncs` (per role, trace positions) of each role of one warp (`warps`) as
 an exact named barrier of that role alone (module doc, "Warp syncs"): count 32, its k-th phase
 the role's k-th warp sync. The slots, indexed from `base` on, and per role its waits on them
@@ -423,9 +444,11 @@ def build (cl : ClusterTrace) (L : Array SlotLedger) (kroles : Array Role) (ctaT
   let every := (Array.range n).map fun g => (kroles[g % nr]?.map everyThread).getD false
   let (stores, writes) := accessesOf croles nr
   let wanted := (Array.range n).map fun r => stores.any (·.role == r) || writes.any (·.role == r)
-  -- the arrivals that may precede a return also where an `every` role arrives alone (`saturate`)
-  let core := Core.build cl croles L kroles ctaThreads (fun r _ => every[r]!)
-    (fun l => l.roles.any fun rs => !rs.arrivals.isEmpty && every[rs.role]!) wanted
+  let anyEvery := anyEveryOf croles every
+  -- the arrivals that may precede a return also where a role with `every` arrives arrives
+  -- alone (`saturate`)
+  let core := Core.build cl croles L kroles ctaThreads (everyAt croles every)
+    (fun l => l.roles.any fun rs => !rs.arrivals.isEmpty && anyEvery[rs.role]!) wanted
   { core with every, stores, writes }
 
 /-! ## Pairs -/
