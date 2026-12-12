@@ -363,6 +363,52 @@
       "offset": 0
      }
     }
+   },
+   {
+    "name": "unchecked_double",
+    "params": {
+     "N": 128,
+     "START": 0,
+     "DROW": 0
+    },
+    "intended_writes": {
+     "dkp": [
+      [
+       0,
+       64
+      ]
+     ]
+    },
+    "views": {
+     "desc_dko": {
+      "of": "dkp",
+      "offset": 0,
+      "unchecked": true
+     }
+    }
+   },
+   {
+    "name": "unchecked_outside",
+    "params": {
+     "N": 128,
+     "START": 0,
+     "DROW": 64
+    },
+    "intended_writes": {
+     "dkp": [
+      [
+       0,
+       64
+      ]
+     ]
+    },
+    "views": {
+     "desc_dko": {
+      "of": "dkp",
+      "offset": 0,
+      "unchecked": true
+     }
+    }
    }
   ]
  }

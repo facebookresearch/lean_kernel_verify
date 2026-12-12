@@ -1228,8 +1228,20 @@ class ToKirRulesTest(unittest.TestCase):
         self.assertEqual(
             to_kir._views("K", "i", named, written, order, set(), outputs), {}
         )
+        # both named: `half` (at acc's row 4) a view of acc, its rows merged into acc's
+        views = to_kir._views(
+            "K", "i", named, written, order, {"acc": [[0, 4]], "half": [[0, 4]]}
+        )
+        self.assertEqual(views["half"], {"of": "acc", "offset": 64})
+        self.assertEqual(to_kir._merged_intended("K", "i", named, {"acc": [[0, 4]], "half": [[0, 4]]}, views),
+                         {"acc": [[0, 4], [4, 8]]})  # fmt: skip
+        with self.assertRaisesRegex(Unsupported, r"K, input i: intended_writes names rows \[4, 5\) of the "
+                                    "memory of both half and acc") as e:  # fmt: skip
+            to_kir._merged_intended(
+                "K", "i", named, {"acc": [[0, 5]], "half": [[0, 4]]}, views
+            )
+        self.assertEqual(e.exception.kind, "error")
         for written_, intended, want, kind in (
-            (written, {"acc", "half"}, "intended_writes names acc, half, whose memory overlaps", "error"),
             ({"acc", "x8"}, set(), "the written tensors x8 and acc overlap in memory with "
                                    "different element sizes", "gap"),
         ):  # fmt: skip

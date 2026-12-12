@@ -2781,7 +2781,12 @@ def _input(
                 raise KirError(f"input {name}: {problem}")
             metadata[t["name"]] = rec["values"]
     intended = _intended(case, inp, tensors, snap)
-    views = _views(name, launch, tensors, written, desc_bases, values, set(intended))
+    views, rows = _views(name, launch, tensors, written, desc_bases, values, intended)
+    if views:
+        try:
+            intended = ptx_launch.merge_intended(intended, views, rows)
+        except ptx_launch.ViewError as e:
+            raise KirError(f"input {name}: {e} (kir.md change 31)", kind=e.kind) from e
     return {
         "name": name,
         "params": values,
@@ -2797,11 +2802,12 @@ def _input(
 
 
 def _span(t: dict, launch: dict, desc_bases: dict, values: dict,
-          input_name: str) -> tuple[int, int, int] | None:  # fmt: skip
-    """The bytes [lo, hi) of KIR tensor `t`'s elements in a launch and the address of its
+          input_name: str) -> tuple | None:  # fmt: skip
+    """The bytes [lo, hi) of KIR tensor `t`'s elements in a launch, the address of its
     element 0 (a descriptor's: its global address; its base tensor's for a host one, its
-    pointer argument's for one the kernel builds, the tensormap's), or None (no elements,
-    or not a launch argument's)."""
+    pointer argument's for one the kernel builds, the tensormap's) and its rows (row stride,
+    inner dims: (extent, stride) pairs, in elements; row count), or None (no elements, or
+    not a launch argument's)."""
     snap = launch["args"]
     if "origin" in t:  # a tensormap the host encoded into global memory
         param = t["origin"]["param"]
@@ -2827,16 +2833,25 @@ def _span(t: dict, launch: dict, desc_bases: dict, values: dict,
     steps = [(int(d) - 1) * int(st) for d, st in zip(shape, strides)]
     lo = start + sum(x for x in steps if x < 0) * e
     hi = start + (sum(x for x in steps if x > 0) + 1) * e
-    return lo, hi, start
+    rows = (
+        (
+            int(strides[0]),
+            tuple((int(d), int(st)) for d, st in zip(shape[1:], strides[1:])),
+            int(shape[0]),
+        )
+        if strides
+        else (1, (), 1)  # a 0-dim tensor: one row
+    )
+    return lo, hi, start, rows
 
 
 def _views(input_name: str, launch: dict, tensors: list, written: set, desc_bases: dict,
-           values: dict, named: set) -> dict:  # fmt: skip
+           values: dict, named: dict | set) -> tuple[dict, dict]:  # fmt: skip
     """The input's `views` (kir.md change 31, launch.views): the written tensors whose
     bytes overlap in the launch, each group a view of the member the input's intended_writes
-    names (`named`), else of its first (a global one, then the lowest address). Refused as
-    launch.views refuses."""
-    spans = []
+    (`named`) names, else of its first (a global one, then the lowest address); and the
+    rows of those tensors (launch.merge_intended). Refused as launch.views refuses."""
+    spans, rows = [], {}
     for t in tensors:
         sp = (
             _span(t, launch, desc_bases, values, input_name)
@@ -2844,11 +2859,12 @@ def _views(input_name: str, launch: dict, tensors: list, written: set, desc_base
             else None
         )
         if sp is not None:
-            spans.append((t["name"], None, *sp, t["elem_bytes"],
+            spans.append((t["name"], None, *sp[:3], t["elem_bytes"],
                           (t["kind"] != "global", sp[2], t["name"])))  # fmt: skip
+            rows[t["name"]] = sp[3]
     outputs = {t["name"] for t in tensors if t.get("role") == "output"}
     try:
-        return ptx_launch.views(spans, named, outputs)
+        return ptx_launch.views(spans, named, outputs), rows
     except ptx_launch.ViewError as e:
         raise KirError(
             f"input {input_name}: {e} (kir.md change 31)", kind=e.kind

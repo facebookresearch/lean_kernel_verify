@@ -10,6 +10,7 @@ tma_store_spill tma_store_spill.py:27: cta (1,0,0) role epilogue: tma_store out 
 tma_store_spill written more than once by plain stores (rows [100, 128))
 desc_view written more than once by plain stores (rows [32, 64)); e.g. offset 512 (row 32) 2 times, by desc_view.py:10 (cta (0,0,0) role tma) and desc_view.py:20 (cta (0,0,0) role plain)
 desc_view desc_view.py:10: cta (0,0,0) role tma: tma_store desc_dko (a view of dkp): 1024 element(s) outside the intended region (rows [0, 64))
+desc_view written more than once by plain stores (rows [0, 64)); e.g. offset 0 (row 0) 2 times
 unmasked_load_oob unmasked_load_oob.py:8: cta (1,0,0) role default: gload x: 56 lane(s) outside allocation [0, 199]: offsets [200, 256)
 i32_offset_overflow i32_offset_overflow.py:8: cta (1,0,0) role default: i32 wrap in address arithmetic: mul(2048, 1048576) = -2147483648
 full_tiles_fast_path full_tiles_fast_path.py:7: cta (1,0,0) role default: gload x: 56 lane(s) outside allocation [0, 199]

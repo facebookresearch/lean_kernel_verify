@@ -808,6 +808,12 @@ MUTATIONS = [
     ),
     (
         "desc_view",
+        "a view's unchecked that is not true",
+        lambda k: k["case"]["inputs"][0]["views"]["desc_dko"].update(unchecked=False),
+        "expected true (or no key)",
+    ),
+    (
+        "desc_view",
         "an output view of a workspace tensor (KIR change 31: its coverage would go unchecked)",
         lambda k: k["tensors"][0].update(role="workspace")
         or k["case"]["inputs"][0]["intended_writes"].pop("dkp"),

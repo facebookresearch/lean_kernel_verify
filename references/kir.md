@@ -448,9 +448,15 @@ follow items 1 to 3, 6 and 8.
     workspace has no intended region, so the output's writes would go unchecked). The PTX
     translation's TTGIR assembly (also the raw-PTX frontend's) emits them from the launch's
     addresses (`frontend_ttgir.md`; `launch.views`: overlapping written tensors are a group,
-    the others views of the one the input's intended_writes names, else of the first; an
-    output whose group's root is a workspace is no view and keeps needing its own entry), and so does the CuTe PTX
-    translation for its jit tensors (`frontend_cute.md`).
+    the others views of the one the input's intended_writes names, else of the first; a
+    case that names several gets their regions merged into the root's,
+    `launch.merge_intended`; an output whose group's root is a workspace is no view and
+    keeps needing its own entry), and so does the CuTe PTX translation for its jit tensors
+    (`frontend_cute.md`). A view may carry
+    `"unchecked": true` (the case names X `unchecked` beside a checked Y): X's writes
+    still count in Y's coverage where they land in Y's intended region (so a row both
+    write is written twice), and X's plain stores elsewhere are no violation (Lean
+    `Input.uncheckedViews`).
 37. **Wait reach (P0-2).** A new event `wait_reach` {`bar`, `lo`, `hi`} (w=32 Exprs): the
     role's `wait` events on barrier array `bar` take indices in `[lo, hi]` in this CTA
     (several events: the union of their ranges), and a role runs one on every path to

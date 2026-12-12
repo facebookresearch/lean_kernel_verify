@@ -664,10 +664,14 @@ class PtxVariant(Variant):
         outputs = _written_outputs(self.notes, written)
         for inp, (in_name, args) in zip(inputs, launches):
             named = _named_args(self.launched, args)
-            intended = set(inp.get("intended_writes") or {})
+            intended = inp.get("intended_writes") or {}
             views = _views(self.cls, in_name, named, written, order, intended, outputs)
             if views:
                 inp["views"] = views
+                if "intended_writes" in inp:
+                    inp["intended_writes"] = _merged_intended(
+                        self.cls, in_name, named, intended, views
+                    )
         values = facts.values or [{}] * len(records)
         for inp, record, vals in zip(inputs, records, values):
             inp["params"].update(_record_values(table, record, facts.params))
@@ -1357,15 +1361,13 @@ def _written_outputs(notes: dict, written: set) -> set:
 
 
 def _views(cls: str, in_name: str, named: list, written: set, order: dict,
-           intended: set, outputs: set | None = None) -> dict:  # fmt: skip
+           intended: dict, outputs: set | None = None) -> dict:  # fmt: skip
     """An input's `views` (kir.md change 31, launch.views): the written jit tensors of its
     launch (`named`, _named_args) whose bytes overlap in one storage (one host tensor under
     several jit names, or views of one buffer), each group a view of the one the case's
-    intended_writes names, else of the first by address, then jit order (`order`); an
-    output (`outputs`: the written tensors the case does not annotate as workspaces) never
-    a view of a workspace. A TMA store is a footprint on its base tensor (the PTX
-    translation's "footprint" mode), so a descriptor needs none. Refused as launch.views
-    refuses."""
+    intended_writes names, else of the first by address, then jit order (`order`). A TMA
+    store is a footprint on its base tensor (the PTX translation's "footprint" mode), so a
+    descriptor needs none. Refused as launch.views refuses."""
     launch = _ptx("launch")
     spans = []
     for name, a in named:
@@ -1375,6 +1377,22 @@ def _views(cls: str, in_name: str, named: list, written: set, order: dict,
                           (a["byte_offset"], order.get(name, 0))))  # fmt: skip
     try:
         return launch.views(spans, intended, outputs)
+    except launch.ViewError as e:
+        raise Unsupported("case", "kernels", f"{cls}, input {in_name}: {e} (kir.md change 31)",
+                          kind=e.kind) from e  # fmt: skip
+
+
+def _merged_intended(
+    cls: str, in_name: str, named: list, intended: dict, views: dict
+) -> dict:
+    """The input's intended_writes with each view's own entry merged into its root's
+    (launch.merge_intended; rows from the jit tensors' shapes and strides)."""
+    launch = _ptx("launch")
+    rows = {name: (int(a["stride"][0]), tuple(zip(map(int, a["shape"][1:]), map(int, a["stride"][1:]))),
+                   int(a["shape"][0]))
+            for name, a in named if a["kind"] == "tensor" and a["shape"]}  # fmt: skip
+    try:
+        return launch.merge_intended(intended, views, rows)
     except launch.ViewError as e:
         raise Unsupported("case", "kernels", f"{cls}, input {in_name}: {e} (kir.md change 31)",
                           kind=e.kind) from e  # fmt: skip

@@ -35,6 +35,8 @@ desc_view                 double           PASS PASS FAIL PASS PASS
 desc_view                 offset_view      PASS PASS PASS PASS PASS
 desc_view                 no_views         PASS PASS PASS PASS PASS
 desc_view                 outside          PASS PASS FAIL PASS PASS
+desc_view                 unchecked_double PASS PASS FAIL PASS PASS
+desc_view                 unchecked_outside PASS PASS PASS PASS PASS
 unmasked_load_oob         n256             PASS PASS PASS PASS PASS
 unmasked_load_oob         n200             FAIL PASS PASS PASS PASS
 i32_offset_overflow       fits             PASS PASS PASS PASS PASS

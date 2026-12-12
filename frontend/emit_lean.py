@@ -803,6 +803,11 @@ def text_defs(k):
                     for x, v in sorted(inp["views"].items())
                 )  # fmt: skip
             )
+            if any(v.get("unchecked") for v in inp["views"].values()):
+                out.append(
+                    "  uncheckedViews := "
+                    + llist(lstr(x) for x, v in sorted(inp["views"].items()) if v.get("unchecked"))
+                )  # fmt: skip
         out.append("")
     return out
 

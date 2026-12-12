@@ -28,6 +28,8 @@ writes collide exactly when they hit the same memory. A written tensor that is a
 another one on an input (KIR change 31, `Input.views`: a TMA descriptor over the buffer a
 pointer argument also writes) counts as that tensor: its element o is the tensor's element
 o + k, and it needs no intended region of its own, so "exactly once" holds across both.
+A view the input names `unchecked` (`Input.uncheckedViews`) counts the same way where it
+writes the tensor's intended region; its plain stores elsewhere are not checked.
 
 On an input with an out-of-bounds metadata load (P0-1) or an assumption that does not
 hold (KIR `assume`) some role traces stop early; P0-3 is then undecided (Check.lean) and
@@ -96,7 +98,7 @@ def writes (h : Host) (e : TEvent) : Option (Nat × Bool × Array (Int × Int)) 
   | _ => none
 
 /-- A plain store writes only intended elements of its tensor (if that has a target). -/
-def WriteOk (h : Host) (tgs : Array Target) (e : TEvent) : Prop :=
+def WriteOk₀ (h : Host) (tgs : Array Target) (e : TEvent) : Prop :=
   match writes h e with
   | some (t, true, xs) =>
     match tgs.find? (·.t == t) with
@@ -104,11 +106,26 @@ def WriteOk (h : Host) (tgs : Array Target) (e : TEvent) : Prop :=
     | none => True
   | _ => True
 
-instance (h : Host) (tgs : Array Target) (e : TEvent) : Decidable (WriteOk h tgs e) := by
-  unfold WriteOk
+instance (h : Host) (tgs : Array Target) (e : TEvent) : Decidable (WriteOk₀ h tgs e) := by
+  unfold WriteOk₀
   split
   · split <;> infer_instance
   · infer_instance
+
+/-- The plain store `e` writes through a view the input names `unchecked` (KIR change 31,
+`Input.uncheckedViews`). -/
+def throughUncheckedView (h : Host) (e : TEvent) : Bool :=
+  match e.ev with
+  | .gstore v _ | .tmaStore v _ => h.input.uncheckedViews.contains h.tensors[v]!.decl.name
+  | _ => false
+
+/-- A plain store writes only intended elements of its tensor (if that has a target), unless
+it writes through a view the input names `unchecked`. -/
+def WriteOk (h : Host) (tgs : Array Target) (e : TEvent) : Prop :=
+  throughUncheckedView h e = true ∨ WriteOk₀ h tgs e
+
+instance (h : Host) (tgs : Array Target) (e : TEvent) : Decidable (WriteOk h tgs e) := by
+  unfold WriteOk; infer_instance
 
 /-- Plain-store count of one intended element. -/
 structure Count where
@@ -164,9 +181,9 @@ def Holds (r : Run) : Prop := r.elided = false → Ok r
 
 instance (r : Run) : Decidable (Holds r) := by unfold Holds; infer_instance
 
-/-- `decide (WriteOk h tgs e)` from the written offsets alone, without the rows `writes` pairs
-them with (`writeOkB_iff`). -/
-def writeOkB (h : Host) (tgs : Array Target) (e : TEvent) : Bool :=
+/-- `decide (WriteOk₀ h tgs e)` from the written offsets alone, without the rows `writes` pairs
+them with (`writeOkB₀_iff`). -/
+def writeOkB₀ (h : Host) (tgs : Array Target) (e : TEvent) : Bool :=
   let within (t : Nat) (all : (Int → Bool) → Bool) : Bool :=
     let (u, k) := (viewOf h t).getD (t, 0)
     match tgs.find? (·.t == u) with
@@ -177,9 +194,9 @@ def writeOkB (h : Host) (tgs : Array Target) (e : TEvent) : Bool :=
   | .tmaStore t cs => within t ((h.tensors[t]!.tmaElems cs).map (·.1)).all
   | _ => true
 
-theorem writeOkB_iff (h : Host) (tgs : Array Target) (e : TEvent) :
-    writeOkB h tgs e = true ↔ WriteOk h tgs e := by
-  cases hev : e.ev <;> simp only [writeOkB, WriteOk, writes, hev] <;>
+theorem writeOkB₀_iff (h : Host) (tgs : Array Target) (e : TEvent) :
+    writeOkB₀ h tgs e = true ↔ WriteOk₀ h tgs e := by
+  cases hev : e.ev <;> simp only [writeOkB₀, WriteOk₀, writes, hev] <;>
     (try (rename_i t _
           rcases hv : viewOf h t with _ | ⟨u, k⟩ <;>
             simp only [Option.getD_none, Option.getD_some])) <;>
@@ -190,6 +207,14 @@ theorem writeOkB_iff (h : Host) (tgs : Array Target) (e : TEvent) :
     (try (constructor
           · intro H _ _ _ _ hm he _; subst he; exact H _ _ hm
           · intro H x y hm; exact H _ _ x y hm rfl rfl))
+
+/-- `decide (WriteOk h tgs e)` (`writeOkB_iff`). -/
+def writeOkB (h : Host) (tgs : Array Target) (e : TEvent) : Bool :=
+  throughUncheckedView h e || writeOkB₀ h tgs e
+
+theorem writeOkB_iff (h : Host) (tgs : Array Target) (e : TEvent) :
+    writeOkB h tgs e = true ↔ WriteOk h tgs e := by
+  simp only [writeOkB, WriteOk, Bool.or_eq_true, writeOkB₀_iff]
 
 instance (h : Host) (t : TensorInfo) : Decidable (HasIntent h t) := by
   unfold HasIntent; infer_instance
@@ -254,7 +279,7 @@ def outsideWrites (h : Host) (tgs : Array Target) (plain : Bool) (e : TEvent) : 
     | .gstore .. | .tmaStore .. => some true
     | .gatomic .. | .tmaReduce .. => some false
     | _ => none
-  if kind != some plain then #[] else
+  if kind != some plain || (plain && throughUncheckedView h e) then #[] else
   match writes h e with
   | some (t, p, xs) =>
     match tgs.find? (·.t == t) with

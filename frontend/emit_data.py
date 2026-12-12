@@ -446,4 +446,6 @@ def input_data(k, inp) -> str:
     d.seq(inp.get("sync_groups") or [], lambda g: d.seq(g, d.nat))  # change 18
     d.seq(sorted(inp.get("views", {}).items()),
           lambda kv: (d.string(kv[0]), d.string(kv[1]["of"]), d.nat(kv[1]["offset"])))  # change 31  # fmt: skip
+    d.seq(sorted(x for x, v in inp.get("views", {}).items() if v.get("unchecked")),
+          d.string)  # change 31: the views named `unchecked`  # fmt: skip
     return d.text("I")

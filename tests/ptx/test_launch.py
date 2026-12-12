@@ -37,6 +37,7 @@ from ...frontend.ptx.launch import (  # noqa: E402
     decode,
     kir_desc,
     LaunchError,
+    merge_intended,
     ptx_params,
     resolve,
     ViewError,
@@ -519,6 +520,82 @@ class ViewsTest(unittest.TestCase):
             views([a, self.span("f", 200, 1, order=1)], set()), {}
         )  # [0, 200): disjoint
 
+    def test_several_named(self):
+        # the first named by order is the root; an `unchecked` one beside checked ones is
+        # left out and the rest regroup, and it is an "unchecked" view of the root of the
+        # one subgroup it overlaps (P0-3 counts its writes in that root's region)
+        a, b = self.span("a", 0, 100, order=0), self.span("b", 64, 10, order=1)
+        self.assertEqual(views([a, b], {"a", "b"}), {"b": {"of": "a", "offset": 32}})
+        self.assertEqual(views([a, b], {"b": [[0, 1]], "a": "unchecked"}),
+                         {"a": {"of": "b", "offset": -32, "unchecked": True}})  # fmt: skip
+        # (review counterexample: one storage at offset 0, `b` unchecked: its writes into
+        # a's rows count there, so a row both write is a double write, not a PASS)
+        b0 = self.span("b", 0, 100, order=1)
+        self.assertEqual(views([a, b0], {"a": [[0, 128]], "b": "unchecked"}),
+                         {"b": {"of": "a", "offset": 0, "unchecked": True}})  # fmt: skip
+        # c overlaps a only through u, which overlaps both: refused (P0-3 cannot count u's
+        # writes in one tensor), not left out as before
+        u, c = self.span("u", 150, 50, order=1), self.span("c", 210, 10, order=2)
+        with self.assertRaisesRegex(
+            ViewError, "u \\(unchecked\\) overlaps in memory the written tensors a, c"
+        ):
+            views([a, u, c], {"a": "all", "u": "unchecked"})
+        # u overlapping only another unchecked one stays out
+        w = self.span("w", 120, 10, order=3)
+        self.assertEqual(views([a, w, self.span("x", 300, 10, order=4)], {"a": "all", "w": "unchecked"}),
+                         {"w": {"of": "a", "offset": 60, "unchecked": True}})  # fmt: skip
+        # an `unchecked` one named alone is the root, as before
+        self.assertEqual(views([a, u, c], {"u": "unchecked"}),
+                         {"a": {"of": "u", "offset": -75}, "c": {"of": "u", "offset": 30}})  # fmt: skip
+
+    def test_merge_intended(self):
+        row = (64, ((64, 1),))  # 64 elements a row, one dim of 64 elements
+        rows = {"t": row, "d": row}
+        v = {"d": {"of": "t", "offset": 0}}
+        # a descriptor's full tiles and the tensor's tail rows: one region
+        self.assertEqual(merge_intended({"d": [[0, 128]], "t": [[128, 300]], "q": "unchecked"}, v, rows),
+                         {"t": [[0, 128], [128, 300]], "q": "unchecked"})  # fmt: skip
+        self.assertEqual(
+            merge_intended({"d": [[0, 256]], "t": []}, v, rows), {"t": [[0, 256]]}
+        )
+        self.assertEqual(merge_intended({"d": "all_rows_of_segments", "t": []}, v, rows),
+                         {"t": "all_rows_of_segments"})  # fmt: skip
+        self.assertEqual(merge_intended({"d": [[0, 2]]}, {"d": {"of": "t", "offset": 128}}, rows),
+                         {"t": [[2, 4]]})  # two rows on  # fmt: skip
+        self.assertEqual(
+            merge_intended({"t": [[0, 1]]}, v, rows), {"t": [[0, 1]]}
+        )  # unnamed view
+        # an "unchecked" view's entry goes; the root's region stays
+        self.assertEqual(merge_intended({"t": [[0, 128]], "d": "unchecked"},
+                                        {"d": {**v["d"], "unchecked": True}}, rows),
+                         {"t": [[0, 128]]})  # fmt: skip
+        # a view's `all` is its own rows (with a row count: d 64 rows, t 128), not t's
+        counted = {"t": (*row, 128), "d": (*row, 64)}
+        self.assertEqual(
+            merge_intended({"d": "all", "t": []}, v, counted), {"t": [[0, 64]]}
+        )
+        self.assertEqual(merge_intended({"d": "all", "t": [[64, 128]]}, v, counted),
+                         {"t": [[0, 64], [64, 128]]})  # fmt: skip
+        self.assertEqual(merge_intended({"d": "all", "t": []}, v, rows), {"t": "all"})
+        # a tensor [N, 2, 128] (two heads) and its descriptor [N, 256]: one row layout
+        heads = {"dK": (256, ((2, 128), (128, 1))), "desc_dk": (256, ((256, 1),))}
+        self.assertEqual(merge_intended({"desc_dk": [[0, 128]], "dK": [[128, 300]]},
+                                        {"desc_dk": {"of": "dK", "offset": 0}}, heads),
+                         {"dK": [[0, 128], [128, 300]]})  # fmt: skip
+        bad = [
+            ({"d": [[0, 129]], "t": [[128, 300]]}, v, rows, "rows [128, 129) of the memory of both d and t"),
+            ({"d": "all", "t": [[0, 1]]}, v, rows, "whose memory overlaps: P0-3 counts"),
+            ({"d": [[0, 1]], "t": [[1, 2]]}, {"d": {"of": "t", "offset": 32}}, rows, "no whole rows"),
+            ({"d": [[0, 1]]}, v, {"t": row, "d": (64, ((32, 1),))}, "no whole rows"),
+        ]  # fmt: skip
+        for intended, vs, rs, want in bad:
+            with (
+                self.subTest(want=want),
+                self.assertRaisesRegex(ViewError, re.escape(want)) as e,
+            ):
+                merge_intended(intended, vs, rs)
+            self.assertEqual(e.exception.kind, "error")
+
     def test_output_roots(self):
         # with `outputs`: an output is never a view of a workspace (it keeps its own
         # intended_writes entry); a workspace may be a view of an output
@@ -533,8 +610,6 @@ class ViewsTest(unittest.TestCase):
     def test_refusals(self):
         a = self.span("a", 0, 100)
         cases = [
-            ([a, self.span("b", 64, 10, order=1)], {"a", "b"},
-             "intended_writes names a, b, whose memory overlaps", "error"),
             ([a, self.span("b", 64, 10, eb=4, order=1)], set(), "different element sizes", "gap"),
             ([a, self.span("b", 65, 10, order=1)], set(), "an offset that is no whole element", "gap"),
         ]  # fmt: skip

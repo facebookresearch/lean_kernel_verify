@@ -140,7 +140,9 @@ Rules of kir.md beyond its field tables, which lean/KV relies on:
   written tensor X's element o is the written tensor Y's element o + offset on that input
   (two views of one storage; P0-3 counts both in Y). X and Y are distinct tensors of this KIR
   with one element size, both written; Y is no view itself, and intended_writes does not
-  name X on that input.
+  name X on that input. An optional "unchecked": true (the case names X `unchecked`): X's
+  writes count in Y's coverage where they land in Y's intended region, its plain stores
+  elsewhere are not checked.
 * Frontend notes (kir.md, change 27): an optional top-level "notes", a list of {"loc": string,
   "msg": string}: findings of the frontend that are not violations of a spec and block no
   verdict (a .aligned instruction whose lanes reach it on different paths). Layer 2
@@ -1823,18 +1825,20 @@ class _Checker:
                     )
 
     def views(self, path: str, views, iw: dict) -> None:
-        """An input's "views" (kir.md change 31): X -> {"of": Y, "offset": int}, X and Y distinct
-        written tensors of one element size, Y no view (and an output if X is one), X not in
-        the input's intended_writes."""
+        """An input's "views" (kir.md change 31): X -> {"of": Y, "offset": int, "unchecked"?:
+        true}, X and Y distinct written tensors of one element size, Y no view (and an output
+        if X is one), X not in the input's intended_writes."""
         if not isinstance(views, dict):
             self.err(f"{path}.views", "expected an object")
             return
         for x, v in views.items():
             p = f"{path}.views.{x}"
-            if not self.keys(p, v, {"of", "offset"}, set()):
+            if not self.keys(p, v, {"of", "offset"}, {"unchecked"}):
                 continue
             tx, ty = self.tensors.get(x), self.tensors.get(v["of"])
-            if not is_int(v["offset"]):
+            if v.get("unchecked", True) is not True:
+                self.err(f"{p}.unchecked", "expected true (or no key)")
+            elif not is_int(v["offset"]):
                 self.err(f"{p}.offset", "expected an int (elements)")
             elif tx is None or ty is None or x == v["of"]:
                 self.err(

@@ -169,9 +169,10 @@ Lean: `python3 -I frontend/emit_lean.py KIR.json -o K.lean && scripts/run_lean_c
     in a launch (one host tensor under several jit names, views of one buffer) are views
     of one of them on that input (the PTX translation; kir.md change 31): of the one
     `intended_writes` names, whose region then counts the writes of all, else of the
-    first by address, then jit order; naming two of them is an error, an output is never a
-    view of a tensor the case annotates as a workspace (it keeps needing its own entry),
-    and overlapping written tensors of different element sizes or at an offset that is no
+    first by address, then jit order; naming several merges their regions as in the TTGIR
+    assembly (`frontend_ttgir.md`, `launch.merge_intended`), an output is never a view of
+    a tensor the case annotates as a workspace (it keeps needing its own entry), and
+    overlapping written tensors of different element sizes or at an offset that is no
     whole element are refused. A TMA store writes its base tensor (a footprint), so a
     descriptor is never one of them.
   * `elision_flags`: the variant switches (names of its `flags`, below) that select a

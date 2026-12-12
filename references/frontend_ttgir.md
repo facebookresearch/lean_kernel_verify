@@ -146,10 +146,19 @@ the patches below do not answer, an error of Triton or of the frontend.
   `TensorDescriptor` over the buffer a pointer argument also writes, two pointer
   arguments into one buffer) are views of one of them on that input (kir.md change 31):
   of the one `intended_writes` names, whose region then counts the writes of all, else of
-  a pointer argument first, then the lowest address. An output is never a view of a
-  written tensor the case annotates as a workspace (it keeps needing its own entry). Naming
-  two of them is an error; overlapping written tensors of different element sizes, or at an
-  offset that is no whole element, are refused.
+  a pointer argument first, then the lowest address. Naming several of them merges their regions into the root's (`launch.merge_intended`;
+  the root is the first named one by that order): a view's rows become the root's at the
+  view's offset, which must be whole rows of the same layout, e.g. a descriptor's full
+  tiles beside the tensor's tail rows; a view's `all` is its own rows. A row named by two
+  of them, `all` (without the view's rows), `all_rows_of_segments` or `unchecked` beside
+  another non-empty region, or rows that are no whole rows of the root's are an error. A
+  member named `unchecked` beside checked ones is an "unchecked" view of the root of the
+  checked members it overlaps (kir.md change 31): P0-3 counts its writes where they land
+  in the root's region (each element once in all) and checks nothing else of it. One that
+  overlaps checked members that do not overlap each other is refused. An output is never
+  a view of a written tensor the case annotates as a workspace (it keeps needing its own
+  entry). Overlapping written tensors of different element sizes, or at an offset that is
+  no whole element, are refused.
 * `work` names, per KIR work field, the Python variable holding it: the TTGIR
   translation finds it by its TTGIR NameLoc, the PTX translation by its assignments in
   the kernel's source and the PTX `.loc` frames, and also accepts load anchors

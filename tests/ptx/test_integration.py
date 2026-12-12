@@ -36,6 +36,7 @@ import io
 import json
 import math
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -1330,7 +1331,7 @@ class Views(unittest.TestCase):
     def views(self, tensors, written, named=(), **args):
         return ttgir_to_kir._views(
             "i", self.launch(**args), tensors, written, {}, {}, set(named)
-        )
+        )[0]
 
     def test_overlapping_views(self):
         both = {"DKP", "desc_dko"}
@@ -1392,10 +1393,19 @@ class Views(unittest.TestCase):
         # the member the case names is the root: here the descriptor, DKP a view of it
         got = run({"desc_dko": [[0, 64]]})
         self.assertEqual(got["views"], {"DKP": {"of": "desc_dko", "offset": -1024}})
-        with self.assertRaisesRegex(ttgir_to_kir.KirError, "input i: intended_writes names DKP, "
-                                    "desc_dko, whose memory overlaps: name one of them") as e:  # fmt: skip
-            run({"DKP": "all", "desc_dko": [[0, 64]]})
-        self.assertEqual(e.exception.kind, "error")
+        # both named: the descriptor's rows (at DKP's row 64) merge into DKP's region
+        got = run({"DKP": [[0, 64]], "desc_dko": [[0, 64]]})
+        self.assertEqual(got["views"], {"desc_dko": {"of": "DKP", "offset": 1024}})
+        self.assertEqual(got["intended_writes"], {"DKP": [[0, 64], [64, 128]]})
+        # a row of DKP's memory named twice, or `all` beside a row list: refused
+        for iw, want in (({"DKP": [[0, 65]], "desc_dko": [[0, 64]]}, "rows [64, 65) of the memory of both"),
+                         ({"DKP": "all", "desc_dko": [[0, 64]]}, "whose memory overlaps: P0-3 counts")):  # fmt: skip
+            with (
+                self.subTest(iw=iw),
+                self.assertRaisesRegex(ttgir_to_kir.KirError, re.escape(want)) as e,
+            ):
+                run(iw)
+            self.assertEqual(e.exception.kind, "error")
 
     def test_refusals(self):
         both = {"DKP", "desc_dko"}

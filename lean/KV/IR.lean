@@ -456,6 +456,10 @@ structure Input where
   (view, tensor, k), the view's element o is the tensor's element o + k (P0-3 counts the
   writes of both in the tensor's coverage). -/
   views : List (String × String × Int) := []
+  /-- Views the input names `unchecked` (KIR change 31, a view's "unchecked"): their writes
+  count where they land in their tensor's intended region, their other writes are not
+  checked. -/
+  uncheckedViews : List String := []
   deriving Repr
 
 /-- The elision flags this input sets, e.g. `["FULL_TILES"]`: if any, the compiled variant

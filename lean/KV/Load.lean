@@ -418,9 +418,10 @@ def inputP : P Input := do
   let capacity ← opt (do return (← nat, ← opt nat))
   let syncGroups ← list (list nat)
   let views ← list (do return (← t.str, ← t.str, ← int))
+  let uncheckedViews ← list t.str
   finish
   return ⟨name, params, grid, metadata, flags, shapes, intended_writes, elision_flags, capacity,
-          syncGroups, views⟩
+          syncGroups, views, uncheckedViews⟩
 
 /-- The kernel the data `s` holds, or why it does not decode. -/
 def kernelE (s : String) : Except String Kernel :=

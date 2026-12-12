@@ -14,6 +14,7 @@ descriptors and the tensors behind global addresses. Pure stdlib.
     resolve(address, tensors, desc=None) -> [{tensor, storage, elem_off, match}]
     preferred_cluster(record) -> (preferred, regular) cluster dims | None
     views(spans, named) -> {view: {of, offset}}  (an input's views, kir.md change 31)
+    merge_intended(intended, views, rows) -> intended  (named views merged into their roots)
 
 Every refusal raises LaunchError with the reason.
 
@@ -291,28 +292,25 @@ def views(spans: list, named, outputs: set | None = None) -> dict:
     identity (its allocation, or None for one address space), [lo, hi) the bytes its
     elements occupy, start the address of its element 0 and `order` a tie-break. Spans that
     overlap in one storage form groups (transitively); every other member of a group is a
-    view of its root: the member `named` (the tensors the input's intended_writes names)
-    contains, else the first by order. Returns {view: {"of": root, "offset": its element 0
-    in the root's elements}}; with `outputs` (the members that are output tensors), none for
-    an output whose root is no output (a workspace: P0-3 would count the output's writes in a
-    tensor without an intended region; the output keeps its own intended_writes entry, which
-    P0-3 requires). ViewError: a group with several named members, or members of different
-    element sizes or at an offset that is no whole element."""
+    view of its root: the first by order of the members `named` (the input's
+    intended_writes: names, or names to regions) names with a checked region, else of those
+    it names, else of all. A member named `unchecked` beside checked ones is left out and
+    the rest regroup; it is then a view of the root of the one subgroup it overlaps,
+    "unchecked" (P0-3 counts its writes where they land in the root's intended region, and
+    checks nothing else of it), or of none if it overlaps only members left out too. A
+    view `named` names too merges its region into its root's (merge_intended). Returns
+    {view: {"of": root, "offset": its element 0 in the root's elements, "unchecked"?: true}};
+    with `outputs` (the members that are output tensors), none for an output whose root is
+    no output (a workspace: P0-3 would count the output's writes in a tensor without an
+    intended region; the output keeps its own intended_writes entry, which P0-3 requires).
+    ViewError: members of different element sizes or at an offset that is no whole
+    element, or a member named `unchecked` that overlaps several subgroups."""
     by_storage: dict = {}
     for s in spans:
         by_storage.setdefault(s[1], []).append(s)
     out = {}
     for ss in by_storage.values():
-        groups: list = []
-        hi = 0
-        for s in sorted(ss, key=lambda s: (s[2], s[6])):
-            if groups and s[2] < hi:
-                groups[-1].append(s)
-                hi = max(hi, s[3])
-            else:
-                groups.append([s])
-                hi = s[3]
-        for g in groups:
+        for g in _overlap_groups(ss):
             if len(g) > 1:
                 out |= _group_views(g, named)
     if outputs is None:
@@ -320,27 +318,135 @@ def views(spans: list, named, outputs: set | None = None) -> dict:
     return {x: v for x, v in out.items() if x not in outputs or v["of"] in outputs}
 
 
+def _overlap_groups(ss: list) -> list:
+    """The spans `ss` (of one storage) in groups that overlap, transitively."""
+    groups: list = []
+    hi = 0
+    for s in sorted(ss, key=lambda s: (s[2], s[6])):
+        if groups and s[2] < hi:
+            groups[-1].append(s)
+            hi = max(hi, s[3])
+        else:
+            groups.append([s])
+            hi = s[3]
+    return groups
+
+
+def _region(named, name: str):
+    return named.get(name) if isinstance(named, dict) else None
+
+
 def _group_views(g: list, named) -> dict:
-    names = sorted(s[0] for s in g if s[0] in named)
-    if len(names) > 1:
-        raise ViewError(f"intended_writes names {', '.join(names)}, whose memory overlaps: name "
-                        "one of them, whose region counts the writes of all", "error")  # fmt: skip
-    root = next((s for s in g if s[0] in names), None) or min(g, key=lambda s: s[6])
-    out = {}
-    for s in g:
-        if s is root:
+    marked = [s for s in g if s[0] in named]
+    checked = [s for s in marked if _region(named, s[0]) != "unchecked"]
+    if checked and len(checked) < len(marked):
+        loose = [s for s in marked if _region(named, s[0]) == "unchecked"]
+        subs = _overlap_groups([s for s in g if s not in loose])
+        out = {}
+        for sub in subs:
+            if len(sub) > 1:
+                out |= _group_views(sub, named)
+        for u in loose:
+            hit = [sub for sub in subs if any(u[2] < s[3] and s[2] < u[3] for s in sub)]
+            if len(hit) > 1:
+                names = ", ".join(sorted(_root(sub, named)[0] for sub in hit))
+                raise ViewError(f"the written tensor {u[0]} (unchecked) overlaps in memory the "
+                                f"written tensors {names}, which do not overlap each other: P0-3 "
+                                "cannot count its writes in one tensor")  # fmt: skip
+            if hit:
+                out[u[0]] = {**_view(u, _root(hit[0], named)), "unchecked": True}
+        return out
+    root = _root(g, named)
+    return {s[0]: _view(s, root) for s in g if s is not root}
+
+
+def _root(g: list, named):
+    marked = [s for s in g if s[0] in named]
+    checked = [s for s in marked if _region(named, s[0]) != "unchecked"]
+    return min(checked or marked or g, key=lambda s: s[6])
+
+
+def _view(s, root) -> dict:
+    e = root[5]
+    if s[5] != e or (s[4] - root[4]) % e:
+        why = (
+            "different element sizes"
+            if s[5] != e
+            else "an offset that is no whole element"
+        )
+        raise ViewError(f"the written tensors {s[0]} and {root[0]} overlap in memory with "
+                        f"{why}: P0-3 cannot count their writes in one tensor")  # fmt: skip
+    return {"of": root[0], "offset": (s[4] - root[4]) // e}
+
+
+def merge_intended(intended: dict, views_: dict, rows: dict) -> dict:
+    """The input's intended_writes with the entry of each view it names merged into its
+    root's (kir.md change 31: a view has no entry; e.g. a tensor named with its TMA
+    descriptor, the descriptor's rows the full tiles and the tensor's the tail rows): the
+    view's rows become the root's at the view's offset, which `rows` (name -> (row
+    stride, inner dims, row count), in elements) must show to be whole rows of the same
+    layout, and the root's region is the union; a view's `all` is its own rows. An
+    "unchecked" view's `unchecked` entry goes (its writes count in the root's region,
+    views). ViewError ("error"): regions that name a row twice (P0-3 counts the writes of
+    both in one memory, so each row once in all), a region `all` (of a view without a row
+    count), `all_rows_of_segments` or `unchecked` beside another non-empty one, or rows
+    that are no whole rows of the root's."""
+    out = dict(intended)
+    for x in sorted(views_):
+        if x not in out:
             continue
-        e = root[5]
-        if s[5] != e or (s[4] - root[4]) % e:
-            why = (
-                "different element sizes"
-                if s[5] != e
-                else "an offset that is no whole element"
-            )
-            raise ViewError(f"the written tensors {s[0]} and {root[0]} overlap in memory with "
-                            f"{why}: P0-3 cannot count their writes in one tensor")  # fmt: skip
-        out[s[0]] = {"of": root[0], "offset": (s[4] - root[4]) // e}
+        if views_[x].get("unchecked"):
+            out.pop(x)
+            continue
+        y, off = views_[x]["of"], views_[x]["offset"]
+        out[y] = _merged(x, out.pop(x), y, out.get(y, []), off, rows)
     return out
+
+
+def _merged(x: str, rx, y: str, ry, off: int, rows: dict):
+    if rx == []:
+        return ry
+    if rx == "unchecked" and ry in ("unchecked", []):
+        return "unchecked"
+    lx, ly = _canonical_rows(rows.get(x)), _canonical_rows(rows.get(y))
+    if lx is None or lx != ly or off % lx[0]:
+        raise ViewError(f"intended_writes names {x} and {y}, whose memory overlaps, and the rows of "
+                        f"{x} are no whole rows of {y}'s layout: name one of them", "error")  # fmt: skip
+    shift = off // lx[0]
+    if rx == "all" and len(rows.get(x) or ()) > 2:  # (the view's rows, not the root's)
+        rx = [[0, rows[x][2]]]
+    if isinstance(rx, str) or isinstance(ry, str):
+        if ry == [] and shift == 0 and rx != "unchecked":
+            return rx
+        raise ViewError(f"intended_writes names {x} ({rx!r}) and {y} ({ry!r}), whose memory "
+                        "overlaps: P0-3 counts the writes of both in one memory, so name one of "
+                        "them, or disjoint row ranges", "error")  # fmt: skip
+    moved = [[lo + shift, hi + shift] for lo, hi in rx]
+    for lo, hi in moved:
+        for a, b in ry:
+            if max(lo, a) < min(hi, b):
+                raise ViewError(f"intended_writes names rows [{max(lo, a)}, {min(hi, b)}) of the "
+                                f"memory of both {x} and {y}: P0-3 counts the writes of both in "
+                                "one memory, each row once in all", "error")  # fmt: skip
+    return sorted(ry + moved)
+
+
+def _canonical_rows(rows):
+    """Rows (row stride, inner dims; a row count after them is ignored) with the inner dims
+    of extent 1 dropped and each dim whose stride is the next one's extent times stride
+    merged into it: two layouts of the same elements per row compare equal (a tensor
+    [N, 2, 128] and its descriptor [N, 256])."""
+    if rows is None:
+        return None
+    stride, inner = rows[0], rows[1]
+    out: list = []
+    for n, s in reversed([(n, s) for n, s in inner if n != 1]):
+        if out and s == out[-1][0] * out[-1][1]:
+            m, t = out.pop()
+            out.append((n * m, t))
+        else:
+            out.append((n, s))
+    return stride, tuple(reversed(out))
 
 
 def preferred_cluster(record: dict) -> tuple | None:

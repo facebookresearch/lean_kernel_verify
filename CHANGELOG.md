@@ -72,6 +72,15 @@ First public release.
   only under the lockstep reading (UNDECIDED). The PTX translation emits `every` also in a
   KIR that names P1-2 alone (`tests/lean/p1_2` `every_lane_flag`: PASS; its slack input and
   `every_lane_tpi1`, an arrive without `every`, stay undecided).
+- PTX translation (views, P0-3): a case may name several written tensors whose memory
+  overlaps, e.g. a tensor and its TMA descriptor, the descriptor's rows the full tiles and
+  the tensor's the tail rows. Their regions merge into the root's, the rows of each at its
+  offset in whole rows of one layout. Before, naming two of them was an error, which turned
+  cases written before views into errors. A row named twice, a whole-tensor region beside
+  another, or rows that are no whole rows of the root's stay errors. A tensor named
+  `unchecked` beside checked ones is an "unchecked" view of the checked root it overlaps
+  (KIR change 31, `"unchecked": true`): its writes count where they land in the root's
+  region, and nothing else of it is checked. A view's `all` is its own rows.
 
 - Six P0 safety specs, decided in Lean 4.34.0 by `native_decide` on the concrete inputs
   of a case file: global accesses in bounds (P0-1), role trip-count agreement (P0-2),
