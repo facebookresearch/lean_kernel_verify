@@ -1068,6 +1068,20 @@ def _ptx_pass(case: dict, dump: dict, recs: list, launches: list, las: list) -> 
     return v, text, fn, records, table, module, pol
 
 
+def _p0_written(case: dict, dump: dict, recs: list, launches: list, las: list):
+    """The tensors the P0 translation of the variant writes (its events), or None if it
+    refuses: the P0-6 pass's write set where nbar.writes cannot tell it (as the TTGIR
+    hook's to_kir.p0_written); its metadata checks are made with it."""
+    try:
+        v, text, fn, records, table, module, pol = _ptx_pass(
+            case, dump, recs, launches, las
+        )
+    except Unsupported:
+        return None
+    facts = _ptx("translate").translate(text, fn.name, records, pol, module)
+    return None if facts.refusals else sorted(facts.written)
+
+
 def translate_ptx(case: dict, dump: dict, recs: list, launches: list, las: list):
     """(PtxVariant, KIR) of the variant compiled by `recs` from its PTX (_ptx_pass)."""
     v, text, fn, records, table, module, pol = _ptx_pass(
@@ -1198,6 +1212,8 @@ def translate_nb(case: dict, dump: dict, recs: list, launches: list, las: list,
                        max_iters=int(case.get("max_iters", 4096)))  # fmt: skip
         plain = _nb_plain(dump, v.host_args, launches, T, case)
         pol["nb_written"] = nbar.writes(text, fn.name, table, module, plain)
+        if pol["nb_written"] is None:  # (unknown from the PTX alone: _p0_written)
+            pol["nb_written"] = _p0_written(case, dump, recs, launches, las)
         written = set(pol["nb_written"] or ())
         pol["nb_meta"] = frozenset(n for n in args[0] if n not in exclude and all(
             n in a and "data" in a[n] and len(a[n]["shape"]) == 1

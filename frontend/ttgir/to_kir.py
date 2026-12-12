@@ -1587,7 +1587,8 @@ def build_ptx(
     case: dict,
     geometry: tuple | None = None,
     p1: bool = False,
-) -> dict | tuple:
+    written_only: bool = False,
+) -> dict | tuple | list:
     """The KIR of a specialization from its PTX (LKV_FRONTEND=ptx): the PTX
     core's Facts (frontend/ptx/translate.py) assembled as build() assembles the
     Translator's, with the same names, tensors (host descriptors and the CLC tables
@@ -1599,7 +1600,8 @@ def build_ptx(
     nor a bulk store (seen in the parsed PTX, before anything is translated) gives (None,
     "none" for both). The PTX is parsed once: the core translates the parsed module. A
     launch's required cluster is refused by the caller (geometries), as for every
-    pass."""
+    pass. With `written_only`, the tensors the translation writes (Facts.written: its
+    events), not the KIR (p0_written)."""
     # Imported here: the legacy translation must not depend on the new core while both run.
     from ..ptx import anchors, parse as ptx_parse, translate as T
 
@@ -1648,6 +1650,8 @@ def build_ptx(
         facts = T.translate(text, fn.name, records, pol, module)
         if facts.refusals:
             raise KirError(facts.refusals[0]["msg"], kind=facts.refusals[0]["kind"])
+        if written_only:
+            return sorted(facts.written)
     roles = [{k: r[k] for k in ("name", "warps", "threads_per_issue", "body", "group") if k in r}
              for r in facts.roles]  # fmt: skip
     metadata = {n for n, t in facts.tensors.items() if t["metadata"]}
@@ -1901,6 +1905,8 @@ def build_nb(
         stale.append(old)
     plain = T.plain_tensors(snaps, stale)
     pol["nb_written"] = nbar.writes(text, fn.name, pol["params"], module, plain)
+    if pol["nb_written"] is None:  # (unknown from the PTX alone: p0_written)
+        pol["nb_written"] = p0_written(build_ptx, where, dump, key, case, geometry)
     written = set(pol["nb_written"] or ())
     pol["nb_meta"] = frozenset(
         n for n, a in snap0.items()
@@ -2917,6 +2923,19 @@ def _intended(case: dict, inp: dict, tensors: list, args: dict) -> dict:
         if args.get(t, {"kind": "tensor"})["kind"] in ("tensor", "desc")
         and (v != "unchecked" or t in outputs)
     }
+
+
+def p0_written(build, *args) -> list | None:
+    """The tensors the P0 translation of a specialization writes (its events), or None if
+    it refuses: the P0-6 pass's write set where nbar.writes cannot tell it (a store
+    through a pointer read back from shared memory, which translate._Bases does not
+    follow). Its metadata checks (_metadata_problem: storage shared with a written tensor)
+    are made with that set; an unknown write set never makes a tensor metadata.
+    `build`: the family's build_ptx, called with `args` and `written_only`."""
+    try:
+        return build(*args, written_only=True)
+    except KirError:
+        return None
 
 
 def _metadata_problem(name: str, launch: dict, written: set) -> str | None:

@@ -49,7 +49,8 @@ base of a PASS (references/specs.md "P0-6"):
   taking a value loaded with a type of 32 bits or less as no pointer; by tensor name: that
   no other tensor argument shares the storage of a written one is assumed, the callers
   check storage only for metadata tensors; the policy's `nb_written`, where the caller
-  computed that write set to choose `nb_meta`, stands for it); an integer one of a tensor
+  computed that write set to choose `nb_meta` (or, where it is unknown, took the P0
+  translation's: to_kir.p0_written), stands for it); an integer one of a tensor
   in the policy's `nb_meta` (the family hook's metadata tensors: recorded contents) is an
   exact metadata `load` instead (mem.Memory._load, as in the P0 translation), so loops
   bounded by it are exact KIR loops whose passes Lean counts;

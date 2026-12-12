@@ -615,6 +615,40 @@ class TtgirProbe(unittest.TestCase):
         self.assertEqual([(p["nb_meta"], p["nb_written"]) for p in pols],
                          [(frozenset(), ["x_ptr"])] * 2)  # fmt: skip
 
+    def test_nb_write_set_from_the_p0_translation(self):
+        """Where nbar.writes cannot tell the write set (here mocked unknown: a store
+        through a pointer read back from shared memory is one), the P0 translation's
+        event-based one stands for it (to_kir.p0_written), and the metadata checks are
+        made with it; where that translation refuses too, the write set stays unknown,
+        which makes no tensor metadata."""
+        dump = json.loads(self.dump.read_text())
+        for inp in dump["inputs"]:
+            for la in inp["launches"]:
+                la["args"]["x_ptr"]["values"] = [0] * la["args"]["x_ptr"]["shape"][0]
+        self.dump.write_text(json.dumps(dump))
+        real, pols = nbar.translate, []
+
+        def spy(text, entry, records, pol, module=None):
+            pols.append(pol)
+            return real(text, entry, records, pol, module)
+
+        with mock.patch.object(nbar, "translate", spy), \
+                mock.patch.object(nbar, "writes", lambda *a, **kw: None):  # fmt: skip
+            got = ttgir_to_kir.translate_nb(self.dump, self.case)
+        self.assertTrue(all(isinstance(k, dict) for k in got.values()), got)
+        self.assertEqual([(p["nb_meta"], p["nb_written"]) for p in pols],
+                         [(frozenset(), ["x_ptr"])] * 2)  # fmt: skip
+        pols.clear()
+
+        def refused(*a, **kw):
+            raise ttgir_to_kir.KirError("refused")
+
+        with mock.patch.object(nbar, "translate", spy), \
+                mock.patch.object(nbar, "writes", lambda *a, **kw: None), \
+                mock.patch.object(ttgir_to_kir, "build_ptx", refused):  # fmt: skip
+            ttgir_to_kir.translate_nb(self.dump, self.case)
+        self.assertEqual([p["nb_written"] for p in pols], [None] * 2)
+
     def test_nb_metadata_contents_given_by_the_case(self):
         """A tensor whose contents the case gives (`metadata_contents`: an earlier launch
         writes them, so the recorded ones are stale) is not checked for the inputs it

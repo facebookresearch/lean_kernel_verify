@@ -320,8 +320,10 @@ def build_ptx(
     case: dict,
     geometry: tuple | None = None,
     p1: bool = False,
+    written_only: bool = False,
 ):  # noqa: C901
-    """to_kir.build_ptx for a rawptx dump (module doc)."""
+    """to_kir.build_ptx for a rawptx dump (module doc); with `written_only`, the tensors
+    the translation writes (to_kir.p0_written)."""
     launches = views_as_allocations(unify_names(TK._launches(dump, key)))
     if geometry is not None:
         launches = TK._geometry_launches(launches, geometry)
@@ -357,6 +359,8 @@ def build_ptx(
         facts = T.translate(text, fn.name, records, pol, module)
         if facts.refusals:
             raise KirError(facts.refusals[0]["msg"], kind=facts.refusals[0]["kind"])
+        if written_only:
+            return sorted(facts.written)
     roles = [{k: r[k] for k in ("name", "warps", "threads_per_issue", "body", "group") if k in r}
              for r in facts.roles]  # fmt: skip
     metadata = {n for n, t in facts.tensors.items() if t["metadata"]}
@@ -546,6 +550,8 @@ def build_nb(
     plain = frozenset.intersection(*(frozenset(plain_tensors(la["args"])) - {
         n for n, w in la["stale"].items() if w} for _, la in launches))  # fmt: skip
     pol["nb_written"] = nbar.writes(text, fn.name, pol["params"], module, plain)
+    if pol["nb_written"] is None:  # (unknown from the PTX alone: to_kir.p0_written)
+        pol["nb_written"] = TK.p0_written(build_ptx, where, dump, key, case, geometry)
     written = set(pol["nb_written"] or ())
     snap0 = launches[0][1]["args"]
     pol["nb_meta"] = frozenset(

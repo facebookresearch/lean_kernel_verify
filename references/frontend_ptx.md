@@ -1360,7 +1360,10 @@ the named barriers and the values that decide them.
   so a tensor that fails them is uniform data and the pass runs once, on the PTX parsed
   once; CuTe checks staleness after the P0 translations (their write sets), translating
   the variant again without a stale tensor whose contents the case does not give
-  (`frontend_cute.md`).
+  (`frontend_cute.md`). Where the PTX alone cannot tell that write set (a store through a
+  pointer read back from shared memory, which `translate._Bases` does not follow), the P0
+  translation's, from its events, stands for it if that translation does not refuse
+  (`to_kir.p0_written`); else it stays unknown, and no tensor is metadata.
   A spin loop's accepted value (every source a strong load of a uniform address its exit
   test accepted; also LLVM's rotated `if accept(v0) skip; else spin`) is published
   (`u`) in the register that holds it as loaded (or a copy) at every exit; a value

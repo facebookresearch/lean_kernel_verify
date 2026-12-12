@@ -1054,3 +1054,9 @@ First public release.
   later part's store of another value replaced the earlier part's, a value the workers might
   not read: now unknown, as the parts' stores are not ordered (`tests/ptx/test_captures.py`
   `test_parts_of_a_split_default`, `test_abandoned_translation_leaves_no_capture_state`).
+- P0-6 pass: where the PTX alone cannot tell the kernel's write set (a store through a
+  pointer read back from shared memory), the P0 translation's, from its events, is the
+  pass's write set (TTGIR, CuTe and raw-PTX hooks), and its metadata checks are made
+  with it. Before, no tensor could be metadata there, and a warp-specialize decision
+  over a metadata tensor was data (`tests/ptx/test_integration.py`
+  `test_nb_write_set_from_the_p0_translation`).
