@@ -536,6 +536,7 @@ def classify (C : Ctx) (g : Gen) (a : Asy) (load : Option (Nat × Nat)) : Option
 
 /-- The byte hull `[lo, hi)` of `rs` (`(0, 0)` if empty). -/
 def hull (rs : Array (Int × Int)) : Int × Int :=
+  if rs.size == 1 then rs[0]! else
   match rs[0]? with
   | none => (0, 0)
   | some (a, b) => rs.foldl (init := (a, b)) fun (lo, hi) (x, y) => (min lo x, max hi y)
@@ -764,7 +765,7 @@ of these positions get one kind with each async access (`pairAgg`). -/
 def breakpoints (C : Ctx) : Array (Array Nat) :=
   C.roles.map fun rt => Id.run do
     let mut out : Array Nat := #[]
-    for (e, p) in rt.events.zipIdx do
+    for e in rt.events, p in [0:rt.events.size] do
       let plain := match e.ev with
         | .smemRead .. => true
         | .smemWrite _ sync async _ _ _ _ aproxy _ _ => !aproxy && !sync && !async
@@ -820,8 +821,16 @@ def pairAgg (C : Ctx) : PairAgg := Id.run do
   let slot (b r blk : Nat) : Nat := (b * n + r) * blocks + blk
   let mut buckets : Array GenRun := Array.replicate (keys.size * n * blocks) {}
   let mut timed : Array GenRun := Array.replicate (keys.size * n * blocks) {}
-  for (g, j) in C.gens.zipIdx do
-    let some b := at_[(g.cta, g.sym)]? | continue
+  -- (the last (CTA, symbol) looked up and its key: consecutive accesses mostly share one)
+  let mut lastCta := 0
+  let mut lastSym := ""
+  let mut lastB : Option Nat := none
+  for g in C.gens, j in [0:C.gens.size] do
+    let b? := if g.cta == lastCta && g.sym == lastSym then lastB else at_[(g.cta, g.sym)]?
+    lastCta := g.cta
+    lastSym := g.sym
+    lastB := b?
+    let some b := b? | continue
     let (lo, hi) := hull g.ranges
     let (slo, shi) := span[b]!
     if hi ≤ slo || shi ≤ lo then continue
@@ -833,52 +842,22 @@ def pairAgg (C : Ctx) : PairAgg := Id.run do
       buckets := buckets.modify (slot b g.role blk) (·.push j g.pos lo hi)
       if g.timed then
         timed := timed.modify (slot b g.role blk) (·.push j g.pos lo hi)
-  -- per generic access: its class (`breakpoints`: one kind per class with an async access), its
-  -- coarse class (without its thread: the class of an access of another role than the async
-  -- access's, whose role has no proxy fence of one thread, `coarse`) and its line, as dense ids
-  let bps := breakpoints C
+  -- per generic access of a pair the search classifies, computed then: its class (`breakpoints`:
+  -- one kind per class with an async access), its coarse class (without its thread: the class of
+  -- an access of another role than the async access's, whose role has no proxy fence of one
+  -- thread, `coarse`) and its line. The coarse class and the line as dense ids; the class as its
+  -- coarse class and thread: the thread's warp + 1 and lane + 2, below 2^16, packed with the
+  -- coarse class into one number, else 2^62 plus a dense id of the three. (On a large kernel
+  -- most accesses enter a bucket and few, if any, reach a classification.)
+  let bps := Thunk.mk fun _ => breakpoints C
   let oneThread := (Array.range n).map fun r => C.byRole[r]!.any fun k => C.fences[k]!.who.isSome
-  let mut classIds : Std.HashMap (Nat × Nat × Int × Int × Nat × Nat) Nat := {}
+  let mut idsOf : Std.HashMap Nat (Nat × Nat × Nat) := {}
   let mut coarseIds : Std.HashMap (Nat × Nat × Nat × Nat) Nat := {}
+  let mut classWide : Std.HashMap (Nat × Int × Int) Nat := {}
   let mut lineIds : Std.HashMap Loc Nat := {}
-  let mut gclass : Array Nat := Array.emptyWithCapacity C.gens.size
-  let mut gcoarse : Array Nat := Array.emptyWithCapacity C.gens.size
-  let mut gline : Array Nat := Array.emptyWithCapacity C.gens.size
-  for g in C.gens do
-    let seg := searchFirst bps[g.role]! (· ≥ g.pos)
-    let flags := (if g.sync then 1 else 0) + (if g.write then 2 else 0) + (if g.timed then 4 else 0)
-    let key := (g.role, seg, (match g.who with | some w => w.warp | none => -1),
-      (match g.who with | some w => w.lane.getD (-1) | none => -2), flags, g.cta)
-    match classIds[key]? with
-    | some c => gclass := gclass.push c
-    | none =>
-      gclass := gclass.push classIds.size
-      classIds := classIds.insert key classIds.size
-    match coarseIds[(g.role, seg, flags, g.cta)]? with
-    | some c => gcoarse := gcoarse.push c
-    | none =>
-      gcoarse := gcoarse.push coarseIds.size
-      coarseIds := coarseIds.insert (g.role, seg, flags, g.cta) coarseIds.size
-    match lineIds[g.loc]? with
-    | some l => gline := gline.push l
-    | none =>
-      gline := gline.push lineIds.size
-      lineIds := lineIds.insert g.loc lineIds.size
-  let nl := max 1 lineIds.size
-  -- the kind of each class (and coarse class) with the current async access (its index + 1 in
-  -- `stamp`)
-  let mut kinds : Array (Option PairKind) := Array.replicate classIds.size none
-  let mut stamp : Array Nat := Array.replicate classIds.size 0
-  let mut kindsC : Array (Option PairKind) := Array.replicate coarseIds.size none
-  let mut stampC : Array Nat := Array.replicate coarseIds.size 0
-  -- per (kind, line) with the current async access: its least generic access and its number of
-  -- pairs (its index + 1 in `seen`), and the keys met
-  let mut least : Array Nat := Array.replicate (6 * nl) 0
-  let mut count : Array Nat := Array.replicate (6 * nl) 0
-  let mut seen : Array Nat := Array.replicate (6 * nl) 0
   let mut agg : PairAgg := {}
   let mut keyAt : Std.HashMap (Nat × Nat × Loc) Nat := {}
-  for (a, i) in C.asys.zipIdx do
+  for a in C.asys, i in [0:C.asys.size] do
     let some b := at_[(a.cta, a.sym)]? | continue
     let (alo, ahi) := hull a.ranges
     let load := landingLoadOf C a
@@ -887,7 +866,12 @@ def pairAgg (C : Ctx) : PairAgg := Id.run do
     let (sl, sh) := span[b]!
     let al := blockOf b (max alo sl)
     let ah := blockOf b (min ahi sh - 1)
-    let mut met : Array Nat := #[]
+    -- with this async access: the kind of each class and of each coarse class met, and per
+    -- (kind, line) its least generic access and its number of pairs, the keys in the order met
+    let mut kinds : Std.HashMap Nat (Option PairKind) := {}
+    let mut kindsC : Std.HashMap Nat (Option PairKind) := {}
+    let mut tally : Std.HashMap (Nat × Nat) (Nat × Nat) := {}
+    let mut met : Array (Nat × Nat) := #[]
     for r in [0:n] do
       let lo := fenceCut C ba r a.cta
       let hi := if a.landing then (landCut C r shown).getD (C.sizes[r]! + 1)
@@ -912,37 +896,60 @@ def pairAgg (C : Ctx) : PairAgg := Id.run do
           let j := if early then ts.idx[u]! else gs.idx[u]!
           let g := C.gens[j]!
           if !conflicts g a then continue
+          let (cls, cc, line) ← match idsOf[j]? with
+            | some x => pure x
+            | none => do
+              let seg := searchFirst bps.get[g.role]! (· ≥ g.pos)
+              let flags := (if g.sync then 1 else 0) + (if g.write then 2 else 0) + (if g.timed then 4 else 0)
+              let ck := (g.role, seg, flags, g.cta)
+              let cc ← match coarseIds[ck]? with
+                | some c => pure c
+                | none => do
+                  coarseIds := coarseIds.insert ck coarseIds.size
+                  pure (coarseIds.size - 1)
+              let wp : Int := match g.who with | some w => w.warp + 1 | none => 0
+              let ln : Int := match g.who with | some w => w.lane.getD (-1) + 2 | none => 0
+              let cls ← if 0 ≤ wp && wp < 65536 && 0 ≤ ln && ln < 65536 && cc < 2 ^ 30 then
+                  pure ((cc * 65536 + wp.toNat) * 65536 + ln.toNat)
+                else match classWide[(cc, wp, ln)]? with
+                  | some c => pure (2 ^ 62 + c)
+                  | none => do
+                    classWide := classWide.insert (cc, wp, ln) classWide.size
+                    pure (2 ^ 62 + classWide.size - 1)
+              let line ← match lineIds[g.loc]? with
+                | some l => pure l
+                | none => do
+                  lineIds := lineIds.insert g.loc lineIds.size
+                  pure (lineIds.size - 1)
+              idsOf := idsOf.insert j (cls, cc, line)
+              pure (cls, cc, line)
           let kind ← if g.role != a.role && !oneThread[g.role]! then
-              let cl := gcoarse[j]!
-              if stampC[cl]! == i + 1 then pure kindsC[cl]! else do
+              match kindsC[cc]? with
+              | some v => pure v
+              | none => do
                 let v := classifyRest C g a load
-                kindsC := kindsC.set! cl v
-                stampC := stampC.set! cl (i + 1)
+                kindsC := kindsC.insert cc v
                 pure v
             else
-              let cl := gclass[j]!
-              if stamp[cl]! == i + 1 then pure kinds[cl]! else do
+              match kinds[cls]? with
+              | some v => pure v
+              | none => do
                 let v := classifyRest C g a load
-                kinds := kinds.set! cl v
-                stamp := stamp.set! cl (i + 1)
+                kinds := kinds.insert cls v
                 pure v
           if let some kd := kind then
-            let t := kd.code * nl + gline[j]!
-            if seen[t]! == i + 1 then
-              least := least.modify t (min · j)
-              count := count.modify t (· + 1)
-            else
-              seen := seen.set! t (i + 1)
-              least := least.set! t j
-              count := count.set! t 1
+            let t := (kd.code, line)
+            match tally[t]? with
+            | some (l, c) => tally := tally.insert t (min l j, c + 1)
+            | none =>
+              tally := tally.insert t (j, 1)
               met := met.push t
     -- `pairs`' order: by async access, then generic access; a key first met here comes in the
     -- order of its least generic access
-    let found := met.qsort fun x y => least[x]! < least[y]!
-    for t in found do
-      let (code, c, j) := (t / nl, count[t]!, least[t]!)
+    let found := (met.map fun t => (t, tally[t]!)).qsort fun x y => x.2.1 < y.2.1
+    for ((code, line), (j, c)) in found do
       agg := { agg with counts := agg.counts.modify code (· + c) }
-      let key := (code, t % nl, a.loc)
+      let key := (code, line, a.loc)
       match keyAt[key]? with
       | some u => agg := { agg with extra := agg.extra.modify u (· + c) }
       | none =>
