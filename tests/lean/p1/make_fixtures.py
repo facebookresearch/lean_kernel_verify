@@ -1544,6 +1544,60 @@ def sync_cycle():
     return kernel("sync_cycle", roles, [("sync", 1), ("full", 1), ("released", 1)], ins)
 
 
+def ticket_tmem(name="ticket_tmem", cluster=False, bar=False):
+    """The ticket certificate of a P1 KIR (kir.md change 38): 2 CTAs each take one ticket of
+    cnt; the last one loads cols [0, 8) of the S accumulator the MMA role wrote and committed
+    on `full`. MODE 0: every CTA's MMA role stops there (certified: the load is ordered in
+    whichever CTA is last). MODE 1: in CTA 0 the MMA role copies into cols [0, 4) after its
+    commit, which the load then races, only when CTA 0 is last: the representative schedule
+    (CTA 1 last) passes, the run with CTA 0 last does not, so no certificate. With `cluster`
+    the 2 CTAs form one cluster, and with `bar` the branch also syncs a named barrier of its
+    role: a clustered P1 KIR whose outcome branches hold a named barrier gets no certificate
+    (TicketInfo.syncFreeOutcomes). Unclustered also MODE 2: each CTA claims cnt a second time (no
+    certificate: a claimer claims it twice); MODE 3: CTA 0 compares its ticket with 0, CTA 1
+    with 1 (no certificate: two compared values)."""
+    f = "tk_p1.py"
+    pid0 = cmp("eq", {"e": "pid", "axis": 0, "w": 32}, c(0))
+    ld = tmem("ld", c(1), [rect("data", False, c(32), 32, c(0), 8)], f"{f}:21")
+    synced = [nbar(1, 32, f"{f}:25")] if bar else []
+    bound = {
+        "e": "select",
+        "c": b("and", mode_is(3), pid0, 1),
+        "a": c(0),
+        "b": c(1),
+        "w": 32,
+    }
+    rules = (
+        []
+        if cluster
+        else [inp("claims_twice", MODE=2, M=1), inp("two_bounds", MODE=3, M=1)]
+    )
+    k = kernel(
+        name,
+        [
+            role("m", 1, [mma(0, f"{f}:10", ncols=8), commit("full", f"{f}:11"),
+                          if_(b("and", mode_is(1), pid0, 1), [cp(0, f"{f}:12")], [], f"{f}:12")]),
+            role("w", 1, [wait("full", c(0), f"{f}:20"),
+                          ev("gclaim", f"{f}:22", tensor="cnt", index=c(0), value=c(1), var="t", w=32),
+                          if_(cmp("eq", var("t"), bound), [ld, twait(True, f"{f}:23"), *synced], [], f"{f}:24"),
+                          if_(mode_is(2), [ev("gclaim", f"{f}:26", tensor="cnt", index=c(0), value=c(1),
+                                              var="t2", w=32)], [], f"{f}:26")]),
+        ],
+        [("full", 1)],
+        [inp("ordered", MODE=0, M=1), inp("raced_in_cta0", MODE=1, M=1), *rules],
+        tensors=[{"name": "cnt", "kind": "global", "elem_bytes": 4, "shape": [c(1)],
+                  "strides": [c(1)], "segments": None, "role": "workspace", "metadata": False,
+                  "sync": {"width": 32}}],
+    )  # fmt: skip
+    k["grid"] = [c(2), c(1), c(1)]
+    k["representative"] = ["claims"]
+    if cluster:
+        k["cluster"] = [2, 1, 1]
+    for i in k["case"]["inputs"]:
+        i["capacity"] = {"ctas": 2}
+    return k
+
+
 def r10_plain_arrive():
     """R10 (frontend/ptx/tmem.py _r10): thread 0's commits, where the MMA is the elected
     lane's, are plain arrives, each counted once like the commit it was. The producer warp
@@ -1587,6 +1641,160 @@ def r10_plain_arrive():
     )
 
 
+def _ticket_p1(name, roles, barriers, inputs, grid, tensors):
+    k = kernel(name, roles, barriers, inputs, tensors=tensors)
+    k["grid"] = [c(grid), c(1), c(1)]
+    k["representative"] = ["claims"]
+    for i in k["case"]["inputs"]:
+        i["capacity"] = {"ctas": grid}
+    return k
+
+
+def _sync_tensor(name, width=32):
+    return {"name": name, "kind": "global", "elem_bytes": width // 8, "shape": [c(1)],
+            "strides": [c(1)], "segments": None, "role": "workspace", "metadata": False,
+            "sync": {"width": width}}  # fmt: skip
+
+
+def _pid_in(*ps):
+    out = cmp("eq", {"e": "pid", "axis": 0, "w": 32}, c(ps[0]))
+    for p in ps[1:]:
+        out = b("or", out, cmp("eq", {"e": "pid", "axis": 0, "w": 32}, c(p)), 1)
+    return out
+
+
+def ticket_subsets():
+    """The P1 ticket certificate varies every subset of a CTA's words (kir.md change 38): 3
+    CTAs; CTA 0 claims cnt1 with CTA 1 and cnt2 with CTA 2. The last claimer of cnt1 copies
+    into cols [0, 4) (role w1, tcgen05.cp), the last claimer of cnt2 loads lanes 64..95 of cols
+    [0, 4) (role w2): the two race only in a CTA that is last on both words, CTA 0 on a schedule
+    where it claims both last. The representative schedule (CTA 1 and CTA 2 last) passes, the
+    run where CTA 0 holds both compared values does not: no certificate."""
+    f = "tk_sub.py"
+
+    def cl(t, v, loc):
+        return ev("gclaim", loc, tensor=t, index=c(0), value=c(1), var=v, w=32)
+
+    cpw = tmem("cp", c(1), [rect("data", True, ALL, 128, c(0), 4)], f"{f}:22")
+    ldw = tmem("ld", c(2), [rect("data", False, c(64), 32, c(0), 4)], f"{f}:32")
+    return _ticket_p1(
+        "ticket_subsets",
+        [
+            role("m", 1, [mma(0, f"{f}:10", ncols=8), commit("full", f"{f}:11")]),
+            role("w1", 1, [wait("full", c(0), f"{f}:20"),
+                           if_(_pid_in(0, 1), [cl("cnt1", "t1", f"{f}:21"),
+                                               if_(cmp("eq", var("t1"), c(1)), [cpw], [], f"{f}:23")],
+                               [], f"{f}:24")]),
+            role("w2", 1, [wait("full", c(0), f"{f}:30"),
+                           if_(_pid_in(0, 2), [cl("cnt2", "t2", f"{f}:31"),
+                                               if_(cmp("eq", var("t2"), c(1)), [ldw, twait(True, f"{f}:33")],
+                                                   [], f"{f}:34")],
+                               [], f"{f}:35")]),
+        ],
+        [("full", 1)],
+        [inp("pairs", MODE=0, M=1)],
+        3,
+        [_sync_tensor("cnt1"), _sync_tensor("cnt2")],
+    )  # fmt: skip
+
+
+def ticket_p1_static(name, extra_m, extra_w, branch_extra, tensors, barriers):
+    """ticket_tmem's ordered input in a KIR the P1 certificate refuses statically: an mbarrier
+    arrive in the outcome branch (ticket_p1_remote: its outcome may reach another CTA's events),
+    or a take (ticket_p1_take: CTA 1 waits for a tag CTA 0 stores, so a CTA's trace depends on
+    another's)."""
+    f = f"{name}.py"
+    ld = tmem("ld", c(1), [rect("data", False, c(32), 32, c(0), 8)], f"{f}:21")
+    return _ticket_p1(
+        name,
+        [
+            role("m", 1, [mma(0, f"{f}:10", ncols=8), commit("full", f"{f}:11"), *extra_m]),
+            role("w", 1, [wait("full", c(0), f"{f}:20"), *extra_w,
+                          ev("gclaim", f"{f}:22", tensor="cnt", index=c(0), value=c(1), var="t", w=32),
+                          if_(cmp("eq", var("t"), c(1)), [ld, twait(True, f"{f}:23"), *branch_extra],
+                              [], f"{f}:24")]),
+        ],
+        barriers,
+        [inp("ordered", MODE=0, M=1)],
+        2,
+        tensors,
+    )  # fmt: skip
+
+
+def ticket_p1_remote():
+    return ticket_p1_static(
+        "ticket_p1_remote",
+        [],
+        [],
+        [arrive("done", "ticket_p1_remote.py:25")],
+        [_sync_tensor("cnt")],
+        [("full", 1), ("done", 1)],
+    )
+
+
+def ticket_p1_take():
+    pid0 = cmp("eq", {"e": "pid", "axis": 0, "w": 32}, c(0))
+    pid1 = cmp("eq", {"e": "pid", "axis": 0, "w": 32}, c(1))
+    put = ev(
+        "gsig",
+        "ticket_p1_take.py:12",
+        tensor="mail",
+        index=c(0),
+        value=c((1 << 32) | 5, 64),
+    )
+    get = ev("gwait", "ticket_p1_take.py:21", tensor="mail", index=c(0), target=c(1))
+    return ticket_p1_static(
+        "ticket_p1_take",
+        [if_(pid0, [put], [], "ticket_p1_take.py:12")],
+        [if_(pid1, [get], [], "ticket_p1_take.py:21")],
+        [],
+        [_sync_tensor("cnt"), _sync_tensor("mail", 64)],
+        [("full", 1)],
+    )
+
+
+def ticket_take_branch():
+    """A take in an outcome branch is refused by the P1 ticket certificate (kir.md change 38):
+    3 CTAs; CTA 0 claims cnt1 with CTA 2, CTA 1 claims cnt2 with CTA 2. As the last claimer of
+    cnt1, CTA 0 stores value 7 with tag 0 to mail; as the last claimer of cnt2, CTA 1 takes tag 0
+    of mail and, on reading 7, loads cols [0, 4) of TMEM, which the MMA role's copy after its
+    commit races. The representative schedule (CTA 2 last on both) has no take or store; the
+    certificate's runs re-evaluate CTAs 0 and 1 from its (empty) stores, so CTA 1's take reads the
+    start value 0 there and never loads, while on a schedule where CTA 0 stores before CTA 1 takes
+    it reads 7 and races: no certificate."""
+    f = "tk_take.py"
+
+    def cl(t, v, loc):
+        return ev("gclaim", loc, tensor=t, index=c(0), value=c(1), var=v, w=32)
+
+    put = ev("gsig", f"{f}:23", tensor="mail", index=c(0), value=c(7, 64))
+    get = ev("gwait", f"{f}:33", tensor="mail", index=c(0), target=c(0), var="x", w=32)
+    ldw = tmem("ld", c(2), [rect("data", False, c(64), 32, c(0), 4)], f"{f}:35")
+    return _ticket_p1(
+        "ticket_take_branch",
+        [
+            role("m", 1, [mma(0, f"{f}:10", ncols=8), commit("full", f"{f}:11"), cp(0, f"{f}:12")]),
+            role("w1", 1, [wait("full", c(0), f"{f}:20"),
+                           if_(_pid_in(0, 2), [cl("cnt1", "t1", f"{f}:21"),
+                                               if_(cmp("eq", var("t1"), c(1)),
+                                                   [if_(_pid_in(0), [put], [], f"{f}:22")], [], f"{f}:24")],
+                               [], f"{f}:25")]),
+            role("w2", 1, [wait("full", c(0), f"{f}:30"),
+                           if_(_pid_in(1, 2), [cl("cnt2", "t2", f"{f}:31"),
+                                               if_(cmp("eq", var("t2"), c(1)),
+                                                   [if_(_pid_in(1), [get,
+                                                                     if_(cmp("eq", var("x"), c(7)),
+                                                                         [ldw, twait(True, f"{f}:36")], [], f"{f}:34")],
+                                                        [], f"{f}:32")], [], f"{f}:37")],
+                               [], f"{f}:38")]),
+        ],
+        [("full", 1)],
+        [inp("pairs", MODE=0, M=1)],
+        3,
+        [_sync_tensor("cnt1"), _sync_tensor("cnt2"), _sync_tensor("mail", 64)],
+    )  # fmt: skip
+
+
 FIXTURES = {
     "s2t_race": lambda: s2t("s2t_race", None),
     "s2t_drain": lambda: s2t("s2t_drain", "fix"),
@@ -1625,7 +1833,16 @@ FIXTURES = {
     "ldst_runs": ldst_runs,
     "cross_warp_mbar": cross_warp_mbar,
     "sync_cycle": sync_cycle,
+    "ticket_tmem": ticket_tmem,
     "r10_plain_arrive": r10_plain_arrive,
+    "ticket_tmem_cluster": lambda: ticket_tmem("ticket_tmem_cluster", cluster=True),
+    "ticket_tmem_cluster_bar": lambda: ticket_tmem(
+        "ticket_tmem_cluster_bar", cluster=True, bar=True
+    ),
+    "ticket_subsets": ticket_subsets,
+    "ticket_p1_remote": ticket_p1_remote,
+    "ticket_p1_take": ticket_p1_take,
+    "ticket_take_branch": ticket_take_branch,
 }
 
 

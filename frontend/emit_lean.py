@@ -761,7 +761,9 @@ def text_defs(k):
             aliases = llist(f"({lstr(a)}, {lstr(c)})" for a, c in info["aliases"])
             bars = llist(f"({ri}, {i})" for ri, i in info["private_bars"])
             out.append(
-                f"  tickets := some {{ aliases := {aliases}, privateBars := {bars} }}"
+                f"  tickets := some {{ aliases := {aliases}, privateBars := {bars}, "
+                f"localOutcomes := {lbool(info['local'])}, "
+                f"syncFreeOutcomes := {lbool(info['sync_free'])} }}"
             )
     out.append("")
     elision = llist(map(lstr, k["case"].get("elision_flags", [])))

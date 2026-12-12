@@ -1491,3 +1491,15 @@ First public release.
   limit). A part's own read of an element it relays is ordered with the writes of a part
   that reads the relay there, which no other exchange orders. Before, the reading part's
   value was data (`tests/ptx/test_xchg.py` `Relays`).
+- KIR change 38, the ticket certificate of P1 KIRs: an outcome may cross to another part of a
+  split role through a relay; on a run without takes whose outcome branches stay in their CTA,
+  every CTA is evaluated as the last claimer of every subset of the words it claims, and each
+  such run must hold the P1 specs the representative run holds (`certifyP1`, capped; in a
+  cluster only when no outcome branch holds a named barrier); named barriers private to the
+  parts of a split role count as private (`tests/lean/p1` `ticket_tmem*`,
+  `tests/lean/ticket_rules.py`).
+- The ticket certificate of P1 KIRs (KIR change 38) refuses an outcome branch that holds a take
+  of a tagged word (`gwait`, `gtake`), and every run it evaluates must hold no take (`noTakes`):
+  its runs re-evaluate the CTAs whose turns change from the representative run's stores, so a
+  take of a store another CTA's branch makes on another schedule would read the start value
+  instead (`tests/lean/p1` `ticket_take_branch`, `tests/lean/ticket_rules.py`).

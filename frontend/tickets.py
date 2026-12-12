@@ -36,6 +36,20 @@ run comparison leaves out of the protocol traces.
 from collections.abc import Iterator
 
 BLOCKS = ("then", "else", "body")
+# the fields of an event on another CTA of the cluster (a remote arrive or transaction bytes, a
+# multicast): an outcome branch holding one is not local to its CTA
+REMOTE = {"cta", "cta_mask", "ctas"}
+# mbarrier events: in an outcome branch, another CTA may order its own events by them (a remote
+# wait on this CTA's slot), so the branch is not local to its CTA either
+MBARRIER = {"bar_init", "inval", "arrive", "commit_arrive", "expect_tx", "wait", "tma_load",
+            "complete_tx"}  # fmt: skip
+# takes of a tagged word: in an outcome branch, a take reads a store another CTA may make on
+# another schedule (another branch's), so the CTA's events would depend on other CTAs' outcomes
+TAKES = {"gwait", "gtake"}
+# named-barrier events: in an outcome branch they order the CTA's roles there only when the
+# branch runs, which can order another CTA's events through a remote arrive before and after
+# it in a cluster (`sync_free`)
+SYNC = {"named_bar", "nb_open", "nb_rep"}
 
 
 def reads(e, acc: set[str] | None = None) -> set[str]:
@@ -186,10 +200,20 @@ def _s1(roles: list, aliases: dict[str, str]) -> str | None:
 
 class _S2:
     """S2 over one role: its outcome variables, the statements allowed to read each, and its
-    outcome branches."""
+    outcome branches. An outcome may also cross to another part of the role's split role (KIR
+    change 17 `group`) through a relay channel only such parts get (`relays`: channel -> the
+    roles that get it): the `rput` of an outcome reads it, and the getter's `rget` binds an
+    outcome variable of the same claim, there as if the claim were (`chans`)."""
 
-    def __init__(self, role: dict, aliases: dict[str, str]):
+    def __init__(self, role: dict, aliases: dict[str, str], groups: dict[str, str],
+                 relays: dict[str, set[str]], chans: dict[str, str]):  # fmt: skip
         self.role, self.aliases = role, aliases
+        self.groups, self.relays, self.chans = groups, relays, chans
+        self.found: dict[
+            str, str
+        ] = {}  # relay channel -> the claim whose outcome it carries
+        self.remote = False  # an outcome branch holds an event on another CTA, an mbarrier event or a take
+        self.sync = False  # an outcome branch holds a named-barrier event
         self.why: list[str] = []
         self.allowed: dict[str, set[int]] = {}  # outcome variable -> ids of its readers
         self.escapes: list[
@@ -199,6 +223,14 @@ class _S2:
 
     def fail(self, s: dict, what: str) -> None:
         self.why.append(f"{self.role['name']}: {what} at {s.get('loc')}")
+
+    def part_relay(self, chan: str) -> bool:
+        """Every role that gets relay channel `chan` is another part of this role's split role."""
+        g = self.groups.get(self.role["name"], "")
+        getters = self.relays.get(chan, set())
+        return bool(g and getters) and all(
+            self.groups.get(r, "") == g and r != self.role["name"] for r in getters
+        )
 
     def branch(self, s: dict, claims: set[str], claimed: set[str]) -> None:
         """An outcome branch: on one claim earlier in its block, without claims or ticket
@@ -218,6 +250,41 @@ class _S2:
                 self.fail(t, "a value put inside an outcome branch")
         defined = {t["var"] for t in inner if isinstance(t.get("var"), str)}
         self.escapes.append((defined, {id(t) for t in inner}))
+        self.remote |= any(
+            t.get("op") == "event"
+            and (REMOTE & t.keys() or t.get("ev") in MBARRIER or t.get("ev") in TAKES)
+            for t in inner
+        )
+        self.sync |= any(t.get("ev") in SYNC for t in inner)
+
+    def relayed(self, s: dict, outcome: dict[str, str], claimed: set[str]) -> bool:
+        """Whether the `rput` `s` relays an outcome (recorded in `found`); one to a role that
+        is not another part of the split role, with an outcome in its slot, or comparing a
+        value not claimed or copied earlier in its block, fails."""
+        seen = reads(s.get("value")) & outcome.keys()
+        claims = ticket_cmps(s.get("value"), self.aliases) | {outcome[v] for v in seen}
+        if not claims:
+            return False
+        if not ticket_operands(s.get("value"), self.aliases) <= claimed:
+            self.fail(
+                s,
+                "a ticket comparison of a claim value not claimed or copied earlier in its block",
+            )
+        if len(claims) > 1 or not self.part_relay(s.get("chan", "")):
+            self.fail(
+                s,
+                "an outcome relayed to a role that is not another part of this split role",
+            )
+        if any(
+            reads(s.get(f)) & outcome.keys() or ticket_cmps(s.get(f), self.aliases)
+            for f in ("ord", "field")
+        ):
+            self.fail(s, "an outcome in a relay slot")
+        self.cmp_ok.add(id(s))
+        for v in seen:
+            self.allowed[v].add(id(s))
+        self.found[s["chan"]] = min(claims)
+        return True
 
     def block(self, block: list) -> None:
         """The outcome variables and branches of `block`, in order; nested blocks on their own
@@ -227,6 +294,18 @@ class _S2:
         for s in block:
             if s.get("ev") == "gclaim":
                 claimed.add(s["var"])
+            if s.get("ev") == "rget" and s.get("chan") in self.chans:
+                c = self.chans[
+                    s["chan"]
+                ]  # a relayed outcome: bound here as at its claim
+                if s["var"] in self.allowed:
+                    self.fail(s, "an outcome variable defined twice, or of two claims")
+                claimed.add(c)
+                outcome[s["var"]] = c
+                self.allowed.setdefault(s["var"], set())
+                continue
+            if s.get("ev") == "rput" and self.relayed(s, outcome, claimed):
+                continue
             op = s.get("op")
             if op == "let" and self.aliases.get(s["var"], s["var"]) != s["var"]:
                 if _copied(s["expr"]) in claimed:
@@ -266,7 +345,8 @@ class _S2:
                 ticket_cmps(e, self.aliases) for e in exprs(t)
             ):
                 self.fail(
-                    t, "a ticket comparison outside an outcome let or branch condition"
+                    t,
+                    "a ticket comparison outside an outcome let, branch condition or relay",
                 )
             got = set().union(*(reads(e) for e in exprs(t)))
             for v in got & self.allowed.keys():
@@ -282,46 +362,60 @@ class _S2:
                     )
 
 
-def _s2_role(role: dict, aliases: dict[str, str]) -> str | None:
-    """Why S2 fails in `role`, else None."""
-    s2 = _S2(role, aliases)
-    s2.block(role["body"])
-    s2.scan()
-    return s2.why[0] if s2.why else None
-
-
-def _s2(roles: list, aliases: dict[str, str]) -> str | None:
-    """Why S2 fails, else None."""
+def _s2(roles: list, aliases: dict[str, str]) -> tuple[str | None, bool, bool]:
+    """(why S2 fails, else None; whether an outcome branch holds an event on another CTA, an
+    mbarrier event or a take: `local` false, which the certificate of a P1 KIR needs true; whether one
+    holds a named-barrier event: `sync_free` false, which a clustered P1 KIR needs true). The
+    relay channels that carry outcomes are found in rounds (a relayed outcome may be relayed
+    on), every role checked again with those found."""
+    groups = {r["name"]: r.get("group", "") for r in roles}
+    relays: dict[str, set[str]] = {}
     for r in roles:
-        if (why := _s2_role(r, aliases)) is not None:
-            return why
-    return None
+        for s in stmts(r["body"]):
+            if s.get("ev") == "rget":
+                relays.setdefault(s["chan"], set()).add(r["name"])
+    chans: dict[str, str] = {}
+    for _ in range(len(roles) + 1):
+        found: dict[str, str] = {}
+        why, remote, sync = None, False, False
+        for r in roles:
+            s2 = _S2(r, aliases, groups, relays, chans)
+            s2.block(r["body"])
+            s2.scan()
+            found.update(s2.found)
+            remote |= s2.remote
+            sync |= s2.sync
+            why = why or (s2.why[0] if s2.why else None)
+        if found == chans:
+            return why, remote, sync
+        chans = found
+    return "relayed outcomes do not settle", remote, sync
+
+
+def _bar_id(s: dict):
+    i = s.get("id")
+    return i.get("v") if isinstance(i, dict) and i.get("e") == "const" else None
 
 
 def private_bars(k: dict) -> list[tuple[int, int]]:
-    """(role index, id) of the role-private named barriers: every named-barrier event on the
-    id in the KIR is a `bar.sync` (no `all`) of that one role, with a constant count equal to
-    the role's threads."""
-    uses: dict[int, list] = {}
+    """(role index, id) of the named barriers private to one role, or to the parts of one split
+    role (KIR change 17 `group`): every named-barrier event on the id in the KIR is a `bar.sync`
+    (no `all`) of that role or those parts, with a constant count equal to the threads of the
+    roles that use it; listed for each of them."""
+    uses: dict[int | None, list] = {}
     for ri, r in enumerate(k["roles"]):
         for s in stmts(r["body"]):
             if s.get("ev") in ("named_bar", "nb_open", "nb_rep"):
-                i = s.get("id")
-                key = (
-                    i.get("v")
-                    if isinstance(i, dict) and i.get("e") == "const"
-                    else None
-                )
-                uses.setdefault(key, []).append((ri, s))
+                uses.setdefault(_bar_id(s), []).append((ri, s))
+    if None in uses:
+        return []
     out = []
     for key, xs in uses.items():
-        if key is None:
+        ris = sorted({ri for ri, _ in xs})
+        groups = {k["roles"][ri].get("group", "") for ri in ris}
+        if len(ris) > 1 and (len(groups) != 1 or "" in groups):
             continue
-        ris = {ri for ri, _ in xs}
-        if len(ris) != 1 or None in uses:
-            continue
-        (ri,) = ris
-        threads = 32 * k["roles"][ri]["warps"]
+        threads = sum(32 * k["roles"][ri]["warps"] for ri in ris)
         if all(
             s.get("ev") == "named_bar"
             and s.get("sync") is True
@@ -329,7 +423,7 @@ def private_bars(k: dict) -> list[tuple[int, int]]:
             and s.get("count") == {"e": "const", "w": 32, "v": threads}
             for _, s in xs
         ):
-            out.append((ri, key))
+            out += [(ri, key) for ri in ris]
     return sorted(out)
 
 
@@ -339,7 +433,14 @@ def analyze(k: dict) -> tuple[dict | None, str]:
     aliases = _aliases(roles)
     if not aliases:
         return None, "the KIR claims nothing"
-    why = _s1(roles, aliases) or _s2(roles, aliases)
-    if why is not None:
+    why = _s1(roles, aliases)
+    why2, remote, sync = _s2(roles, aliases)
+    if (why := why or why2) is not None:
         return None, why
-    return {"aliases": sorted(aliases.items()), "private_bars": private_bars(k)}, ""
+    info = {
+        "aliases": sorted(aliases.items()),
+        "private_bars": private_bars(k),
+        "local": not remote,
+        "sync_free": not sync,
+    }
+    return info, ""

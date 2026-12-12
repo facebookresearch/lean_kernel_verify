@@ -1507,7 +1507,19 @@ the role: every event on the id is a `bar.sync` of that role with a count of its
 over the grid the same multiset of data accesses, and every spec that holds on the
 representative run holds on it. An event depends on one claim's outcome at most, so every
 choice of last claimers gives the representative run's protocol traces and data accesses, and
-the verdicts stand (`#lkv_schedules` proves `KV.TicketsCertified`). Trusted: a tagged word's store of a tag is the one store of that tag, read by
+the verdicts stand (`#lkv_schedules` proves `KV.TicketsCertified`). A P1 KIR's outcome may also
+cross to another part of a split role through a relay channel only those parts get (the getter's
+`rget` binds an outcome variable there), and its certificate (`certifyP1`) is per CTA, since a
+P1 spec pairs events of one CTA (and its cluster) and a CTA may be the last claimer of several
+words at once: on a run without takes whose outcome branches hold no mbarrier event, no event
+on another CTA and no take (`localOutcomes`; and each of its runs without takes either) and, in
+a cluster, no named-barrier event either
+(`syncFreeOutcomes`: one would order the CTA's roles only when the branch runs, and through
+remote arrives before and after it another CTA's events, a combination of two CTAs' outcomes
+the per-CTA runs do not evaluate), for every CTA and every subset S of the words it claims other
+than the representative run's, a run in which that CTA holds the compared value of exactly the
+words of S must hold every P1 spec the representative run holds (at most `p1Cap` runs, else no
+certificate). Trusted: a tagged word's store of a tag is the one store of that tag, read by
 every take of the tag (two stores of one tag with different values are a limit); a take
 of tag 0 reads the start value.
 

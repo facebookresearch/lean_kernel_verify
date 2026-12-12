@@ -400,11 +400,19 @@ inductive Ir where
   deriving Repr
 
 /-- KIR change 38: every claim variable's aliases (alias, claim variable; a claim variable is
-its own alias) and the role-private named barriers (role index, id: every event on the id is a
-`bar.sync` of that role with a count of its threads). -/
+its own alias) and the named barriers private to a role or to the parts of a split role (role
+index, id: every event on the id is a `bar.sync` of those roles with a count of their threads). -/
 structure TicketInfo where
   aliases : List (String × String)
   privateBars : List (Nat × Int)
+  /-- No outcome branch holds an event on another CTA, an mbarrier event or a take of a tagged
+  word, so what a CTA's outcome branches do reaches no other CTA and reads nothing another CTA's
+  branch stores (the certificate of a P1 KIR needs it). -/
+  localOutcomes : Bool := false
+  /-- No outcome branch holds a named-barrier event: in a cluster, one would order the CTA's
+  roles only when the branch runs, and through remote arrives before and after it another
+  CTA's events (the per-CTA certificate of a clustered P1 KIR needs it). -/
+  syncFreeOutcomes : Bool := false
   deriving Repr
 
 /-- The KIR top level without `case` (inputs are passed to the checker separately). -/

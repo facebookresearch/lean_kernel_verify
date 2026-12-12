@@ -397,7 +397,7 @@ def kernelP (fuel : Nat) : P Kernel := do
   let p1 ← bool
   let spins ← bool
   let tickets : Option TicketInfo ← opt (do
-    return ⟨← list (do return (← t.str, ← t.str)), ← list (do return (← nat, ← int))⟩)
+    return ⟨← list (do return (← t.str, ← t.str)), ← list (do return (← nat, ← int)), ← bool, ← bool⟩)
   let ticketsWhy ← t.str
   finish
   return ⟨kir_version, kernel, source, ir, grid, params, tensors, barriers, roles, tmem, cluster,

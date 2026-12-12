@@ -129,5 +129,19 @@ sync_cycle             cycle                       PASS
 sync_cycle             no_wait                     FAIL
 sync_cycle             shared                      UNDECIDED
 sync_cycle             shared_once                 UNDECIDED
+# The ticket certificate of a P1 KIR (kir.md change 38; SCHEDULES lines in
+# expected_messages.txt): the representative schedule passes every input.
+ticket_tmem         ordered           PASS
+ticket_tmem         raced_in_cta0     PASS
 r10_plain_arrive       ordered                     PASS
 r10_plain_arrive       no_wait                     FAIL
+ticket_tmem_cluster ordered           PASS
+ticket_tmem_cluster raced_in_cta0     PASS
+ticket_tmem_cluster_bar ordered       PASS
+ticket_tmem_cluster_bar raced_in_cta0 PASS
+ticket_tmem         claims_twice      PASS
+ticket_tmem         two_bounds        PASS
+ticket_subsets      pairs             PASS
+ticket_p1_remote    ordered           PASS
+ticket_p1_take      ordered           PASS
+ticket_take_branch  pairs             PASS

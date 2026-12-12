@@ -64,3 +64,15 @@ maybe_arm tcgen05.st at maybe_arm.py:14 (role correction, warp 4) writes lanes [
 maybe_arm tcgen05.st at maybe_arm.py:11 (role correction, warp 4) writes lanes [0,32) x cols [0,32); tcgen05.mma at maybe_arm.py:23 (role mma, warp 0) writes D lanes [0,128) x cols [0,128): unordered unless an arm of a branch on data runs (KIR change 45): a tcgen05.wait in such an arm would complete one of them, so the violation is not certain.
 maybe_arm outside lanes [0,32), the lane quarter of warp 4 (it lies in an arm of a branch on data, KIR change 45: it may not run)
 r10_plain_arrive r10_plain_arrive.py:16: cta (0,0,0) roles producer / consumer: tcgen05.st at r10_plain_arrive.py:16 (role producer, warp 0) writes lanes [0,32) x cols [64,65); tcgen05.ld at r10_plain_arrive.py:21 (role consumer, warp 4) reads lanes [0,32) x cols [64,65): unordered, even under the lockstep reading.
+ticket_tmem SCHEDULES ordered certified (3 runs)
+ticket_tmem SCHEDULES raced_in_cta0 not certified: with CTA 0's outcomes changed: P1-1 does not hold
+ticket_tmem_cluster SCHEDULES ordered certified (3 runs)
+ticket_tmem_cluster SCHEDULES raced_in_cta0 not certified: with CTA 0's outcomes changed: P1-1 does not hold
+ticket_tmem_cluster_bar SCHEDULES ordered not certified: a clustered P1 KIR's outcome branches hold named barriers
+ticket_tmem_cluster_bar SCHEDULES raced_in_cta0 not certified: a clustered P1 KIR's outcome branches hold named barriers
+ticket_tmem SCHEDULES claims_twice not certified: a claimer of cnt[0] claims it more than once or adds other than 1
+ticket_tmem SCHEDULES two_bounds not certified: the ticket comparisons of cnt[0] read different values [0, 1]
+ticket_subsets SCHEDULES pairs not certified: with CTA 0's outcomes changed: P1-1 does not hold
+ticket_p1_remote SCHEDULES ordered not certified: a P1 KIR's outcome branches reach other CTAs (an event on another CTA, an mbarrier event or a take)
+ticket_p1_take SCHEDULES ordered not certified: a P1 KIR whose CTAs read each other's stores (takes)
+ticket_take_branch SCHEDULES pairs not certified: a P1 KIR's outcome branches reach other CTAs (an event on another CTA, an mbarrier event or a take)

@@ -141,9 +141,8 @@ under those turns and checked as `eval` checks a run (`checkRun`): the passes of
 takes evaluate every other CTA on the same turns as `r0`'s, and the claimers do not depend on
 the claims' values (tickets.py S2: no claim under an outcome), so this is the run `eval` gives;
 else (and for a P0-6 witness KIR) evaluated anew. -/
-def pinnedRun (k : Kernel) (i : Input) (r0 : Run) (w : Word) (pin : Std.HashMap Nat Nat)
+def pinnedRun (k : Kernel) (i : Input) (r0 : Run) (pins : Std.HashMap Word (Std.HashMap Nat Nat))
     (changed : List Nat) : Except EvalError (Run × Option (List Nat)) := do
-  let pins := ({} : Std.HashMap Word (Std.HashMap Nat Nat)).insert w pin
   if k.witness || !noTakes r0 then return (← evalWith evalAll k i pins, none)
   let h := { r0.host with claimOrder := pinTurns r0.host.claimOrder pins, turnPins := pins }
   let (putters, order) ← handoffPlan k
@@ -153,15 +152,19 @@ def pinnedRun (k : Kernel) (i : Input) (r0 : Run) (w : Word) (pin : Std.HashMap 
     ctas := ctas.set! ci (← evalCta h order ci)
   return (← checkRun k { r0 with host := h, ctas, opens := #[] } putters, some changed)
 
+/-- Whether run `r`'s turns for word `w` are `pin`'s. -/
+def pinned (r : Run) (w : Word) (pin : Std.HashMap Nat Nat) : Bool :=
+  (r.host.claimOrder[w]?.map (·.1.toList.all fun (x, y) => pin[x]? == some y)) == some true
+
 /-- Why the run with claimer `c` of word `w` (named `name`) holding the compared value (the turns
 `pin`, swapping `c`'s turn with `holder`'s) does not match the representative run `r0` (`none`:
 it matches), checking the specs `holds0` that hold on `r0`. -/
 def variation (k : Kernel) (i : Input) (priv : List (Nat × Int)) (claimed : Std.HashSet Word)
     (r0 : Run) (keys0 : Array String) (holds0 : List SpecId)
     (w : Word) (name : String) (c holder : Nat) (pin : Std.HashMap Nat Nat) : Option String := Id.run do
-  let .ok (r, cs) := pinnedRun k i r0 w pin [c, holder]
+  let .ok (r, cs) := pinnedRun k i r0 (({} : Std.HashMap Word (Std.HashMap Nat Nat)).insert w pin) [c, holder]
     | return some s!"the run with claimer {c} of {name} last fails (e.g. its claim order contradicts the run's cross-CTA order)"
-  if (r.host.claimOrder[w]?.map (·.1.toList.all fun (x, y) => pin[x]? == some y)) != some true then
+  if !pinned r w pin then
     return some s!"the turns of {name} could not be pinned (its claimers differ)"
   if let some d := differs claimed priv r0 r keys0 cs then
     return some s!"with claimer {c} of {name} last: {d}"
@@ -172,9 +175,95 @@ def variation (k : Kernel) (i : Input) (priv : List (Nat × Int)) (claimed : Std
     return some s!"with claimer {c} of {name} last: {s.label} does not hold"
   return none
 
-/-- Runs of `variation` evaluated at once (in parallel tasks, `parMap`); the chunks run one after
-another, which bounds the memory the runs' traces take. -/
-def chunkSize : Nat := 8
+/-- Runs evaluated at once (in parallel tasks, `parMap`; a run shares the representative run's
+unchanged traces): `variation`'s, and the cheaper P1 runs of `certifyP1` whose cost is their P1
+specs; the chunks run one after another, which bounds the memory the runs take. -/
+def chunkSize : Nat := 16
+def chunkSizeP1 : Nat := 32
+
+/-- The most runs the certificate of a P1 KIR evaluates (`certifyP1`); above, not certified. -/
+def p1Cap : Nat := 256
+
+/-- The certificate of a P1 KIR (`certify` with a P1 spec): a P1 spec pairs events of one CTA
+(and of its cluster), so a CTA that is the last claimer of several words at once is a case of
+its own. Every CTA's trace depends only on its own turns (`noTakes`, on the representative run
+and on every run here: `pinnedRun` evaluates no CTA's take of another's store, and a take in an
+outcome branch, which `localOutcomes` also excludes, would read a store another CTA's branch may
+make on another schedule), and what its outcome branches do reaches no other CTA
+(`TicketInfo.localOutcomes`; in a cluster also
+`TicketInfo.syncFreeOutcomes`: a named barrier in a branch orders the CTA's roles only when the
+branch runs, which through remote arrives before and after it can order another CTA's events;
+the rest of every trace does not depend on the outcomes, tickets.py S2), so the P1 verdicts of
+a schedule are those of each CTA
+`x` with the words it is the last claimer of, a subset S of the words it claims: per CTA and
+per such S other than the representative run's, a run where `x` holds the compared value of
+exactly the words of S (each turn swapped with the holder's, or for a word `x` holds in `r0` and
+S leaves out, with another claimer's), every P1 spec of `holds0` holding on each. -/
+def certifyP1 (k : Kernel) (i : Input) (info : TicketInfo) (r0 : Run) (holds0 : List SpecId)
+    (ws : Array (Word × Std.HashMap Nat Nat × Nat × Array Int × Bool)) : Cert := Id.run do
+  let fail (runs : Nat) (why : String) : Cert := { input := i.name, ok := false, runs, why }
+  if !info.localOutcomes then return fail 1 "a P1 KIR's outcome branches reach other CTAs (an event on another CTA, an mbarrier event or a take)"
+  if k.witness || !noTakes r0 then return fail 1 "a P1 KIR whose CTAs read each other's stores (takes)"
+  -- in a cluster, a named barrier in one CTA's outcome branch orders that CTA's roles only when
+  -- the branch runs, and through remote arrives before and after it the events of another CTA
+  -- whose own outcomes vary: per-CTA subsets do not cover that combination
+  if k.cluster.foldl (· * ·) 1 > 1 && !info.syncFreeOutcomes then
+    return fail 1 "a clustered P1 KIR's outcome branches hold named barriers, which may order another CTA's events"
+  -- the words with an outcome: (word, turns, compared turn, holder)
+  let mut outs : Array (Word × Std.HashMap Nat Nat × Nat × Nat) := #[]
+  for (w, m, n, bounds, once) in ws do
+    let name := s!"{(r0.host.tensors[w.t]?.map (·.decl.name)).getD "?"}[{w.e}]"
+    if !once then return fail 1 s!"a claimer of {name} claims it more than once or adds other than 1"
+    match bounds with
+    | #[] => continue
+    | #[b] =>
+      if b < 0 || n ≤ b.toNat then continue
+      let some (h, _) := m.toList.find? (·.2 == b.toNat) | return fail 1 s!"no claimer of {name} holds turn {b}"
+      outs := outs.push (w, m, b.toNat, h)
+    | _ => return fail 1 s!"the ticket comparisons of {name} read different values {bounds.toList.take 4}"
+  -- per CTA, its words with an outcome; per subset other than r0's, the pins and changed CTAs
+  let mut jobs : Array (Nat × Std.HashMap Word (Std.HashMap Nat Nat) × List Nat) := #[]
+  for ci in [0:r0.ctas.size] do
+    let mine := outs.filter fun (_, m, _, _) => m.contains ci
+    if mine.size > 12 then return fail 1 s!"CTA {ci} claims {mine.size} words with an outcome (too many subsets)"
+    for bits in [0:2 ^ mine.size] do
+      let mut pins : Std.HashMap Word (Std.HashMap Nat Nat) := {}
+      let mut changed : List Nat := [ci]
+      let mut same := true
+      for ((w, m, b, h), j) in mine.zipIdx do
+        let last := (bits >>> j) % 2 == 1
+        if last == (h == ci) then continue
+        same := false
+        -- the CTA that trades turns with `ci`: the holder, or (giving the turn away) another claimer
+        let some (o, to) := (if last then some (h, b) else (m.toList.find? (·.1 != ci)))
+          | return fail 1 "a word with one claimer"
+        let tc := m.getD ci 0
+        pins := pins.insert w ((m.insert ci (if last then b else to)).insert o (if last then tc else b))
+        unless changed.contains o do changed := o :: changed
+      unless same do jobs := jobs.push (ci, pins, changed)
+  if jobs.size + 1 > p1Cap then
+    return fail 1 s!"a P1 KIR needs {jobs.size} runs, above the cap {p1Cap}"
+  let mut runs := 1
+  let mut start := 0
+  while start < jobs.size do
+    let chunk := jobs.extract start (start + chunkSizeP1)
+    start := start + chunkSizeP1
+    let res := parMap (fun (ci, pins, changed) => Id.run do
+      let .ok (r, _) := pinnedRun k i r0 pins changed
+        | return some s!"the run with CTA {ci}'s outcomes changed fails (e.g. its claim order contradicts the run's cross-CTA order)"
+      if pins.toList.any fun (w, pin) => !pinned r w pin then
+        return some s!"the turns of CTA {ci}'s words could not be pinned"
+      if !noTakes r then
+        return some s!"with CTA {ci}'s outcomes changed: a take of a tagged word, which these runs do not evaluate across CTAs"
+      let sh := Shared.of r
+      if (r.handoffError sh.ledgers).isSome then
+        return some s!"with CTA {ci}'s outcomes changed: an open handoff read"
+      if let some s := holds0.find? (!·.holdsWith r sh) then
+        return some s!"with CTA {ci}'s outcomes changed: {s.label} does not hold"
+      return none) chunk
+    runs := runs + chunk.size
+    if let some why := res.findSome? id then return fail runs why
+  return { input := i.name, ok := true, runs, why := "" }
 
 /-- KIR change 38: the ticket certificate of `k` on `i` for the specs `ss` (module doc). -/
 def certify (ss : List SpecId) (k : Kernel) (i : Input) : Cert := Id.run do
@@ -192,6 +281,10 @@ def certify (ss : List SpecId) (k : Kernel) (i : Input) : Cert := Id.run do
     | .tripCount | .namedBarriers | .gwait | .tmemReuse | .storeReuse | .proxyFence => true
     | _ => false
   let holds0 := ss.filter fun s => reread s && s.holdsWith r0 sh0
+  let isP1 : SpecId → Bool
+    | .tmemReuse | .storeReuse | .proxyFence => true
+    | _ => false
+  if ss.any isP1 then return certifyP1 k i info r0 holds0 (words r0)
   let claimed : Std.HashSet Word := r0.host.claimOrder.fold (init := {}) fun s w _ => s.insert w
   let keys0 := dataKeys claimed r0
   -- every variation: (word, its name, the claimer pinned to the compared value, the turns)

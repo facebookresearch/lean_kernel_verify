@@ -414,6 +414,8 @@ def kernel_data(k, tix=None) -> str:
     d.opt(info, lambda t: (
         d.seq(t["aliases"], lambda a: (d.string(a[0]), d.string(a[1]))),
         d.seq(t["private_bars"], lambda b: (d.nat(b[0]), d.put(str(b[1])))),
+        d.put(_b(t.get("local") is True)),
+        d.put(_b(t.get("sync_free") is True)),
     ))  # fmt: skip
     d.string(why if info is None else "")
     return d.text("K")

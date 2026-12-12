@@ -578,8 +578,15 @@ follow items 1 to 3, 6 and 8.
     compared value, and prints `SCHEDULES <input> certified (<n> runs)` once it has proved
     `KV.TicketsCertified` (every run matches the representative run: specs.md "P0-7"), else
     `SCHEDULES <input> not certified: <why>`; `scripts/lkv.py` then keeps the input's
-    verdicts instead of reporting its PASSes UNDECIDED. Old KIR stays valid and is decided as
-    before.
+    verdicts instead of reporting its PASSes UNDECIDED. In a P1 KIR an outcome may cross to
+    another part of a split role (change 17 `group`) through a relay channel only those parts
+    get (an `rput` of it; the getter's `rget` binds an outcome variable, its branch after the
+    `rget` in that block); `Kernel.tickets.localOutcomes` says whether no outcome branch holds
+    an mbarrier event, an event on another CTA (`cta`, `cta_mask`) or a take (`gwait`,
+    `gtake`: it may read a store another CTA's branch makes), which the per-CTA
+    certificate of a P1 KIR needs (specs.md "P0-7"), and `syncFreeOutcomes` whether none
+    holds a named-barrier event, which it needs too in a cluster; named barriers private to
+    the parts of a split role count as private. Old KIR stays valid and is decided as before.
     No KIR field changes.
 36. **Asynchronous handoff puts.** A `handoff_put` may carry `cta` (w=32 Expr), `bar` and
     `idx` (all three or none): an asynchronous put (`st.async` with

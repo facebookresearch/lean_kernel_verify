@@ -51,6 +51,36 @@ def loop(body, loc="t.py:1"):
 
 
 LAST = cmp("eq", var("k"), c(3))
+
+
+def part(name, group, body):
+    return {**role(name, 1, body), "group": group}
+
+
+def rput(value, loc, ord_=None):
+    return ev("rput", loc, chan="x", ord=ord_ or c(0), field=0, value=value)
+
+
+def rget(v, loc):
+    return ev("rget", loc, chan="x", ord=c(0), field=0, var=v, w=32)
+
+
+SEL = {"e": "select", "c": LAST, "a": c(1), "b": c(0), "w": 32}
+
+
+def relayed(group2="g", getter=None, ord_=None):
+    """Part w0 relays its ticket's outcome to part w1 of the same split role, which branches
+    on it (an outcome crossing parts, kir.md change 38)."""
+    getter = getter or [
+        rget("o", "r:3"),
+        if_(cmp("eq", var("o"), c(1)), [store(c(0), "r:4")], [], "r:5"),
+    ]
+    return kir(
+        part("w0", "g", [claim("k", "r:1"), rput(SEL, "r:2", ord_)]),
+        part("w1", group2, getter),
+    )
+
+
 GOOD = {
     "branch": kir(role("w", 1, [claim("k", "a:1"), if_(LAST, [store(c(0), "a:2")], [], "a:3")])),
     "lets": kir(role("w", 1, [claim("k", "b:1"), let("l", LAST, "b:2"),
@@ -65,6 +95,7 @@ GOOD = {
                                    if_(cmp("eq", var("j"), c(3)), [store(c(1), "e:5")], [], "e:6")])),
     "local_in_branch": kir(role("w", 1, [claim("k", "f:1"),
                                          if_(LAST, [let("t", c(5), "f:2"), store(var("t"), "f:3")], [], "f:4")])),
+    "relayed_to_a_part": relayed(),
 }  # fmt: skip
 
 BAD = {
@@ -151,6 +182,19 @@ BAD = {
     "cmp_in_event": (kir(role("w", 1, [claim("k", "s:7"),
                                        store({"e": "select", "c": LAST, "a": c(0), "b": c(1), "w": 32}, "s:8")])),
                      "a ticket comparison outside an outcome let"),
+    # an outcome relayed to a role that is not another part of the split role, in a relay
+    # slot, or read by the getter in a nested block
+    "relayed_to_another_role": (relayed(group2="h"), "relayed to a role that is not another part"),
+    "relayed_before_claim": (kir(part("w0", "g", [loop([rput(SEL, "r:7"), claim("k", "r:8")])]),
+                                 part("w1", "g", [rget("o", "r:9"),
+                                                  if_(cmp("eq", var("o"), c(1)), [store(c(0), "r:10")], [], "r:11")])),
+                             "not claimed or copied earlier in its block"),
+    "relayed_in_slot": (relayed(ord_=SEL), "an outcome in a relay slot"),
+    "relayed_read_nested": (relayed(getter=[rget("o", "r:3"),
+                                           if_(cmp("eq", var("go"), c(0)),
+                                               [if_(cmp("eq", var("o"), c(1)), [store(c(0), "r:4")], [], "r:5")],
+                                               [], "r:6")]),
+                            "outcome variable o read"),
     "escapes_by_loop": (kir(role("w", 1, [let("x", c(0), "v:1"),
                                           loop([store(var("x"), "v:2"), claim("k", "v:3"),
                                                 if_(LAST, [let("x", c(2), "v:4")], [], "v:5")])])),
@@ -160,6 +204,41 @@ BAD = {
 
 def nb(i, n, sync=True, **f):
     return ev("named_bar", "x:1", id=c(i), count=c(n), sync=sync, **f)
+
+
+def group_bars():
+    """Barriers private to the parts of one split role: each part's syncs with the parts'
+    thread count (a third role, or a count of one part's threads, is not)."""
+    k = {
+        "roles": [
+            part("p0", "g", [nb(8, 64), nb(9, 32)]),
+            part("p1", "g", [nb(8, 64), nb(9, 32)]),
+            role("q", 1, [nb(10, 32)]),
+            part("p2", "h", [nb(11, 64)]),
+            part("p3", "g", [nb(11, 64)]),
+        ]
+    }
+    return tickets.private_bars(k)
+
+
+def local_flag():
+    """Whether outcome branches stay in their CTA: none with an mbarrier event, an event on
+    another CTA or a take of a tagged word (it may read another CTA's branch's store); a tagged
+    store alone stays local (no take of any run reads it)."""
+    out = []
+    for inner in (
+        [store(c(0), "l:2")],
+        [ev("arrive", "l:3", bar="b", idx=c(0))],
+        [ev("named_bar", "l:4", id=c(1), count=c(32), sync=True, cta=c(1))],
+        [ev("gwait", "l:6", tensor="mail", index=c(0), target=c(0), var="x", w=32)],
+        [ev("gtake", "l:7", tensor="mail", index=c(0), target=c(1))],
+        [ev("gsig", "l:8", tensor="mail", index=c(0), value=c(7))],
+    ):
+        info, _ = tickets.analyze(
+            kir(role("w", 1, [claim("k", "l:1"), if_(LAST, inner, [], "l:5")]))
+        )
+        out.append(info["local"])
+    return out
 
 
 def bars():
@@ -184,10 +263,20 @@ def main():
     got = bars()
     if got != [(0, 1), (1, 6)]:
         failures.append(f"private bars {got}, expected [(0, 1), (1, 6)]")
+    got = group_bars()
+    if got != [(0, 8), (1, 8), (2, 10)]:
+        failures.append(f"group-private bars {got}, expected [(0, 8), (1, 8), (2, 10)]")
+    got = local_flag()
+    if got != [True, False, False, False, False, True]:
+        failures.append(
+            f"local outcomes {got}, expected [True, False, False, False, False, True]"
+        )
     if failures:
         print("\n".join(failures))
         sys.exit(1)
-    print(f"ticket_rules: {len(GOOD)} certified, {len(BAD)} refused, private bars OK")
+    print(
+        f"ticket_rules: {len(GOOD)} certified, {len(BAD)} refused, private bars and local outcomes OK"
+    )
 
 
 if __name__ == "__main__":
