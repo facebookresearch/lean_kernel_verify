@@ -6,14 +6,16 @@
 """KIR data files (run by run_all.sh): for every fixture KIR given, the kernel and inputs
 decoded from its data files (frontend/emit_data.py, lean/KV/Load.lean: `lkv_kernel%`,
 `lkv_input%`) equal those Lean elaborates from its Lean terms (emit_lean.py --text), compared by
-their `repr`; and data the decoder must reject (truncated, a forward or out-of-range reference,
-an unknown tag, trailing data, a string past the end, invalid UTF-8) is rejected. One Lean file
-for all of them.
+their `repr`; every key of the fixture that the Lean terms read, the data files read too (a KIR
+field the data format would drop: `left_out`); and data the decoder must reject (truncated, a
+forward or out-of-range reference, an unknown tag, trailing data, a string past the end,
+invalid UTF-8) is rejected. One Lean file for all of them.
 
     python3 -I tests/lean/load_roundtrip.py OUT_DIR KIR_OR_DIR...
 
-Exit status 0 iff every fixture decodes to its elaborated values and every bad datum fails to
-decode (`ROUNDTRIP <name> OK` per fixture, `REJECT <case> OK` per bad datum).
+Exit status 0 iff every fixture's data files read its keys and decode to its elaborated values
+and every bad datum fails to decode (`ROUNDTRIP <name> OK` per fixture, `REJECT <case> OK` per
+bad datum).
 """
 
 import json
@@ -26,6 +28,88 @@ S = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(S / "frontend"))
 import emit_lean  # noqa: E402
 import kir  # noqa: E402
+
+
+class Tracked(dict):
+    """A JSON object of a KIR that records the keys a writer reads (`track`)."""
+
+    def __init__(self, d, kind):
+        super().__init__(d)
+        self.kind = kind
+        self.read = set()
+
+    def __getitem__(self, key):
+        self.read.add(key)
+        return super().__getitem__(key)
+
+    def get(self, key, default=None):
+        self.read.add(key)
+        return super().get(key, default)
+
+    def __contains__(self, key):
+        self.read.add(key)  # a writer that probes a key depends on it being carried
+        return super().__contains__(key)
+
+    def items(self):
+        self.read.update(dict.keys(self))
+        return super().items()
+
+    def values(self):
+        self.read.update(dict.keys(self))
+        return super().values()
+
+    def __iter__(self):
+        self.read.update(dict.keys(self))
+        return super().__iter__()
+
+
+def track(x, kind="kernel"):
+    """`x` with every JSON object a `Tracked`, named by its `ev` (an event or statement), its `e`
+    (an expression) or else its path."""
+    if isinstance(x, dict):
+        name = f"{x['ev']}" if "ev" in x else f"expr {x['e']}" if "e" in x else kind
+        return Tracked({k: track(v, f"{kind}.{k}") for k, v in x.items()}, name)
+    if isinstance(x, list):
+        return [track(v, f"{kind}[]") for v in x]
+    return x
+
+
+def missing(a, b):
+    """(object, key) of each key an object of the tracked JSON `a` had read and the same object
+    of its copy `b` had not (not the keys inside its value)."""
+    if isinstance(a, Tracked):
+        gone = (a.read - b.read) & set(dict.keys(a))
+        out = {(a.kind, k) for k in gone}
+        for k in set(dict.keys(a)) - gone:
+            out |= missing(dict.__getitem__(a, k), dict.__getitem__(b, k))
+        return out
+    if isinstance(a, list):
+        return set().union(*(missing(x, y) for x, y in zip(a, b)))
+    return set()
+
+
+def left_out(k):
+    """(object, key) of every key of KIR `k` that its Lean terms read (emit_lean.py's
+    `text_defs`) and its data files do not (emit_data.py): a field the data format drops."""
+    text, data = track(k), track(k)
+    emit_lean.text_defs(text)
+    emit_lean.data_files("left_out", data)
+    return sorted(missing(text, data))
+
+
+def check_tracking():
+    """`missing` finds a key one copy read and the other did not, inside an event, and a key
+    one copy only probed with `in` (as the writers probe `"p1" in k`)."""
+    a, b = (
+        track({"x": 1, "y": {"ev": "wait", "z": 2}}),
+        track({"x": 1, "y": {"ev": "wait", "z": 2}}),
+    )
+    read = [a["x"], a["y"]["z"], b["x"], b["y"]]  # the reads `track` records
+    assert read[:3] == [1, 2, 1]
+    c, d = track({"p1": {}, "q": 1}), track({"p1": {}, "q": 1})
+    probed = ["p1" in c, c["q"], d["q"]]
+    assert probed == [True, 1, 1]
+    return missing(a, b) == {("wait", "z")} and missing(c, d) == {("kernel", "p1")}
 
 
 def fixtures(args):
@@ -70,11 +154,16 @@ def main():
     lean = ["import KV", "", "set_option maxHeartbeats 0", ""]
     names = []
     good = None
+    if not check_tracking():
+        print("load_roundtrip: the key tracking misses a key read by one copy only")
+        return 1
+    dropped = []
     for i, f in enumerate(fixtures(sys.argv[2:])):
         k = json.loads(f.read_text())
         if kir.validate(k):
             print(f"load_roundtrip: {f}: invalid KIR")
             return 1
+        dropped += [f"{f}: {obj}.{key}" for obj, key in left_out(k)]
         stem = f"rt{i}"
         files = emit_lean.data_files(stem, k)
         for name, text in files.items():
@@ -94,6 +183,12 @@ def main():
         name = f.parent.name + "/" + f.name.removesuffix(".kir.json")
         lean += [f"end D{i}", f'#eval IO.println (if {same} then "ROUNDTRIP {name} OK" else "ROUNDTRIP {name} DIFF")', ""]  # fmt: skip
         names.append(name)
+    if dropped:
+        print(f"load_roundtrip: {len(dropped)} KIR key(s) the Lean terms read are not in the data "
+              "files (frontend/emit_data.py, lean/KV/Load.lean):")  # fmt: skip
+        for line in dropped[:40]:
+            print("    " + line)
+        return 1
     cases = bad_data(good)
     for case, text in cases:
         decoder = "KV.Load.inputE" if case == "utf8" else "KV.Load.kernelE"
@@ -117,7 +212,8 @@ def main():
                 print("    " + line[:300])
         return 1
     print(
-        f"load_roundtrip: OK: {ok} fixtures decode to their elaborated values, {rejected_ok} bad data rejected"
+        f"load_roundtrip: OK: {ok} fixtures read every key the Lean terms read and decode to their "
+        f"elaborated values, {rejected_ok} bad data rejected"
     )
     return 0
 

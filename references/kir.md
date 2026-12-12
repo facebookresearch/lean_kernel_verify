@@ -16,6 +16,10 @@ an input's `capacity` as a pair and `sync_groups` as `syncGroups`, the top-level
 and the fields no spec reads, which IR.lean omits:
 `nb_open`'s `kind`, `id`, `count` and `sync`, `nb_rep`'s `why` (for audit),
 `bulk_wait`'s `read`, `gwait`'s `timeout` and `smem_write`'s `mask`, always null).
+A change that adds a field writes it in both forms, `emit_data.py` and the `--text` terms, and
+reads it in `Load.lean`: Load.lean builds each IR structure with an anonymous constructor, so it
+does not compile without the field, and `tests/lean/load_roundtrip.py` fails on a fixture key
+the Lean terms read that the data files leave out.
 
 ## Changes
 

@@ -34,9 +34,16 @@ Format (all ASCII but the strings' bytes; tokens separated by whitespace). A fil
 Fields: a `Nat` in decimal, an `Int` in decimal with a leading `-` if negative, a `Bool` 0 or 1,
 an enum its constructor's index, a `String` its index in the string table, an `Option` 0 (none)
 or 1 and the value, a `List` or `Array` its length and the elements. A `Stmt` is inline: its tag
-and fields, a block a list of them. `frontend/emit_lean.py` (`Data`) writes it; anything else in
+and fields, a block a list of them. `frontend/emit_data.py` (`Data`) writes it; anything else in
 a file (a bad tag, an index out of range, a forward reference, trailing data) fails to decode,
 and the elaborator rejects the file.
+
+The format follows KV/IR.lean field by field, so the decoder builds every IR structure with an
+anonymous constructor, its fields in declaration order (`⟨...⟩`, never `{ f := ... }`, which
+would give a field it does not read its default), and every constructor of `Expr`, `TExpr` and
+`Stmt` by positional application: a field added to IR.lean is a compile error here until the
+format carries it. `tests/lean/load_roundtrip.py` checks the writer side: every KIR key the
+Lean terms read (`emit_lean.py --text`) is in the data files too, on every fixture.
 -/
 import KV.IR
 
@@ -236,13 +243,13 @@ def Tables.str (t : Tables) : P String := ref t.S "string"
 def Tables.expr (t : Tables) : P Expr := ref t.E "Expr"
 def Tables.texpr (t : Tables) : P TExpr := ref t.T "TExpr"
 
-def byteRun (t : Tables) : P ByteRun := do return { lo := ← int, hi := ← int, what := ← t.str }
+def byteRun (t : Tables) : P ByteRun := do return ⟨← int, ← int, ← t.str⟩
 
 def tmemRect (t : Tables) : P TmemRect := do
   let use ← match ← nat with
     | 0 => pure RectUse.data | 1 => pure .d | 2 => pure .a | 3 => pure .sf
     | k => throw s!"LKVD: RectUse tag {k}"
-  return { use, write := ← bool, lane := ← t.expr, nlanes := ← nat, col := ← t.expr, ncols := ← nat }
+  return ⟨use, ← bool, ← t.expr, ← nat, ← t.expr, ← nat⟩
 
 def event (t : Tables) : P Event := do
   let s := t.str
@@ -338,26 +345,24 @@ def tensor (t : Tables) : P Tensor := do
   let elem_bytes ← nat
   let shape ← list t.expr
   let strides ← list t.expr
-  let segments : Option Segments ← opt (do return { dim := ← nat, offsets := ← t.str, per := ← t.str })
+  let segments : Option Segments ← opt (do return ⟨← nat, ← t.str, ← t.str⟩)
   let role ← match ← nat with
     | 0 => pure TensorRole.input | 1 => pure .output | 2 => pure .workspace
     | k => throw s!"LKVD: TensorRole tag {k}"
-  return { name, kind, elem_bytes, shape, strides, segments, role, metadata := ← bool, box := ← list nat,
-           sync := ← opt nat }
+  return ⟨name, kind, elem_bytes, shape, strides, segments, role, ← bool, ← list nat, ← opt nat⟩
 
 def barrier (t : Tables) : P Barrier := do
-  return { name := ← t.str, count := ← t.expr, num := ← t.expr, place := ← opt (do return (← t.str, ← nat)) }
+  return ⟨← t.str, ← t.expr, ← t.expr, ← opt (do return (← t.str, ← nat))⟩
 
 def role (t : Tables) (fuel : Nat) : P Role := do
-  return { name := ← t.str, warps := ← nat, threads_per_issue := ← nat, body := ← block t fuel,
-           group := ← t.str }
+  return ⟨← t.str, ← nat, ← nat, ← block t fuel, ← t.str⟩
 
 def param (t : Tables) : P Param := do
   let name ← t.str
   let type ← match ← nat with
     | 0 => pure IntType.i1 | 1 => pure .i32 | 2 => pure .i64
     | k => throw s!"LKVD: IntType tag {k}"
-  return { name, type }
+  return ⟨name, type⟩
 
 def kernelP (fuel : Nat) : P Kernel := do
   expect "LKVD1"
@@ -377,15 +382,15 @@ def kernelP (fuel : Nat) : P Kernel := do
   let tensors ← list (tensor t)
   let barriers ← list (barrier t)
   let roles ← list (role t fuel)
-  let tmem : Option TmemInfo ← opt (do return { cols := ← nat, zeroBase := ← bool })
+  let tmem : Option TmemInfo ← opt (do return ⟨← nat, ← bool⟩)
   let cluster ← list nat
   let cta_threads ← opt nat
   let witness ← bool
   let p1 ← bool
   let spins ← bool
   finish
-  return { kir_version, kernel, source, ir, grid, params, tensors, barriers, roles, tmem, cluster,
-           cta_threads, witness, p1, spins }
+  return ⟨kir_version, kernel, source, ir, grid, params, tensors, barriers, roles, tmem, cluster,
+          cta_threads, witness, p1, spins⟩
 
 def intended : P Intended := do
   match ← nat with
@@ -411,8 +416,8 @@ def inputP : P Input := do
   let syncGroups ← list (list nat)
   let views ← list (do return (← t.str, ← t.str, ← int))
   finish
-  return { name, params, grid, metadata, flags, shapes, intended_writes, elision_flags, capacity,
-           syncGroups, views }
+  return ⟨name, params, grid, metadata, flags, shapes, intended_writes, elision_flags, capacity,
+          syncGroups, views⟩
 
 /-- The kernel the data `s` holds, or why it does not decode. -/
 def kernelE (s : String) : Except String Kernel :=

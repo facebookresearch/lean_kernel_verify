@@ -62,9 +62,10 @@
 #    emitted Lean's shared terms (`sx<n>`, emit_lean.py --text) are defined before their uses
 #    and emits from several threads equal the serial ones.
 # 7. load_roundtrip.py: the Lean files above read each fixture's kernel and inputs from data
-#    files (frontend/emit_data.py, lean/KV/Load.lean); for every fixture of 2.-5. the values
-#    decoded from them equal the values Lean elaborates from the fixture's Lean terms
-#    (emit_lean.py --text), and data the decoder must reject is rejected.
+#    files (frontend/emit_data.py, lean/KV/Load.lean); for every fixture (tests/lean and every
+#    generated set) the data files read every KIR key the fixture's Lean terms read
+#    (emit_lean.py --text), and the values decoded from them equal the values Lean elaborates
+#    from those terms; data the decoder must reject is rejected.
 #
 # Generated fixtures, Lean files and outputs are kept in $LKV_TEST_OUT (default ${TMPDIR:-/tmp}/lkv_lean_tests_$USER).
 set -uo pipefail
