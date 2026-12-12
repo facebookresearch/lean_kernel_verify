@@ -1161,6 +1161,34 @@ def returnCutsChain (L : Array SlotLedger) (ws : WaitsBySlot) (sizes : Array Nat
     out := out.push cuts
   return out
 
+/-- A map over an array that equals `Array.map` (`eq`), run as `run`: `parMap`'s tasks or a plain
+loop. Every two are equal (`Subsingleton`), so what a function computes with one it computes with
+any: the choice is its cost only. `Run.ledgersPar` maps the clusters in parallel and a cluster's
+roles in parallel only in a large cluster (`ArrayMap.forCluster`): tasks that spawn tasks and
+wait for them make lean's worker pool start a thread per waiting task, which with thousands of
+small clusters costs far more than their roles' work. -/
+structure ArrayMap where
+  run : {α β : Type} → (α → β) → Array α → Array β
+  eq : ∀ {α β : Type} (f : α → β) (xs : Array α), run f xs = xs.map f
+
+/-- `parMap`: the elements in parallel tasks. -/
+def ArrayMap.par : ArrayMap := ⟨parMap, parMap_eq⟩
+
+/-- `Array.map`: the elements one after another. -/
+def ArrayMap.seq : ArrayMap := ⟨Array.map, fun _ _ => rfl⟩
+
+instance : Subsingleton ArrayMap where
+  allEq a b := by
+    cases a with
+    | mk ra ea =>
+      cases b with
+      | mk rb eb =>
+        have h : (@ra) = (@rb) := by
+          funext α β f xs
+          rw [ea, eb]
+        subst h
+        rfl
+
 /-- Per wait of `waits` (indexed alike), the arrivals of each entry of its slot's `roles`
 that may precede its return (`returnCuts`), for `SlotLedger.needsWith`; empty on a slot
 with at most one arriving role, where they add nothing to `needs`, unless `keep` holds for
@@ -1171,7 +1199,7 @@ position); `known` gives the arrivals of the waits on a slot with several arrivi
 are then not computed here; `ref`: `mayBeforeReturnRef`. -/
 def mayBeforeReturn (L : Array SlotLedger) (waits : Array (Array WaitPos)) (sizes : Array Nat)
     (bytes : Bool := false) (keep : SlotLedger → Bool := fun _ => false) (ref : Bool := false)
-    (below : Bool := false) (known : Option (Nat → Nat → Array Int) := none) :
+    (below : Bool := false) (known : Option (Nat → Nat → Array Int) := none) (m : ArrayMap := .par) :
     Array (Array (Array Int)) :=
   if ref then mayBeforeReturnRef L waits sizes bytes keep below known else
   let ws := WaitsBySlot.of waits
@@ -1185,7 +1213,7 @@ def mayBeforeReturn (L : Array SlotLedger) (waits : Array (Array WaitPos)) (size
   -- `returnCutsChain` in descending position, the roles in parallel
   let chains (prep : ReturnPrep) (bytes : Bool) (sel : Array (Array (Nat × Nat × Nat))) :
       Array (Array ((Nat × Nat × Nat) × Array Nat)) :=
-    parMap (fun r =>
+    m.run (fun r =>
       let xs := sel[r]!.qsort (fun a b => a.2.2 > b.2.2)
       xs.zip (returnCutsChain L ws sizes prep rd r (xs.map (·.2.2)) bytes)) (Array.range sel.size)
   -- the cuts of each wait's own return on a lander's slot (without bytes)
@@ -1230,7 +1258,7 @@ def mayBeforeReturn (L : Array SlotLedger) (waits : Array (Array WaitPos)) (size
     ws.zipIdx.foldl (init := {}) fun m (groups, r) => groups.zipIdx.foldl (init := m) fun m ((s, xs), g) =>
       if !lander[s]! then m else xs.zipIdx.foldl (init := m) fun m ((p, _), i) => m.insert (r, p) own[r]![g]![i]!
   let chainsBelow (sel : Array (Array (Nat × Nat × Nat))) : Array (Array ((Nat × Nat × Nat) × Array Nat)) :=
-    parMap (fun r =>
+    m.run (fun r =>
       let xs := sel[r]!.qsort (fun a b => a.2.2 < b.2.2)
       xs.zip (returnCutsBelowChain L waits sizes r (xs.map (·.2.2)) bytes
         (fun r p => ownAt.getD (r, p) #[]) ix)) (Array.range sel.size)
@@ -1441,7 +1469,7 @@ completion is looked up through a `WaitIndex` of `bounds` (`completedInIx`; `ref
 `completedIn`, and `arrivalsMayPrecede` with its reference arrivals). -/
 def classify (L : Array SlotLedger) (bounds : Array (Array WaitPos)) (sizes : Array Nat)
     (hb hbCredited : Nat → Nat → Array Nat × Array Nat) (locAt : Nat → Nat → Loc) (precise : Bool := false)
-    (ref : Bool := false) : Array SlotLedger :=
+    (ref : Bool := false) (m : ArrayMap := .par) : Array SlotLedger :=
   let ix := WaitIndex.of bounds
   let completed (d : Array Nat) (i : Nat) (k : Int) (plain : Bool) (e : Array Nat) : Option Evidence :=
     if ref then completedIn L bounds locAt d i k plain e else completedInIx L ix locAt d i k plain e
@@ -1454,11 +1482,11 @@ def classify (L : Array SlotLedger) (bounds : Array (Array WaitPos)) (sizes : Ar
         if 0 < j && rs.waits[j]!.parity == rs.waits[j - 1]!.parity then acc.modify rs.role (·.push rs.waits[j]!.pos)
         else acc
   let cutsAt : Array (Std.HashMap Nat (Array Nat)) := if ref then #[] else
-    parMap (fun r =>
+    m.run (fun r =>
       let ps := repeats[r]!.qsort (· < ·)
       ((mayPrecedeCuts L bounds sizes r ps).zip ps).foldl (init := {}) fun m (c, p) => m.insert p c)
       (Array.range sizes.size)
-  parMap (fun (l, i) => if !l.used then l else
+  m.run (fun (l, i) => if !l.used then l else
     { l with roles := l.roles.map fun rs => Id.run do
       let surely (w : WaitRec) (k : Int) : Option Evidence :=
         let (d, e) := hb rs.role w.pos
@@ -1998,7 +2026,8 @@ def ClusterTrace.roles (c : ClusterTrace) (n : Nat) : Array RoleTrace :=
 (the other roles' arrivals that may precede a wait's return instead of their totals over the
 run) and every wait gets its `lockPhase`. The landers' lower bounds (`TxRec.floor`) use
 `needsWith` either way (module doc, "Landers"). -/
-def ledger (h : Host) (c : ClusterTrace) (precise : Bool := false) (ref : Bool := false) : Array SlotLedger := Id.run do
+def ledger (h : Host) (c : ClusterTrace) (precise : Bool := false) (ref : Bool := false) (m : ArrayMap := .par) :
+    Array SlotLedger := Id.run do
   let nr := h.kernel.roles.length
   let nb := h.barriers.size
   let roles := c.roles nr
@@ -2113,14 +2142,14 @@ def ledger (h : Host) (c : ClusterTrace) (precise : Bool := false) (ref : Bool :
   let mut converged := false
   for _ in [0:positions.foldl (· + ·.size) 2] do
     -- per role and wait position, the prefixes surely before it, without and with the credit
-    let may := if precise then mayBeforeReturn cur bounds sizes (ref := ref) else #[]
+    let may := if precise then mayBeforeReturn cur bounds sizes (ref := ref) (m := m) else #[]
     -- the sound (`lockstep` false) and the credited closure of every role, in parallel
-    let closures := parMap (fun j => surelyBeforeAll cur bounds (n ≤ j) (j % n) positions[j % n]! may warps)
+    let closures := m.run (fun j => surelyBeforeAll cur bounds (n ≤ j) (j % n) positions[j % n]! may warps)
       (Array.range (2 * n))
     let (sound, credited) := (closures.extract 0 n, closures.extract n (2 * n))
     let before (hbs : Array (Array (Array Nat × Array Nat))) (r p : Nat) : Array Nat × Array Nat :=
       hbs[r]![searchFirst positions[r]! (· ≥ p)]!
-    let classified := classify cur bounds sizes (before sound) (before credited) locAt precise ref
+    let classified := classify cur bounds sizes (before sound) (before credited) locAt precise ref m
     let next := waitBounds classified n (·.minPhase)
     let decomposed := decompose classified next locAt
     let (here, after) := (state bounds cur, state next decomposed)
@@ -2179,7 +2208,7 @@ def ledger (h : Host) (c : ClusterTrace) (precise : Bool := false) (ref : Bool :
   -- Sequential and phase-ordered contents (module doc) of the slots without lockstep contents
   let unsplit := fin.zipIdx.filter fun (l, _) => l.used && 0 < l.lockstep && l.contents.isNone
   let mayS := if unsplit.isEmpty && !precise then #[] else
-    mayBeforeReturn fin bounds sizes (bytes := true) (ref := ref)
+    mayBeforeReturn fin bounds sizes (bytes := true) (ref := ref) (m := m)
   -- P1 (`precise`): each wait keeps them for the P1-2 and P1-3 closures (`keptMay`)
   let fin := if !precise then fin else
     let byPos : Std.HashMap (Nat × Nat) (Array Int) := bounds.zipIdx.foldl (init := {}) fun m (ws, r) =>
@@ -2195,7 +2224,7 @@ def ledger (h : Host) (c : ClusterTrace) (precise : Bool := false) (ref : Bool :
     let arrives := unsplit.foldl (init := Array.replicate n #[]) fun acc (l, _) =>
       l.roles.foldl (init := acc) fun acc rs => acc.modify rs.role (· ++ rs.arrivals.map (·.1))
     let arrives := arrives.map fun ps => (ps.qsort (· < ·)).toList.eraseDups.toArray
-    let hbA := parMap (fun r =>
+    let hbA := m.run (fun r =>
       if arrives[r]!.isEmpty then #[] else surelyBeforeAll fin bounds false r arrives[r]! mayS) (Array.range n)
     let hbAt (r p : Nat) : Array Nat := ((hbA[r]?.bind (·[searchFirst arrives[r]! (· ≥ p)]?)).map (·.1)).getD #[]
     return unsplit.foldl (init := fin) fun f (l, i) =>
@@ -2203,8 +2232,8 @@ def ledger (h : Host) (c : ClusterTrace) (precise : Bool := false) (ref : Bool :
       f.set! i { l with sequential, phased := !sequential && l.phasedWith (l.floorIn bounds i hbAt) }
   -- (the landers' floors: the cuts from below, `returnCutsBelow`)
   let mayF := if landings.all (·.isEmpty) then #[] else
-    mayBeforeReturn fin bounds sizes (bytes := true) (ref := ref) (below := true)
-  let hb := parMap (fun r => if reps[r]!.isEmpty then #[] else surelyBeforeAll fin bounds false r reps[r]! mayF)
+    mayBeforeReturn fin bounds sizes (bytes := true) (ref := ref) (below := true) (m := m)
+  let hb := m.run (fun r => if reps[r]!.isEmpty then #[] else surelyBeforeAll fin bounds false r reps[r]! mayF)
     (Array.range n)
   -- `f r p` for every landing of `rs`, once per run of landings (`f` is constant on runs)
   let perRun (f : Nat → Nat → Int) (rs : RoleSlot) : Array Int := Id.run do
@@ -2254,7 +2283,7 @@ def ledger (h : Host) (c : ClusterTrace) (precise : Bool := false) (ref : Bool :
   -- Invalidation (module doc): the order of each slot's first inval and the other roles' events
   let invaled := used.any fun i => !fin[i]!.invals.isEmpty && !fin[i]!.invalOthers.isEmpty
   let mayI := if !invaled then #[] else if !mayF.isEmpty then mayF
-    else mayBeforeReturn fin bounds sizes (bytes := true) (ref := ref) (below := true)
+    else mayBeforeReturn fin bounds sizes (bytes := true) (ref := ref) (below := true) (m := m)
   let withInvals (res : Array SlotLedger) : Array SlotLedger := if !invaled then res else
     (res.zip used).map fun (l, i) =>
       if l.invals.isEmpty || l.invalOthers.isEmpty then l
@@ -2299,7 +2328,7 @@ def ledger (h : Host) (c : ClusterTrace) (precise : Bool := false) (ref : Bool :
     let lands : Array (Array (Array (Int × Nat))) := fin.mapIdx fun i l => l.roles.map fun rs =>
       if !rs.lander || !on.contains i then #[] else
         (rs.tx.filter (·.bytes > 0)).map fun x => (puts.getD (i, rs.role, x.pos) 0, x.pos + x.count - 1)
-    let hb2 := parMap (fun r =>
+    let hb2 := m.run (fun r =>
       if reps[r]!.isEmpty then #[] else surelyBeforeAll fin bounds false r reps[r]! mayF (lands := lands))
       (Array.range n)
     let floor2 (i r p : Nat) : Int := upToAt (hb2[r]![runOf r p]!).1 i
@@ -2337,20 +2366,44 @@ abbrev Ledgers := Array ((Nat × Nat × Nat) × Array SlotLedger)
 
 def Run.ledgers (r : Run) : Ledgers := r.clusters.map fun c => (c.cid, ledger r.host c)
 
-/-- `r.ledgers`, the clusters in parallel (`ledgersPar_eq`). -/
-def Run.ledgersPar (r : Run) : Ledgers := parMap (fun c => (c.cid, ledger r.host c)) r.clusters
+/-- The events of cluster `c`'s traces. -/
+def ClusterTrace.events (c : ClusterTrace) : Nat :=
+  c.ctas.foldl (fun n t => t.roles.foldl (fun n rt => n + rt.events.size) n) 0
+
+/-- How `Run.ledgersPar` maps a cluster's roles (`ArrayMap`): in parallel where the run has few
+clusters, or the cluster holds at least a 32nd of the run's events (it would otherwise keep one
+worker busy long after the others finished), else one after another, the clusters already
+filling the worker pool. -/
+def ArrayMap.forCluster (clusters total : Nat) (c : ClusterTrace) : ArrayMap :=
+  if clusters < 32 || 32 * c.events ≥ total then .par else .seq
+
+/-- `ledger` computes the same with every `ArrayMap`. -/
+theorem ledger_arrayMap (h : Host) (c : ClusterTrace) (precise ref : Bool) (m : ArrayMap) :
+    ledger h c precise ref m = ledger h c precise ref := by
+  rw [Subsingleton.elim m ArrayMap.par]
+
+/-- `r.ledgers`, the clusters in parallel, a cluster's roles in parallel in a large cluster
+(`ArrayMap.forCluster`; `ledgersPar_eq`). -/
+def Run.ledgersPar (r : Run) : Ledgers :=
+  let cs := r.clusters
+  let total := cs.foldl (· + ·.events) 0
+  parMap (fun c => (c.cid, ledger r.host c (m := .forCluster cs.size total c))) cs
 
 theorem Run.ledgersPar_eq (r : Run) : r.ledgersPar = r.ledgers := by
-  simp only [Run.ledgersPar, Run.ledgers, parMap_eq]
+  simp only [Run.ledgersPar, Run.ledgers, parMap_eq, ledger_arrayMap]
 
 /-- The ledgers the P1 specs (P1-1, P1-2) use (`ledger` with `precise`). -/
 def Run.ledgersP1 (r : Run) : Ledgers := r.clusters.map fun c => (c.cid, ledger r.host c true)
 
-/-- `r.ledgersP1`, the clusters in parallel (`ledgersP1Par_eq`). -/
-def Run.ledgersP1Par (r : Run) : Ledgers := parMap (fun c => (c.cid, ledger r.host c true)) r.clusters
+/-- `r.ledgersP1`, the clusters in parallel, a cluster's roles in parallel in a large cluster
+(`ArrayMap.forCluster`; `ledgersP1Par_eq`). -/
+def Run.ledgersP1Par (r : Run) : Ledgers :=
+  let cs := r.clusters
+  let total := cs.foldl (· + ·.events) 0
+  parMap (fun c => (c.cid, ledger r.host c true (m := .forCluster cs.size total c))) cs
 
 theorem Run.ledgersP1Par_eq (r : Run) : r.ledgersP1Par = r.ledgersP1 := by
-  simp only [Run.ledgersP1Par, Run.ledgersP1, parMap_eq]
+  simp only [Run.ledgersP1Par, Run.ledgersP1, parMap_eq, ledger_arrayMap]
 
 /-- `f`'s lines about every slot ledger of every cluster in `Ls` whose ledger converged (the
 others get an `unconverged` line instead). -/

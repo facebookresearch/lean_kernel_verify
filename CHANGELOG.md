@@ -1690,3 +1690,10 @@ First public release.
   cluster's view once its decision and part of the report are taken from it (`withPairs`,
   `summarize`), where they held every cluster's view until the report. The verdicts and report
   lines are those of the pair lists, which the self-check compares (`KV/SelfCheck.lean`).
+- The barrier ledgers of a run's clusters (`Run.ledgersPar`, `Run.ledgersP1Par`) map a
+  cluster's roles in parallel only where the run has fewer than 32 clusters or the cluster holds
+  at least a 32nd of the run's events (`ArrayMap.forCluster`), else one after another: tasks
+  that spawn tasks and wait for them made lean's worker pool start a thread per waiting task
+  (thousands with thousands of small clusters). `ledger`, `classify` and `mayBeforeReturn` take
+  the map to use (`ArrayMap`, a map with its proof that it equals `Array.map`); every two are
+  equal, so the ledgers are the same (`ledger_arrayMap`, `Run.ledgersPar_eq`).
