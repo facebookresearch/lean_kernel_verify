@@ -58,6 +58,7 @@ same_role              mma_d_cp                    PASS
 same_role              mma_d_commit_cp             PASS
 cross_warp             no_sync                     PASS
 cross_warp             bar_sync                    PASS
+cross_warp_repeat      three                       PASS
 partial_issue          one_thread_arrives          FAIL
 partial_issue          bar_sync_then_one_arrives   PASS
 partial_issue          one_thread_waits            FAIL

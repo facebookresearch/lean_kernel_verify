@@ -690,6 +690,26 @@ def cross_warp():
     )
 
 
+def cross_warp_repeat():
+    """As `cross_warp` without the bar.sync, warp 0's load and its wait repeated M times before
+    warp 4 stores (PASS): M pairs at the same two lines, one N2 note that counts the M - 1 others
+    (the accesses of a window that share a line, an instruction and rectangles are counted
+    together by `pairAgg`)."""
+    f = "cross_warp_repeat.py"
+    load = [
+        tmem("ld", c(0), [rect("data", False, c(0), 32, c(0), 32)], f"{f}:10"),
+        twait(True, f"{f}:11"),
+    ]
+    body = [
+        for_("m", c(0), var("M"), load, f"{f}:9"),
+        tmem("st", c(4), [rect("data", True, c(0), 32, c(0), 32)], f"{f}:13"),
+        twait(False, f"{f}:14"),
+    ]
+    return kernel(
+        "cross_warp_repeat", [role("pair", 2, body)], [], [inp("three", M=3, MODE=0)]
+    )
+
+
 def partial_issue():
     """The CuTe P1 pass's split form (interp.Translator._p1_split_by_issuers) of a
     2-warp compute role (warps 2 and 3) in which thread 0 alone issues an mbarrier event:
@@ -1810,6 +1830,7 @@ FIXTURES = {
     "named_idle": named_idle,
     "same_role": same_role,
     "cross_warp": cross_warp,
+    "cross_warp_repeat": cross_warp_repeat,
     "partial_issue": partial_issue,
     "partial_event": partial_event,
     "partial_event_control": partial_event_control,

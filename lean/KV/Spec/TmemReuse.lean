@@ -824,12 +824,19 @@ structure GroupTally where
   least : Array Nat := #[]
   count : Array Nat := #[]
 
-/-- `t` with the packed pair `p` of key `key`. -/
-@[inline] def GroupTally.add (t : GroupTally) (key p : Nat) : GroupTally :=
+/-- `t` with `n` pairs of key `key`, the least of them packed as `p`. -/
+@[inline] def GroupTally.add (t : GroupTally) (key p : Nat) (n : Nat := 1) : GroupTally :=
   match t.index[key]? with
-  | some s => { t with least := t.least.modify s (min · p), count := t.count.modify s (· + 1) }
+  | some s => { t with least := t.least.modify s (min · p), count := t.count.modify s (· + n) }
   | none => { index := t.index.insert key t.keys.size, keys := t.keys.push key, least := t.least.push p,
-              count := t.count.push 1 }
+              count := t.count.push n }
+
+/-- What decides whether an access conflicts with another in a group (`firstConflictIs`, with
+or without `pipelined`) and the key of the pair (`locIds`): its line's id, its instruction and its
+rectangles. Accesses of a run with the same class conflict with an access alike. -/
+def classKey (lineId : Nat) (a : Access) : Nat × Nat × Array (Nat × Bool × Int × Int × Int × Int) :=
+  (lineId, (match a.inst with | .ld => 0 | .st => 1 | .cp => 2 | .mma => 3),
+   a.rects.map fun r => ((match r.use with | .data => 0 | .d => 1 | .a => 2 | .sf => 3), r.write, r.l0, r.l1, r.c0, r.c1))
 
 /-- Per key met: its least packed pair, the key and its number of pairs. -/
 def GroupTally.entries (t : GroupTally) : Array (Nat × Nat × Nat) :=
@@ -978,9 +985,11 @@ the reference this one is compared with, KV/SelfCheck.lean), where each pair it 
 tallied under its key (`locIds`) instead of pushed. Parallel tasks of at most 2048 later
 accesses of a column group (a group's work is uneven), each keeping per key its least packed
 pair and its number of pairs (`GroupTally`); then the groups in order, each group's tallies
-combined, its keys by least pair (`pairs` concatenates the groups' sorted pairs so). The
-lockstep closures (`C.lock`) are computed only if a pair across roles is found, as in `pairs`,
-but before the tasks that need them run. -/
+combined, its keys by least pair (`pairs` concatenates the groups' sorted pairs so). In one role,
+the accesses of a run's window are tried per class (`classKey`: line, instruction and
+rectangles), each class's first one for all of them: they conflict with the later access alike,
+and its pairs' key and least pair are theirs. The lockstep closures (`C.lock`) are computed only
+if a pair across roles is found, as in `pairs`, but before the tasks that need them run. -/
 def pairAgg (C : P1Cta) (cols : Nat) : PairAgg := Id.run do
   let nb := max 1 ((cols + 31) / 32)
   -- per column group: its accesses (ascending index) and their runs (role, warp, kind, CTAs): a
@@ -1010,6 +1019,19 @@ def pairAgg (C : P1Cta) (cols : Nat) : PairAgg := Id.run do
   let pack (i j : Nat) (k : PairKind) : Nat := (i * B + j) * 8 + k.code
   let (locId, n) := locIds C
   let nl := max 1 n
+  -- per group, per run: its accesses' classes (`classKey`), each as the positions in the run of
+  -- its accesses, ascending
+  let classes : Array (Array (Array (Array Nat))) := runs.map fun rs => rs.map fun run => Id.run do
+    let mut at_ : Std.HashMap (Nat × Nat × Array (Nat × Bool × Int × Int × Int × Int)) Nat := {}
+    let mut out : Array (Array Nat) := #[]
+    for (i, u) in run.zipIdx do
+      let key := classKey locId[i]! C.accesses[i]!
+      match at_[key]? with
+      | some t => out := out.modify t (·.push u)
+      | none =>
+        at_ := at_.insert key out.size
+        out := out.push #[u]
+    return out
   -- a pair's key: its two accesses' lines (unordered) and its kind
   let keyOf (i j : Nat) (k : PairKind) : Nat :=
     let (x, y) := (locId[i]!, locId[j]!)
@@ -1021,7 +1043,7 @@ def pairAgg (C : P1Cta) (cols : Nat) : PairAgg := Id.run do
     let (g, lo, hi) := task
     -- the group's runs copied for the task: the tasks of a group read them all the time, and
     -- shared, the reads update the same reference counts at once
-    let kr := keys[g]!.zip (runs[g]!.map (·.map id))
+    let kr := (keys[g]!.zip (runs[g]!.map (·.map id))).zip (classes[g]!.map (·.map (·.map id)))
     let mut tally : GroupTally := {}
     for j in all[g]!.extract lo hi do
       let b := C.accesses[j]!
@@ -1030,7 +1052,7 @@ def pairAgg (C : P1Cta) (cols : Nat) : PairAgg := Id.run do
       let k := searchFirst ss (· ≥ b.pos)
       let lastSync := if k == 0 then none else ss[k - 1]?
       -- (a run's accesses have its CTAs: they share one with b, `Access.shareCta`)
-      for ((r, w, kind, cs), run) in kr do
+      for (((r, w, kind, cs), run), cls) in kr do
         if r > b.role || !cs.any (b.ctas.contains ·) then continue
         if r < b.role then
           -- across roles: neither completes before the other is issued under `sound`
@@ -1056,18 +1078,26 @@ def pairAgg (C : P1Cta) (cols : Nat) : PairAgg := Id.run do
             let lo := match lastSync with
               | some p => searchFirst run fun i => C.accesses[i]!.done ≥ p
               | none => 0
-            for u in [lo:hi] do
-              let i := run[u]!
-              let a := C.accesses[i]!
-              if firstConflictIs nb a b (fun _ _ => false) g then
-                tally := tally.add (keyOf i j .crossWarp) (pack i j .crossWarp)
+            -- per class, its accesses in the window all conflict with b or none does: the class's
+            -- first one is tested, and the pairs of all of them are counted (where `pairs` tries
+            -- each)
+            for ms in cls do
+              let f := searchFirst ms (· ≥ lo)
+              let e := searchFirst ms (· ≥ hi)
+              if f < e then
+                let i := run[ms[f]!]!
+                if firstConflictIs nb C.accesses[i]! b (fun _ _ => false) g then
+                  tally := tally.add (keyOf i j .crossWarp) (pack i j .crossWarp) (e - f)
           else
             let lo := searchFirst run fun i => !completes C.accesses[i]! H[j]!
-            for u in [lo:hi] do
-              let i := run[u]!
-              let a := C.accesses[i]!
-              if firstConflictIs nb a b (pipelined a · b ·) g then
-                tally := tally.add (keyOf i j .sameRole) (pack i j .sameRole)
+            for ms in cls do
+              let f := searchFirst ms (· ≥ lo)
+              let e := searchFirst ms (· ≥ hi)
+              if f < e then
+                let i := run[ms[f]!]!
+                let a := C.accesses[i]!
+                if firstConflictIs nb a b (pipelined a · b ·) g then
+                  tally := tally.add (keyOf i j .sameRole) (pack i j .sameRole) (e - f)
     return some tally.entries
   -- tasks of at most 2048 later accesses of one group (a group's work is uneven), in order
   let tasks := (Array.range nb).flatMap fun g =>
