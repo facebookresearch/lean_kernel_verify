@@ -1169,10 +1169,11 @@ def Holds (r : Run) : Prop := ∀ c ∈ p1Ctas r r.ledgersP1, ctaOk (cols r) c =
 
 instance (r : Run) : Decidable (Holds r) := by unfold Holds; infer_instance
 
-/-- Every CTA with the aggregate of its conflicting pairs (`pairAgg`), the CTAs in parallel; the
+/-- Every CTA with the aggregate of its conflicting pairs (`pairAgg`), the CTAs in parallel
+(`parMapFew`: a few on threads of their own, as each waits on the tasks of its search twice); the
 decision and the report (`analyzeWith`) share them (`holdsB_eq`). -/
 def withPairs (cols : Nat) (Cs : Array P1Cta) : Array (P1Cta × PairAgg) :=
-  parMap (fun C => (C, pairAgg C cols)) Cs
+  parMapFew (fun C => (C, pairAgg C cols)) Cs
 
 /-- `decide (∀ c ∈ Cs, ctaOk cols c = true)` from `withPairs cols Cs` (`holdsB_eq`). -/
 def holdsB (cols : Nat) (cps : Array (P1Cta × PairAgg)) : Bool :=
@@ -1182,7 +1183,7 @@ theorem holdsB_eq (cols : Nat) (Cs : Array P1Cta) :
     holdsB cols (withPairs cols Cs) = decide (∀ c ∈ Cs, ctaOk cols c = true) := by
   rw [Bool.eq_iff_iff, decide_eq_true_iff]
   unfold holdsB withPairs ctaOk
-  simp only [parMap_eq, Array.all_map, Function.comp_def, Array.all_eq_true']
+  simp only [parMapFew_eq, Array.all_map, Function.comp_def, Array.all_eq_true']
 
 /-! ## Counterexamples and notes -/
 

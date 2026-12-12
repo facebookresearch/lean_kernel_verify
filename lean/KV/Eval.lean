@@ -130,6 +130,16 @@ theorem parMapDedicated_eq {α β : Type} (f : α → β) (xs : Array α) : parM
   simp only [parMapDedicated, Array.map_map]
   rfl
 
+/-- `parMap` for elements whose work waits on parallel tasks of its own, more than once: at most
+16 elements on threads of their own (`parMapDedicated`), so that no worker of lean's pool waits on
+tasks queued behind it; more in the pool (`parMapFew_eq`). -/
+def parMapFew {α β : Type} (f : α → β) (xs : Array α) : Array β :=
+  if xs.size ≤ 16 then parMapDedicated f xs else parMap f xs
+
+theorem parMapFew_eq {α β : Type} (f : α → β) (xs : Array α) : parMapFew f xs = xs.map f := by
+  unfold parMapFew
+  split <;> simp only [parMapDedicated_eq, parMap_eq]
+
 theorem decide_forall_mem {α : Type} (xs : Array α) (P : α → Prop) [DecidablePred P] :
     decide (∀ x ∈ xs, P x) = (xs.map fun x => decide (P x)).all id := by
   rw [Array.all_map, Bool.eq_iff_iff, Array.all_eq_true']
