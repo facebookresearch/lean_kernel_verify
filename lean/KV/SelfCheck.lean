@@ -48,10 +48,15 @@ input:
    `completedUpTo`, which scan the waits; `arrivalsMayPrecede` with a copy of the cuts per wait
    checked; a closure per landing), slot by slot, and on a slot left not decided the candidate
    phases of its landings (`roundPuts`), landing by landing;
+5. if SPECS has P1-1, P1-2 or P1-3, every complete cluster's closures of that spec, sound and
+   lock (`TmemReuse.closures`, `StoreReuse.closures`: `closuresScc`, one value per wait for all
+   roles at once), against those of the reference (`closuresWith` with the spec's saturation,
+   role by role), `thr` as a map (`StoreReuse.Hb.same`: its list order follows the order of the
+   credits);
 
 then prints `SELFCHECK <input> OK <counts>` (with 3., `same pairs as the reference searches:`
-and per search its clusters and pairs), or `SELFCHECK <input> DIFF <what>` at the first
-difference. tests/lean/fast_paths.lean checks the same lane loops on synthetic operands (every
+and per search its clusters and pairs; with 5., `same closures as the reference in <n>
+cluster(s)`), or `SELFCHECK <input> DIFF <what>` at the first difference. tests/lean/fast_paths.lean checks the same lane loops on synthetic operands (every
 operation and width, edge values). The reference searches are quadratic in a cluster's accesses
 (P1-2: stores times writes), so tests/lean/run_all.sh runs its fixture sized for the window
 search's cost (p1/s2t_drain_scale) without self-checks.
@@ -308,6 +313,33 @@ def sameLedgers (r : Run) : Except String Nat := do
           throw s!"{what}: the candidate phases of slot {a.slot.bar}[{a.slot.idx}] differ from the reference helpers'"
   return cs.size
 
+/-- 5.: every complete cluster's closures of the P1 specs of `ss`, sound and lock (P1-1:
+`TmemReuse.build`'s; P1-2 and P1-3: `StoreReuse.Core.build`'s, through `StoreReuse.ctxs` and
+`ProxyFence.ctxs`, which ask for the closures of different roles), against those of the
+reference (`ref`: `closuresWith`); the number of (spec, cluster) pairs compared, or the first
+that differs. -/
+def sameClosures (r : Run) (ss : List SpecId) : Except String Nat := do
+  let Ls := r.ledgersP1
+  let same (a b : Array (Array StoreReuse.Hb)) : Bool :=
+    a.size == b.size && (a.zip b).all fun (x, y) => x.size == y.size && (x.zip y).all fun (u, v) => u.same v
+  let mut n := 0
+  if ss.contains .tmemReuse then
+    for (C, D) in (TmemReuse.p1Ctas r Ls).zip (TmemReuse.p1Ctas r Ls (ref := true)) do
+      if C.sound != D.sound || C.lock.get != D.lock.get then
+        throw s!"TmemReuse closures of cluster {pidStr C.pid} differ from the reference's"
+      n := n + 1
+  if ss.contains .storeReuse then
+    for (C, D) in (StoreReuse.ctxs r Ls).zip (StoreReuse.ctxs r Ls (ref := true)) do
+      if !same C.sound D.sound || !same C.lock.get D.lock.get then
+        throw s!"StoreReuse closures of cluster {pidStr C.pid} differ from the reference's"
+      n := n + 1
+  if ss.contains .proxyFence then
+    for (C, D) in (ProxyFence.ctxs r Ls).zip (ProxyFence.ctxs r Ls (ref := true)) do
+      if !same C.sound D.sound || !same C.lock.get D.lock.get then
+        throw s!"ProxyFence closures of cluster {pidStr C.pid} differ from the reference's"
+      n := n + 1
+  return n
+
 def run (k : Kernel) (i : Input) (ss : List SpecId := SpecId.all) : IO Unit := do
   let say (s : String) : IO Unit := IO.println s!"SELFCHECK {i.name} {s}"
   match eval k i, evalRef k i with
@@ -338,10 +370,12 @@ def run (k : Kernel) (i : Input) (ss : List SpecId := SpecId.all) : IO Unit := d
     match pairSearches r sh ss with
     | .error e => say s!"DIFF {e}"
     | .ok xs =>
-      match sameLedgers r with
-      | .error e => say s!"DIFF {e}"
-      | .ok n =>
+      match sameLedgers r, sameClosures r ss with
+      | .error e, _ | _, .error e => say s!"DIFF {e}"
+      | .ok n, .ok m =>
         let same := if xs.isEmpty then "" else s!"; same pairs as the reference searches: {", ".intercalate xs.toList}"
-        say s!"OK ({r.ctas.size} CTAs, {r.events} events, {lines} report lines{same}; same barrier ledgers as the reference helpers in {n} cluster(s))"
+        let p1 := ss.any fun s => s matches .tmemReuse | .storeReuse | .proxyFence
+        let closures := if p1 then s!"; same closures as the reference in {m} cluster(s)" else ""
+        say s!"OK ({r.ctas.size} CTAs, {r.events} events, {lines} report lines{same}; same barrier ledgers as the reference helpers in {n} cluster(s){closures})"
 
 end KV.SelfCheck

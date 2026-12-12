@@ -10,6 +10,7 @@ The evaluator's loops that replace a zip or a lane-state loop give what they rep
 (tests/lean/run_all.sh, step 6): `mapBin` / `mapBinRef` (every operation, every KIR width, edge
 values, shift amounts around the width), `cmpLanes` / the zipped comparison, `bcastData` /
 `bcastDataRef`, `maskedVals` / the zipped filter. Lean stops with an error at the first `#guard` that fails.
+The P1 closures `TmemReuse.closuresScc` against the reference `closuresWith` on synthetic waits.
 Also P0-3's interval helpers for the report (lean/KV/Spec/Coverage.lean), which no theorem covers,
 against the sets of integers they stand for: union, cover counts of two or more, intersection,
 difference, membership, runs and the rows of a layout (`IvLayout.rows`, also over its cap).
@@ -190,6 +191,67 @@ def landedAgrees (seed : Nat) : Bool :=
   (List.range L.roles.size).all fun j => (List.range 16).all fun p => ix.landed j p == ex.landed j p
 
 #guard (List.range 40).all fun seed => landedAgrees seed
+
+/-! ## The P1 closures
+
+`TmemReuse.closuresScc` (one value per wait, all roles at once) against the reference
+`closuresWith` with `saturateWith` (role by role), on synthetic waits whose credits raise
+arbitrary prefixes: components of every shape occur (a wait whose credit passes a later wait of
+its own role, roles that need each other's later waits, as in a hang, and none at all). -/
+
+/-- Waits of `n` roles, at most `m` per role at distinct positions below `size`, each naming in
+its `slot` field its entry of the table: the (role, `done`, `every`) its credit raises, with up
+to 3 entries per wait and `every` at most `done`. -/
+def closureCase (n m size seed : Nat) : Array (Array TmemReuse.PWait) × Array (Array (Nat × Nat × Nat)) := Id.run do
+  let mut waits : Array (Array TmemReuse.PWait) := #[]
+  let mut table : Array (Array (Nat × Nat × Nat)) := #[]
+  let mut s := next (seed + 7)
+  for r in [0:n] do
+    let ps := (nats m size (seed + 31 * r)).qsort (· < ·)
+    let ps := ps.foldl (init := #[]) fun acc p => if acc.back? == some p then acc else acc.push p
+    let mut ws : Array TmemReuse.PWait := #[]
+    for p in ps do
+      s := next s
+      let mut cr : Array (Nat × Nat × Nat) := #[]
+      for _ in [0:s / 5 % 4] do
+        s := next s
+        let x := s / 11 % (size + 2)
+        cr := cr.push (s / 7 % n, x, s / 13 % (x + 1))
+      ws := ws.push (p, false, table.size, 0, #[])
+      table := table.push cr
+    waits := waits.push ws
+  return (waits, table)
+
+/-- The closures agree on the waits of `seed`, for every role and for some, as `TmemReuse.Hb`s
+and as `StoreReuse.Hb`s whose credit also raises a thread's prefix (`thr`, compared as a map). -/
+def closuresAgree (n m size seed : Nat) : Bool :=
+  let (waits, table) := closureCase n m size seed
+  let wanteds := [Array.replicate n true, (Array.range n).map (· % 2 == 0)]
+  let bot : TmemReuse.Hb := { done := Array.replicate n 0, every := Array.replicate n 0, landed := Array.replicate n 0 }
+  let credit (h : TmemReuse.Hb) (w : TmemReuse.PWait) : TmemReuse.Hb :=
+    table[w.2.2.1]!.foldl (init := h) fun h (q, x, e) =>
+      { h with done := h.done.modify q (max · x), every := h.every.modify q (max · e) }
+  let raise (h : TmemReuse.Hb) (r p : Nat) : TmemReuse.Hb := { h with done := h.done.modify r (max · p) }
+  let bot' : StoreReuse.Hb := { done := Array.replicate n 0, all := Array.replicate n 0 }
+  let credit' (h : StoreReuse.Hb) (w : TmemReuse.PWait) : StoreReuse.Hb :=
+    table[w.2.2.1]!.foldl (init := h) fun h (q, x, e) =>
+      { h with done := h.done.modify q (max · x), all := h.all.modify q (max · e),
+               thr := StoreReuse.raiseThr h.thr q { warp := (e % 2 : Nat), lane := some 0 } x }
+  let raise' (h : StoreReuse.Hb) (r p : Nat) : StoreReuse.Hb := { h with done := h.done.modify r (max · p) }
+  let same (a b : Array (Array StoreReuse.Hb)) : Bool :=
+    a.size == b.size && (a.zip b).all fun (x, y) => x.size == y.size && (x.zip y).all fun (u, v) => u.same v
+  wanteds.all fun wanted =>
+    TmemReuse.closuresScc bot credit TmemReuse.Hb.join (·.done) raise waits wanted ==
+      TmemReuse.closuresWith bot (fun h r p applied => TmemReuse.saturateWith (·.done) credit waits (raise h r p) applied)
+        waits wanted &&
+    same (TmemReuse.closuresScc bot' credit' StoreReuse.Hb.join (·.done) raise' waits wanted)
+      (TmemReuse.closuresWith bot' (fun h r p applied => TmemReuse.saturateWith (·.done) credit' waits (raise' h r p) applied)
+        waits wanted)
+
+#guard (List.range 60).all fun seed => closuresAgree 3 6 12 seed
+#guard (List.range 60).all fun seed => closuresAgree 5 8 20 (seed + 100)
+#guard (List.range 30).all fun seed => closuresAgree 2 12 16 (seed + 200)
+#guard (List.range 30).all fun seed => closuresAgree 1 6 8 (seed + 300)
 
 /-! ## P0-3's interval helpers -/
 

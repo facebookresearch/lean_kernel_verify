@@ -299,9 +299,12 @@ def firstBlockedOf (L : Array SlotLedger) (sizes : Array Nat) : Array Nat :=
     rs.waits.foldl (init := acc) fun acc w => if w.blocked.isSome then acc.modify rs.role (min · w.pos) else acc
 
 /-- Grow `h` to a fixpoint (Ledger.saturate's) over the waits inside the prefixes `done h`, each
-credited by the spec's rule `apply`; `applied` counts per role the waits already applied. -/
+credited by the spec's rule `apply`; `applied` counts per role the waits already applied. With
+`closuresWith`, the reference for `closuresScc`, which computes the same closures (change them
+alike). -/
 @[specialize] def saturateWith {σ : Type} (done : σ → Array Nat) (apply : σ → PWait → σ)
     (waits : Array (Array PWait)) (h : σ) (applied : Array Nat) : σ × Array Nat := Id.run do
+  -- `closuresScc` reads these conditions as its graph's edges: change both alike
   let mut h := h
   let mut applied := applied
   for _ in [0:waits.foldl (· + ·.size) 1] do
@@ -331,9 +334,11 @@ def NamedSlot.exactCredit (ns : NamedSlot) (k : Int) (done every : Array Nat) : 
   return (done, every)
 
 /-- Per role in `wanted`, the closures before a point of the role after k of its waits, k = 0 ..
-its waits, each from the one before: `sat h r p applied` saturates `h` with role `r` at `p`. -/
+its waits, each from the one before: `sat h r p applied` saturates `h` with role `r` at `p`. The
+reference for `closuresScc` (KV/SelfCheck.lean and tests/lean/fast_paths.lean compare them). -/
 def closuresWith {σ : Type} (init : σ) (sat : σ → Nat → Nat → Array Nat → σ × Array Nat)
     (waits : Array (Array PWait)) (wanted : Array Bool) : Array (Array σ) := Id.run do
+  -- `closuresScc` computes the same closures (its nodes are these points): change both alike
   let n := waits.size
   let mut out : Array (Array σ) := Array.replicate n #[]
   for r in [0:n] do
@@ -346,6 +351,116 @@ def closuresWith {σ : Type} (init : σ) (sat : σ → Nat → Nat → Array Nat
       (h, applied) := sat h r start applied
       hs := hs.push h
     out := out.set! r hs
+  return out
+
+/-- `closuresWith` for the saturation `saturateWith done apply` from `bot` (with `sat h r p` the
+saturation of `raise h r p`), for all roles at once instead of one role of `wanted` after
+another; `closuresWith` stays the reference (KV/SelfCheck.lean and tests/lean/fast_paths.lean
+compare the two). It rests on each spec's credit being a join that depends on the wait only,
+`apply h w = join h (apply bot w)`, and on a wait applying once its role's `done` passes its
+position (`saturateWith`): then the closure of a set of facts is the join of the closures of
+each fact. So the closure before the point after k waits of role q, V(q, k), is the least
+solution of V(q, 0) = `bot` and, for w = `waits[q][i]` and f = `apply bot w`,
+
+  V(q, i + 1) = raise f q (w's position + 1) ⊔ V(q, i) ⊔ V(q', c q') for each role q',
+
+`c q'` the number of waits of q' before `(done f)[q']` (those f lets q' pass): the join of the
+constants (the first term) of the nodes (q, i + 1) reachable along the other terms. The nodes
+of a strongly connected component reach the same nodes (the participants of a named barrier's
+phase wait on each other), so they share one value: the components come in Tarjan's order, each
+after every component it reaches, each with the join of its nodes' constants and of the values
+of the components they reach. One `apply` per wait, where `closuresWith` applies every wait
+again for each role it is asked for. -/
+def closuresScc {σ : Type} [Inhabited σ] (bot : σ) (apply : σ → PWait → σ) (join : σ → σ → σ)
+    (done : σ → Array Nat) (raise : σ → Nat → Nat → σ) (waits : Array (Array PWait))
+    (wanted : Array Bool) : Array (Array σ) := Id.run do
+  -- the edges mirror `saturateWith`'s test (a wait applies once `done` passes its position) and
+  -- the nodes `closuresWith`'s points: change them alike
+  let n := waits.size
+  -- node `base[q] + i` is V(q, i + 1)
+  let base : Array Nat := waits.foldl (init := #[0]) fun acc ws => acc.push (acc.back! + ws.size)
+  let total := base.back!
+  let mut cst : Array σ := Array.emptyWithCapacity total
+  let mut succ : Array (Array Nat) := Array.emptyWithCapacity total
+  let mut edges := 0
+  for q in [0:n] do
+    let ws := waits[q]!
+    for i in [0:ws.size] do
+      let w := ws[i]!
+      let f := apply bot w
+      let d := done f
+      let mut out : Array Nat := if i == 0 then #[] else #[base[q]! + i - 1]
+      for q' in [0:n] do
+        let x := d.getD q' 0
+        if x == 0 then continue
+        -- the waits of q' before position x; on q's own chain only a later node adds anything
+        let c := searchFirst waits[q']! (·.1 ≥ x)
+        if c == 0 || (q' == q && c ≤ i + 1) then continue
+        out := out.push (base[q']! + c - 1)
+      cst := cst.push (raise f q (w.1 + 1))
+      edges := edges + out.size
+      succ := succ.push out
+  -- Tarjan's components, iteratively: `index` (`total`: not visited yet) and `low` per node,
+  -- the stack of nodes in unfinished components, the DFS path with each node's next successor
+  let mut index : Array Nat := Array.replicate total total
+  let mut low : Array Nat := Array.replicate total 0
+  let mut onStack : Array Bool := Array.replicate total false
+  let mut comp : Array Nat := Array.replicate total total
+  let mut stack : Array Nat := #[]
+  let mut path : Array (Nat × Nat) := #[]
+  let mut vals : Array σ := Array.replicate total bot
+  let mut counter := 0
+  let mut comps := 0
+  for v0 in [0:total] do
+    if index[v0]! != total then continue
+    index := index.set! v0 counter
+    low := low.set! v0 counter
+    counter := counter + 1
+    stack := stack.push v0
+    onStack := onStack.set! v0 true
+    path := path.push (v0, 0)
+    -- each step moves a node past one of its successors or finishes it
+    for _ in [0:total + edges + 1] do
+      let some (v, k) := path.back? | break
+      let sv := succ[v]!
+      if k < sv.size then
+        path := path.set! (path.size - 1) (v, k + 1)
+        let u := sv[k]!
+        if index[u]! == total then
+          index := index.set! u counter
+          low := low.set! u counter
+          counter := counter + 1
+          stack := stack.push u
+          onStack := onStack.set! u true
+          path := path.push (u, 0)
+        else if onStack[u]! then
+          low := low.set! v (min low[v]! index[u]!)
+      else
+        path := path.pop
+        if let some (p, _) := path.back? then
+          low := low.set! p (min low[p]! low[v]!)
+        if low[v]! == index[v]! then
+          -- v's component, the stack down to v; every node it reaches outside it has its value
+          let mut members : Array Nat := #[]
+          for _ in [0:stack.size] do
+            let x := stack.back!
+            stack := stack.pop
+            onStack := onStack.set! x false
+            comp := comp.set! x comps
+            members := members.push x
+            if x == v then break
+          let mut val := bot
+          for x in members do
+            val := join val cst[x]!
+            for u in succ[x]! do
+              if comp[u]! != comps then val := join val vals[u]!
+          for x in members do
+            vals := vals.set! x val
+          comps := comps + 1
+  let mut out : Array (Array σ) := Array.replicate n #[]
+  for q in [0:n] do
+    if !wanted.getD q false then continue
+    out := out.set! q (#[bot] ++ vals.extract base[q]! base[q + 1]!)
   return out
 
 /-- The closure of `closuresWith` before position `q` of role `r`. -/
@@ -427,7 +542,12 @@ structure Hb where
   done : Array Nat
   every : Array Nat
   landed : Array Nat
-  deriving Inhabited
+  deriving Inhabited, BEq
+
+/-- Per role the larger prefix of `a` and `b` (`closuresScc`'s join). -/
+def Hb.join (a b : Hb) : Hb :=
+  { done := Array.zipWith max a.done b.done, every := Array.zipWith max a.every b.every,
+    landed := Array.zipWith max a.landed b.landed }
 
 structure P1Cta where
   /-- The cluster's coordinates (the CTA's program id without clusters). -/
@@ -461,16 +581,14 @@ structure P1Cta where
   firstBlocked : Array Nat
   deriving Inhabited
 
-/-- Grow `h` to a fixpoint (Ledger.saturate with named barriers and commit landing) over
-the waits `waits` (`C.waits`, or those at `lockPhase`): a wait inside the prefix some warp
-of its role surely passed (`Hb.done`) returned, so each arriving role issued the arrivals
-its phase needs (`SlotLedger.needsWith`; with `lockstep` at least `SlotLedger.lockNeeds`),
-credited by `creditArrivals` (module doc, "Partial credit"), and on a commit-only slot of a
-one-warp role the needed commit landed. `applied` counts per role the waits already
-applied. -/
-def saturateP1 (C : P1Cta) (waits : Array (Array PWait)) (lockstep : Bool) (h : Hb) (applied : Array Nat) :
-    Hb × Array Nat :=
-  saturateWith (·.done) (fun h (_, named, s, k, may) => Id.run do
+/-- What a returned wait `w` shows (the credit `saturateP1` applies to `h`), with the waits at
+`lockPhase` and their lockstep needs if `lockstep`: a wait inside the prefix some warp of its
+role surely passed (`Hb.done`) returned, so each arriving role issued the arrivals its phase
+needs (`SlotLedger.needsWith`; with `lockstep` at least `SlotLedger.lockNeeds`), credited by
+`creditArrivals` (module doc, "Partial credit"), and on a commit-only slot of a one-warp role
+the needed commit landed. Each bound depends on `w` only, and `h` only rises to it. -/
+def creditP1 (C : P1Cta) (lockstep : Bool) (h : Hb) : PWait → Hb
+  | (_, named, s, k, may) => Id.run do
     let mut done := h.done
     let mut every := h.every
     let mut landed := h.landed
@@ -499,16 +617,27 @@ def saturateP1 (C : P1Cta) (waits : Array (Array PWait)) (lockstep : Bool) (h : 
         -- the needed commit event (one warp) is at position `one - 1`
         if 0 < one && (C.commitOnly[s]!.getD j false) && w == 1 then
           landed := landed.modify rs.role (max · (one - 1))
-    return { done, every, landed }) waits h applied
+    return { done, every, landed }
+
+/-- Grow `h` to a fixpoint (Ledger.saturate with named barriers and commit landing) over
+the waits `waits` (`C.waits`, or those at `lockPhase`), each credited by `creditP1`.
+`applied` counts per role the waits already applied. -/
+def saturateP1 (C : P1Cta) (waits : Array (Array PWait)) (lockstep : Bool) (h : Hb) (applied : Array Nat) :
+    Hb × Array Nat :=
+  saturateWith (·.done) (creditP1 C lockstep) waits h applied
 
 /-- The closure before every access (indexed like `C.accesses`): the one before its position
-of its role (`closuresWith`, `before`; the start state before a point at position q of role r
-is `done[r] = q`: its warp passed the role's earlier events). -/
-def closures (C : P1Cta) (waits : Array (Array PWait)) (lockstep : Bool) : Array Hb :=
+of its role (`closuresScc`, `before`; the start state before a point at position q of role r
+is `done[r] = q`: its warp passed the role's earlier events; `ref`: by `closuresWith` with
+`saturateP1`, the reference). -/
+def closures (C : P1Cta) (waits : Array (Array PWait)) (lockstep : Bool) (ref : Bool := false) : Array Hb :=
   let n := C.sizes.size
-  let H := closuresWith { done := Array.replicate n 0, every := Array.replicate n 0, landed := Array.replicate n 0 }
-    (fun h r p applied => saturateP1 C waits lockstep { h with done := h.done.modify r (max · p) } applied) waits
-    (C.accesses.foldl (init := Array.replicate n false) fun w a => w.set! a.role true)
+  let bot : Hb := { done := Array.replicate n 0, every := Array.replicate n 0, landed := Array.replicate n 0 }
+  let raise (h : Hb) (r p : Nat) : Hb := { h with done := h.done.modify r (max · p) }
+  let wanted := C.accesses.foldl (init := Array.replicate n false) fun w a => w.set! a.role true
+  let H := if ref then
+      closuresWith bot (fun h r p applied => saturateP1 C waits lockstep (raise h r p) applied) waits wanted
+    else closuresScc bot (creditP1 C lockstep) Hb.join (·.done) raise waits wanted
   C.accesses.map fun a => before waits H a.role a.pos
 
 /-- `a` surely completed within `h` (an ld/st: in every warp of its role, since a phase
@@ -522,9 +651,10 @@ def completesAny (a : Access) (h : Hb) : Bool :=
   if a.async then a.pos < h.landed[a.role]! else a.anyDone < h.every[a.role]!
 
 /-- The P1 view of cluster `cl` with its barrier ledger `L` (Ledger.lean); `roleWarps` per
-kernel role; `ctaThreads` the KIR's `cta_threads`. -/
-def build (cl : ClusterTrace) (L : Array SlotLedger) (roleWarps : Array Nat) (ctaThreads : Option Nat := none) :
-    P1Cta := Id.run do
+kernel role; `ctaThreads` the KIR's `cta_threads`; `ref`: the closures by the reference
+(`closures`). -/
+def build (cl : ClusterTrace) (L : Array SlotLedger) (roleWarps : Array Nat) (ctaThreads : Option Nat := none)
+    (ref : Bool := false) : P1Cta := Id.run do
   let nr := max 1 roleWarps.size
   let croles := cl.roles nr
   let n := croles.size
@@ -574,8 +704,8 @@ def build (cl : ClusterTrace) (L : Array SlotLedger) (roleWarps : Array Nat) (ct
                      waits := mergedWaits L sizes nwaits (waitBounds L n (·.minPhase)),
                      warps, sizes, syncs := nwaits.map (·.map (·.1)), accesses, sound := #[], lock := Thunk.pure #[],
                      blocked := blockedWaits L, firstBlocked := firstBlockedOf L sizes }
-  let C := { C with sound := closures C C.waits false }
-  return { C with lock := Thunk.mk fun _ => closures C (mergedWaits L sizes nwaits (waitBounds L n (·.lockPhase))) true }
+  let C := { C with sound := closures C C.waits false ref }
+  return { C with lock := Thunk.mk fun _ => closures C (mergedWaits L sizes nwaits (waitBounds L n (·.lockPhase))) true ref }
 
 /-! ## Pairs -/
 
@@ -776,9 +906,9 @@ def ctaOkWith (cols : Nat) (C : P1Cta) (ps : Pairs) : Bool :=
 /-- Every access is in range and every conflicting cross-role pair is ordered under `sound`. -/
 def ctaOk (cols : Nat) (C : P1Cta) : Bool := ctaOkWith cols C (pairs C cols)
 
-def p1Ctas (r : Run) (Ls : Ledgers) : Array P1Cta :=
+def p1Ctas (r : Run) (Ls : Ledgers) (ref : Bool := false) : Array P1Cta :=
   let warps := r.host.kernel.roles.toArray.map (·.warps)
-  (r.clusters.zip Ls).map fun (c, (_, L)) => build c L warps r.host.kernel.cta_threads
+  (r.clusters.zip Ls).map fun (c, (_, L)) => build c L warps r.host.kernel.cta_threads ref
 
 def cols (r : Run) : Nat := allocCols r.host.kernel.tmem
 

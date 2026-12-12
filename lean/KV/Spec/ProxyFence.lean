@@ -199,8 +199,9 @@ structure Ctx extends Core where
 
 /-- The P1-3 view of cluster `cl` with its P1 ledger `L` (`kroles`: the kernel's roles): the
 closures are computed for the roles with an access or a fence, only if the cluster has both a
-generic and an async-proxy access. -/
-def build (cl : ClusterTrace) (L : Array SlotLedger) (kroles : Array Role) (ctaThreads : Option Nat) : Ctx :=
+generic and an async-proxy access; `ref`: the closures by the reference (`StoreReuse.closures`). -/
+def build (cl : ClusterTrace) (L : Array SlotLedger) (kroles : Array Role) (ctaThreads : Option Nat)
+    (ref : Bool := false) : Ctx :=
   let nr := max 1 kroles.size
   let croles := cl.roles nr
   let n := croles.size
@@ -213,7 +214,7 @@ def build (cl : ClusterTrace) (L : Array SlotLedger) (kroles : Array Role) (ctaT
   -- the arrivals that may precede a return also where a role whose arrives are every thread's
   -- arrives alone (`saturate`)
   let core := Core.build cl croles L kroles ctaThreads (everyAt croles every)
-    (fun l => l.roles.any fun rs => !rs.arrivals.isEmpty && anyEvery[rs.role]!) wanted
+    (fun l => l.roles.any fun rs => !rs.arrivals.isEmpty && anyEvery[rs.role]!) wanted ref
   let byRole := (Array.range n).map fun r => (fences.zipIdx.filter (·.1.role == r)).map (·.2)
   let warps := (Array.range n).map fun g => (kroles[g % nr]?.map (·.warps)).getD 0
   let mwaits := core.waits.map (·.filterMap fun (p, named, s, k, _) =>
@@ -731,9 +732,12 @@ def withShown (C : Ctx) (ref : Bool := false) : Ctx := Id.run do
     | none => asys := asys.push a
   return { C with asys }
 
+/-- The P1-3 view of every complete cluster, the clusters in parallel (`ref`: the closures and
+the waits that show a landing complete by the references, `StoreReuse.closures` and
+`withShown`). -/
 def ctxs (r : Run) (Ls : Ledgers) (ref : Bool := false) : Array Ctx :=
   let kroles := r.host.kernel.roles.toArray
-  parMap (fun (c, (_, L)) => withShown (build c L kroles r.host.kernel.cta_threads) ref) (r.clusters.zip Ls)
+  parMap (fun (c, (_, L)) => withShown (build c L kroles r.host.kernel.cta_threads ref) ref) (r.clusters.zip Ls)
 
 /-- In every cluster of `Cs` every conflicting pair is ordered in the sound reading and no
 async-proxy access meets a run of its `misses` (U5). -/

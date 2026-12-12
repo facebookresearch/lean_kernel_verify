@@ -136,7 +136,7 @@ import KV.Spec.TmemReuse
 
 namespace KV.StoreReuse
 
-open TmemReuse (NamedRole NamedSlot PWait namedOf mergedWaits blockedWaits firstBlockedOf saturateWith closuresWith
+open TmemReuse (NamedRole NamedSlot PWait namedOf mergedWaits blockedWaits firstBlockedOf saturateWith closuresWith closuresScc
   locAt ctxName groupPairs twoCounts failsUndecided blockedNote withUndecided)
 
 structure Store where
@@ -297,14 +297,13 @@ def landsCover (L : SlotLedger) (rs : RoleSlot) (k : Int) : Nat :=
   rs.tx.foldl (init := 0) fun q x =>
     if x.load && 0 < x.bytes && L.landingPhase x ≤ k then max q (x.pos + x.count) else q
 
-/-- Grow `h` to a fixpoint over the waits inside its `done` prefixes (module doc; `everyAt r p`:
+/-- What a returned wait shows (the credit `saturate` applies to `h`; module doc; `everyAt r p`:
 every thread of role `r` issues its arrive at trace position `p`; P1-2: `Ctx.every`, role by role;
-`proven`: per ledger slot, `SlotLedger.landersProven`; `whoAt r p`: the one thread that issues it, KIR change 46). -/
-def saturate (named : Array NamedSlot) (exact : Array Bool) (ledger : Array SlotLedger) (everyAt : Nat → Nat → Bool)
-    (proven : Array Bool) (whoAt : Nat → Nat → Option Who) (waits : Array (Array PWait)) (lockstep : Bool) (h : Hb)
-    (applied : Array Nat) :
-    Hb × Array Nat :=
-  saturateWith (·.done) (fun h (_, isNamed, s, k, may) => Id.run do
+`proven`: per ledger slot, `SlotLedger.landersProven`; `whoAt r p`: the one thread that issues it,
+KIR change 46). Each bound depends on the wait only, and `h` only rises to it. -/
+def credit (named : Array NamedSlot) (exact : Array Bool) (ledger : Array SlotLedger) (everyAt : Nat → Nat → Bool)
+    (proven : Array Bool) (whoAt : Nat → Nat → Option Who) (lockstep : Bool) (h : Hb) : PWait → Hb
+  | (_, isNamed, s, k, may) => Id.run do
     let mut done := h.done
     let mut all := h.all
     let mut thr := h.thr
@@ -352,17 +351,40 @@ def saturate (named : Array NamedSlot) (exact : Array Bool) (ledger : Array Slot
           if q > 0 then
             done := done.modify rs.role (max · q)
             all := all.modify rs.role (max · q)
-    return { done, all, thr }) waits h applied
+    return { done, all, thr }
+
+/-- Grow `h` to a fixpoint over the waits inside its `done` prefixes, each credited by
+`credit`. -/
+def saturate (named : Array NamedSlot) (exact : Array Bool) (ledger : Array SlotLedger) (everyAt : Nat → Nat → Bool)
+    (proven : Array Bool) (whoAt : Nat → Nat → Option Who) (waits : Array (Array PWait)) (lockstep : Bool) (h : Hb)
+    (applied : Array Nat) :
+    Hb × Array Nat :=
+  saturateWith (·.done) (credit named exact ledger everyAt proven whoAt lockstep) waits h applied
+
+/-- Per role the larger prefixes of `a` and `b`, and each thread of either past the farther of
+its prefixes (`closuresScc`'s join). -/
+def Hb.join (a b : Hb) : Hb :=
+  { done := Array.zipWith max a.done b.done, all := Array.zipWith max a.all b.all,
+    thr := b.thr.foldr (fun (r, w, p) t => raiseThr t r w p) a.thr }
+
+/-- The same prefixes and the same thread prefixes (`thr`, a map whose list order depends on the
+order of the credits; KV/SelfCheck.lean). -/
+def Hb.same (a b : Hb) : Bool :=
+  a.done == b.done && a.all == b.all && a.thr.length == b.thr.length &&
+    a.thr.all fun x => b.thr.contains x
 
 /-- Per role in `wanted`, the closures before a point of the role after k of its waits,
-k = 0 .. its waits (incrementally: each starts from the one before; `closuresWith`). -/
+k = 0 .. its waits (`closuresScc`; `ref`: by `closuresWith` with `saturate`, incrementally, each
+from the one before, the reference). -/
 def closures (named : Array NamedSlot) (exact : Array Bool) (ledger : Array SlotLedger) (everyAt : Nat → Nat → Bool)
     (proven : Array Bool) (whoAt : Nat → Nat → Option Who) (waits : Array (Array PWait)) (lockstep : Bool)
-    (wanted : Array Bool) : Array (Array Hb) :=
-  closuresWith { done := Array.replicate waits.size 0, all := Array.replicate waits.size 0 }
-    (fun h r p applied =>
-      saturate named exact ledger everyAt proven whoAt waits lockstep { h with done := h.done.modify r (max · p) } applied)
-    waits wanted
+    (wanted : Array Bool) (ref : Bool := false) : Array (Array Hb) :=
+  let bot : Hb := { done := Array.replicate waits.size 0, all := Array.replicate waits.size 0 }
+  let raise (h : Hb) (r p : Nat) : Hb := { h with done := h.done.modify r (max · p) }
+  if ref then
+    closuresWith bot (fun h r p applied =>
+      saturate named exact ledger everyAt proven whoAt waits lockstep (raise h r p) applied) waits wanted
+  else closuresScc bot (credit named exact ledger everyAt proven whoAt lockstep) Hb.join (·.done) raise waits wanted
 
 /-- The closure before position `q` of role `r`: after the role's waits before `q`. -/
 def Core.before (C : Core) (H : Array (Array Hb)) (r q : Nat) : Hb := TmemReuse.before C.waits H r q
@@ -468,10 +490,11 @@ def warpSlots (wsyncs : Array (Array Nat)) (warps : Array Nat) (base : Nat) : Ar
 warp syncs of each role of one warp as an exact named barrier of its own, `warpSlots`), its
 waits, and the sound and lock closures of the roles `wanted` asks for, with the `all` credit of
 the arrives `everyAt` names (`saturate`) and the arrivals that may precede a wait's return also on
-the slots `keep` names (`mergedWaits`; the lock reading's waits never need them). -/
+the slots `keep` names (`mergedWaits`; the lock reading's waits never need them); `ref`: the
+closures by the reference (`closures`). -/
 def Core.build (cl : ClusterTrace) (croles : Array RoleTrace) (L : Array SlotLedger) (kroles : Array Role)
-    (ctaThreads : Option Nat) (everyAt : Nat → Nat → Bool) (keep : SlotLedger → Bool) (wanted : Array Bool) :
-    Core :=
+    (ctaThreads : Option Nat) (everyAt : Nat → Nat → Bool) (keep : SlotLedger → Bool) (wanted : Array Bool)
+    (ref : Bool := false) : Core :=
   let nr := max 1 kroles.size
   let n := croles.size
   let (named, nwaits) := namedOf croles nr
@@ -497,13 +520,15 @@ def Core.build (cl : ClusterTrace) (croles : Array RoleTrace) (L : Array SlotLed
   let proven := L.map (·.landersProven)
   { pid := cl.cid, roles := croles, ledger := L, named, exact, waits, ws := WaitsBySlot.of mbar, ix := L.map (·.txIndex),
     proven, sizes, wsyncs, blocked := blockedWaits L, firstBlocked := firstBlockedOf L sizes,
-    sound := closures named' exact' L everyAt proven (whoAt croles) waits false wanted,
+    sound := closures named' exact' L everyAt proven (whoAt croles) waits false wanted ref,
     lock := Thunk.mk fun _ =>
       closures named' exact' L everyAt proven (whoAt croles) (mergedWaits L sizes nwaits (waitBounds L n (·.lockPhase))) true
-        wanted }
+        wanted ref }
 
-/-- The P1-2 view of cluster `cl` with its P1 ledger `L` (`kroles`: the kernel's roles). -/
-def build (cl : ClusterTrace) (L : Array SlotLedger) (kroles : Array Role) (ctaThreads : Option Nat) : Ctx :=
+/-- The P1-2 view of cluster `cl` with its P1 ledger `L` (`kroles`: the kernel's roles; `ref`: the
+closures by the reference). -/
+def build (cl : ClusterTrace) (L : Array SlotLedger) (kroles : Array Role) (ctaThreads : Option Nat)
+    (ref : Bool := false) : Ctx :=
   let nr := max 1 kroles.size
   let croles := cl.roles nr
   let n := croles.size
@@ -518,7 +543,7 @@ def build (cl : ClusterTrace) (L : Array SlotLedger) (kroles : Array Role) (ctaT
   -- the arrivals that may precede a return also where a role with `every` arrives arrives
   -- alone (`saturate`)
   let core := Core.build cl croles L kroles ctaThreads (everyAt croles every)
-    (fun l => l.roles.any fun rs => !rs.arrivals.isEmpty && anyEvery[rs.role]!) wanted
+    (fun l => l.roles.any fun rs => !rs.arrivals.isEmpty && anyEvery[rs.role]!) wanted ref
   { core with every, stores, writes }
 
 /-! ## Pairs -/
@@ -823,9 +848,10 @@ def crossPairs (Cs : Array Ctx) : Array (Nat × Nat × Nat × Nat) := Id.run do
 
 /-! ## Decision -/
 
-def ctxs (r : Run) (Ls : Ledgers) : Array Ctx :=
+/-- The P1-2 view of every complete cluster (`ref`: the closures by the reference). -/
+def ctxs (r : Run) (Ls : Ledgers) (ref : Bool := false) : Array Ctx :=
   let kroles := r.host.kernel.roles.toArray
-  (r.clusters.zip Ls).map fun (c, (_, L)) => build c L kroles r.host.kernel.cta_threads
+  (r.clusters.zip Ls).map fun (c, (_, L)) => build c L kroles r.host.kernel.cta_threads ref
 
 /-- In every cluster of `Cs` every conflicting pair is ordered in the sound reading and no
 store's bytes meet a run of its `misses` (U5), and no tensormap a store of one cluster reads is

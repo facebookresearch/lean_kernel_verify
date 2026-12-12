@@ -56,16 +56,18 @@
 # 8. fast_paths.lean: the evaluator's lane loops give what the zips and lane-state loops they
 #    replace give, on synthetic operands, and the barrier ledger's cuts (`mayBeforeReturn`: the
 #    warm-started chains and the scan of a lander's slot) and `TxIndex.landed` over landing runs
-#    give what their reference helpers give, on synthetic slot ledgers. Self-checks (lean/KV/SelfCheck.lean, written after the
-#    checks by emit_lean.py --with-selfcheck, so in the same Lean run) on every fixture of
-#    2.-6.: on every input, the evaluation (CTAs in parallel
-#    tasks, the fast lane loops) gives the same run, event by event, as the sequential one with
-#    the reference loops, every spec's result in the report (from the shared analyses) is
-#    the one computed from scratch, and in every cluster of a P1 KIR the pair searches find
+#    give what their reference helpers give, on synthetic slot ledgers, and the P1 closures
+#    (`closuresScc`) what the reference `closuresWith` gives, on synthetic waits. Self-checks
+#    (lean/KV/SelfCheck.lean, written after the checks by emit_lean.py --with-selfcheck, so in
+#    the same Lean run) on every fixture of 2.-6.: on every input, the evaluation (CTAs in
+#    parallel tasks, the fast lane loops) gives the same run, event by event, as the sequential
+#    one with the reference loops, every spec's result in the report (from the shared analyses)
+#    is the one computed from scratch, and in every cluster of a P1 KIR the pair searches find
 #    the pairs of a search that tries every pair, in the same order (TmemReuse.pairs, the window
 #    search, on every input of a p1 fixture, StoreReuse.pairs, the cursor search, on every input
 #    of a p1_2 fixture, ProxyFence.pairs on every input of a p1_3 fixture, and each wherever the
-#    KIR names its spec), and on every input that evaluates, every cluster's barrier ledgers (P0's
+#    KIR names its spec) and the closures of its specs are those of the reference
+#    (`closuresWith`), and on every input that evaluates, every cluster's barrier ledgers (P0's
 #    and P1's) are those of the ledger with the reference helpers; one `SELFCHECK <input> OK`
 #    line per input. The fixtures of NO_SELFCHECK below have none. emit_shared.py: the
 #    emitted Lean's shared terms (`sx<n>`, emit_lean.py --text) are defined before their uses
@@ -117,6 +119,7 @@ check_theorems() {
 nself=0
 npairs=0
 nledgers=0
+nclosures=0
 check_self() {
   local want got n evaluated e
   want="$(grep -c '^#eval KV.SelfCheck.run' "$2")"
@@ -133,7 +136,10 @@ check_self() {
     n="$(grep -c "^SELFCHECK .* OK .*$4\.pairs (" "$3")"
     e="$(grep -c '^SELFCHECK .* OK (evaluation error: ' "$3")"
     (( n + e == got )) || bad "$1: $4.pairs not compared with its reference search on $((got - n - e)) of $((got - e)) inputs evaluated (output in $3)"
+    n="$(grep -c '^SELFCHECK .* OK .*same closures as the reference in [0-9]* cluster' "$3")"
+    (( n + e == got )) || bad "$1: closures not compared with the reference's on $((got - n - e)) of $((got - e)) inputs evaluated (output in $3)"
   fi
+  nclosures=$((nclosures + $(grep -oE 'closures as the reference in [0-9]+ cluster' "$3" | awk '{s += $6} END {print s + 0}')))
   nself=$((nself + want))
   npairs=$((npairs + $(grep '^SELFCHECK .* OK' "$3" | grep -oE '(Reuse|Fence)\.pairs \(' | wc -l)))
 }
@@ -291,4 +297,4 @@ if (( failures )); then
   echo "run_all: $failures check(s) failed ($nfix fixtures, outputs in $OUT)"
   exit 1
 fi
-echo "run_all: OK: $nfix fixtures, $nverdicts (input, spec) verdicts as expected, theorems match, counterexample, note and report-check texts as expected; $nself self-checked inputs, the barrier ledgers of $nledgers clusters, the pair searches (TmemReuse.pairs, StoreReuse.pairs, ProxyFence.pairs) on $npairs"
+echo "run_all: OK: $nfix fixtures, $nverdicts (input, spec) verdicts as expected, theorems match, counterexample, note and report-check texts as expected; $nself self-checked inputs, the barrier ledgers of $nledgers clusters, the pair searches (TmemReuse.pairs, StoreReuse.pairs, ProxyFence.pairs) on $npairs, the P1 closures of $nclosures (spec, cluster) pairs"
