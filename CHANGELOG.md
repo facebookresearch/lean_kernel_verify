@@ -1090,3 +1090,12 @@ First public release.
   Before, `metadata tensor X is a view` refused the input in the P0 translation, and the
   P0-6 pass took its loads as uniform data, whose loops it translated by classes
   (`tests/ptx/test_integration.py` `MetadataProblems`).
+- Float metadata: the case may give the contents of a floating-point tensor
+  (`metadata_contents`, also as `{"at": {index: value}}`). A scalar load of one of its
+  16- or 32-bit elements then reads the element's bits, and a float `setp`
+  (`eq`/`ne`/`equ`/`neu`) of them against a constant is the exact comparison on the bits
+  (NaN, signed zeros, `.ftz`), in the P0 translation and the P0-6 pass. A branch or trip
+  count on such a flag (`tl.load(flag) == 1.0`) was data before
+  (`tests/ptx/test_interp.py` `FloatMetadata`, `tests/ptx/test_nbar.py`
+  `test_float_metadata_flag_is_exact`, `tests/ptx/test_integration.py` `GivenContents`,
+  `test_nb_metadata_contents_given_without_records`).

@@ -74,6 +74,7 @@ import multiprocessing
 import multiprocessing.connection
 import os
 import re
+import struct
 import sys
 import traceback
 from pathlib import Path
@@ -1636,7 +1637,7 @@ def build_ptx(
     per = T.per_fields(annotations)
     pol = T.policy("ttgir", src_root=dump["src_root"], generated=generated,
                    params=T.param_table(records, "ttgir", fn),
-                   tensors={n: {"elem_bytes": a["elem_bytes"], "float": a["dtype"].startswith(("float", "bfloat"))}
+                   tensors={n: {"elem_bytes": a["elem_bytes"], **float_tensor(case, n, a["dtype"])}
                             for n, a in snap0.items() if a["kind"] == "tensor"}, blocks=_desc_blocks(launches),
                    work={"fields": list(work), "mode": "gate", "per": per, "sites": sites},
                    data_pred_ok=_unchecked_everywhere(case, launches),
@@ -1888,8 +1889,8 @@ def build_nb(
         raise KirError(f"{spec['ptx']}: {type(e).__name__}: {e}", kind="error") from e
     pol = T.policy("ttgir", src_root=dump["src_root"], generated=generated,
                    params=T.param_table(records, "ttgir", fn),
-                   tensors={n: {"elem_bytes": a["elem_bytes"]} for n, a in snap0.items()
-                            if a["kind"] == "tensor"},
+                   tensors={n: {"elem_bytes": a["elem_bytes"], **float_tensor(case, n, a["dtype"])}
+                            for n, a in snap0.items() if a["kind"] == "tensor"},
                    data_pred_ok=_unchecked_everywhere(case, launches))  # fmt: skip
     # A tensor whose contents the case gives (metadata_contents:
     # the contents of a stale tensor, trusted as in the P0 translation) is judged by those
@@ -1899,7 +1900,10 @@ def build_nb(
         snap, old = dict(la["args"]), {n for n, w in la["stale"].items() if w}
         for n, a in la["args"].items():
             if a.get("kind") == "tensor" and (g := _given(case, inp, n)) is not None:
-                snap[n] = {**a, "values": list(g)}
+                snap[n] = {
+                    **a,
+                    "values": list(g["at"].values() if isinstance(g, dict) else g),
+                }
                 old.discard(n)
         snaps.append(snap)
         stale.append(old)
@@ -1910,7 +1914,8 @@ def build_nb(
     written = set(pol["nb_written"] or ())
     pol["nb_meta"] = frozenset(
         n for n, a in snap0.items()
-        if a["kind"] == "tensor" and "values" in a and len(a["shape"]) == 1
+        if a["kind"] == "tensor" and len(a["shape"]) == 1
+        and ("values" in a or all(_given(case, inp, n) is not None for inp, _ in launches))
         and not any(_metadata_problem(n, la, written) for inp, la in launches
                     if _given(case, inp, n) is None))  # fmt: skip
     facts = nbar.translate(text, fn.name, records, pol, module)
@@ -2749,7 +2754,7 @@ def _input(
                 rec["base"],
             )
         given = (
-            _given_contents(case, inp, t["name"], rec["shape"])
+            _given_contents(case, inp, t["name"], rec["shape"], rec.get("dtype", ""))
             if t["metadata"]
             else None
         )
@@ -2883,21 +2888,77 @@ def _arg_storage(rec: dict | None) -> tuple:
     return tuple((rec["base"] if rec["kind"] == "desc" else rec)["storage"])
 
 
-def _given_contents(case: dict, inp: dict, tensor: str, shape: list):
+def float_tensor(case: dict, name: str, dtype: str) -> dict:
+    """The PTX policy's float fields of a tensor argument (mem.py): `float` for a
+    floating-point dtype, and `float_meta` if the case also gives its contents
+    (`metadata_contents`, the case's or an input's; trusted, as for an integer tensor):
+    then a scalar load of one of its 16- or 32-bit elements reads its bits (exact float
+    comparisons with a constant: interp._float_compare), and every input of the case
+    must give them (_input: a float tensor's contents are never recorded)."""
+    if not dtype.startswith(("float", "bfloat")):
+        return {"float": False}
+    srcs = [case] + list(case.get("inputs", []))
+    return {"float": True,
+            "float_meta": any(name in (src.get("metadata_contents") or {}) for src in srcs)}  # fmt: skip
+
+
+def _given_contents(case: dict, inp: dict, tensor: str, shape: list, dtype: str = ""):
     """The case's `metadata_contents` of a metadata tensor of `shape` (an input's own, else the
     case's), zero-padded to its elements, or None: the contents an earlier launch of the run
     writes (the dump's CPU run skips it, so the recorded ones are stale), as that launch
-    computes them (trusted)."""
+    computes them (trusted). A list gives the leading elements; {"at": {index: value}}
+    the elements at those indices. A float tensor's values are numbers of its dtype, each
+    exactly representable, given as their bits (_float_bits)."""
     got = _given(case, inp, tensor)
     if got is None:
         return None
     numel = 1
     for d in shape:
         numel *= int(d)
-    if len(got) > numel:
-        raise KirError(f"input {inp['name']}: metadata_contents of {tensor} has {len(got)} "
-                       f"elements, the tensor {numel}", kind="error")  # fmt: skip
-    return [int(v) for v in got] + [0] * (numel - len(got))
+    what = f"input {inp['name']}: metadata_contents of {tensor}"
+    if isinstance(got, dict):
+        at = {int(k): v for k, v in (got.get("at") or {}).items()}
+        if set(got) != {"at"} or any(not 0 <= k < numel for k in at):
+            raise KirError(f"{what}: an object takes `at`, indices below {numel}",
+                           kind="error")  # fmt: skip
+        vals = [0] * numel
+        for k, v in at.items():
+            vals[k] = v
+    elif len(got) > numel:
+        raise KirError(
+            f"{what} has {len(got)} elements, the tensor {numel}", kind="error"
+        )
+    else:
+        vals = list(got) + [0] * (numel - len(got))
+    if not dtype.startswith(("float", "bfloat")):
+        return [int(v) for v in vals]
+    return [
+        0 if isinstance(v, int) and v == 0 else _float_bits(v, dtype, what)
+        for v in vals
+    ]
+
+
+def _float_bits(v, dtype: str, what: str) -> int:
+    """The bits of number v as an element of a float32, float16 or bfloat16 tensor; a
+    KirError unless the dtype holds v exactly (or v is nan)."""
+    x = float(v)
+    if dtype == "float32":
+        bits = struct.unpack("<I", struct.pack("<f", x))[0]
+        back = struct.unpack("<f", struct.pack("<I", bits))[0]
+    elif dtype == "float16":
+        bits = struct.unpack("<H", struct.pack("<e", x))[0]
+        back = struct.unpack("<e", struct.pack("<H", bits))[0]
+    elif dtype == "bfloat16":
+        f32 = struct.unpack("<I", struct.pack("<f", x))[0]
+        bits, back = (
+            f32 >> 16,
+            struct.unpack("<f", struct.pack("<I", f32 & 0xFFFF0000))[0],
+        )
+    else:
+        raise KirError(f"{what}: contents of a {dtype} tensor", kind="error")
+    if back != x and not (math.isnan(x) and math.isnan(back)):
+        raise KirError(f"{what}: {v!r} is no {dtype} value", kind="error")
+    return bits
 
 
 def _given(case: dict, inp: dict, tensor: str) -> list | None:

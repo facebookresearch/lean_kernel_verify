@@ -750,7 +750,13 @@ carries (a loop slot carries every register live at the loop's header or exit, s
 assume, nor a `let` they read, reads them; e.g. a pipelined loop's integer load of packed
 floats issued an iteration early makes no metadata tensor); not a strong load (`.volatile`, `.relaxed`, `.acquire`, also `.cv`), whose
 location another thread may write while the kernel runs, nor a load of a floating-point
-tensor (TTGIR: its recorded dtype), whose contents are never recorded: its value is Data. The family
+tensor (TTGIR: its recorded dtype), whose contents are never recorded: its value is Data.
+Where the case gives such a tensor's contents (`metadata_contents`, policy `float_meta`),
+a scalar load of one 16- or 32-bit element reads its bits (`load`; a 16-bit element the
+low half of a 32-bit one), and a float `setp` of them against a constant
+(`eq`/`ne`/`equ`/`neu`, `.f32`/`.f16`/`.bf16`, `.ftz`) is the same comparison on the bits,
+exact: a NaN is unordered, -0 equals +0, `.ftz` flushes subnormal inputs
+(`interp._float_compare`); any other operation on them is Data. The family
 assembly checks that the contents are those the kernel reads (`frontend_ttgir.md`,
 `frontend_cute.md`). A generic access of shared memory is data, as `ld`/`st.shared` and
 `atom`/`red.shared` (an explicitly global one there is an error); local memory is the

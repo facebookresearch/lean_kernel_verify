@@ -806,6 +806,8 @@ class _Nb(interp.Translator):
                         and xchg.load(self, i)):  # fmt: skip
                     self._shared_load(i, mn)
                 return
+            if mn == "setp.f" and self._float_compare(i):  # (of float metadata bits)
+                return
             for r in R.dests(i):
                 self.env[r] = interp.Data(f"{i.opcode} at {self.where(i)}")
             return

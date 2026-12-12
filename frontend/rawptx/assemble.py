@@ -285,7 +285,7 @@ def _policy(where: Path, dump: dict, key: str, case: dict, records: list, fn, ta
         for n, a in la["args"].items():
             if a["kind"] == "tensor":
                 tensors.setdefault(n, {"elem_bytes": a["elem_bytes"],
-                                       "float": a["dtype"].startswith(("float", "bfloat"))})  # fmt: skip
+                                       **TK.float_tensor(case, n, a["dtype"])})  # fmt: skip
     pol = T.policy(family, src_root=dump["src_root"], params=table, tensors=tensors,
                    loc_mode="ptx_line", ptx_loc=f"{where.name}/{spec['ptx']}",
                    ptx_path=str((where / spec["ptx"]).resolve()), barrier_names="offset",
@@ -545,7 +545,8 @@ def build_nb(
     pol = _policy(where, dump, key, case, records, fn, table, launches,
                   _shared_keys(case, launches))  # fmt: skip
     pol["tensors"] = {
-        n: {"elem_bytes": t["elem_bytes"]} for n, t in pol["tensors"].items()
+        n: {k: t[k] for k in ("elem_bytes", "float", "float_meta") if k in t}
+        for n, t in pol["tensors"].items()
     }
     plain = frozenset.intersection(*(frozenset(plain_tensors(la["args"])) - {
         n for n, w in la["stale"].items() if w} for _, la in launches))  # fmt: skip
@@ -556,7 +557,8 @@ def build_nb(
     snap0 = launches[0][1]["args"]
     pol["nb_meta"] = frozenset(
         n for n, a in snap0.items()
-        if a["kind"] == "tensor" and "values" in a and len(a["shape"]) == 1
+        if a["kind"] == "tensor" and len(a["shape"]) == 1
+        and ("values" in a or all(TK._given(case, inp, n) is not None for inp, _ in launches))
         and not any(TK._metadata_problem(n, la, written) for inp, la in launches
                     if TK._given(case, inp, n) is None))  # fmt: skip
     facts = nbar.translate(text, fn.name, records, pol, module)

@@ -47,9 +47,11 @@ def kernel(body, ptrs=("x",), scalars=("n",), threads=128, extra="", src=SRC):
 
 
 def run(body, family="ttgir", ptrs=("x",), scalars=("n",), threads=128, elem=None,
-        cluster=(1, 1, 1), extra="", src=SRC, floats=(), offsets=None, **pol):  # fmt: skip
+        cluster=(1, 1, 1), extra="", src=SRC, floats=(), offsets=None, float_meta=(),
+        **pol):  # fmt: skip
     """Facts of kernel(body, ...) under the family's policy (overrides in pol); the
-    source root is `src`; the tensors in `floats` hold floating-point data; a pointer in
+    source root is `src`; the tensors in `floats` hold floating-point data (those in
+    `float_meta` too, with contents the case gives: mem.py); a pointer in
     `offsets` points inside its tensor at the element offset of the KIR param it maps to
     (mem.py `off_param`)."""
     elem, offsets = elem or {}, offsets or {}
@@ -58,7 +60,8 @@ def run(body, family="ttgir", ptrs=("x",), scalars=("n",), threads=128, elem=Non
     params += [{"ptx": f"k_param_{len(ptrs) + i}", "kind": "scalar", "name": s, "size": 4,
                 "fields": {}} for i, s in enumerate(scalars)]  # fmt: skip
     policy = T.policy(family, src_root=src, params=params,
-                      tensors={p: {"elem_bytes": elem.get(p, 4), "float": p in floats} for p in ptrs},
+                      tensors={p: {"elem_bytes": elem.get(p, 4), "float": p in floats + float_meta,
+                                   "float_meta": p in float_meta} for p in ptrs},
                       **pol)  # fmt: skip
     rec = {"block": [threads, 1, 1], "cluster": list(cluster)}
     return T.translate(

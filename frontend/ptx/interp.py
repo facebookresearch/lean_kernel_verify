@@ -3262,6 +3262,8 @@ class Translator:
 
                 if xchg.load(self, i):
                     return
+            if mn == "setp.f" and self._float_compare(i):
+                return
             kind = (
                 WarpData if self._warp_load(i, mn) or self._warp_float(i, mn) else Data
             )
@@ -3550,6 +3552,43 @@ class Translator:
             p[0][2][3:], (i.opcode, f"{self.loc(i)} (PTX line {i.line})")
         )
         return True
+
+    def _float_compare(self, i) -> bool:
+        """setp.{eq,ne,equ,neu}{.ftz}.{f32,f16,bf16} p{|q}, a, b with one operand a
+        constant and the other a known value (the bits of a float metadata element:
+        mem.py): the comparison as one on the bits, exact (ISA setp: a NaN compares
+        unordered, -0 equals +0, .ftz flushes subnormal inputs to zero), written as an
+        integer setp's. False for any other form (the op table's drop: data)."""
+        parts = i.opcode.split(".")
+        fmt = _FLOAT_FORMATS.get(parts[-1])
+        mods = [m for m in parts[1:-1] if m != "ftz"]
+        if fmt is None or len(mods) != 1 or len(i.operands) != 3:
+            return False
+        w = fmt[0]
+        x, y = (self._float_operand(i.operands[k], w) for k in (1, 2))
+        if x is None or y is None or not (E.is_const(x) or E.is_const(y)):
+            return False
+        a, c = (y, x) if E.is_const(x) else (x, y)
+        p = _float_cmp(mods[0], a, c[2] & ((1 << w) - 1), fmt, "ftz" in parts)
+        if p is None:
+            return False
+        for r, v in zip(_dest_regs(i), (p, E.not1(p))):
+            if r is not None:
+                self.write(r, v)
+        return True
+
+    def _float_operand(self, op, w: int):
+        """A float setp operand as its w bits: a 32-bit literal (0f...) of an f32
+        comparison, an integer literal, or a register holding a known value of at least w
+        bits (truncated); else None."""
+        if op[0] in ("f32", "f64"):
+            return E.const(op[1], 32) if op[0] == "f32" and w == 32 else None
+        if op[0] == "imm":
+            return E.const(op[1], w)
+        v = self.env.get(op[1]) if op[0] == "reg" else None
+        if v is None or isinstance(v, Data) or E.width(v) < w:
+            return None
+        return v if E.width(v) == w else E.trunc(v, w)
 
     def _warp_float(self, i, mn: str) -> bool:
         """A floating-point instruction (the op table's
@@ -5853,6 +5892,41 @@ _CMP = {
 }  # fmt: skip
 
 _TYPE = re.compile(r"([bsu])(8|16|32|64|128)|(pred)")
+
+# float format -> (bits, exponent mask, mantissa mask) (Translator._float_compare)
+_FLOAT_FORMATS = {
+    "f32": (32, 0x7F800000, 0x007FFFFF),
+    "f16": (16, 0x7C00, 0x03FF),
+    "bf16": (16, 0x7F80, 0x007F),
+}
+
+
+def _float_cmp(op: str, a, c: int, fmt: tuple, ftz: bool):
+    """The predicate `a op c` of two floats of format fmt (_FLOAT_FORMATS) as one on the
+    bits of a (an expression; c: constant bits), or None for an op other than eq, ne,
+    equ, neu. A NaN is unordered: eq and ne false, equ and neu true; -0 equals +0; with
+    `ftz` a subnormal input is zero."""
+    w, exp, man = fmt
+    if op not in ("eq", "ne", "equ", "neu"):
+        return None
+    if (c & exp) == exp and c & man:  # c is a NaN: every comparison is unordered
+        return E.TRUE if op in ("equ", "neu") else E.FALSE
+    k = lambda x: E.const(x, w)  # noqa: E731
+    nan = E.and1(E.cmp("eq", E.bin("and", a, k(exp)), k(exp)),
+                 E.cmp("ne", E.bin("and", a, k(man)), k(0)))  # fmt: skip
+    if ftz and not c & exp:
+        c = 0  # (a subnormal constant is flushed too)
+    if not c & ~(1 << (w - 1)):  # +-0: a zero (with ftz: or a subnormal) of either sign
+        eq = E.cmp("eq", E.bin("and", a, k(exp if ftz else (1 << (w - 1)) - 1)), k(0))
+    else:  # (a NaN, and with ftz a subnormal, has other bits than c)
+        eq = E.cmp("eq", a, k(c))
+    if op == "eq":
+        return eq
+    if op == "ne":
+        return E.and1(E.not1(eq), E.not1(nan))
+    if op == "equ":
+        return E.not1(E.and1(E.not1(eq), E.not1(nan)))
+    return E.not1(eq)
 
 
 _TYPES: dict = {}  # opcode -> _types(opcode)

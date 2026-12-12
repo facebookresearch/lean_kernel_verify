@@ -182,7 +182,12 @@ translation only; `frontend_ptx.md`, "Global synchronization"; kir.md change 18,
   (`<input>@proto:<tensor>:<vector>`).
 * `metadata_contents: {tensor: [int]}` (case or input) gives the contents of a metadata
   tensor that an earlier launch of the run writes (the dump's CPU run skips that launch, so
-  its recorded contents are stale; trusted).
+  its recorded contents are stale; trusted): the leading elements (the rest zero), or
+  `{"at": {"<index>": value}}`, the elements at those indices. A floating-point tensor's
+  contents (numbers its dtype holds exactly: float32, float16, bfloat16), which the dump
+  never records, make it a metadata tensor too, whose element bits a float comparison
+  with a constant reads (`frontend_ptx.md`, "Global memory"); every input of the case
+  must then give them.
 * A launch with sync tensors whose shared memory leaves room for only one CTA per SM
   (`max_shared_mem // shared_bytes` = 1) gets the input `capacity` `{"ctas": num_sms}`;
   otherwise none (P0-7 leaves a cross-CTA take undecided).

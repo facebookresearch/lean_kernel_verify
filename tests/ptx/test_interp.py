@@ -2652,5 +2652,118 @@ class InductionBounds(unittest.TestCase):
         self.assertIsNone(Memory.step(E.bin("add", v, E.var("t", 32)), "s"))
 
 
+def _float_value(bits: int, fmt: str, ftz: bool) -> float:
+    """The number the bits of a float of format fmt (interp._FLOAT_FORMATS) stand for;
+    with ftz, a subnormal one is zero."""
+    import struct
+
+    w, exp, man = interp._FLOAT_FORMATS[fmt]
+    if ftz and not bits & exp and bits & man:
+        return 0.0
+    if fmt == "f32":
+        return struct.unpack("<f", struct.pack("<I", bits))[0]
+    if fmt == "f16":
+        return struct.unpack("<e", struct.pack("<H", bits))[0]
+    return struct.unpack("<f", struct.pack("<I", bits << 16))[0]
+
+
+class FloatMetadata(unittest.TestCase):
+    # bits of interesting values per format: +0, -0, 1.0, -1.0, the least and greatest
+    # subnormal, the least normal, +inf, -inf, two NaNs, another number
+    BITS = {
+        "f32": [0, 0x80000000, 0x3F800000, 0xBF800000, 1, 0x007FFFFF, 0x00800000,
+                0x7F800000, 0xFF800000, 0x7FC00000, 0xFF800001, 0x40490FDB],
+        "f16": [0, 0x8000, 0x3C00, 0xBC00, 1, 0x03FF, 0x0400, 0x7C00, 0xFC00, 0x7E00,
+                0xFC01, 0x4248],
+        "bf16": [0, 0x8000, 0x3F80, 0xBF80, 1, 0x007F, 0x0080, 0x7F80, 0xFF80, 0x7FC0,
+                 0xFF81, 0x4049],
+    }  # fmt: skip
+
+    def test_compare_bits_as_floats(self):
+        # interp._float_cmp of constant bits folds to the comparison of the floats
+        # (ISA setp: a NaN is unordered, -0 equals +0, .ftz flushes subnormals)
+        import math
+
+        for fmt, bits in self.BITS.items():
+            w = interp._FLOAT_FORMATS[fmt][0]
+            for op, ftz, a, c in itertools.product(("eq", "ne", "equ", "neu"), (False, True),
+                                                  bits, bits):  # fmt: skip
+                x, y = _float_value(a, fmt, ftz), _float_value(c, fmt, ftz)
+                unordered = math.isnan(x) or math.isnan(y)
+                want = {"eq": not unordered and x == y, "ne": not unordered and x != y,
+                        "equ": unordered or x == y, "neu": unordered or x != y}[op]  # fmt: skip
+                got = interp._float_cmp(
+                    op, E.const(a, w), c, interp._FLOAT_FORMATS[fmt], ftz
+                )
+                with self.subTest(fmt=fmt, op=op, ftz=ftz, a=hex(a), c=hex(c)):
+                    self.assertTrue(E.is_const(got))
+                    self.assertEqual(bool(got[2]), want)
+        self.assertIsNone(
+            interp._float_cmp(
+                "lt", E.const(0, 32), 0, interp._FLOAT_FORMATS["f32"], False
+            )
+        )
+
+    BF16 = """
+    mov.u32 %r1, %tid.x;
+    ld.param.u64 %rd1, [k_param_0];
+    ld.param.u64 %rd2, [k_param_1];
+    ld.param.b32 %r2, [k_param_2];
+    setp.gt.s32 %p2, %r2, 0;
+    mov.b16 %rs4, 16256;
+    mov.u16 %rs3, %rs4;
+    @%p2 ld.global.b16 { %rs3 }, [ %rd1 + 0 ];
+    mov.b16 %rs5, 16256;
+    setp.eq.bf16 %p4, %rs3, %rs5;
+    @%p4 bra $SKIP;
+    st.global.b32 [%rd2], %r1;
+$SKIP:
+    ret;
+"""
+
+    def test_bf16_flag_of_metadata(self):
+        # `tl.load(x, mask=n > 0, other=1.0) == 1.0` on a bfloat16 tensor whose contents
+        # the case gives: an exact KIR load of the element's bits and an exact compare
+        f = run(self.BF16, ptrs=("x", "y"), elem={"x": 2}, float_meta=("x",))
+        self.assertEqual((f.refusals, kir_errors(f)), ([], []))
+        for n, x0, stores in ((1, 0x3F80, False), (1, 0, True), (1, 0x8000, True),
+                              (1, 0x7FC0, True), (1, 0x3F81, True), (0, 0, False)):  # fmt: skip
+            with self.subTest(n=n, x0=hex(x0)):
+                trace = evaluate(f, {"n": n}, metadata={"x": [x0, 0]})
+                self.assertEqual(any(t[0] == "gstore" for t in trace), stores)
+        # a float tensor whose contents are not given: data (refused at the branch)
+        f = run(self.BF16, ptrs=("x", "y"), elem={"x": 2}, floats=("x",))
+        self.assertIn("data value from setp", f.refusals[0]["msg"])
+
+    def test_f32_flag_of_metadata(self):
+        # setp.neu.ftz.f32 against a literal; ld.global.f32 into an .f32 register
+        body = """
+    mov.u32 %r1, %tid.x;
+    ld.param.u64 %rd1, [k_param_0];
+    ld.param.u64 %rd2, [k_param_1];
+    ld.global.f32 %f1, [%rd1+4];
+    setp.neu.ftz.f32 %p4, %f1, 0f00000000;
+    @%p4 bra $SKIP;
+    st.global.b32 [%rd2], %r1;
+$SKIP:
+    ret;
+"""
+        f = run(body, ptrs=("x", "y"), float_meta=("x",))
+        self.assertEqual((f.refusals, kir_errors(f)), ([], []))
+        for x1, stores in ((0, True), (0x80000000, True), (1, True), (0x00800000, False),
+                           (0x7FC00000, False), (0x3F800000, False)):  # fmt: skip
+            with self.subTest(x1=hex(x1)):
+                trace = evaluate(f, {"n": 0}, metadata={"x": [0, x1]})
+                self.assertEqual(any(t[0] == "gstore" for t in trace), stores)
+        # a float compare of two loaded values (no constant) stays data
+        two = body.replace("0f00000000", "%f2").replace(
+            "    setp.neu", "    ld.global.f32 %f2, [%rd1];\n    setp.neu"
+        )
+        self.assertIn(
+            "data value from setp",
+            run(two, ptrs=("x", "y"), float_meta=("x",)).refusals[0]["msg"],
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

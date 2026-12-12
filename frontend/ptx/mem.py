@@ -577,14 +577,16 @@ class Memory:
         eb = self.tensors[name]["elem_bytes"]
         per = n // len(regs)  # elements per register
         strong = ops.strong(i.opcode)
+        # a float tensor whose contents the case gives: its elements' bits (16 or 32)
+        fm = bool(self.tensors[name].get("float_meta")) and bits in (16, 32)
         out = []
         for k, r in enumerate(regs):
             if (
                 r[0] != "reg"
                 or per != 1
                 or eb * 8 != bits
-                or bits < 32
-                or _reg_type(tr, r[1]) == "f"
+                or (bits < 32 and not fm)
+                or (_reg_type(tr, r[1]) == "f" and not fm)
             ):
                 out.append(Data(f"{i.opcode} of {name} at {tr.loc(i)}"))
                 continue
@@ -594,6 +596,10 @@ class Memory:
             if strong:  # another thread may write it during the run: no metadata read
                 out.append(Data(f"{i.opcode} of {name} at {tr.loc(i)} (a strong "
                                 "load: another thread may write it)"))  # fmt: skip
+                continue
+            if fm:  # (a 16-bit element: the low half of the load's 32-bit value)
+                v = E.load(name, tr.guard(idx, 0), 32)
+                out.append(v if bits == 32 else E.trunc(v, bits))
                 continue
             if self.tensors[name].get("float"):  # its contents are never recorded
                 out.append(Data(f"{i.opcode} of {name} at {tr.loc(i)}"))

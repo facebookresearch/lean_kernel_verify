@@ -155,11 +155,13 @@ def facts(
     family: str = "ttgir",
     meta: Iterable[str] = (),
     cluster: int = 1,
+    x: dict | None = None,
 ) -> "nbar.Facts":
+    """nbar.translate of kernel(body); `x`: the policy's entry of tensor x."""
     params = [{"ptx": "k_param_0", "kind": "ptr", "name": "x", "size": 8, "fields": {}},
               {"ptx": "k_param_1", "kind": "scalar", "name": "n", "size": 4, "fields": {}}]  # fmt: skip
     pol = T.policy(
-        family, src_root=SRC, params=params, tensors={"x": {"elem_bytes": 4}}
+        family, src_root=SRC, params=params, tensors={"x": x or {"elem_bytes": 4}}
     )
     pol["nb_meta"] = frozenset(meta)
     rec = {"block": [threads, 1, 1], "cluster": [cluster, 1, 1]}
@@ -747,6 +749,34 @@ $END:
         self.assertEqual(d["case"]["inputs"][0]["metadata"], {"x": [3]})
         # without recorded contents the bound is uniform data: a repeated region
         (s,) = sites(facts(body))
+        self.assertEqual((s["status"], s["rep"]), ("counted", True))
+
+    def test_float_metadata_flag_is_exact(self) -> None:
+        # the trip count chosen by `x[0] == 1.0` on a bfloat16 tensor whose contents the
+        # case gives (float_meta): an exact load and compare, so an exact loop
+        body = """
+    ld.param.u64 %rd1, [k_param_0];
+    ld.global.b16 %rs1, [%rd1];
+    mov.b16 %rs2, 16256;
+    setp.eq.bf16 %p3, %rs1, %rs2;
+    selp.b32 %r1, 0, 3, %p3;
+    mov.u32 %r2, 0;
+    setp.lt.s32 %p1, %r1, 1;
+    @%p1 bra $END;
+$LOOP:
+    bar.sync 1, 128;
+    add.s32 %r2, %r2, 1;
+    setp.lt.s32 %p2, %r2, %r1;
+    @%p2 bra $LOOP;
+$END:
+    ret;"""
+        x = {"elem_bytes": 2, "float": True, "float_meta": True}
+        f = facts(body, meta=["x"], x=x)
+        self.assertEqual(f.refusals, [])
+        (s,) = sites(f)
+        self.assertEqual((s["status"], s["rep"]), ("counted", False))
+        # a float tensor without given contents: uniform data, a repeated region
+        (s,) = sites(facts(body, meta=["x"], x={**x, "float_meta": False}))
         self.assertEqual((s["status"], s["rep"]), ("counted", True))
 
     def test_a_written_tensor_is_no_metadata(self) -> None:

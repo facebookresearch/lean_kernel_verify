@@ -87,6 +87,44 @@ def fixture(name: str, where: Path) -> Path:
     return path
 
 
+class GivenContents(unittest.TestCase):
+    def test_float_contents_as_bits(self):
+        """A float tensor's metadata_contents are numbers of its dtype, given as their
+        bits (exactly representable, else an error); {"at": {index: value}} gives the
+        elements at those indices, the others zero; the policy marks a float tensor whose
+        contents any input gives (float_meta)."""
+        given = ttgir_to_kir._given_contents
+        inp = {"name": "a"}
+
+        def case(v):
+            return {"inputs": [{"name": "a", "metadata_contents": {"t": v}}]}
+
+        self.assertEqual(given(case([1.0, -0.0]), inp, "t", [4], "bfloat16"),
+                         [0x3F80, 0x8000, 0, 0])  # fmt: skip
+        self.assertEqual(given(case([0.5, float("inf")]), inp, "t", [2], "float32"),
+                         [0x3F000000, 0x7F800000])  # fmt: skip
+        self.assertEqual(given(case([1.0]), inp, "t", [1], "float16"), [0x3C00])
+        self.assertEqual(given(case({"at": {"2": 1.0}}), inp, "t", [4], "bfloat16"),
+                         [0, 0, 0x3F80, 0])  # fmt: skip
+        self.assertEqual(
+            given(case({"at": {"1": 7}}), inp, "t", [3], "int32"), [0, 7, 0]
+        )
+        for v, dtype in (([1.1], "bfloat16"), ([1e-50], "float32"), ({"at": {"4": 1}}, "int32"),
+                         ({"at": {}, "every": 2}, "int32"), ([1.0], "float8_e4m3fn")):  # fmt: skip
+            with (
+                self.subTest(v=v, dtype=dtype),
+                self.assertRaises(ttgir_to_kir.KirError),
+            ):
+                given(case(v), inp, "t", [4], dtype)
+        self.assertEqual(ttgir_to_kir.float_tensor(case([1.0]), "t", "bfloat16"),
+                         {"float": True, "float_meta": True})  # fmt: skip
+        self.assertEqual(ttgir_to_kir.float_tensor(case([1.0]), "u", "float32"),
+                         {"float": True, "float_meta": False})  # fmt: skip
+        self.assertEqual(
+            ttgir_to_kir.float_tensor(case([1]), "t", "int32"), {"float": False}
+        )
+
+
 class PreferredGeometryRules(unittest.TestCase):
     """preferred_geometry refuses (gap) launches that break a rule CUDA states for the
     preferred cluster attribute: no regular cluster (cluster dims 1 x 1 x 1 and no
@@ -678,6 +716,32 @@ class TtgirProbe(unittest.TestCase):
         self.assertTrue(
             all(isinstance(k, dict) for k in [*every.values(), *some.values()])
         )
+        self.assertEqual([p["nb_meta"] for p in pols],
+                         [frozenset({"x_ptr"})] * 2 + [frozenset()] * 2)  # fmt: skip
+
+    def test_nb_metadata_contents_given_without_records(self):
+        """A tensor the dump recorded no contents of (a float tensor's never are) is a
+        metadata tensor of the barrier pass where the case gives its contents for every
+        input of the specialization, and is not where it gives them for some only."""
+        dump = json.loads(self.dump.read_text())
+        for inp in dump["inputs"]:
+            for la in inp["launches"]:
+                la["args"]["x_ptr"].pop("values", None)
+        self.dump.write_text(json.dumps(dump))
+        real, pols = nbar.translate, []
+
+        def spy(text, entry, records, pol, module=None):
+            pols.append(pol)
+            return real(text, entry, records, pol, module)
+
+        one = {**self.case, "inputs": [{**i, "metadata_contents": {"x_ptr": []}}
+                                       if i["name"] == "partial" else i
+                                       for i in self.case["inputs"]]}  # fmt: skip
+        with mock.patch.object(nbar, "translate", spy):
+            ttgir_to_kir.translate_nb(
+                self.dump, {**self.case, "metadata_contents": {"x_ptr": []}}
+            )
+            ttgir_to_kir.translate_nb(self.dump, one)
         self.assertEqual([p["nb_meta"] for p in pols],
                          [frozenset({"x_ptr"})] * 2 + [frozenset()] * 2)  # fmt: skip
 
