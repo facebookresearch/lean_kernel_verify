@@ -103,6 +103,118 @@ def rects(ev: dict, env: dict | None = None) -> list:
              value(r["col"], env or {}), r["ncols"]) for r in ev["rects"]]  # fmt: skip
 
 
+class MaybeArms(unittest.TestCase):
+    # KIR change 45: a lazy rescale, `if any(x < 1.0):` on loaded floats (data, the same in
+    # all lanes of a warp, as .aligned instructions in the arm need), its arm an ld, a
+    # wait::ld, a multiply and an st of each warp's lane quarter (EXTRA: by default a
+    # wait::st)
+    ARM = """
+    ld.global.f32 %f1, [%rd1];
+    setp.lt.f32 %p0, %f1, 0f3F800000;
+    vote.sync.any.pred %p1, %p0, -1;
+    and.b32 %r20, %r3, 3;
+    shl.b32 %r21, %r20, 21;
+    or.b32 %r22, %r21, 64;
+    @!%p1 bra $L_skip;
+    tcgen05.ld.sync.aligned.32x32b.x2.b32 {%r30, %r31}, [%r22];
+    tcgen05.wait::ld.sync.aligned;
+    mul.lo.u32 %r32, %r30, 2;
+    tcgen05.st.sync.aligned.32x32b.x1.b32 [%r22+8], {%r32};
+    EXTRA
+$L_skip:
+    tcgen05.fence::before_thread_sync;
+"""
+
+    def body(self, extra="tcgen05.wait::st.sync.aligned;"):
+        return self.ARM.replace("EXTRA", extra)
+
+    def tmem_events(self, f):
+        return [(e["ev"], e.get("inst", e.get("ld")), e.get("maybe")) for e in events(f)
+                if e["ev"] in ("tmem", "tmem_wait")]  # fmt: skip
+
+    def test_arm_runs_as_if_taken(self):
+        f = p1(self.body(), threads=128)
+        self.assertEqual(f.refusals, [])
+        self.assertEqual(self.tmem_events(f), [
+            ("tmem", "ld", "arm"), ("tmem_wait", True, True), ("tmem", "st", "arm"),
+            ("tmem_wait", False, True)])  # fmt: skip
+        self.assertEqual(kir_errors(f), [])
+
+    def test_registers_of_the_arm_are_data(self):
+        # %r32, set in the arm, is data after it: a TMEM address of it is refused (R1)
+        body = (
+            self.body() + "    tcgen05.ld.sync.aligned.32x32b.x1.b32 {%r33}, [%r32];\n"
+        )
+        self.assertIn("R1", refusal(p1(body, threads=128)))
+
+    def test_exact_value_of_the_arm_is_data(self):
+        # a register the arm sets to an exact value (32) is data after the join too: as a
+        # TMEM address it is refused (R1), not taken at the arm's value
+        body = self.ARM.replace("    EXTRA\n", "    mov.b32 %r33, 32;\n").replace(
+            "    ld.global.f32 %f1", "    mov.b32 %r33, 0;\n    ld.global.f32 %f1"
+        )
+        body += ("    add.u32 %r34, %r22, %r33;\n"
+                 "    tcgen05.st.sync.aligned.32x32b.x1.b32 [%r34], {%r30};\n"
+                 "    tcgen05.wait::st.sync.aligned;\n")  # fmt: skip
+        self.assertIn("R1", refusal(p1(body, threads=128)))
+
+    def test_predicated_wait_in_an_arm(self):
+        # an "arm" st completes at the next wait::st of the trace (Lean), so a wait there
+        # must run whenever it is in the trace: under a predicate on data the branch is
+        # refused (the arm's trial: the predicate of an event is data), and under one of
+        # the role (pid.x == 0) the wait is emitted under that `if` (evaluated per CTA)
+        pred = "@%p1 tcgen05.wait::st.sync.aligned;\n    tcgen05.wait::st.sync.aligned;"
+        refused = refusal(p1(self.body(extra=pred), threads=128))
+        self.assertIn("reaches a branch condition", refused)
+        pre = "    mov.u32 %r40, %ctaid.x;\n    setp.eq.u32 %p9, %r40, 0;\n"
+        body = self.body(extra=pred.replace("%p1", "%p9")).replace(
+            "    ld.global.f32 %f1", pre + "    ld.global.f32 %f1"
+        )
+        f = p1(body, threads=128)
+        self.assertEqual((f.refusals, kir_errors(f)), ([], []))
+        self.assertEqual(self.tmem_events(f), [
+            ("tmem", "ld", "arm"), ("tmem_wait", True, True), ("tmem", "st", "arm"),
+            ("tmem_wait", False, True), ("tmem_wait", False, True)])  # fmt: skip
+        guarded = [s for r in f.roles for s in statements(r["body"]) if s["op"] == "if"
+                   and any(t.get("ev") == "tmem_wait" for t in s["then"])]  # fmt: skip
+        self.assertEqual(
+            len(guarded), len(f.roles)
+        )  # (one per role: the predicated wait)
+
+    def test_access_completed_outside_its_arm(self):
+        # no wait::st in the arm: the st is maybe true (only a later plain wait completes it)
+        f = p1(self.body(extra=""), threads=128)
+        self.assertEqual(f.refusals, [])
+        self.assertEqual(self.tmem_events(f), [
+            ("tmem", "ld", "arm"), ("tmem_wait", True, True), ("tmem", "st", True)])  # fmt: skip
+        # a predicated wait in the arm completes nothing for sure (here: if n != 0)
+        f = p1(self.body(extra="setp.ne.u32 %p13, %r2, 0;\n    @%p13 tcgen05.wait::st.sync.aligned;"),
+               threads=128)  # fmt: skip
+        self.assertEqual(f.refusals, [])
+        self.assertIn(("tmem", "st", True), self.tmem_events(f))
+        self.assertIn(("tmem_wait", False, True), self.tmem_events(f))
+
+    def test_arm_with_another_event_is_refused(self):
+        # a barrier (or any event but tcgen05.ld/st/wait, or an instruction other than
+        # register arithmetic, as a shared load P1-3 reads) in the arm: the branch on data
+        # is a root, refused as before
+        for extra in (
+            "bar.sync 1, 128;",
+            "@%p12 mbarrier.arrive.shared::cta.b64 %rd2, [%r10];",
+            "ld.shared.u32 %r42, [%r10+64];",
+            "cp.async.bulk.wait_group.read 0;",
+        ):
+            with self.subTest(extra=extra):
+                f = p1(self.body(extra=extra), threads=128)
+                self.assertNotEqual(f.refusals, [])
+                self.assertEqual([e for e in events(f) if e.get("maybe")], [])
+
+    def test_p0_pass_unchanged(self):
+        f = run(PRE + ALLOC + self.body() + "\n    ret;\n", family="cute", threads=128)
+        self.assertEqual(f.refusals, [])
+        self.assertEqual([e for e in events(f) if e["ev"] in ("tmem", "tmem_wait")], [])
+
+
 class LdStWait(unittest.TestCase):
     # every warp's lane quarter, columns 64..: ld x2, wait, st x1, wait
     BODY = """

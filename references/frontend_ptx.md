@@ -1307,6 +1307,18 @@ table. The tags are the legacy CuTe P1 pass's where the reason is the same
 | R7 | a named barrier or `tcgen05.wait` reached by part of the role, a named-barrier id or count that is not constant (one uniform per warp splits the role), a count that is not a positive multiple of 32; an mbarrier wait, arrive or commit under a runtime lane condition in a role of several warps |
 | R10 | a role whose cp/mma are not all issued alike (an elected lane, or one fixed thread; the other lanes of an elect.sync, under its negation, are a kind of their own), or a commit by another kind of thread than its role's cp/mma to another CTA or under a lane condition that depends on runtime values: P1-1 takes a commit to cover the same thread's earlier cp/mma. Another commit by another kind of thread (thread 0's, where the cp/mma are the elected lane's: which lane elect.sync elects is unspecified) is a plain `arrive` at the commit, noted: what it is where the threads differ; where they are one thread it arrives later, which only adds orders (`tmem._r10`). It is made before the role's arrivals are counted (`tmem.P1.r10`, then `mem._issue_counts`), so it arrives once per issuing thread, as the commit did |
 
+A branch on data whose arms are straight-line code that sets registers and accesses
+tensor memory only (tcgen05.ld/st/wait and register instructions: a lazy rescale's
+`if min(a) < 1.0:` of a TMEM accumulator) is no root in a P1 pass
+(`Translator._maybe_arms`, KIR change 45): each arm runs as if taken, under the enclosing
+mask, its tcgen05 events marked `maybe` (an ld/st `"arm"` when an unpredicated wait of
+its kind follows it in the arm), and the registers the arms set differently are data at
+the join. P1-1 decides with those accesses present, and a violation that needs one of
+them is not certain (specs.md, U3). An arm with any other instruction than register
+arithmetic (`_MAYBE_ALU`: no barrier, mbarrier operation, memory access or bulk wait,
+which another P1 model could read) or with control flow keeps the branch a root, refused
+as before; the P0 pass runs such arms as before (`Translator._inert`).
+
 ### P1-2 pass
 
 Events. A bulk store (TMA or non-tensor, store or reduce) is a `bulk_store` per

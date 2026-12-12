@@ -276,7 +276,8 @@ class P1:
             self._ld_st(tr, i, mn)
         elif mn.startswith("tcgen05.wait::"):
             what = "ld" if mn.startswith("tcgen05.wait::ld") else "st"
-            _role_event(tr, {"op": "event", "ev": "tmem_wait", "ld": what == "ld",
+            mark = {} if tr.tmem_maybe is None else {"maybe": True}  # (KIR change 45)
+            _role_event(tr, {"op": "event", "ev": "tmem_wait", "ld": what == "ld", **mark,
                              "loc": tr.loc()}, f"tcgen05.wait::{what}")  # fmt: skip
         elif mn.startswith(("tcgen05.cp.", "tcgen05.shift.")):
             self._cp(tr, i, mn)
@@ -747,10 +748,14 @@ class P1:
                 tr.fail(i, f"R5: {i.opcode} without its immediate offset")
             coords += self._addr(tr, i, _mem(i), what, plus=imm)
         loc = tr.loc()
+        # in a maybe arm (interp.Translator._maybe_arms, KIR change 45): true or "arm"
+        maybe = (
+            {} if tr.tmem_maybe is None else {"maybe": tr.tmem_maybe.get(id(i), True)}
+        )
         _per_warp(tr, coords, lambda v, w, j: {
             "op": "event", "ev": "tmem", "inst": inst, "warp": j(w),
             "rects": [_rect("data", inst == "st", v[k], nlanes, v[k + 1], ncols, j)
-                      for k in range(0, len(v), 2)], "site": "", "loc": loc,
+                      for k in range(0, len(v), 2)], "site": "", **maybe, "loc": loc,
         }, what)  # fmt: skip
 
     def _cp(self, tr: interp.Translator, i, mn: str) -> None:

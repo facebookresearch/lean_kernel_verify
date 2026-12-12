@@ -60,8 +60,8 @@ EVENTS = {
     "gatomic": [("tensor", "str"), ("offsets", "texpr"), ("mask", "otexpr")],
     "work": [("fields", "fields")],
     "tmem": [("inst", "inst"), ("warp", "expr"), ("rects", "rects"), ("cta_mask", "oexpr"),
-             ("site", "str", "")],
-    "tmem_wait": [("ld", "bool")],
+             ("site", "str", ""), ("maybe", "maybe")],
+    "tmem_wait": [("ld", "bool"), ("maybe", "bool", False)],
     "named_bar": [("id", "expr"), ("count", "expr"), ("sync", "bool"), ("all", "bool", False)],
     "nb_open": [("certain", "bool"), ("why", "str")],
     "nb_rep": [("begin", "bool"), ("key", "str", "")],
@@ -293,6 +293,8 @@ def _compound(d: Data, kind: str, s: dict, key: str):
         d.opt(s.get(key), lambda w: (d.expr(w["warp"]), d.expr(w["lane"])))
     elif kind == "ctrcmp":  # KV.CtrCmp (KIR change 35)
         d.nat(CTR_CMPS[s[key]])
+    elif kind == "maybe":  # KIR change 45: 0 absent, 1 true, 2 "arm" (IR.lean `tmem`)
+        d.nat({None: 0, True: 1, "arm": 2}[s.get(key)])
     elif kind == "gvar":  # Option (var, w): present with the KIR's `var`
         d.opt(
             (s["var"], s["w"]) if key in s else None,

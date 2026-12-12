@@ -527,9 +527,10 @@ inductive Ev where
   /-- A TMEM access (P1-1): instruction, issuing warp, the ranks of the CTAs whose TMEM it
   accesses, rectangles `(use, write, l0, l1, c0, c1)` with half-open lanes `[l0, l1)` and
   columns `[c0, c1)`, and the informational site. -/
-  | tmem (inst : TmemInst) (warp : Int) (ctas : Array Nat) (rects : Array (RectUse × Bool × Int × Int × Int × Int)) (site : Loc)
-  /-- tcgen05.wait::ld (`ld`) or wait::st of the role. -/
-  | tmemWait (ld : Bool)
+  | tmem (inst : TmemInst) (warp : Int) (ctas : Array Nat) (rects : Array (RectUse × Bool × Int × Int × Int × Int)) (site : Loc) (maybe : Nat)
+  /-- tcgen05.wait::ld (`ld`) or wait::st of the role (`maybe`: in an arm of a branch on data,
+  KIR change 45). -/
+  | tmemWait (ld : Bool) (maybe : Bool)
   /-- bar.sync (`sync`) or bar.arrive on named barrier `id` with `count` threads, by all
   `threads` threads of the role; with `all`, bar.sync or bar.red without a thread count (P0-6
   KIR `named_bar` with `all`): named barrier `id` for all `count` threads of the CTA, which
@@ -1544,14 +1545,14 @@ def execEvent : Event → M Unit
     let fs ← fields.toArray.mapM fun (k, e) => return (k, ← evalInt loc e)
     modify fun s => { s with work := fs }
     emit loc (.work fs)
-  | .tmem inst warp rects mask site loc => do
+  | .tmem inst warp rects mask site maybe loc => do
     let w ← evalInt loc warp
     let rs ← rects.toArray.mapM fun r => do
       let l ← evalInt loc r.lane
       let c ← evalInt loc r.col
       pure (r.use, r.write, l, l + r.nlanes, c, c + r.ncols)
-    emit loc (.tmem inst w (← ctasOf loc "tmem" mask) rs site)
-  | .tmem_wait ld loc => emit loc (.tmemWait ld)
+    emit loc (.tmem inst w (← ctasOf loc "tmem" mask) rs site maybe)
+  | .tmem_wait ld maybe loc => emit loc (.tmemWait ld maybe)
   | .named_bar id count sync all loc => do
     let r := (← read).role
     let i ← evalInt loc id
@@ -1778,7 +1779,7 @@ def Event.locOf : Event → Loc
   | .bar_init _ _ _ l | .inval _ _ _ l | .arrive _ _ _ _ _ _ _ l | .commit_arrive _ _ _ l | .expect_tx _ _ _ _ l
   | .wait _ _ _ _ l | .wait_reach _ _ _ l | .tma_load _ _ _ _ _ _ l | .complete_tx _ _ _ _ l | .tma_store _ _ l
   | .tma_reduce _ _ l | .gload _ _ _ l | .gstore _ _ _ l | .gatomic _ _ _ l
-  | .work _ l | .tmem _ _ _ _ _ l | .tmem_wait _ l
+  | .work _ l | .tmem _ _ _ _ _ _ l | .tmem_wait _ _ l
   | .named_bar _ _ _ _ l | .nb_open _ _ l | .nb_rep _ _ l
   | .bulk_store _ _ _ _ _ _ _ _ l | .bulk_commit l | .bulk_wait _ l
   | .smem_write _ _ _ _ _ _ _ _ _ _ _ l | .smem_read _ _ _ _ _ _ _ l | .proxy_fence _ _ _ l

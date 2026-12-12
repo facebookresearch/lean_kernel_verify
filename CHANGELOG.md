@@ -1438,3 +1438,21 @@ First public release.
   (`tests/lean` `tma_wrap`, `tma_wrap_exact`, `tma_wrap_forms`, `tma_wrap_meta`;
   `kir_negative.py`; `tests/ptx/test_tma.py` `test_footprint_marks`,
   `test_wrapped_address_targets`, `test_footprint_of_a_wrapped_address`).
+- KIR change 45, TMEM accesses in an arm of a branch on data: the PTX P1 pass runs an arm of a
+  branch on data of tcgen05.ld/st/wait and register arithmetic only (straight-line, as a lazy
+  rescale's `if min(a) < 1.0:` of a TMEM accumulator) as if taken, its `tmem` events marked
+  `maybe` (`"arm"` when an unpredicated wait of the access's kind follows it in its arm) and
+  its waits `maybe`, instead of refusing the branch; the registers the arms set are data at
+  the join (`Translator._maybe_arms`). P1-1: an `"arm"` access completes at the role's next
+  wait of its kind, any other access only at a wait that is not maybe, so the decision with
+  the maybe accesses present also holds when an arm does not run; a pair unordered even
+  under `lock` with a maybe access (U3) and an out-of-range maybe access are undecided,
+  never FAIL, and so is one a maybe wait would order had its arm run (`completesAny`: a plain
+  access completed only by a maybe wait). `pairs` keys the `"arm"` accesses' runs apart
+  (their `done` may precede a plain access's before them) (`TmemReuse.lean`, `SelfCheck.lean`;
+  `tests/lean/p1` `maybe_arm`, `maybe_arm_mixed_cf/_mf`; `kir_negative.py`;
+  `tests/ptx/test_tmem.py` `MaybeArms`).
+- P1-1 (KIR change 45): a test pins that every wait an `"arm"` TMEM access may complete at
+  runs whenever it is in the trace: a predicated wait in the arm is emitted under its
+  predicate's `if`, and one on data refuses the branch (`tests/ptx/test_tmem.py`
+  `MaybeArms.test_predicated_wait_in_an_arm`; `_maybe_marks` documents it).

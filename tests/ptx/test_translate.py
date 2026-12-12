@@ -1055,10 +1055,14 @@ class TranslateP1(unittest.TestCase):
 
     def test_shared_refusal_retried_alone(self):
         # the TMEM load under a branch on data one value in each warp: a branch whose arms
-        # set registers only in P0 and P1-2, but whose arm emits in P1-1. Refused by no
-        # spec's rules, so each spec runs alone: P1-2 passes
+        # set registers only in P0 and P1-2, but whose arm emits in P1-1 and is no
+        # straight-line code (a branch on n in it), which the P1 pass runs as if taken only
+        # (KIR change 45, test_tmem MaybeArms). Refused by no spec's rules, so each spec
+        # runs alone: P1-2 passes
         vote = ("    ld.shared.u32 %r40, [%r10+4096];\n    setp.eq.s32 %p21, %r40, 0;\n"
-                "    vote.sync.any.pred %p20, %p21, -1;\n    @%p20 bra SKIP;\n")  # fmt: skip
+                "    vote.sync.any.pred %p20, %p21, -1;\n    @%p20 bra SKIP;\n"
+                "    setp.ne.u32 %p22, %r2, 0;\n    @%p22 bra SKIP2;\n    add.u32 %r41, %r40, 1;\n"
+                "SKIP2:\n")  # fmt: skip
         body = TMEM.replace("    mov.b32 %r25, 0;\n", vote + "    mov.b32 %r25, 0;\n").replace(
             "    tcgen05.wait::ld.sync.aligned;\n", "    tcgen05.wait::ld.sync.aligned;\nSKIP:\n")  # fmt: skip
         f, res, n = p1_counted(body + STORE)

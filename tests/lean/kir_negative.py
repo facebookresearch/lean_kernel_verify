@@ -1108,6 +1108,24 @@ ACCEPTED = [
 
 P1_MUTATIONS = [
     (
+        "maybe_arm",
+        'a tmem maybe that is neither true nor "arm" (KIR change 45)',
+        lambda k: first_ev(k["roles"][1]["body"], "tmem").update(maybe="yes"),
+        'expected true or "arm" (KIR change 45)',
+    ),
+    (
+        "maybe_arm",
+        'a tmem_wait maybe "arm" (KIR change 45)',
+        lambda k: first_ev(k["roles"][1]["body"], "tmem_wait").update(maybe="arm"),
+        "expected true (KIR change 45)",
+    ),
+    (
+        "maybe_arm",
+        "a maybe mma (KIR change 45)",
+        lambda k: first_ev(k["roles"][0]["body"], "tmem").update(maybe=True),
+        "only a tcgen05.ld or st may be maybe",
+    ),
+    (
         "s2t_race",
         "spins in a P1 KIR (KIR change 29)",
         lambda k: k.update(

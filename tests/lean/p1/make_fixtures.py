@@ -65,15 +65,20 @@ def rect(use, write, lane, nlanes, col, ncols):
     }
 
 
-def tmem(inst, warp, rects, loc, site=""):
+def tmem(inst, warp, rects, loc, site="", maybe=None):
     e = ev("tmem", loc, inst=inst, warp=warp, rects=rects)
     if site:
         e["site"] = site
+    if maybe is not None:  # KIR change 45: True or "arm"
+        e["maybe"] = maybe
     return e
 
 
-def twait(ld, loc):
-    return ev("tmem_wait", loc, ld=ld)
+def twait(ld, loc, maybe=False):
+    e = ev("tmem_wait", loc, ld=ld)
+    if maybe:  # KIR change 45
+        e["maybe"] = True
+    return e
 
 
 def parity(e):
@@ -945,6 +950,94 @@ def partial_named():
     )
 
 
+def maybe_arm():
+    """KIR change 45: a lazy rescale's `if min(a) < 1.0:` on data, its arm an ld and an st
+    of the accumulator (cols [0, 32) of lane quarter 0) between the MMA's commit and the
+    next MMA, which waits for the correction role's arrive. The P1 pass runs the arm as if
+    taken and marks its events maybe. MODE: 0 the arm's ld and st each followed by its wait
+    in the arm ("arm": PASS, every pair ordered with the maybe accesses present); 1 the st
+    without a wait in the arm (U3: unordered, but the st may not run: UNDECIDED); 2 a plain
+    st before the arm and only a maybe wait::st in the arm (UNDECIDED: without the arm nothing
+    completes the st, with it the pair is ordered, and the branch is on data; a rule letting
+    the maybe wait complete it would PASS, one ignoring the arm would FAIL); 3 the arm's
+    events plain (control, PASS); 4 a maybe st outside warp 4's lane quarter (F3 of an access
+    that may not run: UNDECIDED)."""
+    f = "maybe_arm.py"
+    acc = lambda w, lane=0: [rect("data", w, c(lane), 32, c(0), 32)]  # noqa: E731
+
+    def ld(loc, m):
+        return tmem("ld", c(4), acc(False), loc, maybe=m)
+
+    def st(loc, m, lane=0):
+        return tmem("st", c(4), acc(True, lane), loc, maybe=m)
+
+    arms = {
+        0: [ld(f"{f}:12", "arm"), twait(True, f"{f}:13", True), st(f"{f}:14", "arm"),
+            twait(False, f"{f}:15", True)],
+        1: [ld(f"{f}:12", "arm"), twait(True, f"{f}:13", True), st(f"{f}:14", True)],
+        2: [twait(False, f"{f}:15", True)],
+        3: [ld(f"{f}:12", None), twait(True, f"{f}:13"), st(f"{f}:14", None),
+            twait(False, f"{f}:15")],
+        4: [st(f"{f}:14", "arm", lane=32), twait(False, f"{f}:15", True)],
+    }  # fmt: skip
+    corr = [
+        wait("step_done", c(0), f"{f}:10"),
+        if_(mode_is(2), [st(f"{f}:11", None)], [], f"{f}:11"),
+        *[if_(mode_is(k), body, [], f"{f}:12") for k, body in arms.items()],
+        arrive("acc_ready", f"{f}:16"),
+    ]
+    mma_body = [
+        mma(0, f"{f}:20"),
+        commit("step_done", f"{f}:21"),
+        wait("acc_ready", c(0), f"{f}:22"),
+        mma(0, f"{f}:23"),
+    ]
+    roles = [role("mma", 1, mma_body), role("correction", 1, corr)]
+    ins = [
+        inp("arm_waits", M=0, MODE=0),
+        inp("arm_without_wait", M=0, MODE=1),
+        inp("plain_st_maybe_wait", M=0, MODE=2),
+        inp("plain_arm", M=0, MODE=3),
+        inp("arm_outside_quarter", M=0, MODE=4),
+    ]
+    return kernel("maybe_arm", roles, [("step_done", 1), ("acc_ready", 1)], ins)
+
+
+def maybe_arm_mixed(mma_first: bool):
+    """KIR change 45, runs that mix accesses completed in their arm with others (the review's
+    counterexamples, both role orders): a plain st, then an arm {st "arm"; maybe wait::st}
+    (`plain_then_arm_st`: the plain st's run must still be searched, `pairs` keys "arm"
+    accesses apart; UNDECIDED, as the arm's wait would complete it); only the maybe wait
+    (`plain_st_maybe_wait`: UNDECIDED); that wait surely run (`wait_surely_runs`: PASS); an arm
+    {st true} and another arm {maybe wait::st} (`true_then_other_arm_wait`: UNDECIDED; a
+    `maybe: true` access completed at any wait would PASS)."""
+    f = "maybe_mixed.py"
+
+    def st(line, m=None):
+        return tmem(
+            "st", c(4), [rect("data", True, c(0), 32, c(0), 32)], f"{f}:{line}", maybe=m
+        )
+
+    corr = [
+        wait("step_done", c(0), f"{f}:10"),
+        if_(mode_is(0, 1, 2), [st(11)], [], f"{f}:11"),
+        if_(mode_is(0), [st(14, "arm"), twait(False, f"{f}:15", True)], [], f"{f}:12"),
+        if_(mode_is(1), [twait(False, f"{f}:15", True)], [], f"{f}:12"),
+        if_(mode_is(2), [twait(False, f"{f}:15")], [], f"{f}:12"),
+        if_(mode_is(3), [st(12, True)], [], f"{f}:12"),
+        if_(mode_is(3), [twait(False, f"{f}:14", True)], [], f"{f}:13"),
+        arrive("acc_ready", f"{f}:16"),
+    ]
+    mma_body = [mma(0, f"{f}:20"), commit("step_done", f"{f}:21"),
+                wait("acc_ready", c(0), f"{f}:22"), mma(0, f"{f}:23")]  # fmt: skip
+    roles = [role("correction", 1, corr), role("mma", 1, mma_body)]
+    name = "maybe_arm_mixed" + ("_mf" if mma_first else "_cf")
+    ins = [inp(n, M=0, MODE=k) for k, n in enumerate(
+        ["plain_then_arm_st", "plain_st_maybe_wait", "wait_surely_runs", "true_then_other_arm_wait"])]  # fmt: skip
+    return kernel(name, roles[::-1] if mma_first else roles,
+                  [("step_done", 1), ("acc_ready", 1)], ins)  # fmt: skip
+
+
 def stale_handoff():
     """The persistent dQ handoff shape: per tile, the MMA waits dq_empty with parity 1
     (fresh on the first tile) and writes D [256, 384); the reducer waits dq_full, loads
@@ -1516,6 +1609,9 @@ FIXTURES = {
     "partial_split": partial_split,
     "partial_named": partial_named,
     "stale_handoff": stale_handoff,
+    "maybe_arm": maybe_arm,
+    "maybe_arm_mixed_cf": lambda: maybe_arm_mixed(False),
+    "maybe_arm_mixed_mf": lambda: maybe_arm_mixed(True),
     "ranges": ranges,
     "ranges_relative": ranges_relative,
     "meta_oob_p1": meta_oob,

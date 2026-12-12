@@ -67,6 +67,8 @@ Rules of kir.md beyond its field tables, which lean/KV relies on:
   change 30); a role with a cp or mma event has one warp (the landing rule needs the
   issuing thread). `named_bar` id and count are const Exprs, count a positive multiple
   of 32; `tmem_wait` and `named_bar` flags are booleans; "site" is an optional string.
+  An ld/st `tmem` event may carry "maybe" (change 45): true, or "arm" (its completing wait
+  follows it in its arm); a `tmem_wait` "maybe": true.
   In a role of several warps every warp issues each mbarrier event (the CuTe P1 pass
   splits roles so); checked here as: an arrive gives at least `warps` arrivals.
 * P0-6 KIR (kir.md, change 14; file suffix .nb.json): a top-level "nbar" object (the
@@ -242,8 +244,8 @@ EVENT_FIELDS = {
     "gstore": ({"tensor", "offsets", "mask"}, set()),
     "gatomic": ({"tensor", "offsets", "mask"}, set()),
     "work": ({"fields"}, set()),
-    "tmem": ({"inst", "warp", "rects"}, {"site", "cta_mask"}),
-    "tmem_wait": ({"ld"}, set()),
+    "tmem": ({"inst", "warp", "rects"}, {"site", "cta_mask", "maybe"}),
+    "tmem_wait": ({"ld"}, {"maybe"}),
     "named_bar": ({"id", "count", "sync"}, {"all"}),
     "nb_open": ({"kind", "certain", "why", "id", "count", "sync"}, set()),
     "nb_rep": ({"begin", "why"}, {"key"}),
@@ -1283,12 +1285,20 @@ class _Checker:
             self.tmem_events += 1
         if ev == "tmem_wait":
             self.bool_field(f"{path}.ld", s["ld"])
+            if "maybe" in s and s["maybe"] is not True:
+                self.err(f"{path}.maybe", "expected true (KIR change 45)")
             return
         if ev == "named_bar":
             self.named_bar(path, s, scope)
             return
         if "site" in s:
             self.string(f"{path}.site", s["site"])
+        if "maybe" in s and s["maybe"] is not True and s["maybe"] != "arm":
+            self.err(f"{path}.maybe", 'expected true or "arm" (KIR change 45)')
+        if "maybe" in s and s["inst"] not in ("ld", "st"):
+            self.err(
+                f"{path}.maybe", "only a tcgen05.ld or st may be maybe (KIR change 45)"
+            )
         inst = s["inst"]
         if inst not in TMEM_INSTS:
             self.err(f"{path}.inst", f"must be one of {TMEM_INSTS}")

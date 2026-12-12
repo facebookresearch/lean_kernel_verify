@@ -172,10 +172,14 @@ inductive Event where
   | work (fields : List (String × Expr)) (loc : Loc)
   /-- A tcgen05.ld/st/cp/mma (P1 KIR): `warp` is the issuing warp (its lane quarter); the
   rectangles are in the TMEM of every CTA in `cta_mask` (a cta_group::2 cp/mma: both CTAs of
-  the pair); `site` names the nearest enclosing kernel source line (informational). -/
-  | tmem (inst : TmemInst) (warp : Expr) (rects : List TmemRect) (cta_mask : Option Expr) (site : Loc) (loc : Loc)
-  /-- tcgen05.wait::ld (`ld = true`) or wait::st of the role (P1 KIR). -/
-  | tmem_wait (ld : Bool) (loc : Loc)
+  the pair); `site` names the nearest enclosing kernel source line (informational); `maybe`
+  (KIR change 45): 0 an access that runs, 1 one in an arm of a branch on data (it may not
+  run) whose completing wait is not in its arm, 2 one whose completing wait follows it in
+  its arm. -/
+  | tmem (inst : TmemInst) (warp : Expr) (rects : List TmemRect) (cta_mask : Option Expr) (site : Loc) (maybe : Nat) (loc : Loc)
+  /-- tcgen05.wait::ld (`ld = true`) or wait::st of the role (P1 KIR); `maybe` (KIR change
+  45): in an arm of a branch on data (it completes only the maybe accesses of its arm). -/
+  | tmem_wait (ld : Bool) (maybe : Bool) (loc : Loc)
   /-- bar.sync or bar.red (`sync = true`) or bar.arrive of the whole role on named barrier
   `id` with `count` threads (P1 KIR, P0-6 KIR); `all` (P0-6 KIR only): the instruction names
   no thread count, a barrier for all threads of the CTA (`count`), which threads that exit

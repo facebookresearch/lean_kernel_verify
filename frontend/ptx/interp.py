@@ -633,6 +633,8 @@ class Translator:
         self.xs_steps = 0
         # the shared writes the open _inert trial ran (xchg.trial_writes)
         self.xs_trial_writes: list = []
+        # In a maybe arm (_maybe_arms, KIR change 45): id(tcgen05.ld/st) -> its "maybe".
+        self.tmem_maybe: dict | None = None
         if k.exchanges:
             from . import xchg  # (it imports this module)
 
@@ -1655,7 +1657,45 @@ class Translator:
         split = [a for a in arms if isinstance(a, SplitWarps)]
         if len(split) == 1 and any(isinstance(a, dict) for a in arms):
             raise split[0]
+        if (
+            c is None
+            and self.k.p1 is not None
+            and _maybe_ok(node)
+            and any(a is None for a in arms)
+            and not any(isinstance(a, Exception) for a in arms)
+        ):
+            return self._maybe_arms(node)
         return False
+
+    def _maybe_arms(self, node: R.If) -> bool:
+        """P1 pass (KIR change 45): a branch on data whose arms are straight-line code that
+        sets registers and accesses tensor memory only (tcgen05.ld/st/wait and arithmetic:
+        _maybe_ok, which no P1 model reads), as a lazy rescale's `if min(a) < 1.0:` of a
+        TMEM accumulator. Each arm
+        runs as if taken, under the enclosing mask, its tcgen05 events marked maybe: an
+        ld/st "arm" when an unpredicated wait of its kind follows it in the arm, where it
+        completes, else true (it completes only at a later wait that is not maybe). P1-1
+        decides with them present; a violation one of them takes part in is not certain
+        (TmemReuse.lean, U3). The registers the arms set differently are Data at the join."""
+        env0, outs = self.env, []
+        for seq in (node.then, node.else_):
+            self.env = dict(env0)
+            self.tmem_maybe = _maybe_marks(seq)
+            try:
+                self.run(seq)
+                self.flush()
+            finally:
+                self.tmem_maybe = None
+            outs.append(self.env)
+        self.env = dict(env0)
+        for r in self._live(node):
+            x, y = outs[0].get(r), outs[1].get(r)
+            self.env[r] = (
+                x
+                if x is y
+                else Data(f"{r} set under a data condition at {self.loc(node.branch)}")
+            )
+        return True
 
     def _tried(self, node: R.If, c) -> bool:
         """Whether _inert tries the arms of node (c None: its condition is data)."""
@@ -6035,6 +6075,48 @@ _DATA_PRED_GLOBAL = ("st.global",)
 _WARP_FLOAT_OPS = frozenset(("setp", "set", "add", "sub", "mul", "fma", "mad", "min", "max",
                            "neg", "abs", "cvt", "mov", "selp", "rcp", "sqrt", "rsqrt", "ex2",
                            "lg2", "div", "copysign", "testp"))  # fmt: skip
+
+
+# Register arithmetic no P0 or P1 model reads (opcode roots; Translator._maybe_arms)
+_MAYBE_ALU = frozenset((
+    "mov", "add", "sub", "mul", "mad", "fma", "div", "rem", "abs", "neg", "min", "max",
+    "and", "or", "xor", "not", "cnot", "shl", "shr", "shf", "selp", "slct", "setp", "set",
+    "cvt", "ex2", "lg2", "rcp", "sqrt", "rsqrt", "sin", "cos", "tanh", "copysign", "testp",
+    "bfe", "bfi", "bfind", "prmt", "popc", "clz", "brev", "lop3", "mul24", "mad24", "sad",
+    "dp4a", "dp2a", "bmsk", "szext"))  # fmt: skip
+
+
+def _maybe_ok(node: R.If) -> bool:
+    """Both arms are straight-line code of tcgen05.ld/st/wait and register arithmetic only
+    (_MAYBE_ALU), whose P1 effects are the tmem events alone (Translator._maybe_arms)."""
+    for arm in (node.then, node.else_):
+        for n in arm:
+            if not isinstance(n, R.Block):
+                return False
+            for i in n.instrs:
+                if not (i.opcode.split(".")[0] in _MAYBE_ALU
+                        or ops.mnemonic(i.opcode).startswith(_TMEM_REGISTERS)):  # fmt: skip
+                    return False
+    return True
+
+
+def _maybe_marks(seq) -> dict:
+    """id(tcgen05.ld/st) -> "arm" if an unpredicated tcgen05.wait of its kind follows it in
+    the straight-line arm `seq`, else True (KIR change 45, Translator._maybe_arms). Lean
+    completes an "arm" access at the next wait of its kind in the trace, which is one that
+    runs: a predicated wait in the arm is emitted under a KIR `if` on its predicate (one value
+    in the role: tmem._role_event; Lean evaluates it), and a predicate on data refuses the
+    branch (the arm's trial: DataRoot), so no wait in the trace may skip its execution."""
+    ins = [i for n in seq for i in n.instrs]
+    out = {}
+    for k, i in enumerate(ins):
+        mn = ops.mnemonic(i.opcode)
+        for kind in ("ld", "st"):
+            if mn.startswith(f"tcgen05.{kind}."):
+                done = any(x.guard is None and ops.mnemonic(x.opcode).startswith(f"tcgen05.wait::{kind}")
+                           for x in ins[k + 1 :])  # fmt: skip
+                out[id(i)] = "arm" if done else True
+    return out
 
 
 def _register_only(seq, warp: bool) -> bool:

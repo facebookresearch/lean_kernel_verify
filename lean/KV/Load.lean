@@ -283,8 +283,8 @@ def event (t : Tables) : P Event := do
     let inst ← match ← nat with
       | 0 => pure TmemInst.ld | 1 => pure .st | 2 => pure .cp | 3 => pure .mma
       | k => throw s!"LKVD: TmemInst tag {k}"
-    return .tmem inst (← e) (← list (tmemRect t)) (← oe) (← s) (← s)
-  | 15 => return .tmem_wait (← bool) (← s)
+    return .tmem inst (← e) (← list (tmemRect t)) (← oe) (← s) (← nat) (← s)
+  | 15 => return .tmem_wait (← bool) (← bool) (← s)
   | 16 => return .named_bar (← e) (← e) (← bool) (← bool) (← s)
   | 17 => return .nb_open (← bool) (← s) (← s)
   | 18 => return .nb_rep (← bool) (← s) (← s)

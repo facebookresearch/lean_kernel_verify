@@ -865,6 +865,16 @@ commit event completed (m landed arrivals come from m distinct commit events). A
 plain arrive after a commit, a slot on which r also arrives plainly, and
 `tcgen05.wait::st` after a cp complete nothing. cp/mma roles are one warp (trust
 item: the commit is issued by the lane the cp/mma lowering elects).
+Maybe accesses (KIR change 45): an ld/st or wait in an arm of a branch on data, which
+the frontend runs as if taken (the arm holds no other event), is `maybe`. A maybe
+access whose completing wait follows it in its arm (`"arm"`) completes at the role's
+next wait of its kind (the arm's: its events are contiguous); every other access
+completes only at a wait that is not maybe. So a maybe wait completes nothing outside
+its arm, and the completions of the accesses that surely run are the same whether or
+not an arm runs: the theorem, decided with the maybe accesses present, also holds
+when an arm does not run (it removes accesses only). `pairs` keys the `"arm"` accesses'
+runs apart from the others' (an `"arm"` access may complete before a plain one before it,
+and the searches need `done` monotone in a run).
 
 **Happens-before** uses the P1 ledger (`Run.ledgersP1`: Ledger.lean's `ledger`
 with `precise`; P0-2 and P0-4 keep the default) and named barriers, over role
@@ -962,6 +972,7 @@ cross-role pair is ordered under `sound`.
 | FAIL F3   | an ld/st outside lanes [32 (w mod 4), +32) of its warp w                                                                                                                                                                                                                                                                                                                                                                                             |
 | undecided | a role trace stopped (an out-of-bounds metadata load, an assumption that does not hold); F1 pairs while a named barrier id is used with two counts in no fixed per-phase pattern (not chunk-exact, above), or in a cluster whose ledger does not converge; or (U1) cross-role pairs ordered under `lock` but not under `sound`, or U2 pairs (below), when no certain counterexample (F1 with consistent named barriers, F2, F3) exists. First line `not decided on this input`; U1 and U2 pairs are listed as counterexamples (U1: `ordered only under the lockstep contents of the ledger`) also when the input FAILs anyway |
 | undecided | U2 a conflicting cross-role pair not ordered even under `lock`, one of whose accesses follows a wait the P1 ledger finds blocked in its role (`P1Cta.firstBlocked`): in the lockstep model that access never runs, so the pair may never run (P0-2 reports the hang); P1-2's U4. Its line names that access (`... but the <inst> at <loc> follows a wait the P1 ledger finds blocked`)                                                               |
+| undecided | U3 (KIR change 45) a conflicting cross-role pair not ordered even under `lock` (and not U2), one of whose accesses is maybe (above): it may never run (`... but the <inst> at <loc> lies in an arm of a branch on data`); or one that would be ordered under `lock` had every such arm run, its waits too (`completesAny`: a plain access completed only by a maybe wait), which holds on the executions that take the arms (`... unordered unless an arm of a branch on data runs`). An F2 or F3 access that is maybe is undecided too (`... (it lies in an arm of a branch on data ...)`)                                                                                                  |
 | NOTE N1   | a same-role pair involving a cp/mma that conflicts, is not a PTX pipelined pair (mma A/SF read -> mma D or cp; mma D -> mma D at the same address and shape; cp -> mma A/SF read at the same address; ld/st -> ld/st) and is not separated by a completion of the first                                                                                                                                                                              |
 | NOTE N2   | an intra-role cross-warp ld/st pair with no bar.sync of the role between the first one's completion and the second (only the lockstep reading of a role orders it)                                                                                                                                                                                                                                                                                   |
 | NOTE N3   | the P1 ledger finds a blocked wait: happens-before after it is vacuous; a pair unordered even under `lock` with an access after it is U2, not F1                                                                                                                                                                                                                                                                                                     |

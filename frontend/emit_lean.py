@@ -367,10 +367,11 @@ def event(s):
             llist(rects),
             opt_expr(s.get("cta_mask")),
             lstr(s.get("site", "")),
+            str({None: 0, True: 1, "arm": 2}[s.get("maybe")]),
             loc,
         )
     if ev == "tmem_wait":
-        return ctor(ev, lbool(s["ld"]), loc)
+        return ctor(ev, lbool(s["ld"]), lbool(s.get("maybe", False)), loc)
     if ev == "named_bar":
         return ctor(ev, expr(s["id"]), expr(s["count"]), lbool(s["sync"]),
                     lbool(s.get("all", False)), loc)  # fmt: skip

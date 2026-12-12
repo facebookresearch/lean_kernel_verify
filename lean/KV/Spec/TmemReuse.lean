@@ -25,6 +25,14 @@ mbarrier slot on which every arrival of r is a commit, then the m-th commit even
 a later one, has landed (m landed arrivals come from m distinct commit events), so every
 cp/mma of r before the m-th commit event has completed. Roles that issue cp/mma must be
 one warp (the frontend refuses others); a role with more warps gets no landing credit.
+Maybe accesses (KIR change 45): ld/st and waits in an arm of a branch on data the frontend
+ran as if taken. One whose completing wait follows it in its arm (`maybe` 2) completes at
+the next wait of its kind (its arm's: the arm's events are contiguous); any other access
+only at a wait that is not maybe. A maybe wait thus completes nothing outside its arm, so
+the completions of the other accesses do not depend on whether an arm runs, and an arm that
+does not run only removes accesses: P1-1 decided with them present holds without them. A
+violation is certain only if it holds on every execution: one with a maybe access, or one a
+maybe wait would remove had its arm run (`completesAny`), is U3.
 
 Happens-before is the ledger's (Ledger.lean, `ledger` with `precise`, `Run.ledgersP1`),
 plus named barriers, over role traces. The frontend gives a role of several warps only
@@ -72,7 +80,8 @@ of its warp (F3). Undecided (the theorem is refuted, the report says `not decide
 no certain counterexample exists: U1 a pair ordered under `lock` but not under `sound`; U2
 a pair not ordered even under `lock` one of whose accesses follows a wait the P1 ledger
 finds blocked in its role (`P1Cta.firstBlocked`: in the lockstep model that access never
-runs, so the pair may never run; P0-2 reports the hang), as P1-2's U4. Undecided too: an
+runs, so the pair may never run; P0-2 reports the hang), as P1-2's U4; U3 such a pair one of
+whose accesses is maybe (it may never run), and an F2 or F3 access that is maybe. Undecided too: an
 F1 pair in a cluster with a named barrier used with two counts that is not chunk-exact
 (`twoCounts`), or whose ledger does not converge (its lockstep contents, and so `lock`, are
 one round's: Ledger.lean).
@@ -116,8 +125,18 @@ structure Access where
   loc : Loc
   site : Loc
   /-- ld/st: position of the role's next tcgen05.wait of the matching kind (the trace size
-  if none: it never completes); cp/mma: unused. -/
+  if none: it never completes); cp/mma: unused. A maybe access (KIR change 45) whose arm
+  holds its completing wait completes there; any other access only at a wait that is not
+  maybe (an arm that may not run completes nothing outside it). -/
   done : Nat
+  /-- In an arm of a branch on data (KIR change 45): it may not run. -/
+  maybe : Bool := false
+  /-- Its completing wait is its arm's (`maybe` 2): `done` is the next wait of its kind, maybe
+  or not. Such accesses form runs of their own in `pairs` (`done` stays monotone in a run). -/
+  arm : Bool := false
+  /-- ld/st: the role's next tcgen05.wait of its kind, maybe or not: where it completes if every
+  arm of a branch on data ran (`completesAny`). -/
+  anyDone : Nat := 0
   deriving Inhabited
 
 def Access.async (a : Access) : Bool := a.inst == .cp || a.inst == .mma
@@ -489,6 +508,11 @@ may complete without the issuing warp's arrival). -/
 def completes (a : Access) (h : Hb) : Bool :=
   if a.async then a.pos < h.landed[a.role]! else a.done < h.every[a.role]!
 
+/-- `completes` had every arm of a branch on data run, its waits too (`Access.anyDone`): a pair
+unordered under `completes` but ordered so is not certain (U3, KIR change 45). -/
+def completesAny (a : Access) (h : Hb) : Bool :=
+  if a.async then a.pos < h.landed[a.role]! else a.anyDone < h.every[a.role]!
+
 /-- The P1 view of cluster `cl` with its barrier ledger `L` (Ledger.lean); `roleWarps` per
 kernel role; `ctaThreads` the KIR's `cta_threads`. -/
 def build (cl : ClusterTrace) (L : Array SlotLedger) (roleWarps : Array Nat) (ctaThreads : Option Nat := none) :
@@ -502,22 +526,33 @@ def build (cl : ClusterTrace) (L : Array SlotLedger) (roleWarps : Array Nat) (ct
   for rt in croles do
     let r := rt.role
     let evs := rt.events
-    -- the role's next tcgen05.wait::ld / ::st after each access
+    -- the role's next tcgen05.wait::ld / ::st after each access: a wait that is not maybe
+    -- (KIR change 45), or any one for a maybe access whose arm holds its wait (`maybe` 2:
+    -- the next one of its kind is its arm's, the arm's events being contiguous)
     let mut nextLd := evs.size
     let mut nextSt := evs.size
+    let mut anyLd := evs.size
+    let mut anySt := evs.size
     let mut doneAt : Array Nat := Array.replicate evs.size evs.size
+    let mut anyAt : Array Nat := Array.replicate evs.size evs.size
     for k in [0:evs.size] do
       let i := evs.size - 1 - k
       match evs[i]?.map (·.ev) with
-      | some (Ev.tmemWait ld) => if ld then nextLd := i else nextSt := i
-      | some (Ev.tmem inst ..) => doneAt := doneAt.set! i (if inst == .ld then nextLd else nextSt)
+      | some (Ev.tmemWait ld m) =>
+        if ld then anyLd := i else anySt := i
+        if !m then if ld then nextLd := i else nextSt := i
+      | some (Ev.tmem inst _ _ _ _ m) =>
+        doneAt := doneAt.set! i (if inst == .ld then (if m == 2 then anyLd else nextLd)
+          else if m == 2 then anySt else nextSt)
+        anyAt := anyAt.set! i (if inst == .ld then anyLd else anySt)
       | _ => pure ()
     for (e, pos) in evs.zipIdx do
       match e.ev with
-      | .tmem inst w ctas rects site =>
+      | .tmem inst w ctas rects site m =>
         let rs := rects.map fun (use, write, l0, l1, c0, c1) => ({ use, write, l0, l1, c0, c1 } : Rect)
         accesses := accesses.push { role := r, warp := w, pos, inst, ctas, rects := rs, loc := e.loc, site,
-                                    done := doneAt[pos]! }
+                                    done := doneAt[pos]!, maybe := m != 0, arm := m == 2,
+                                    anyDone := anyAt[pos]! }
       | .arrive s _ false _ =>
         if !(plain[r]!.contains s.key) then plain := plain.modify r (·.push s.key)
       | _ => pure ()
@@ -560,6 +595,11 @@ inductive PairKind where
   wait the ledger finds blocked in its role (`P1Cta.afterBlocked`): in the lockstep model
   that access never runs (P1-2's U4). -/
   | blocked
+  /-- U3 (KIR change 45): a cross-role pair not ordered even under `lock`, one of whose
+  accesses is a maybe access (in an arm of a branch on data): the pair may never run; or one
+  that would be ordered under `lock` had every such arm run, its waits too (`completesAny`):
+  ordered on the executions that take the arms. -/
+  | maybe
   deriving BEq, Inhabited
 
 /-- `a` follows its role's first wait the ledger finds blocked (`P1Cta.firstBlocked`). -/
@@ -619,7 +659,9 @@ def pairs (C : P1Cta) (cols : Nat) : Array (Nat × Nat × PairKind) := Id.run do
     for x in a.rects do
       for g in [group nb x.c0 : group nb (x.c1 - 1) + 1] do
         if !gs.contains g then gs := gs.push g
-    let key := (a.role, a.warp, a.kind)
+    -- an "arm" access completes at its arm's wait, earlier than a plain one before it may:
+    -- runs of their own keep `done` monotone in a run (the searches below rely on it)
+    let key := (a.role, a.warp, a.kind + (if a.arm then 4 else 0))
     for g in gs do
       all := all.modify g (·.push i)
       match keys[g]!.findIdx? (· == key) with
@@ -647,8 +689,10 @@ def pairs (C : P1Cta) (cols : Nat) : Array (Nat × Nat × PairKind) := Id.run do
             let a := C.accesses[i]!
             if a.shareCta b && firstConflict nb a b (fun _ _ => false) == some g then
               let ord (H : Array Hb) := completes a H[j]! || completes b H[i]!
+              let ordAny := completesAny a C.lock.get[j]! || completesAny b C.lock.get[i]!
               out := out.push (g, i, j, if ord C.lock.get then .lockOnly
-                else if C.afterBlocked a || C.afterBlocked b then .blocked else .fail)
+                else if C.afterBlocked a || C.afterBlocked b then .blocked
+                else if a.maybe || b.maybe || ordAny then .maybe else .fail)
         else
           -- one role: a issued before b
           let hi := searchFirst run (· ≥ j)
@@ -689,7 +733,7 @@ def Access.inQuarter (a : Access) : Bool :=
 /-- Every access is in range and no pair of `ps` (`pairs C cols`) is F1, U1 or U2. -/
 def ctaOkWith (cols : Nat) (C : P1Cta) (ps : Array (Nat × Nat × PairKind)) : Bool :=
   C.accesses.all (fun a => a.inRange cols && a.inQuarter) &&
-    ps.all fun (_, _, k) => k != .fail && k != .lockOnly && k != .blocked
+    ps.all fun (_, _, k) => k != .fail && k != .lockOnly && k != .blocked && k != .maybe
 
 /-- Every access is in range and every conflicting cross-role pair is ordered under `sound`. -/
 def ctaOk (cols : Nat) (C : P1Cta) : Bool := ctaOkWith cols C (pairs C cols)
@@ -764,6 +808,12 @@ def pairIssue (h : Host) (C : P1Cta) (i j : Nat) (k : PairKind) (extra : Nat) : 
     | .blocked =>
       let x := if C.afterBlocked p then p else q
       s!"{d p}; {d q}: unordered, even under the lockstep reading, but the {instName x.inst} at {x.where_} follows a wait the P1 ledger finds blocked (it never returns in the lockstep model: P0-2), so the pair may never run"
+    | .maybe =>
+      if p.maybe || q.maybe then
+        let x := if p.maybe then p else q
+        s!"{d p}; {d q}: unordered, even under the lockstep reading, but the {instName x.inst} at {x.where_} lies in an arm of a branch on data (KIR change 45), so the pair may never run. {whyNot h C q p C.lock.get[pi]!}. {whyNot h C p q C.lock.get[qi]!}"
+      else
+        s!"{d p}; {d q}: unordered unless an arm of a branch on data runs (KIR change 45): a tcgen05.wait in such an arm would complete one of them, so the violation is not certain. {whyNot h C q p C.lock.get[pi]!}. {whyNot h C p q C.lock.get[qi]!}"
   { loc := p.loc, context := ctx h C a b, msg := msg ++ more }
 
 /-- Pairs of kind `k`, one line per distinct (line, partner line) with a count. -/
@@ -774,12 +824,16 @@ def pairIssues (h : Host) (C : P1Cta) (ps : Array (Nat × Nat × PairKind)) (k :
       if a.loc ≤ b.loc then (a.loc, b.loc) else (b.loc, a.loc))
     fun i j e => pairIssue h C i j k e
 
-def rangeIssues (h : Host) (cols : Nat) (C : P1Cta) : Array Issue :=
+/-- F2 and F3 lines of the accesses that run (`maybe` false), or of the maybe accesses
+(`maybe`: KIR change 45, not certain). -/
+def rangeIssues (h : Host) (cols : Nat) (C : P1Cta) (maybe : Bool := false) : Array Issue :=
+  let tail := if maybe then " (it lies in an arm of a branch on data, KIR change 45: it may not run)" else ""
   C.accesses.filterMap fun a =>
     let cx := if h.csize ≤ 1 then s!"cta {pidStr C.pid} role {h.roleName a.role}"
       else s!"cluster {pidStr C.pid} role {h.gRoleName C.pid a.role}"
-    if !a.inRange cols then some { loc := a.loc, context := cx, msg := s!"{a.describe h C.pid}: outside lanes [0,128) x cols [0,{cols}) of the allocation" }
-    else if !a.inQuarter then some { loc := a.loc, context := cx, msg := s!"{a.describe h C.pid}: outside lanes [{(32 : Int) * (a.warp % 4)},{(32 : Int) * (a.warp % 4) + 32}), the lane quarter of warp {a.warp}" }
+    if a.maybe != maybe then none
+    else if !a.inRange cols then some { loc := a.loc, context := cx, msg := s!"{a.describe h C.pid}: outside lanes [0,128) x cols [0,{cols}) of the allocation{tail}" }
+    else if !a.inQuarter then some { loc := a.loc, context := cx, msg := s!"{a.describe h C.pid}: outside lanes [{(32 : Int) * (a.warp % 4)},{(32 : Int) * (a.warp % 4) + 32}), the lane quarter of warp {a.warp}{tail}" }
     else none
 
 structure P1Out where
@@ -795,6 +849,8 @@ structure P1Out where
   lockOnly : Nat
   /-- U2 pairs (unordered, one access after a wait the ledger finds blocked). -/
   afterBlocked : Nat
+  /-- U3 pairs (unordered, one access in an arm of a branch on data). -/
+  maybePairs : Nat := 0
   named : Nat
   /-- The named barriers used with two counts that are not chunk-exact (`twoCounts`). -/
   inconsistent : Array Int
@@ -818,6 +874,7 @@ where
   let mut undec : Array Issue := #[]
   let mut nlock := 0
   let mut nafter := 0
+  let mut nmaybe := 0
   let mut notes : Array Issue := #[]
   let mut nacc := 0
   let mut npairs := 0
@@ -833,23 +890,31 @@ where
       "the lockstep contents the pairs below are judged under are one round's, not a fixpoint's; they may be ordered under another round's"
     certain := certain || !ranges.isEmpty || (why.isNone && !fails.isEmpty)
     issues := issues ++ ranges ++ und ++ fails
-    undec := undec ++ pairIssues h C ps .lockOnly ++ pairIssues h C ps .blocked
+    let mranges := rangeIssues h (cols r) C true
+    undec := undec ++ mranges ++ pairIssues h C ps .lockOnly ++ pairIssues h C ps .blocked ++
+      pairIssues h C ps .maybe
+    nmaybe := nmaybe + mranges.size
     nlock := nlock + (ps.filter (·.2.2 == .lockOnly)).size
     nafter := nafter + (ps.filter (·.2.2 == .blocked)).size
+    nmaybe := nmaybe + (ps.filter (·.2.2 == .maybe)).size
     notes := notes ++ pairIssues h C ps .sameRole ++ pairIssues h C ps .crossWarp ++ blockedNote h C.pid C.blocked "P1-1"
     nacc := nacc + C.accesses.size
     npairs := npairs + ps.size
     nnamed := nnamed + C.named.size
     incons := incons ++ twoCounts C.named C.exact
     nblocked := nblocked + C.blocked.size
-  -- U1, U2: not certain; the input is undecided unless a certain counterexample exists
+  -- U1, U2, U3: not certain; the input is undecided unless a certain counterexample exists
   let lockMsg := s!"{nlock} conflicting pair(s) of TMEM accesses are ordered only under the ledger's lockstep contents (an assumption), not by sound happens-before"
   let afterMsg := s!"{nafter} conflicting pair(s) of TMEM accesses are unordered, but one access of each follows a wait the P1 ledger finds blocked (it never returns in the lockstep model: P0-2), so they may never run"
+  let maybeMsg := s!"{nmaybe} conflicting pair(s) or out-of-range access(es) of TMEM are not certain: an access of each lies in an arm of a branch on data, or a wait in such an arm would order the pair (KIR change 45)"
+  let msgs := (if nlock == 0 then [] else [lockMsg]) ++ (if nafter == 0 then [] else [afterMsg]) ++
+    (if nmaybe == 0 then [] else [maybeMsg])
   issues := withUndecided issues certain undec <|
-    (if nafter == 0 then lockMsg else if nlock == 0 then afterMsg else s!"{lockMsg}; {afterMsg}") ++
+    "; ".intercalate (if msgs.isEmpty then [lockMsg] else msgs) ++
       "; P1-1 is proved only if sound happens-before orders every pair"
   -- a stopped role trace leaves P1-1 undecided (as P0-2..P0-5)
   return { issues := undecided r ++ issues, notes, certain, accesses := nacc, pairs := npairs, lockOnly := nlock,
-           afterBlocked := nafter, named := nnamed, inconsistent := incons, blocked := nblocked }
+           afterBlocked := nafter, maybePairs := nmaybe, named := nnamed, inconsistent := incons,
+           blocked := nblocked }
 
 end KV.TmemReuse
