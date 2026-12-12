@@ -1256,6 +1256,20 @@ class Views(unittest.TestCase):
         self.assertEqual(self.views([self.DKP, q], {"DKP", "Q"}, DKP=self.tensor(1000), Q=self.tensor(1000)),
                          {"Q": {"of": "DKP", "offset": 0}})  # fmt: skip
 
+    def test_no_output_view_of_a_workspace(self):
+        # a written tensor the case annotates as a workspace: an output over its memory is no
+        # view of it (it needs its own intended_writes entry, which P0-3 requires), while a
+        # workspace over an output's memory is a view of the output
+        ws = {**self.DKP, "role": "workspace"}
+        out = {**self.DESC, "role": "output"}
+        args = {"DKP": self.tensor(1000), "desc_dko": self.desc(1000)}
+        self.assertEqual(self.views([ws, out], {"DKP", "desc_dko"}, **args), {})
+        self.assertEqual(
+            self.views([{**self.DKP, "role": "output"}, {**self.DESC, "role": "workspace"}],
+                       {"DKP", "desc_dko"}, **args),
+            {"desc_dko": {"of": "DKP", "offset": 0}},
+        )  # fmt: skip
+
     def test_input_views(self):
         # _input: the input's `views`, and a case that gives the view its own region refused
         c = {"e": "const", "v": 1, "w": 32}

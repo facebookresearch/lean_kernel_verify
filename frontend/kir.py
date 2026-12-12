@@ -1745,7 +1745,8 @@ class _Checker:
 
     def views(self, path: str, views, iw: dict) -> None:
         """An input's "views" (kir.md change 31): X -> {"of": Y, "offset": int}, X and Y distinct
-        written tensors of one element size, Y no view, X not in the input's intended_writes."""
+        written tensors of one element size, Y no view (and an output if X is one), X not in
+        the input's intended_writes."""
         if not isinstance(views, dict):
             self.err(f"{path}.views", "expected an object")
             return
@@ -1767,6 +1768,10 @@ class _Checker:
                 self.err(p, "a view has the element size of the tensor it is a view of")
             elif tx.get("role") == "input" or ty.get("role") == "input":
                 self.err(p, "a view and the tensor it is a view of are written")
+            elif tx.get("role") == "output" and ty.get("role") != "output":
+                self.err(p, "an output tensor is a view of an output tensor only (its writes "
+                            "count in that tensor's intended region, which a workspace has not: "
+                            "its coverage would go unchecked)")  # fmt: skip
             elif x in iw:
                 self.err(
                     p,

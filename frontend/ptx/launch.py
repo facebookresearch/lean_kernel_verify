@@ -285,7 +285,7 @@ class ViewError(LaunchError):
         self.kind = kind
 
 
-def views(spans: list, named) -> dict:
+def views(spans: list, named, outputs: set | None = None) -> dict:
     """The `views` of an input (kir.md change 31), from its launch's written tensors:
     `spans` [(name, storage, lo, hi, start, elem_bytes, order)], storage the memory's
     identity (its allocation, or None for one address space), [lo, hi) the bytes its
@@ -293,8 +293,11 @@ def views(spans: list, named) -> dict:
     overlap in one storage form groups (transitively); every other member of a group is a
     view of its root: the member `named` (the tensors the input's intended_writes names)
     contains, else the first by order. Returns {view: {"of": root, "offset": its element 0
-    in the root's elements}}. ViewError: a group with several named members, or members of
-    different element sizes or at an offset that is no whole element."""
+    in the root's elements}}; with `outputs` (the members that are output tensors), none for
+    an output whose root is no output (a workspace: P0-3 would count the output's writes in a
+    tensor without an intended region; the output keeps its own intended_writes entry, which
+    P0-3 requires). ViewError: a group with several named members, or members of different
+    element sizes or at an offset that is no whole element."""
     by_storage: dict = {}
     for s in spans:
         by_storage.setdefault(s[1], []).append(s)
@@ -312,7 +315,9 @@ def views(spans: list, named) -> dict:
         for g in groups:
             if len(g) > 1:
                 out |= _group_views(g, named)
-    return out
+    if outputs is None:
+        return out
+    return {x: v for x, v in out.items() if x not in outputs or v["of"] in outputs}
 
 
 def _group_views(g: list, named) -> dict:

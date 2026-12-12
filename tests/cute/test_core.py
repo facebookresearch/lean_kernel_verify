@@ -1219,6 +1219,15 @@ class ToKirRulesTest(unittest.TestCase):
         self.assertEqual(
             to_kir._views("K", "i", named, {"acc", "other"}, order, set()), {}
         )
+        # `acc` annotated as a workspace: the outputs over its memory are no views of it
+        # (each keeps needing its own intended_writes entry)
+        outputs = to_kir._written_outputs(
+            {"tensors": {"acc": {"role": "workspace"}}}, written
+        )
+        self.assertEqual(outputs, written - {"acc"})
+        self.assertEqual(
+            to_kir._views("K", "i", named, written, order, set(), outputs), {}
+        )
         for written_, intended, want, kind in (
             (written, {"acc", "half"}, "intended_writes names acc, half, whose memory overlaps", "error"),
             ({"acc", "x8"}, set(), "the written tensors x8 and acc overlap in memory with "

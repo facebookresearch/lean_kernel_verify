@@ -141,9 +141,10 @@ the patches below do not answer, an error of Triton or of the frontend.
   `TensorDescriptor` over the buffer a pointer argument also writes, two pointer
   arguments into one buffer) are views of one of them on that input (kir.md change 31):
   of the one `intended_writes` names, whose region then counts the writes of all, else of
-  a pointer argument first, then the lowest address. Naming two of them is an error;
-  overlapping written tensors of different element sizes, or at an offset that is no whole
-  element, are refused.
+  a pointer argument first, then the lowest address. An output is never a view of a
+  written tensor the case annotates as a workspace (it keeps needing its own entry). Naming
+  two of them is an error; overlapping written tensors of different element sizes, or at an
+  offset that is no whole element, are refused.
 * `work` names, per KIR work field, the Python variable holding it: the TTGIR
   translation finds it by its TTGIR NameLoc, the PTX translation by its assignments in
   the kernel's source and the PTX `.loc` frames, and also accepts load anchors

@@ -519,6 +519,17 @@ class ViewsTest(unittest.TestCase):
             views([a, self.span("f", 200, 1, order=1)], set()), {}
         )  # [0, 200): disjoint
 
+    def test_output_roots(self):
+        # with `outputs`: an output is never a view of a workspace (it keeps its own
+        # intended_writes entry); a workspace may be a view of an output
+        a, b = self.span("a", 0, 100, order=0), self.span("b", 64, 10, order=1)
+        self.assertEqual(views([a, b], set(), {"b"}), {})  # a (first) a workspace
+        self.assertEqual(views([a, b], set(), {"a"}), {"b": {"of": "a", "offset": 32}})
+        self.assertEqual(
+            views([a, b], set(), {"a", "b"}), {"b": {"of": "a", "offset": 32}}
+        )
+        self.assertEqual(views([a, b], set(), set()), {"b": {"of": "a", "offset": 32}})
+
     def test_refusals(self):
         a = self.span("a", 0, 100)
         cases = [

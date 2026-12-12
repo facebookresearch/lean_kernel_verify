@@ -760,6 +760,13 @@ MUTATIONS = [
     ),
     (
         "desc_view",
+        "an output view of a workspace tensor (KIR change 31: its coverage would go unchecked)",
+        lambda k: k["tensors"][0].update(role="workspace")
+        or k["case"]["inputs"][0]["intended_writes"].pop("dkp"),
+        "an output tensor is a view of an output tensor only",
+    ),
+    (
+        "desc_view",
         "a view of a view",
         lambda k: k["case"]["inputs"][0]["views"].update(
             dkp={"of": "desc_dko", "offset": 0}

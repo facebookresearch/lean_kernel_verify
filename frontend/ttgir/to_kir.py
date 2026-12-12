@@ -2821,8 +2821,9 @@ def _views(input_name: str, launch: dict, tensors: list, written: set, desc_base
         if sp is not None:
             spans.append((t["name"], None, *sp, t["elem_bytes"],
                           (t["kind"] != "global", sp[2], t["name"])))  # fmt: skip
+    outputs = {t["name"] for t in tensors if t.get("role") == "output"}
     try:
-        return ptx_launch.views(spans, named)
+        return ptx_launch.views(spans, named, outputs)
     except ptx_launch.ViewError as e:
         raise KirError(
             f"input {input_name}: {e} (kir.md change 31)", kind=e.kind

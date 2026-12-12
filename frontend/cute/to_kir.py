@@ -660,10 +660,11 @@ class PtxVariant(Variant):
             n for n, t in self.k.tensors.items() if t["uses"] & {"gstore", "gatomic"}
         }
         order = {n: k for k, (n, _kind, _i) in enumerate(self.host_args)}
+        outputs = _written_outputs(self.notes, written)
         for inp, (in_name, args) in zip(inputs, launches):
             named = _named_args(self.launched, args)
             intended = set(inp.get("intended_writes") or {})
-            views = _views(self.cls, in_name, named, written, order, intended)
+            views = _views(self.cls, in_name, named, written, order, intended, outputs)
             if views:
                 inp["views"] = views
         values = facts.values or [{}] * len(records)
@@ -1331,14 +1332,23 @@ def _ptx_variant(case: dict, dump: dict, recs: list, launches: list, las: list):
     return v, text, fn, records, table, module
 
 
+def _written_outputs(notes: dict, written: set) -> set:
+    """The written tensors that are outputs, as Variant.tensors gives their roles: a written
+    tensor is an output unless the case's notes annotate another role (a workspace)."""
+    ann = notes.get("tensors", {})
+    return {n for n in written if ann.get(n, {}).get("role", "output") == "output"}
+
+
 def _views(cls: str, in_name: str, named: list, written: set, order: dict,
-           intended: set) -> dict:  # fmt: skip
+           intended: set, outputs: set | None = None) -> dict:  # fmt: skip
     """An input's `views` (kir.md change 31, launch.views): the written jit tensors of its
     launch (`named`, _named_args) whose bytes overlap in one storage (one host tensor under
     several jit names, or views of one buffer), each group a view of the one the case's
-    intended_writes names, else of the first by address, then jit order (`order`). A TMA
-    store is a footprint on its base tensor (the PTX translation's "footprint" mode), so a
-    descriptor needs none. Refused as launch.views refuses."""
+    intended_writes names, else of the first by address, then jit order (`order`); an
+    output (`outputs`: the written tensors the case does not annotate as workspaces) never
+    a view of a workspace. A TMA store is a footprint on its base tensor (the PTX
+    translation's "footprint" mode), so a descriptor needs none. Refused as launch.views
+    refuses."""
     launch = _ptx("launch")
     spans = []
     for name, a in named:
@@ -1347,7 +1357,7 @@ def _views(cls: str, in_name: str, named: list, written: set, order: dict,
             spans.append((name, sp[0], sp[1], sp[2], a["byte_offset"], TORCH_BITS[a["dtype"]] // 8,
                           (a["byte_offset"], order.get(name, 0))))  # fmt: skip
     try:
-        return launch.views(spans, intended)
+        return launch.views(spans, intended, outputs)
     except launch.ViewError as e:
         raise Unsupported("case", "kernels", f"{cls}, input {in_name}: {e} (kir.md change 31)",
                           kind=e.kind) from e  # fmt: skip
