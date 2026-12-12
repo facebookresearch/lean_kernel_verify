@@ -2,3 +2,4 @@
 lazy i32 wrap in address arithmetic: add(200, 2147483645) = -2147483451
 lazy i32 wrap in address arithmetic: add(5, 2147483645) = -2147483646
 lazy gload meta: 1 lane(s) outside allocation [0, 3]: offsets [6, 7)
+lazy_meta_written metadata tensor m: element 0, which the load at lzm.py:1 read, is also written or synchronized on by the launch (KIR change 41)

@@ -154,6 +154,12 @@ First public release.
   instruction computed, or that its roots share, once by such a `let`, instead of copying
   it into every expression that reads it. `addr` marks and the address copies of lazy
   `let`s are made per role (one name in two roles is two variables).
+- Lazy lets and `metadata_written` tensors (KIR changes 41 and 42): the metadata elements
+  a lazy `let`'s loads read count from its first read, as an inline expression's, not at
+  the `let`. Before, a lazy `let` never read still recorded them, so the KIR change 41
+  check could stop an input at its limit (UNDECIDED) where the load inlined there would
+  not (`tests/lean/lazy` `lazy_meta_written` and its inline twin, which give the same
+  verdicts).
 - P0-6 witness run (KIR change 23): where an `nb_open` is certain but for a repeated
   region around it, the barrier pass also writes a witness KIR (`.nbw.json`), one
   execution of the model in which claims take their turn in the representative

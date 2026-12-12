@@ -21,3 +21,18 @@ lazy                      let_time         PASS PASS PASS PASS PASS
 lazy                      nested_unread    FAIL PASS PASS PASS PASS
 lazy                      quiet_then_read  FAIL PASS PASS PASS PASS
 lazy                      quiet_only       PASS PASS PASS PASS PASS
+#
+# KIR change 41 meets 42: the metadata_written elements a lazy let's loads read count only where
+# its variable is read, as with the load inlined there (the _inline twin): never read or read
+# only by another lazy let never read, no limit (unread, nested_unread); read directly, by an
+# access no lane runs, or through the other lazy let, the KIR change 41 limit (UNDECIDED).
+lazy_meta_written         unread           PASS PASS PASS PASS PASS
+lazy_meta_written         read             UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED
+lazy_meta_written         quiet_read       UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED
+lazy_meta_written         nested_unread    PASS PASS PASS PASS PASS
+lazy_meta_written         nested_read      UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED
+lazy_meta_written_inline  unread           PASS PASS PASS PASS PASS
+lazy_meta_written_inline  read             UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED
+lazy_meta_written_inline  quiet_read       UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED
+lazy_meta_written_inline  nested_unread    PASS PASS PASS PASS PASS
+lazy_meta_written_inline  nested_read      UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED

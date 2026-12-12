@@ -856,10 +856,13 @@ abbrev Handoffs := Std.HashMap ((String × Int) × SlotKey × Nat) Int
 def elemName (c : String × Int) : String := if c.2 == 0 then c.1 else s!"{c.1}[{c.2}]"
 
 /-- A lazy `let` (KIR change 42) not read yet: its expression's value, or the failure its
-evaluation at the `let` raised, and the events it recorded there (`forceLazy`). -/
+evaluation at the `let` raised, the events it recorded there, and the elements of
+`metadata_written` tensors its `load`s read there that the role had not read before (KIR
+change 41, `St.metaReads`), with their locs (`forceLazy`). -/
 structure Lazy where
   result : Except EvalError Val
   events : Array TEvent
+  metaReads : Array ((Nat × Int) × Loc) := #[]
 
 structure St where
   env : Std.HashMap String Val
@@ -1016,9 +1019,16 @@ at the `let` (with the `let`'s loc and work item), then its failure, or its valu
 reads see without the events. Under `Ctx.quiet` (an operand no access lane uses) its wraps are
 not recorded, as an inline expression's, and its value leaves `x` unread, so that a later read
 records them; so does a read in the evaluation of another lazy `let` (`Ctx.spec`), which takes
-the events with the value: a lazy `let` never read has no effect. -/
+the events with the value: a lazy `let` never read has no effect. Every read records the
+metadata elements its `load`s read (`St.metaReads`), quiet or not, as an inline expression's
+evaluation does; in the evaluation of another lazy `let` they become that `let`'s. -/
 def forceLazy (loc : Loc) (x : String) (w : Nat) (lz : Lazy) : M Val := do
   let c ← read
+  unless lz.metaReads.isEmpty do
+    modify fun s =>
+      let add (m : Std.HashMap (Nat × Int) Loc) (r : (Nat × Int) × Loc) :=
+        if m.contains r.1 then m else m.insert r.1 r.2
+      { s with metaReads := lz.metaReads.foldl add s.metaReads }
   match lz.result with
   | .error err =>
     let keep (e : TEvent) : Bool := !c.quiet || !(e.ev matches .overflow ..)
@@ -1834,12 +1844,16 @@ def execStmt : Stmt → M Unit
     if lazy then
       -- KIR change 42: evaluated here, with the values its variables have here, but its events
       -- and failure wait for the first read of `x` (forceLazy): nothing happens here
-      let n := (← get).trace.size
+      let st0 ← get
+      let n := st0.trace.size
       let r ← tryCatch (Except.ok <$> withReader (fun c => { c with spec := true }) (evalExpr loc e))
         fun err => pure (Except.error err)
-      modify fun s => { s with trace := s.trace.extract 0 n, env := s.env.erase x,
-                               poison := s.poison.erase x,
-                               lazy := s.lazy.insert x ⟨r, s.trace.extract n s.trace.size⟩ }
+      -- (KIR change 41: the metadata reads of its loads wait for the read too)
+      modify fun s =>
+        let reads := s.metaReads.toArray.filter fun (k, _) => !st0.metaReads.contains k
+        { s with trace := s.trace.extract 0 n, env := s.env.erase x, poison := s.poison.erase x,
+                 metaReads := st0.metaReads,
+                 lazy := s.lazy.insert x ⟨r, s.trace.extract n s.trace.size, reads⟩ }
     -- KIR change 23: in a witness KIR a value made from one the run does not fix has none
     -- either; the role stops only where such a value is used (a condition, an event)
     else if (← read).host.kernel.witness then

@@ -535,7 +535,9 @@ follow items 1 to 3, 6 and 8.
 42. **Lazy lets.** A `let` may carry `"lazy": true`: nothing happens at the `let`; the first
     read of `var` evaluates `expr` with the values its variables had at the `let`, and its
     events (an `addr` wrap) and failures (a metadata load out of bounds, a division by zero, a
-    poisoned value) happen at that read, with the `let`'s loc; later reads see its value. A
+    poisoned value) happen at that read, with the `let`'s loc; later reads see its value. So
+    do the elements of `metadata_written` tensors its loads read (change 41): they count from
+    every read, one where no lane of the access runs included, as an inline expression's. A
     lazy `let` never read has no effect, so a read behaves as the expression inlined there.
     A memory access is an event of its own and does not move: the PTX translation's `gload`
     of a metadata load stays at the instruction, whether or not its value is read. The PTX

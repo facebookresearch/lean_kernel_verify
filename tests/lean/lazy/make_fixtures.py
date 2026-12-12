@@ -117,6 +117,53 @@ FIX = {
 }  # fmt: skip
 
 
+# KIR change 41 meets 42: the elements of a `metadata_written` tensor a lazy let's loads read
+# count only where its variable is read (each mode stores out[1] and writes m[0], which the
+# load reads, so a read of it stops the input at the KIR change 41 limit), as with the load
+# inlined where it is read (the _inline twin): 0, never read; 1, read; 2, read by an access no
+# lane runs only (inline, that load is evaluated too); 3, read only in the evaluation of another
+# lazy let never read; 4, read through that other lazy let.
+def meta_m(i):
+    return {"e": "load", "tensor": "m", "index": [i], "w": 32}
+
+
+def meta_modes(inline: bool) -> list:
+    a = meta_m(c(0)) if inline else var("a")
+    a1 = b("add", a, c(1))
+    off = {"t": "full", "v": 0, "shape": [1], "w": 32}
+    write_m = ev("gstore", "lzm.py:9", tensor="m", offsets=off, mask=None)
+    lets = [] if inline else [let("a", meta_m(c(0)), "lzm.py:1", True)]
+    nested = [] if inline else [let("a1", a1, "lzm.py:2", True)]
+    none = {"t": "splat", "a": c(0, 1), "shape": [1], "w": 1}
+    return [
+        lets + [store(c(1), "lzm.py:3"), write_m],
+        lets + [store(a1, "lzm.py:4"), write_m],
+        lets + [ev("gstore", "lzm.py:5", tensor="out", offsets=splat(a1), mask=none),
+                store(c(1), "lzm.py:6"), write_m],
+        lets + nested + [store(c(1), "lzm.py:7"), write_m],
+        lets + nested + [store(a1 if inline else var("a1"), "lzm.py:8"), write_m],
+    ]  # fmt: skip
+
+
+def meta_kir(name: str, inline: bool) -> dict:
+    body = [
+        if_(mode_is(k), m, [], f"lzm.py:{k}") for k, m in enumerate(meta_modes(inline))
+    ]
+    m = {**tensor("m", 4, True, "workspace"), "metadata_written": True}
+    ins = [{"name": n, "params": {"MODE": k, "K": 0}, "metadata": {"m": [0, 0, 0, 0]},
+            "intended_writes": {"out": [[1, 2]]}}
+           for k, n in enumerate(["unread", "read", "quiet_read", "nested_unread", "nested_read"])]  # fmt: skip
+    return {"kir_version": 1, "kernel": name, "source": f"tests/lean/lazy/{name}", "ir": "ptx",
+            "grid": [c(1), c(1), c(1)],
+            "params": [{"name": "MODE", "type": "i32"}, {"name": "K", "type": "i32"}],
+            "tensors": [m, tensor("out", 16, False, "output")], "barriers": [],
+            "roles": [role("w", 1, body)], "case": {"name": name, "inputs": ins}}  # fmt: skip
+
+
+FIX["lazy_meta_written"] = meta_kir("lazy_meta_written", False)
+FIX["lazy_meta_written_inline"] = meta_kir("lazy_meta_written_inline", True)
+
+
 def fixtures() -> dict:
     return FIX
 
