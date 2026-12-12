@@ -32,7 +32,8 @@ executing lane; stores (tensor and bulk) once per distinct (descriptor or global
 coordinates, shared address, bulk size) among a warp's executing lanes, the cache policy
 not part of it. Each compiler version must also be one the op table names as
 validated (tma.ISSUE_PTXAS), so a toolchain bump fails here first, and the GPU's target
-one it admits (tma.ISSUE_TARGETS: sm_100 and sm_103, measured on a GB200 and a GB300).
+one it admits for that compiler (tma.issue_targets: tma.ISSUE_TARGETS, sm_100 and sm_103,
+measured on a GB200 and a GB300, or the compiler's tma.ISSUE_ONLY entry).
 """
 
 import ctypes as C
@@ -358,8 +359,9 @@ class TmaIssueTest(unittest.TestCase):
                 finally:
                     self.cu.cu.cuModuleUnload(mod)
                 self.assertIn(  # measured here: the gate may admit the target
-                    self.cu.target.removesuffix("a"), tma.ISSUE_TARGETS,
-                    "the rules hold on this target: add it to tma.ISSUE_TARGETS",
+                    self.cu.target.removesuffix("a"), tma.issue_targets(ver),
+                    "the rules hold on this target: add it to tma.ISSUE_TARGETS (or to "
+                    "the compiler's tma.ISSUE_ONLY entry)",
                 )  # fmt: skip
 
     def _counts(self, mod):

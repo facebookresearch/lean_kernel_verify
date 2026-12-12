@@ -232,8 +232,8 @@ out-of-bounds fill included, completing on the mbarrier.
 a warp may execute is issued the way ptxas lowers it, measured on sm_100a and sm_103a
 hardware (a GB200, a GB300) for every compiler the families use
 (`tests/ptx/test_gpu_tma_issue.py`: 12.8.93, sm_100a only, 12.9.83 = CuTe DSL 4.4.2's
-embedded compiler, 13.0.88, 13.3.27 = DSL 4.6.1's, 13.3.33 = Triton's ptxas), which all
-issue them alike on both:
+embedded compiler, 13.0.88, 13.3.27 = DSL 4.6.1's, 13.3.33 = Triton's ptxas, 13.4.92 =
+CUDA 13.4's), which all issue them alike where measured:
 
 * TMA load and bulk g2s: once per executing lane, with that lane's operands, also where
   the lanes' operands are equal (an elect loop issues each lane's copy); the lanes'
@@ -248,8 +248,10 @@ The L2 cache-policy operand is never part of a key. Gates: such a copy is transl
 if the variant's compiler is in `tma.ISSUE_PTXAS` (CuTe: the version its cubin's
 `.note.nv.tkinfo` records; TLX: the `ptxas --version` the dump records in each
 LaunchRecord, refused for a dump without it) and the PTX target in `tma.ISSUE_TARGETS`
-(sm_100 and sm_103, measured on a GB200 and a GB300), else it is refused: another
-compiler, or the same one on another target, may lower it otherwise. A new compiler
+(sm_100 and sm_103, measured on a GB200 and a GB300), or, for a compiler measured on
+some of them only, in its `tma.ISSUE_ONLY` entry (none: 13.4.92 was measured on both), else
+it is refused:
+another compiler, or the same one on another target, may lower it otherwise. A new compiler
 release needs that test run and its version added. The mbarrier of a multi-lane load must be the same for every lane. Not measured,
 so translated only where at most one lane of each warp executes them: multicast and
 cta_group::2 TMA loads and shared::cluster bulk copies and reduces.

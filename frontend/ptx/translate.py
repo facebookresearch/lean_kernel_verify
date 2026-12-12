@@ -70,8 +70,9 @@ Policy (a dict; `policy()` fills the family defaults):
                     its .note.nv.tkinfo, tma.tkinfo_version); unset, the LaunchRecords'
                     "ptxas" (TTGIR: `ptxas --version` at dump time). A TMA or bulk copy
                     several lanes of a warp may execute is translated only if it is in
-                    tma.ISSUE_PTXAS and the PTX .target in tma.ISSUE_TARGETS, else
-                    refused (tma.py, "Issuing threads")
+                    tma.ISSUE_PTXAS and the PTX .target in tma.ISSUE_TARGETS (or the
+                    compiler's tma.ISSUE_ONLY entry), else refused (tma.py, "Issuing
+                    threads")
     blocks          {descriptor: block} (TTGIR: a host descriptor's !tt.tensordesc block,
                     KIR order): its KIR box; Triton cuts a block into hardware boxes
                     (the record's), one message each, which tma.py merges into one event

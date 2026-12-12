@@ -129,7 +129,8 @@ Such an instruction is refused (gap) unless the variant's compiler (policy `ptxa
 the V-string of its cubin's .note.nv.tkinfo, tkinfo_version; TTGIR the `ptxas --version`
 one frontend/ttgir/dump.py records in each LaunchRecord) is in ISSUE_PTXAS: another
 ptxas may lower it otherwise; and its target (policy `target`, the PTX .target) in
-ISSUE_TARGETS (sm_100, sm_103).
+ISSUE_TARGETS (sm_100, sm_103), or for a compiler measured on some targets only, in its
+ISSUE_ONLY entry (issue_targets).
 Scope is one warp (the ptxas loops are per warp); the mbarrier of a load must be the
 same for every lane, and a load one thread issues may have lane-dependent operands. Not
 measured: multicast and cta_group::2 TMA loads and shared::cluster bulk copies, translated
@@ -172,11 +173,24 @@ CLOSE_ALL = frozenset({"stmatrix", "cp.async", "bulk.load", "bulk.cluster", "st.
                        "mbarrier"})  # fmt: skip
 # The compilers whose TMA / bulk issuing (module doc) was measured on hardware: CuTe DSL
 # 4.4.2's embedded nvPTXCompiler, DSL 4.6.1's, Triton's ptxas-blackwell (CUDA 13.3), CUDA
-# 13.0 and 12.8 ptxas (12.8 on sm_100a only: it cannot target sm_103a).
-ISSUE_PTXAS = frozenset({"12.9.83", "13.3.27", "13.3.33", "13.0.88", "12.8.93"})
+# 13.4, 13.0 and 12.8 ptxas (12.8 on sm_100a only: it cannot target sm_103a).
+ISSUE_PTXAS = frozenset(
+    {"12.9.83", "13.3.27", "13.3.33", "13.4.92", "13.0.88", "12.8.93"}
+)
 # ... and the targets it was measured on: GB200 (sm_100a) and GB300 (sm_103a), the same
-# counts for every compiler that targets both.
+# counts for every compiler that targets both ...
 ISSUE_TARGETS = frozenset({"sm_100", "sm_103"})
+# ... but for a compiler measured on some of them only, those (none: 13.4.92 was measured
+# on both, a GB300 and a GB200).
+ISSUE_ONLY: dict[str, frozenset] = {}
+
+
+def issue_targets(ptxas: str | None) -> frozenset:
+    """The targets on which the TMA / bulk issuing of compiler `ptxas` (one of
+    ISSUE_PTXAS) was measured."""
+    return ISSUE_ONLY.get(ptxas or "", ISSUE_TARGETS)
+
+
 # The packed sub-byte CUtensorMap formats, as measured on GB200 and GB300 (driver 13000:
 # tests/ptx/test_gpu_tma_subbyte.py) -> (the multiple of the format's elements a dim-0 TMA
 # coordinate must be, the TMA kinds through such a descriptor). Any other coordinate or
@@ -794,12 +808,16 @@ class Tma:
         issuing was measured (module doc)."""
         if _one_lane_per_warp(tr):
             return False
-        if self.ptxas not in ISSUE_PTXAS or self.target not in ISSUE_TARGETS:
+        if self.ptxas not in ISSUE_PTXAS or self.target not in issue_targets(
+            self.ptxas
+        ):
+            only = "".join(f"ptxas {v} on {', '.join(sorted(t))} only; "
+                           for v, t in sorted(ISSUE_ONLY.items()))  # fmt: skip
             tr.fail(i, f"{what} that several lanes of a warp may execute, compiled by ptxas "
                        f"{self.ptxas or '(version unknown)'} for {self.target}: its issuing is "
                        f"measured for ptxas {', '.join(sorted(ISSUE_PTXAS))} on "
-                       f"{', '.join(sorted(ISSUE_TARGETS))} only (tma.ISSUE_PTXAS, "
-                       "tma.ISSUE_TARGETS)")  # fmt: skip
+                       f"{', '.join(sorted(ISSUE_TARGETS))} only ({only}tma.ISSUE_PTXAS, "
+                       "tma.ISSUE_TARGETS, tma.ISSUE_ONLY)")  # fmt: skip
         return True
 
     def _waterfall(self, tr: Translator, i, key: list, emit) -> None:

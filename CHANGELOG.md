@@ -1260,3 +1260,8 @@ First public release.
   tensor for a negative offset; its value is data. Before, every sub-element access was
   refused (a host's byte-wise copy of an int32 tensor); a sub-element store, atomic or copy
   still is (`tests/ptx/test_mem.py` `test_sub_element_loads`).
+- PTX translation: a TMA or bulk copy several lanes of a warp may execute is translated for
+  CUDA 13.4's ptxas (13.4.92), whose issuing `tests/ptx/test_gpu_tma_issue.py` measured on a
+  GB300 (sm_103a) and a GB200 (sm_100a); `tma.ISSUE_ONLY` names the targets of a compiler
+  measured on some targets only (none now) (`tests/ptx/test_tma.py`
+  `test_unvalidated_target_refused`).

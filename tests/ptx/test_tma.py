@@ -1460,7 +1460,35 @@ class Gate(unittest.TestCase):
             self.assertEqual(f.refusals == [], ok)
             if not ok:
                 self.assertIn("for sm_120", f.refusals[0]["msg"])
-                self.assertIn("tma.ISSUE_TARGETS", f.refusals[0]["msg"])
+                # no tma.ISSUE_ONLY entry: the list of the gates follows directly
+                self.assertIn(" only (tma.ISSUE_PTXAS, tma.ISSUE_TARGETS, tma.ISSUE_ONLY)",
+                              f.refusals[0]["msg"])  # fmt: skip
+        # CUDA 13.4's ptxas, measured on a GB300 and a GB200: both targets; a compiler
+        # measured on some targets only (a tma.ISSUE_ONLY entry, none now) is refused on the
+        # others
+        pol = T.policy("cute", src_root=SRC, params=T.param_table(recs, "cute", None, []),
+                       tensors={n: {"elem_bytes": b} for n, b in TWO_T.items()},
+                       ptxas="13.4.92")  # fmt: skip
+        self.assertEqual(tma.issue_targets("13.4.92"), frozenset({"sm_100", "sm_103"}))
+        for only, cases in (({}, (("sm_100a", True), ("sm_103a", True))),
+                            ({"13.4.92": frozenset({"sm_103"})}, (("sm_100a", False), ("sm_103a", True)))):  # fmt: skip
+            saved, tma.ISSUE_ONLY = tma.ISSUE_ONLY, only
+            try:
+                for target, ok in cases:
+                    f = T.translate(
+                        kernel(body, TWO, 32).replace("sm_100a", target), "k", recs, pol
+                    )
+                    self.assertEqual(f.refusals == [], ok, (only, target))
+                    if not ok:
+                        self.assertIn(
+                            "compiled by ptxas 13.4.92 for sm_100", f.refusals[0]["msg"]
+                        )
+                        self.assertIn(
+                            "(ptxas 13.4.92 on sm_103 only; tma.ISSUE_PTXAS, ",
+                            f.refusals[0]["msg"],
+                        )
+            finally:
+                tma.ISSUE_ONLY = saved
 
     def test_tkinfo_version(self):
         note = b"\x06\0\0\0\x30\0\0\0\xe8\x03\0\0NVIDIA\0\0ptxas | release 12.9, V12.9.83 | -O 3"
