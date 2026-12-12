@@ -253,8 +253,8 @@ def pairSearches (r : Run) (sh : Shared) (ss : List SpecId) : Except String (Arr
     let mut n := 0
     for (C, ps) in cps do
       let ref := tmemPairsRef C (TmemReuse.cols r)
-      if ps != ref then
-        throw s!"TmemReuse.pairs in cluster {pidStr C.pid}: {pairsDiff ps ref}"
+      if ps.toArray != ref then
+        throw s!"TmemReuse.pairs in cluster {pidStr C.pid}: {pairsDiff ps.toArray ref}"
       n := n + ps.size
     out := out.push s!"TmemReuse.pairs ({cps.size} cluster(s), {n} pair(s))"
   if ss.contains .storeReuse then

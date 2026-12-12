@@ -359,18 +359,26 @@ def locAt (roles : Array RoleTrace) (r p : Nat) : Loc := ((roles[r]?.bind (·.ev
 def ctxName (h : Host) (pid : Nat × Nat × Nat) : String :=
   if h.csize ≤ 1 then s!"cta {pidStr pid}" else s!"cluster {pidStr pid}"
 
-/-- One line per distinct `key i j` of the pairs of `ps` of kind `k`: `line i j e` of the first,
-`e` the number of the others. -/
-def groupPairs {κ : Type} [BEq κ] (ps : Array (Nat × Nat × κ)) (k : κ) (key : Nat → Nat → Loc × Loc)
+/-- One line per distinct `key i j` of the pairs `(i, j)` that `pick` takes from `xs`: `line i j e`
+of the first, `e` the number of the others. -/
+def groupPairsWith {α : Type} (xs : Array α) (pick : α → Option (Nat × Nat)) (key : Nat → Nat → Loc × Loc)
     (line : Nat → Nat → Nat → Issue) : Array Issue := Id.run do
-  let mut keys : Array (Loc × Loc × Nat × Nat × Nat) := #[]  -- (loc, loc, first pair i j, extra)
-  for (i, j, k') in ps do
-    if k' == k then
-      let (x, y) := key i j
-      match keys.findIdx? fun (x', y', _, _, _) => x' == x && y' == y with
-      | some t => keys := keys.modify t fun (x', y', i', j', e) => (x', y', i', j', e + 1)
-      | none => keys := keys.push (x, y, i, j, 0)
-  return keys.map fun (_, _, i, j, e) => line i j e
+  let mut keys : Array (Nat × Nat × Nat) := #[]  -- (first pair i j, extra), by first occurrence
+  let mut at_ : Std.HashMap (Loc × Loc) Nat := {}  -- each key's index in `keys`
+  for x in xs do
+    if let some (i, j) := pick x then
+      let xy := key i j
+      match at_[xy]? with
+      | some t => keys := keys.modify t fun (i', j', e) => (i', j', e + 1)
+      | none =>
+        at_ := at_.insert xy keys.size
+        keys := keys.push (i, j, 0)
+  return keys.map fun (i, j, e) => line i j e
+
+/-- `groupPairsWith` of the pairs of `ps` of kind `k`. -/
+def groupPairs {κ : Type} [BEq κ] (ps : Array (Nat × Nat × κ)) (k : κ) (key : Nat → Nat → Loc × Loc)
+    (line : Nat → Nat → Nat → Issue) : Array Issue :=
+  groupPairsWith ps (fun (i, j, k') => if k' == k then some (i, j) else none) key line
 
 /-- The ids of the named slots used with two counts that are not exact (`exact`: per slot,
 `NamedSlot.exact`): they order nothing. -/
@@ -602,6 +610,32 @@ inductive PairKind where
   | maybe
   deriving BEq, Inhabited
 
+def PairKind.code : PairKind → Nat
+  | .fail => 0 | .lockOnly => 1 | .sameRole => 2 | .crossWarp => 3 | .blocked => 4 | .maybe => 5
+
+def PairKind.ofCode : Nat → PairKind
+  | 0 => .fail | 1 => .lockOnly | 2 => .sameRole | 3 => .crossWarp | 4 => .blocked | _ => .maybe
+
+/-- Classified pairs `(i, j, kind)` packed one per `Nat`, `(i x base + j) x 8 + kind.code` with
+every index below `base`: below 2^63 (for fewer than 2^29 accesses) a packed pair is a scalar,
+where a triple would be three heap objects (a CTA can have tens of millions of pairs). -/
+structure Pairs where
+  base : Nat
+  data : Array Nat
+  deriving Inhabited
+
+def Pairs.size (ps : Pairs) : Nat := ps.data.size
+
+def Pairs.kindAt (p : Nat) : PairKind := PairKind.ofCode (p % 8)
+
+def Pairs.decode (ps : Pairs) (p : Nat) : Nat × Nat × PairKind :=
+  (p / 8 / ps.base, p / 8 % ps.base, Pairs.kindAt p)
+
+def Pairs.toArray (ps : Pairs) : Array (Nat × Nat × PairKind) := ps.data.map ps.decode
+
+/-- The pairs of kind `k`. -/
+def Pairs.count (ps : Pairs) (k : PairKind) : Nat := ps.data.foldl (fun n p => if p % 8 == k.code then n + 1 else n) 0
+
 /-- `a` follows its role's first wait the ledger finds blocked (`P1Cta.firstBlocked`). -/
 def P1Cta.afterBlocked (C : P1Cta) (a : Access) : Bool := a.pos > C.firstBlocked[a.role]!
 
@@ -648,11 +682,13 @@ later access b:
   prefix: those whose `done` lies before the role's last bar.sync before b.
 So only the accesses between the two bounds (binary search) are tried; a run of b's own warp's
 ld/st, which the ISA pipelines with b's ld/st, is skipped. -/
-def pairs (C : P1Cta) (cols : Nat) : Array (Nat × Nat × PairKind) := Id.run do
+def pairs (C : P1Cta) (cols : Nat) : Pairs := Id.run do
   let nb := max 1 ((cols + 31) / 32)
-  -- per column group: its accesses (ascending index) and their runs (role, warp, kind)
+  -- per column group: its accesses (ascending index) and their runs (role, warp, kind, CTAs): a
+  -- run's accesses share a CTA with an access exactly when its CTAs do, so the search skips the
+  -- runs of other CTAs (a run's window is its part of the window of its role, warp and kind)
   let mut all : Array (Array Nat) := Array.replicate nb #[]
-  let mut keys : Array (Array (Nat × Int × Nat)) := Array.replicate nb #[]
+  let mut keys : Array (Array (Nat × Int × Nat × Array Nat)) := Array.replicate nb #[]
   let mut runs : Array (Array (Array Nat)) := Array.replicate nb #[]
   for (a, i) in C.accesses.zipIdx do
     let mut gs : Array Nat := #[]
@@ -661,7 +697,7 @@ def pairs (C : P1Cta) (cols : Nat) : Array (Nat × Nat × PairKind) := Id.run do
         if !gs.contains g then gs := gs.push g
     -- an "arm" access completes at its arm's wait, earlier than a plain one before it may:
     -- runs of their own keep `done` monotone in a run (the searches below rely on it)
-    let key := (a.role, a.warp, a.kind + (if a.arm then 4 else 0))
+    let key := (a.role, a.warp, a.kind + (if a.arm then 4 else 0), a.ctas)
     for g in gs do
       all := all.modify g (·.push i)
       match keys[g]!.findIdx? (· == key) with
@@ -670,7 +706,10 @@ def pairs (C : P1Cta) (cols : Nat) : Array (Nat × Nat × PairKind) := Id.run do
         keys := keys.modify g (·.push key)
         runs := runs.modify g (·.push #[i])
   let H := C.sound
-  let mut out : Array (Nat × Nat × Nat × PairKind) := #[]
+  -- each pair as `((g x B + i) x B + j) x 8 + kind`: sorted, by group, then i, then j
+  let B := max 1 C.accesses.size
+  let pack (g i j : Nat) (k : PairKind) : Nat := ((g * B + i) * B + j) * 8 + k.code
+  let mut out : Array Nat := #[]
   for g in [0:nb] do
     for j in all[g]! do
       let b := C.accesses[j]!
@@ -678,8 +717,8 @@ def pairs (C : P1Cta) (cols : Nat) : Array (Nat × Nat × PairKind) := Id.run do
       let ss := C.syncs[b.role]!
       let k := searchFirst ss (· ≥ b.pos)
       let lastSync := if k == 0 then none else ss[k - 1]?
-      for ((r, w, kind), run) in keys[g]!.zip runs[g]! do
-        if r > b.role then continue
+      for ((r, w, kind, cs), run) in keys[g]!.zip runs[g]! do
+        if r > b.role || !cs.any (b.ctas.contains ·) then continue
         if r < b.role then
           -- across roles: neither completes before the other is issued under `sound`
           let lo := searchFirst run fun i => !completes C.accesses[i]! H[j]!
@@ -690,9 +729,9 @@ def pairs (C : P1Cta) (cols : Nat) : Array (Nat × Nat × PairKind) := Id.run do
             if a.shareCta b && firstConflict nb a b (fun _ _ => false) == some g then
               let ord (H : Array Hb) := completes a H[j]! || completes b H[i]!
               let ordAny := completesAny a C.lock.get[j]! || completesAny b C.lock.get[i]!
-              out := out.push (g, i, j, if ord C.lock.get then .lockOnly
+              out := out.push (pack g i j (if ord C.lock.get then .lockOnly
                 else if C.afterBlocked a || C.afterBlocked b then .blocked
-                else if a.maybe || b.maybe || ordAny then .maybe else .fail)
+                else if a.maybe || b.maybe || ordAny then .maybe else .fail))
         else
           -- one role: a issued before b
           let hi := searchFirst run (· ≥ j)
@@ -706,17 +745,16 @@ def pairs (C : P1Cta) (cols : Nat) : Array (Nat × Nat × PairKind) := Id.run do
               let i := run[u]!
               let a := C.accesses[i]!
               if a.shareCta b && firstConflict nb a b (fun _ _ => false) == some g then
-                out := out.push (g, i, j, .crossWarp)
+                out := out.push (pack g i j .crossWarp)
           else
             let lo := searchFirst run fun i => !completes C.accesses[i]! H[j]!
             for u in [lo:hi] do
               let i := run[u]!
               let a := C.accesses[i]!
               if a.shareCta b && firstConflict nb a b (pipelined a · b ·) == some g then
-                out := out.push (g, i, j, .sameRole)
-  let lt (x y : Nat × Nat × Nat × PairKind) : Bool :=
-    x.1 < y.1 || (x.1 == y.1 && (x.2.1 < y.2.1 || (x.2.1 == y.2.1 && x.2.2.1 < y.2.2.1)))
-  return (out.qsort lt).map fun (_, i, j, k) => (i, j, k)
+                out := out.push (pack g i j .sameRole)
+  -- a pair is found once (in its first conflicting group): the packed values are distinct
+  return { base := B, data := (out.qsort (· < ·)).map (· % (B * B * 8)) }
 
 /-! ## Decision -/
 
@@ -731,9 +769,9 @@ def Access.inQuarter (a : Access) : Bool :=
   a.async || a.rects.all fun r => 32 * (a.warp % 4) ≤ r.l0 && r.l1 ≤ 32 * (a.warp % 4) + 32
 
 /-- Every access is in range and no pair of `ps` (`pairs C cols`) is F1, U1 or U2. -/
-def ctaOkWith (cols : Nat) (C : P1Cta) (ps : Array (Nat × Nat × PairKind)) : Bool :=
+def ctaOkWith (cols : Nat) (C : P1Cta) (ps : Pairs) : Bool :=
   C.accesses.all (fun a => a.inRange cols && a.inQuarter) &&
-    ps.all fun (_, _, k) => k != .fail && k != .lockOnly && k != .blocked && k != .maybe
+    ps.data.all fun p => let k := Pairs.kindAt p; k != .fail && k != .lockOnly && k != .blocked && k != .maybe
 
 /-- Every access is in range and every conflicting cross-role pair is ordered under `sound`. -/
 def ctaOk (cols : Nat) (C : P1Cta) : Bool := ctaOkWith cols C (pairs C cols)
@@ -752,11 +790,11 @@ instance (r : Run) : Decidable (Holds r) := by unfold Holds; infer_instance
 
 /-- Every CTA with its conflicting pairs, the CTAs in parallel; the decision and the report
 (`analyzeWith`) share them (`holdsB_eq`). -/
-def withPairs (cols : Nat) (Cs : Array P1Cta) : Array (P1Cta × Array (Nat × Nat × PairKind)) :=
+def withPairs (cols : Nat) (Cs : Array P1Cta) : Array (P1Cta × Pairs) :=
   parMap (fun C => (C, pairs C cols)) Cs
 
 /-- `decide (∀ c ∈ Cs, ctaOk cols c = true)` from `withPairs cols Cs` (`holdsB_eq`). -/
-def holdsB (cols : Nat) (cps : Array (P1Cta × Array (Nat × Nat × PairKind))) : Bool :=
+def holdsB (cols : Nat) (cps : Array (P1Cta × Pairs)) : Bool :=
   cps.all fun (C, ps) => ctaOkWith cols C ps
 
 theorem holdsB_eq (cols : Nat) (Cs : Array P1Cta) :
@@ -817,8 +855,8 @@ def pairIssue (h : Host) (C : P1Cta) (i j : Nat) (k : PairKind) (extra : Nat) : 
   { loc := p.loc, context := ctx h C a b, msg := msg ++ more }
 
 /-- Pairs of kind `k`, one line per distinct (line, partner line) with a count. -/
-def pairIssues (h : Host) (C : P1Cta) (ps : Array (Nat × Nat × PairKind)) (k : PairKind) : Array Issue :=
-  groupPairs ps k (fun i j =>
+def pairIssues (h : Host) (C : P1Cta) (ps : Pairs) (k : PairKind) : Array Issue :=
+  groupPairsWith ps.data (fun p => if p % 8 == k.code then some (p / 8 / ps.base, p / 8 % ps.base) else none) (fun i j =>
       let a := C.accesses[i]!
       let b := C.accesses[j]!
       if a.loc ≤ b.loc then (a.loc, b.loc) else (b.loc, a.loc))
@@ -867,7 +905,7 @@ def analyze (r : Run) (Ls : Ledgers) : P1Out :=
 where
   /-- `analyze` from the CTAs with their conflicting pairs (`withPairs`, shared with the
   decision). -/
-  analyzeWith (r : Run) (cps : Array (P1Cta × Array (Nat × Nat × PairKind))) : P1Out := Id.run do
+  analyzeWith (r : Run) (cps : Array (P1Cta × Pairs)) : P1Out := Id.run do
   let h := r.host
   let mut issues : Array Issue := #[]
   let mut certain := false
@@ -894,9 +932,9 @@ where
     undec := undec ++ mranges ++ pairIssues h C ps .lockOnly ++ pairIssues h C ps .blocked ++
       pairIssues h C ps .maybe
     nmaybe := nmaybe + mranges.size
-    nlock := nlock + (ps.filter (·.2.2 == .lockOnly)).size
-    nafter := nafter + (ps.filter (·.2.2 == .blocked)).size
-    nmaybe := nmaybe + (ps.filter (·.2.2 == .maybe)).size
+    nlock := nlock + ps.count .lockOnly
+    nafter := nafter + ps.count .blocked
+    nmaybe := nmaybe + ps.count .maybe
     notes := notes ++ pairIssues h C ps .sameRole ++ pairIssues h C ps .crossWarp ++ blockedNote h C.pid C.blocked "P1-1"
     nacc := nacc + C.accesses.size
     npairs := npairs + ps.size

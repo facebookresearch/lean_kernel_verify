@@ -132,7 +132,7 @@ structure Shared where
   named : Thunk NamedBarriers.Out
   /-- The P1 CTAs (P1-1) and contexts (P1-2) with their conflicting pairs (P1-2: and the
   tensormap pairs of two clusters). -/
-  tmem : Thunk (Array (TmemReuse.P1Cta × Array (Nat × Nat × TmemReuse.PairKind)))
+  tmem : Thunk (Array (TmemReuse.P1Cta × TmemReuse.Pairs))
   store : Thunk StoreReuse.ClusterPairs
   /-- The P1-3 contexts with their conflicting pairs. -/
   proxy : Thunk ProxyFence.ClusterPairs
