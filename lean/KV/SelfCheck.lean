@@ -431,6 +431,15 @@ def run (k : Kernel) (i : Input) (ss : List SpecId := SpecId.all) : IO Unit := d
         say s!"DIFF {s.label} result from the shared analyses"
         return
       lines := lines + a.issues.size + a.notes.size
+    -- P0-1's decision in chunks (`Bounds.eventsOkChunks`), which `chunksFor` takes only for a
+    -- trace larger than any fixture's, cut in 2 and 3 chunks against the plain loop
+    if ss.contains .bounds then
+      for c in r.ctas do
+        for t in c.roles do
+          let seq := t.events.all (Bounds.eventOkB r.host)
+          if Bounds.eventsOkChunks r.host t.events 2 != seq || Bounds.eventsOkChunks r.host t.events 3 != seq then
+            say s!"DIFF P0-1's chunked decision in CTA {pidStr c.pid} role {t.role}"
+            return
     match pairSearches r sh ss with
     | .error e => say s!"DIFF {e}"
     | .ok xs =>

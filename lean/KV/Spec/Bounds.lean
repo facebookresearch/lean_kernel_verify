@@ -128,15 +128,86 @@ theorem eventOkB_iff (h : Host) (e : TEvent) : eventOkB h e = true ↔ EventOk h
 theorem eventOkB_eq (h : Host) (e : TEvent) : eventOkB h e = decide (EventOk h e) := by
   rw [Bool.eq_iff_iff, decide_eq_true_iff]; exact eventOkB_iff h e
 
-/-- `decide (EventsOk r)`, the CTAs checked in parallel, each event by `eventOkB`
+/-- Chunk `i` of `k` covers `j`: every index below `n` lies in the chunk of its quotient by the
+chunk size `(n + k - 1) / k`. -/
+theorem chunk_cover (n k j : Nat) (hk : 1 ≤ k) (hj : j < n) :
+    let sz := (n + k - 1) / k
+    j / sz < k ∧ j / sz * sz ≤ j ∧ j < j / sz * sz + sz := by
+  intro sz
+  have h1 := Nat.div_add_mod (n + k - 1) k
+  have h2 := Nat.mod_lt (n + k - 1) (show k > 0 by omega)
+  have hsz : 0 < sz := by
+    apply Nat.div_pos <;> omega
+  have hksz : n ≤ k * sz := by
+    show n ≤ k * ((n + k - 1) / k)
+    omega
+  have h3 := Nat.div_add_mod j sz
+  have h4 := Nat.mod_lt j hsz
+  have hc : k * sz = sz * k := Nat.mul_comm _ _
+  refine ⟨?_, ?_, ?_⟩
+  · rw [Nat.div_lt_iff_lt_mul hsz]
+    omega
+  · exact Nat.div_mul_le_self j sz
+  · rw [Nat.mul_comm] at h3
+    omega
+
+/-- `es.all (eventOkB h)`, the events cut in `k` chunks checked in parallel tasks where `k > 1`,
+each on a copy of the host of its own (`Host.copy`: tasks that read one tensor table would contend
+for its objects' reference counts) (`eventsOkChunks_eq`). -/
+def eventsOkChunks (h : Host) (es : Array TEvent) (k : Nat) : Bool :=
+  if k ≤ 1 then es.all (eventOkB h) else
+  let sz := (es.size + k - 1) / k
+  (parMap (fun i => let h' := h.copy; es.all (eventOkB h') (i * sz) (i * sz + sz)) (Array.range k)).all id
+
+theorem eventsOkChunks_eq (h : Host) (es : Array TEvent) (k : Nat) :
+    eventsOkChunks h es k = es.all (eventOkB h) := by
+  unfold eventsOkChunks
+  split
+  · rfl
+  · rename_i hk
+    simp only [Host.copy_eq, parMap_eq]
+    rw [Bool.eq_iff_iff, Array.all_map, Array.all_eq_true, Array.all_eq_true]
+    simp only [Array.size_range, Array.getElem_range, Function.comp_def, id]
+    constructor
+    · intro hall j hj
+      obtain ⟨hi, hlo, hhi⟩ := chunk_cover es.size k j (by omega) hj
+      have := hall _ hi
+      rw [Array.all_iff_forall] at this
+      exact this j hj ⟨hlo, hhi⟩
+    · intro hall i _
+      rw [Array.all_iff_forall]
+      intro j hj _
+      exact hall j hj
+
+/-- The work of `eventOkB` on `e`: 1 per event and per lane of a global access's offsets. -/
+def eventWork (e : TEvent) : Nat :=
+  match e.ev with
+  | .gload _ o | .gstore _ o | .gatomic _ o => o.runs.foldl (fun n x => n + x.len) 1
+  | _ => 1
+
+/-- The chunks `eventsOkPar` cuts a role trace's events `es` into: 32 in a CTA that holds at least a
+32nd of the run's events (`dom`; as `ArrayMap.forCluster`: such a CTA, e.g. the one a greedy CLC
+schedule gives almost every tile, would otherwise keep one worker busy long after the others
+finished) where the trace's work (`eventWork`) is at least 2^20, else 1: the per-CTA tasks
+already fill the workers. -/
+def chunksFor (dom : Bool) (es : Array TEvent) : Nat :=
+  if dom && 1048576 ≤ es.foldl (fun n e => n + eventWork e) 0 then 32 else 1
+
+/-- `decide (EventsOk r)`, the CTAs checked in parallel, each event by `eventOkB`, a large role
+trace of a dominant CTA in chunks of their own tasks (`chunksFor`, `eventsOkChunks`)
 (`eventsOkPar_eq`). -/
 def eventsOkPar (r : Run) : Bool :=
-  (parMap (fun c => c.roles.all fun t => t.events.all (eventOkB r.host)) r.ctas).all id
+  let total := r.events
+  (parMap (fun c =>
+      let dom := total ≤ 32 * c.roles.foldl (fun n t => n + t.events.size) 0
+      c.roles.all fun t => eventsOkChunks r.host t.events (chunksFor dom t.events))
+    r.ctas).all id
 
 theorem eventsOkPar_eq (r : Run) : eventsOkPar r = decide (EventsOk r) := by
   rw [Bool.eq_iff_iff, decide_eq_true_iff]
   unfold eventsOkPar EventsOk
-  simp only [parMap_eq, Array.all_map, Array.all_eq_true', Function.comp_def, id, eventOkB_iff]
+  simp only [parMap_eq, eventsOkChunks_eq, Array.all_map, Array.all_eq_true', Function.comp_def, id,
+    eventOkB_iff]
 
 /-- `decide (NoMetaOob r)`, the CTAs checked in parallel (`noMetaOobPar_eq`). -/
 def noMetaOobPar (r : Run) : Bool :=

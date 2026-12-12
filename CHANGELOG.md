@@ -1745,3 +1745,10 @@ First public release.
   36); the roles that put channels run one after another as before (`evalRolesPar`). A run whose
   work is in one cluster or in few CTAs left most threads idle. The traces are the same (the
   self-check compares the run of one pass, `evalAllRef`).
+- P0-1's decision (`Bounds.eventsOkPar`) cuts a role trace of a CTA that holds at least a 32nd of
+  the run's events into 32 chunks checked in parallel tasks, each on a host copy of its own,
+  where the trace's work (an event and each lane of a global access, `eventWork`) is at least
+  2^20 (`chunksFor`, `eventsOkChunks`). With a greedy CLC schedule one CTA runs almost every
+  tile, and its events were checked one after another in a single task. The chunks give the
+  plain loop's result (`eventsOkChunks_eq`), so `eventsOkPar_eq` is proved as before; the
+  self-check compares 2 and 3 chunks with the plain loop on every trace.
