@@ -512,6 +512,9 @@ class Translator:
         self.gated = False  # in a worker's region under the dispatch's gate (run_gated)
         self.work_scopes: list = [{}]  # work fields defined in each open region
         self.work_events = 0
+        # KIR change 36: (the landing's BarrierUse, an asynchronous handoff_put) pairs, whose
+        # put lands on the landing's slot (translate.py copies its bar and idx)
+        self.async_puts: list = []
         self.novalue: dict = {}  # `per` field defined without a value -> its first anchor
         self.slot_facts: dict = {}  # slot variable -> known trailing zeros
         # uniform integer slot variable -> the constant part of its entry value, where every
@@ -1019,7 +1022,7 @@ class Translator:
                 (self.nfresh, len(self.origin), dict(self.slot_iv), self.cur,
                  dict(self.iv_steps), dict(self.iv_affine)),
                 self.gs_bar, len(self.accessed), len(self.aligned_paths),
-                None if self.xs is None else self.xs.copy())  # fmt: skip
+                None if self.xs is None else self.xs.copy(), len(self.async_puts))  # fmt: skip
 
     def restore(self, snap, forget: bool = True) -> None:
         """Back to a snapshot (a loop translated again): the statement lists, bindings,
@@ -1045,11 +1048,13 @@ class Translator:
             na,
             nal,
             xs,
+            nap,
         ) = snap
         del self.accessed[na:]
         del self.aligned_paths[nal:]
         if xs is not None:
             self.xs = xs.copy()
+        del self.async_puts[nap:]
         del self.work_scopes[nw:]
         del self.regions[nr:]
         self.stmts = stmts
@@ -2884,7 +2889,14 @@ class Translator:
                 "when the warp reconverges before it")})  # fmt: skip
 
     def barrier_event(
-        self, ev: str, sym: str, addr, mode: str, lanes: bool = False, **fields
+        self,
+        ev: str,
+        sym: str,
+        addr,
+        mode: str,
+        lanes: bool = False,
+        extra=(),
+        **fields,
     ) -> None:
         """An mbarrier event at byte offset `addr` of shared symbol `sym`; bar/idx are
         resolved once every role is translated (mem.Memory.barriers): the offset's
@@ -2894,7 +2906,10 @@ class Translator:
         thread). `lanes` (mode "thread": a TMA load several lanes of a warp issue, each
         with its own operands, tma.py): a field that varies across the issuing threads,
         and is not one value per warp (split_per_warp splits the role on that first), is
-        each thread's own, in a thread loop (_issue); else it must be uniform."""
+        each thread's own, in a thread loop (_issue); else it must be uniform. `extra`:
+        events each issuing thread emits right after this one, with its own values
+        [(operands, build)] (_issue: `build(values, to_json)` gives the statement), in
+        the same thread loop (an asynchronous handoff put after its landing, change 36)."""
         a = self.uniform(addr)
         if a is None and ev == "bar_init" and not lanes:
             got = self._inits_per_thread(addr)
@@ -2933,7 +2948,7 @@ class Translator:
                 us.append(self.json(u))
             stmt[key] = us if isinstance(v, list) else us[0]
         stmt["loc"] = self.loc()
-        issued = self._issue(stmt, mode, per)
+        issued = self._issue(stmt, mode, per, extra)
         if issued is None:
             return
         if ev == "wait":
@@ -3052,11 +3067,12 @@ class Translator:
             return None
         return c % (1 << w), j
 
-    def _issue(self, stmt: dict, mode: str, per: list):
+    def _issue(self, stmt: dict, mode: str, per: list, extra=()):
         """(uniform condition, statement, issuer count in mode "count") for an event
         issued under the current mask, or None if no thread issues it. `per`
         (barrier_event): fields each issuing thread gives its own values, in a thread
-        loop."""
+        loop; `extra` (barrier_event): events each issuing thread emits after it, in that
+        loop too (one is then made for them)."""
         uni, var = self.split_mask()
         ops = [x for _k, xs, _l in per for x in xs]
         self._check_elected(var, ops)
@@ -3066,7 +3082,9 @@ class Translator:
         if self.k.p1 is not None:  # P1 pass: split by issuing warps (tmem.py)
             self.k.p1.issued(self, stmt["ev"], var, act)
             self.k.p1.every(self, stmt, var, act)  # P1-3: an arrive's `every`
-        if per:
+        if per or extra:
+            if mode != "thread":
+                self.fail(self.cur, f"{stmt['ev']} with events of each issuing thread")
 
             def build(vals, j):
                 it = iter(vals)
@@ -3076,8 +3094,10 @@ class Translator:
                 return stmt
 
             full = act is not None and len(act) == 32 * self.nw
-            item = (E.TRUE if full else var, ops, build, stmt["loc"])
-            return uni, self._thread_loop([item]), None
+            cond = E.TRUE if full else var
+            items = [(cond, ops, build, stmt["loc"])]
+            items += [(cond, o, b, stmt["loc"]) for o, b in extra]
+            return uni, self._thread_loop(items), None
         issuers = None
         if act is None:
             if mode == "once":
@@ -3709,6 +3729,8 @@ class Translator:
         channels (_capture_clobber; `checked`: the caller checked the channels,
         _handoff_store). TMA tensor loads report theirs (tma.py); mbarrier objects are
         checked by their arrays after every role (check_capture_barriers)."""
+        # (an st.async's channels: cluster.async_store, async_handoff)
+        checked = checked or shared_write(mn) == "st.async"
         tracked = self.k.captures is not None or (self.k.handoffs and not checked)
         tracked = tracked or bool(self.k.counters)
         if not tracked:
@@ -3806,7 +3828,9 @@ class Translator:
         """The mask of a handoff put allows it: none, or a condition on the thread index
         alone (no elect symbol, no data or parameter) that holds for some thread of the role
         (a one-lane store, CuTe's `if lane == 0`): some thread stores the value, which
-        _handoff_value / _word_values require to be one for every thread of the role."""
+        _handoff_value / _word_values require to be one for every thread of the role. An
+        asynchronous put (async_handoff) carries each issuing thread's own values into its
+        own destination CTA instead, which no other issuing thread names (_distinct_ctas)."""
         if E.is_const(self.mask, 1):
             return True
         if _has_elect(self.mask) or not all(
@@ -3847,6 +3871,86 @@ class Translator:
                 return None
             out = v
         return out
+
+    def async_handoff(self, i, a, cta) -> list:
+        """An st.async (cluster.async_store) of a 32-bit word or a vector of them at shared
+        address `a` of the CTA of rank `cta` (frontend_ptx.md, "Handoffs", KIR change
+        36). Every translation records its bytes as a channel
+        candidate of this role (Kernel.handoff_cands; a vector's as a ring of its words,
+        Kernel.handoff_rings) if each issuing thread puts one value of the model per word,
+        at an offset the same in every thread, under a mask on the thread index alone
+        (_put_mask): each thread puts its words into its own destination CTA, a constant no
+        other issuing thread names (_distinct_ctas). In the
+        translation with channels, such a store of exactly a channel's bytes by its putter
+        gives the events [(operands, build)] the store's landing (barrier_event `extra`)
+        adds to its thread loop: one asynchronous `handoff_put` per word, with the thread's
+        `cta` and values (a ring's word w as element w), whose `bar` and `idx` are its
+        landing's (translate.py, from Translator.async_puts); any other st.async that may
+        touch a channel is a shared write of the role (_handoff_clobber: refused where it
+        may). Returns [] when it puts no channel."""
+        from .mem import peel
+
+        t = i.opcode.rsplit(".", 1)[-1]
+        src = i.operands[1] if len(i.operands) == 3 else None
+        elems = (src[1] if src[0] == "vec" else [src]) if src is not None else []
+        p = None if isinstance(a, Data) else peel(a)
+        rows = None  # (a red.async reduces: no put)
+        if p is not None and p[0][2][:3] in ("%s:", "%S:"):
+            u = self.uniform(E.resize(p[1], 32, False))
+            if i.opcode.startswith("st.") and re.fullmatch(r"[bsu]32", t) and elems \
+                    and u is not None and E.is_const(u):  # fmt: skip
+                rows = (self._region(p[0][2][3:]), u[2], u[2] + 4 * len(elems))
+        vals = None
+        if rows is not None and self._put_mask() and self._distinct_ctas(cta):
+            vals = [self.operand_value(op, 32) for op in elems]
+            if any(v is None or isinstance(v, Data) or _has_elect(v) for v in vals):
+                vals = None
+        if vals is not None:
+            self.k.handoff_cands.setdefault(rows, set()).add(self.hname)
+            if len(vals) > 1:
+                self.k.handoff_rings.add(rows)
+        if not self.k.handoffs:
+            return []
+        for name, (region, lo, hi, putter, n) in self.k.handoffs.items():
+            if vals is not None and rows == (region, lo, hi) and putter == self.hname \
+                    and bool(n) == (len(vals) > 1):  # fmt: skip
+                return [self._async_put_item(name, w if n else None, cta, v, self.loc())
+                        for w, v in enumerate(vals)]  # fmt: skip
+        self._handoff_clobber(i, self._handoff_footprint(a, write_bytes(i.opcode)))
+        return []
+
+    def _distinct_ctas(self, cta) -> bool:
+        """The threads that issue the current instruction (under the mask, known from the
+        thread index) each name another destination CTA, a constant: no two threads' puts
+        land in one CTA's channel at once (async_handoff)."""
+        if _has_elect(cta) or _has_elect(self.mask):
+            return False
+        act = self.active(self.split_mask()[1])
+        if not act:
+            return False
+        seen = set()
+        for t in act:
+            (x,) = self._warp_instances(cta, self.w0 + t // 32, (t % 32,))
+            if not E.is_const(x) or x[2] in seen:
+                return False
+            seen.add(x[2])
+        return True
+
+    def _async_put_item(self, name: str, index, cta, value, loc: str) -> tuple:
+        """(operands, build) of one asynchronous handoff_put (async_handoff), the statement
+        recorded in Translator.async_puts once its landing's BarrierUse exists."""
+
+        def build(vals, j):
+            stmt = {"op": "event", "ev": "handoff_put", "chan": name, "value": j(vals[1]),
+                    "cta": j(vals[0]), "bar": None, "idx": None}  # fmt: skip
+            if index is not None:
+                stmt["index"] = _c32(index)
+            stmt["loc"] = loc
+            self.async_puts.append((None, stmt))
+            return stmt
+
+        v = E.resize(value, 32, False) if E.width(value) != 32 else value
+        return [E.resize(cta, 32, False) if E.width(cta) != 32 else cta, v], build
 
     def _handoff_store(self, i, maybe: bool) -> None:
         """A st.shared or stmatrix (frontend_ptx.md, "Handoffs"). Every translation records

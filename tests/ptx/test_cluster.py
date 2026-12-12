@@ -30,6 +30,7 @@ the warp: no role split, a warp branch inside an arm splitting by its own condit
 Every translated kernel's KIR is checked with frontend/kir.py.
 """
 
+import json
 import sys
 import unittest
 from pathlib import Path
@@ -327,16 +328,24 @@ WAIT:
         self.assertEqual([e["cta"] for e in events(f, "arrive")], [const(0), const(1)])
         self.assertEqual(kir_errors(f), [])
 
-    def test_refusals(self):
-        lane = (
-            PRE
-            + """
+    def test_a_rank_per_lane_arrives_per_thread(self):
+        # each thread arrives on the CTA of its own rank (a scheduler warp's lanes relaying
+        # to the CTAs of the cluster): one arrive per thread in a thread loop, its `cta`
+        # the thread's (KIR change 36's st.async relays use it)
+        f = run(PRE + """
     and.b32 %r12, %r1, 1;
     mapa.shared::cluster.u32 %r11, %r2, %r12;
     mbarrier.arrive.release.cta.shared::cluster.b64 _, [%r11+8], 1;
-"""
-        )
-        self.assertIn("operand 'cta' varies", refusal(run(lane)))
+""")  # fmt: skip
+        self.assertEqual(f.refusals, [])
+        (a,) = events(f, "arrive")
+        self.assertNotIn("n", a)  # one arrival per thread
+        self.assertIn('"var"', json.dumps(a["cta"]))
+        loops = [s for r in f.roles for s in r["body"] if s["op"] == "for"]
+        self.assertEqual(len(loops), 1)
+        self.assertEqual(kir_errors(f), [])
+
+    def test_refusals(self):
         f = run(PRE + """
     mapa.shared::cluster.u32 %r11, %r2, %r5;
     xor.b32 %r12, %r11, 8;

@@ -1248,5 +1248,211 @@ class CuteRoles(unittest.TestCase):
         self.assertIn("may overwrite the handoff channel %extern+16", refusal(f))
 
 
+# KIR change 36: in a pair of CTAs, warp 1 of rank 0 relays each round's record to both CTAs:
+# lanes 0 and 1 expect 16 bytes on and st.async the record {tile + lane, tile, tile, valid}
+# into smem2+16 of CTA `lane`, completing on its `full` (smem2+0), after the acks of the round
+# before on rank 0's `ack` (smem2+8, count 2); warp 0 of each CTA waits on its `full`, reads
+# the record, acks to rank 0 (lane 0) and stores x[tile + rank] = tile while valid
+CUTE_RELAY = """
+    mov.u32 %r1, %tid.x;
+    shr.u32 %r3, %r1, 5;
+    and.b32 %r4, %r1, 31;
+    mov.u32 %r5, %cluster_ctarank;
+    ld.param.u64 %rd1, [k_param_0];
+    ld.param.b32 %r2, [k_param_1];
+    mov.u32 %r10, smem2;
+    setp.eq.s32 %p12, %r1, 0;
+    @%p12 mbarrier.init.shared::cta.b64 [%r10], 1;
+    @%p12 mbarrier.init.shared::cta.b64 [%r10+8], 2;
+    barrier.cluster.arrive.release.aligned;
+    barrier.cluster.wait.acquire.aligned;
+    add.s32 %r11, %r10, 8;
+    mapa.shared::cluster.u32 %r71, %r11, 0;
+    setp.eq.s32 %p1, %r3, 1;
+    @%p1 bra $SCHED;
+    mov.u32 %r30, 0;
+$CLOOP:
+{
+    .reg .pred P1;
+$CW:
+    mbarrier.try_wait.parity.shared::cta.b64 P1, [%r10], %r30;
+    @!P1 bra.uni $CW;
+}
+    ld.shared.v4.u32 {%r31, %r32, %r33, %r34}, [smem2+16];
+    mov.b32 %r72, 1;
+    @%p12 mbarrier.arrive.release.cta.shared::cluster.b64 _, [%r71], %r72;
+    xor.b32 %r30, %r30, 1;
+    setp.eq.s32 %p3, %r34, 0;
+    @%p3 bra $DONE;
+    mul.wide.s32 %rd2, %r31, 4;
+    add.s64 %rd3, %rd1, %rd2;
+    @%p12 st.global.b32 [%rd3], %r32;
+    bra.uni $CLOOP;
+$SCHED:
+    setp.ne.s32 %p6, %r5, 0;
+    @%p6 bra $DONE;
+    mov.u32 %r40, 0;
+    mov.u32 %r41, 0;
+$SLOOP:
+    xor.b32 %r42, %r41, 1;
+{
+    .reg .pred P2;
+$SW:
+    mbarrier.try_wait.parity.shared::cta.b64 P2, [%r11], %r42;
+    @!P2 bra.uni $SW;
+}
+    setp.lt.s32 %p4, %r40, %r2;
+    selp.u32 %r43, 1, 0, %p4;
+    setp.gt.u32 %p5, %r4, 1;
+    @%p5 bra $SKIPST;
+    mapa.shared::cluster.u32 %r45, %r10, %r4;
+    add.s32 %r46, %r10, 16;
+    mapa.shared::cluster.u32 %r47, %r46, %r4;
+    mov.b32 %r48, 16;
+    mbarrier.arrive.expect_tx.release.cta.shared::cluster.b64 _, [%r45], %r48;
+    add.s32 %r49, %r40, %r4;
+    ld.shared.u32 %r77, [smem2+512];
+    STORE
+$SKIPST:
+    xor.b32 %r41, %r41, 1;
+    add.s32 %r40, %r40, 1;
+    @%p4 bra $SLOOP;
+$DONE:
+    ret;
+"""
+RELAY_STORE = (
+    "st.async.shared::cluster.mbarrier::complete_tx::bytes.v4.b32 [%r47], "
+    "{%r49, %r40, %r40, %r43}, [%r45];"
+)
+
+
+def _statements(stmts):
+    for s in stmts:
+        yield s
+        for k in ("then", "else", "body"):
+            yield from _statements(s.get(k, []))
+
+
+def run_relay(store: str = RELAY_STORE) -> "T.Facts":
+    return run_family(CUTE_RELAY.replace("STORE", store), family="cute", threads=64,
+                      cluster=(2, 1, 1), extra=".extern .shared .align 1024 .b8 smem2[];")  # fmt: skip
+
+
+class AsyncPuts(unittest.TestCase):
+    def test_relay_to_each_cta_of_the_cluster(self) -> None:
+        f = run_relay()
+        self.assertEqual(f.refusals, [])
+        puts, gets = events(f, "handoff_put"), events(f, "handoff_get")
+        sched = puts["warps1_1"]
+        self.assertEqual(indices(sched), [0, 1, 2, 3])
+        self.assertTrue(all({"cta", "bar", "idx"} <= e.keys() for e in sched))
+        self.assertEqual({e["chan"] for e in sched}, {"%extern+16"})
+        # each lane's own CTA and values: the thread loop's variable in both
+        self.assertIn("var", json.dumps(sched[0]["cta"]))
+        self.assertIn("var", json.dumps(sched[0]["value"]))
+        self.assertEqual(indices(gets["warps0_0"]), [0, 1, 2, 3])
+        k = kir_of(f)
+        k["cluster"], k["grid"][0] = [2, 1, 1], {"e": "const", "w": 32, "v": 2}
+        k["case"]["inputs"][0]["params"] = dict.fromkeys(f.params, 1)
+        self.assertEqual(kir.validate(k), [])
+
+    def test_another_roles_store_of_the_channel_is_no_put(self) -> None:
+        # the consumer's lane 0 stores the record it read into CTA 0's channel bytes with an
+        # st.async: a candidate put once the channel exists (a value of the model, one
+        # constant destination), but the channel's putter is the scheduler's role: a write
+        # of the channel, refused
+        back = (
+            "    ld.shared.v4.u32 {%r31, %r32, %r33, %r34}, [smem2+16];\n"
+            "    add.s32 %r90, %r10, 16;\n    mapa.shared::cluster.u32 %r91, %r90, 0;\n"
+            "    mapa.shared::cluster.u32 %r92, %r10, 0;\n"
+            "    @%p12 st.async.shared::cluster.mbarrier::complete_tx::bytes.v4.b32 [%r91], "
+            "{%r31, %r32, %r33, %r34}, [%r92];\n"
+        )
+        body = CUTE_RELAY.replace(
+            "    ld.shared.v4.u32 {%r31, %r32, %r33, %r34}, [smem2+16];\n", back
+        ).replace("STORE", RELAY_STORE)
+        self.assertNotEqual(body, CUTE_RELAY.replace("STORE", RELAY_STORE))
+        f = run_family(body, family="cute", threads=64, cluster=(2, 1, 1),
+                       extra=".extern .shared .align 1024 .b8 smem2[];")  # fmt: skip
+        self.assertIn("may overwrite the handoff channel %extern+16", refusal(f))
+
+    def test_each_thread_lands_then_puts(self) -> None:
+        # one thread loop per remote instruction: each issuing lane's expect_tx and arrive
+        # on its own CTA's `full`, then its landing and its four puts, in that order
+        f = run_relay()
+        (sched,) = [r for r in f.roles if r["name"] == "warps1_1"]
+        loops = [s for s in _statements(sched["body"]) if s["op"] == "for"
+                 and any(x.get("ev") in ("complete_tx", "expect_tx", "arrive")
+                         and "cta" in x for x in _statements(s["body"]))]  # fmt: skip
+        evs = [
+            [x["ev"] for x in _statements(lp["body"]) if x["op"] == "event"]
+            for lp in loops
+        ]
+        self.assertEqual(
+            evs, [["expect_tx"], ["arrive"], ["complete_tx"] + ["handoff_put"] * 4]
+        )
+        land = next(
+            x for x in _statements(loops[2]["body"]) if x.get("ev") == "complete_tx"
+        )
+        put = next(
+            x for x in _statements(loops[2]["body"]) if x.get("ev") == "handoff_put"
+        )
+        self.assertEqual(
+            (put["bar"], put["idx"], put["cta"]),
+            (land["bar"], land["idx"], land["cta"]),
+        )
+
+    def test_data_words_are_no_put(self) -> None:
+        # a word the model does not know (a shared load): no candidate, the record stays data
+        f = run_relay(RELAY_STORE.replace("{%r49, %r40, %r40, %r43}", "{%r49, %r40, %r77, %r43}")
+                      .replace("STORE_PRE", ""))  # fmt: skip
+        self.assertIn("reaches", refusal(f))
+        self.assertNotIn("translated again with the handoff", refusal(f))
+
+    def test_destinations_named_twice_are_no_put(self) -> None:
+        # lanes 0 .. 3 into CTA lane & 1: two lanes' records would land in one CTA's channel
+        # at once (no candidate: the first refusal stays)
+        body = CUTE_RELAY.replace(
+            "setp.gt.u32 %p5, %r4, 1;", "setp.gt.u32 %p5, %r4, 3;"
+        )
+        body = body.replace(
+            "    mapa.shared::cluster.u32 %r45, %r10, %r4;",
+            "    and.b32 %r78, %r4, 1;\n    mapa.shared::cluster.u32 %r45, %r10, %r78;",
+        )
+        body = body.replace(
+            "mapa.shared::cluster.u32 %r47, %r46, %r4;",
+            "mapa.shared::cluster.u32 %r47, %r46, %r78;",
+        )
+        f = run_family(body.replace("STORE", RELAY_STORE), family="cute", threads=64,
+                       cluster=(2, 1, 1), extra=".extern .shared .align 1024 .b8 smem2[];")  # fmt: skip
+        self.assertNotIn("translated again with the handoff", refusal(f))
+        self.assertIn("reaches", refusal(f))
+
+    def test_other_writes_of_the_channel_are_refused(self) -> None:
+        # with the relay a channel, a red.async of its bytes, or another st.async of them that
+        # is no candidate (an elected lane's, into CTA 0), may overwrite it: refused
+        red = ("    red.async.relaxed.cluster.shared::cluster.mbarrier::complete_tx::bytes"
+               ".add.u32 [%r47], %r40, [%r45];")  # fmt: skip
+        f = run_relay(RELAY_STORE + "\n" + red)
+        self.assertIn("may overwrite the handoff channel %extern+16", refusal(f))
+        elected = """$SKIPST:
+    elect.sync %r79|%p25, -1;
+    add.s32 %r81, %r10, 16;
+    mapa.shared::cluster.u32 %r82, %r81, 0;
+    mapa.shared::cluster.u32 %r83, %r10, 0;
+    @%p25 st.async.shared::cluster.mbarrier::complete_tx::bytes.b32 [%r82], %r40, [%r83];
+"""
+        body = CUTE_RELAY.replace("$SKIPST:\n", elected).replace("STORE", RELAY_STORE)
+        f = run_family(body, family="cute", threads=64, cluster=(2, 1, 1),
+                       extra=".extern .shared .align 1024 .b8 smem2[];")  # fmt: skip
+        self.assertIn("may overwrite the handoff channel %extern+16", refusal(f))
+
+    def test_other_st_async_may_not_overwrite_a_channel(self) -> None:
+        # a red.async of the record's bytes is no put: no channel, the record stays data
+        f = run_relay(RELAY_STORE.replace("st.async", "red.async").replace(".v4.b32", ".add.u32")
+                      .replace("{%r49, %r40, %r40, %r43}", "%r49"))  # fmt: skip
+        self.assertIn("reaches", refusal(f))
+
+
 if __name__ == "__main__":
     unittest.main()

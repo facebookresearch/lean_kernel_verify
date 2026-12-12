@@ -452,7 +452,9 @@ class _Nb(interp.Translator):
     def thread_event(self, operands, build, tag="event") -> None:
         return
 
-    def barrier_event(self, ev, sym, addr, mode, lanes=False, **fields) -> None:
+    def barrier_event(
+        self, ev, sym, addr, mode, lanes=False, extra=(), **fields
+    ) -> None:
         return
 
     def require(self, cond, msg: str, op: str = "assert") -> None:

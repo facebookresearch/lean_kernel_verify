@@ -326,7 +326,10 @@ def _cluster_barrier(tr: Translator, i, mn: str) -> None:
 
 def _remote_arrive(tr: Translator, i, mn: str) -> None:
     """mbarrier.arrive(.expect_tx).shared::cluster _, [a](, n): mem.py's arrive on the
-    slot a names, `cta` when a is a Remote."""
+    slot a names, `cta` when a is a Remote. Where the CTA varies across the issuing
+    threads (a mapa by the lane index: each lane arrives on another CTA's barrier, as a
+    scheduler warp's lanes relay to the CTAs of a cluster), each thread arrives on its own
+    CTA's slot, in a thread loop (barrier_event `lanes`)."""
     sym, off, where = _slot(tr, i, i.operands[1])
     if i.operands[0][0] == "reg":
         tr.env[i.operands[0][1]] = Data(f"mbarrier state at {tr.loc(i)}")
@@ -335,14 +338,16 @@ def _remote_arrive(tr: Translator, i, mn: str) -> None:
         if len(i.operands) > 2
         else None
     )
+    per = bool(where) and tr.uniform(where["cta"]) is None
     if "expect_tx" in mn:
-        tr.barrier_event("expect_tx", sym, off, "thread", bytes=n, **where)
-        tr.barrier_event("arrive", sym, off, "count", **where)
+        tr.barrier_event("expect_tx", sym, off, "thread", lanes=per, bytes=n, **where)
+        tr.barrier_event("arrive", sym, off, "thread" if per else "count", lanes=per,
+                         **where)  # fmt: skip
         return
     u = E.const(1, 32) if n is None else tr.uniform(n)
     if u is None or not E.is_const(u) or u[2] < 1:
         tr.fail(i, "mbarrier arrive with a count that is not a positive constant")
-    tr.barrier_event("arrive", sym, off, "count", **where,
+    tr.barrier_event("arrive", sym, off, "thread" if per else "count", lanes=per, **where,
                      **({} if E.is_const(u, 1) else {"n": u}))  # fmt: skip
 
 
@@ -411,13 +416,25 @@ def async_store(tr: Translator, i, mn: str) -> None:
     .op.type [dst], v, [mbar] (ISA st.async, red.async): each executing thread writes
     (or reduces into) another CTA's shared memory and completes its bytes on mbar, which
     must be in dst's CTA: a complete_tx of the access's bytes (vector width x element
-    size) per executing thread on that CTA's slot. The data is Data (shared memory)."""
+    size) per executing thread on that CTA's slot, each thread's own CTA (a thread
+    loop where the destination varies across the threads). The data is Data (shared
+    memory), unless the st.async puts a handoff channel: then each thread's
+    asynchronous handoff_puts follow its complete_tx (KIR change 36,
+    Translator.async_handoff)."""
     what = mn.split(".")[0]
     _several(tr, i, what)
     bar = _dst_mbarrier(tr, i, what, 2)
     sym, off = _symbol_offset(tr, i, bar.addr)
-    tr.barrier_event("complete_tx", sym, off, "thread",
+    dst = _address(tr, i.operands[0])
+    # KIR change 36: an st.async of a handoff channel puts it into the destination CTA,
+    # each issuing thread's puts right after its landing (interp.Translator.async_handoff)
+    puts = tr.async_handoff(i, dst.addr, dst.cta)
+    n = len(tr.barriers)
+    tr.barrier_event("complete_tx", sym, off, "thread", lanes=True, extra=puts,
                      bytes=E.const(write_bytes(i.opcode), 32), cta=bar.cta)  # fmt: skip
+    if puts:
+        use = tr.barriers[n] if len(tr.barriers) > n else None
+        tr.async_puts = [(use if u is None else u, p) for u, p in tr.async_puts]
 
 
 def _dst_mbarrier(tr: Translator, i, what: str, k: int) -> Remote:

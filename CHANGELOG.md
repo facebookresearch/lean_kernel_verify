@@ -1029,3 +1029,11 @@ First public release.
 - PTX translation: a CLC try_cancel under a condition on the cluster's index in the grid
   (`%clusterid`), which selects clusters, not CTAs; and response halves read at the symbol plus
   an immediate (`tests/ptx/test_sync.py` `Clc`).
+- PTX translation: a cluster scheduler's st.async relay to the CTAs of its cluster (lanes
+  0 .. n-1 each into the CTA of its own rank, as quack's CLC scheduler) is a handoff of
+  asynchronous puts (KIR change 36): remote arrives, expect_tx and landings whose CTA varies
+  across the lanes are one per thread, in a thread loop, each lane's puts right after its
+  landing; an st.async of a record is a ring channel candidate when its lanes name distinct
+  destination CTAs and its words are values of the model; any other st.async or red.async
+  that may touch a channel is refused (`tests/ptx/test_handoffs.py` `AsyncPuts`,
+  `tests/ptx/test_cluster.py` `test_a_rank_per_lane_arrives_per_thread`).

@@ -590,6 +590,24 @@ the put is a `handoff_put` and the get a `handoff_get` of the element x, the cha
 rings' words (at or above A) is refused. A get that finds a value reads a word a put of
 the same window in the same CTA stored, so its bounds are those of that put.
 
+**Asynchronous puts** (KIR change 36). A cluster's scheduler often relays the work item it
+decodes to every CTA of the cluster: lanes 0 .. n-1 of one warp each expect the record's
+bytes on, and `st.async ... mbarrier::complete_tx::bytes` it into, the CTA of their own rank
+(`mapa` by the lane index; quack's CLC scheduler, a claim scheduler). Such an st.async of a
+32-bit word or a vector of them, at an offset the same in every thread, under a condition on
+the thread index alone, whose words are values of the model (no Data, no elect symbol), is a
+candidate as well (`Translator.async_handoff`; a vector's bytes a ring of its words, as a
+record's), each issuing thread putting its own values into its own destination CTA. A
+remote arrive or expect_tx whose CTA varies across the issuing threads is one per thread
+in a thread loop, each thread's own CTA (`cluster._remote_arrive`); so is the st.async's
+landing (`complete_tx`, `cluster.async_store`), and in the translation with channels each
+thread's asynchronous `handoff_put`s (`cta`, `bar`, `idx`: the landing's slot, which
+translate.py copies once the barriers are resolved; a ring's word w as element w) follow
+its landing in that loop. Any other st.async or red.async that may touch a channel is a
+shared write of its role (`_handoff_clobber`). Lean records each put in its destination CTA
+and decides from the cluster's barrier ledger that it landed before the read and that the
+putter's next round follows it (kir.md change 36).
+
 A variant the translations with channels refuse too keeps the first refusal, with the last
 one's reason. Whether the value was handed off is decided per input in Lean (kir.md changes 17, 32):
 the get reads the putter's value at the arrive its most recent recorded wait pairs with, and

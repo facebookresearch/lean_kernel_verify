@@ -707,6 +707,17 @@ def _translate(
             raise first
         raise _Handoffs(first, {**(handoffs or {}), **channels})
     facts.barriers = mem.barriers(translators)
+    # KIR change 36: an asynchronous put lands on its landing's slot
+    for tr in translators:
+        for use, put in tr.async_puts:
+            if use is None or use.select is not None or use.event.get("bar") is None:
+                raise interp.Unsupported(
+                    "st.async",
+                    tr.name,
+                    "an asynchronous handoff put whose landing has no "
+                    "one mbarrier slot (a select between barrier arrays)",
+                )
+            put["bar"], put["idx"] = use.event["bar"], use.event["idx"]
     interp.check_capture_barriers(k, mem.arrays)
     if k.exchanges:
         try:
