@@ -157,6 +157,7 @@ _MAY_ORDER = ("cp.", "mbarrier.", "barrier.", "bar.", "fence.", "membar.", "tcge
 _OTHER_SPACES = (".global", ".local", ".param", ".const")
 _NAMED_BARS = ("bar.sync", "bar.arrive", "barrier.sync", "barrier.arrive",
                "barrier.sync.aligned", "barrier.arrive.aligned")  # fmt: skip
+_CLUSTER_BARS = ("barrier.cluster.arrive", "barrier.cluster.wait")
 _CP_COLS = {"128x256b": 8, "128x128b": 4, "64x128b": 4, "32x128b": 4}
 # tcgen05.ld/st shapes (ISA "Data Movement Shape"): (lanes from the address's lane, 32-bit
 # columns per repetition xN, the largest .xN); 16x32bx2 makes two 16x32b accesses, the
@@ -194,6 +195,10 @@ class _Role:
     # ld.shared reads of a tcgen05.alloc slot a named barrier sync before them publishes
     # (base_load): (slot, id(the barrier instruction), loc), checked by top (_published)
     published: list = field(default_factory=list)
+    # the cluster barrier operations the role ran, in translation order: (id(instruction),
+    # "arrive" or "wait", whether its memory semantics order (arrive: release, wait:
+    # acquire), in a loop, by every thread of the role unconditionally) (_cluster_bar)
+    cbars: list = field(default_factory=list)
     threads: int = 0  # the role's threads
     # P1-2, P1-3 partial waits (module doc): the lanes (threads() indices) of the waits by
     # part of a warp since the role last synchronized them with its other threads, the
@@ -241,6 +246,9 @@ class P1:
             return _named_bar(tr, i, mn)
         if "P1-1" not in self.specs:
             return
+        if mn.startswith(_CLUSTER_BARS):
+            self._cluster_bar(tr, i)
+            return
         if mn.startswith(("tcgen05.ld.", "tcgen05.st.")):
             self._ld_st(tr, i, mn)
         elif mn.startswith("tcgen05.wait::"):
@@ -276,12 +284,32 @@ class P1:
         tr.write(dst[1], E.var(TMEM_BASE, 32))
         return True
 
+    def _cluster_bar(self, tr: interp.Translator, i) -> None:
+        """A barrier.cluster.arrive or .wait (cluster.py's events), recorded for R1's
+        publication by a cluster barrier (_published): its kind, whether its memory
+        semantics order (an arrive's release, the default, not .relaxed; a wait's acquire,
+        its only one), in a loop, and whether every thread of the role runs it, unguarded
+        and under no uniform condition."""
+        mn = ops.mnemonic(i.opcode)
+        kind = "arrive" if mn.startswith("barrier.cluster.arrive") else "wait"
+        orders = ".relaxed" not in i.opcode
+        uni, var = tr.split_mask()
+        full = i.guard is None and E.is_const(uni, 1) and E.is_const(var, 1)
+        self._role(tr).cbars.append((id(i), kind, orders, bool(tr.loops), full))
+
     def _may_publish(self, tr: interp.Translator, slot, x) -> bool:
         """What base_load can tell of a read after the named barrier sync x before top's
         checks (_published) see every role: x, as the role ran it, is a sync outside loops
-        of at least the role's threads, and an allocation already translated writes this
+        of at least the role's threads (a barrier.cluster.wait: its role's, ordering,
+        outside loops, of every thread), and an allocation already translated writes this
         slot with a sync after it."""
         r = self._role(tr)
+        crec = next((b for b in reversed(r.cbars) if b[0] == id(x)), None)
+        if crec is not None:
+            if crec[1] != "wait" or not crec[2] or crec[3] or not crec[4]:
+                return False
+            known = [a for q in self._roles.values() for a in q.alloc_at.values()]
+            return all(a == slot and after is not None for a, after in known)
         rec = next((b for b in reversed(r.bars) if b[0] == id(x)), None)
         if rec is None or not rec[3] or rec[4] or rec[2] < r.threads:
             return False
@@ -309,6 +337,10 @@ class P1:
         while name is not None and name not in looped:
             for x in reversed(instrs[:k]):
                 mn = ops.mnemonic(x.opcode)
+                if mn.startswith("barrier.cluster.wait"):  # (R1 by a cluster barrier)
+                    return x if x.guard is None else None
+                if mn.startswith("barrier.cluster.arrive"):
+                    return None
                 if mn in _NAMED_BARS or mn.startswith(("bar.red.", "barrier.red.")):
                     regs = {o[1] for o in x.operands if o[0] == "reg"}
                     ok = ".sync" in mn and x.guard is None and not regs & dests
@@ -335,6 +367,10 @@ class P1:
             seen.add(name)
             for x in instrs[k + 1 :]:
                 mn = ops.mnemonic(x.opcode)
+                if mn.startswith("barrier.cluster.arrive"):  # (R1 by a cluster barrier)
+                    return x if x.guard is None and ".relaxed" not in x.opcode else None
+                if mn.startswith("barrier.cluster.wait"):
+                    return None
                 if mn in _NAMED_BARS or mn.startswith(("bar.red.", "barrier.red.")):
                     return x if ".sync" in mn and x.guard is None else None
                 if interp.shared_write(mn) is not None or mn in ("ret", "exit"):
@@ -369,6 +405,14 @@ class P1:
             raise interp.Unsupported("ld.shared", loc, "R1: tcgen05.alloc's address read back "
                                      f"after a named barrier: {why}")  # fmt: skip
 
+        if any(b[0] == after for b in r_alloc.cbars):
+
+            def cfail(loc, why) -> NoReturn:
+                raise interp.Unsupported("ld.shared", loc, "R1: tcgen05.alloc's address read "
+                                         f"back after a cluster barrier: {why}")  # fmt: skip
+
+            self._published_cluster(roles, r_alloc, slot, after, cfail)
+            return
         mine = next((b for b in r_alloc.bars if b[0] == after), None)
         for r in roles:
             for s, x, loc in r.published:
@@ -397,6 +441,42 @@ class P1:
                     n += q.threads
                 if n != count:
                     fail(loc, f"{n} threads run named barrier {bid}, of count {count}")
+
+    @staticmethod
+    def _published_cluster(roles: list, r_alloc, slot, after: int, fail) -> None:
+        """_published where the allocation's path reaches a barrier.cluster.arrive first
+        (_barrier_after): every read reads the allocation's slot after a barrier.cluster.
+        wait that is its role's first cluster wait; the allocating role's first cluster
+        arrive is the one after the allocation; and every role's first cluster barrier
+        operation is an arrive, outside loops, of every thread of the role. Each thread
+        arrives once per phase of the cluster barrier and waits for a phase before it
+        arrives again (ISA barrier.cluster), so a role's first wait waits for the first
+        phase, which completes only once every thread of the cluster made its first
+        arrive, the allocating warp's after its allocation (release and acquire at
+        cluster scope order its write of the slot before the read; that the slot holds
+        the address is trust, as for the named barrier's reads). Else refused (R1)."""
+
+        def first(r, kind):
+            return next((b for b in r.cbars if b[1] == kind), None)
+
+        for r in roles:
+            for s, x, loc in r.published:
+                if s != slot:
+                    fail(loc, f"the slot read is not the allocation's {slot}")
+                arrive = first(r_alloc, "arrive")
+                if arrive is None or arrive[0] != after or not arrive[2]:
+                    fail(loc, "the allocating warp's first barrier.cluster.arrive is not "
+                              "the one after its allocation, or does not release")  # fmt: skip
+                wait = first(r, "wait")
+                if wait is None or wait[0] != x or not wait[2]:
+                    fail(
+                        loc, "the reader's barrier.cluster.wait is not its role's first"
+                    )
+                for q in roles:
+                    if q.cbars and (q.cbars[0][1] != "arrive" or q.cbars[0][3]
+                                    or not q.cbars[0][4]):  # fmt: skip
+                        fail(loc, "a role's first cluster barrier operation is no arrive "
+                                  "of every thread outside loops")  # fmt: skip
 
     def _after_alloc(self, tr: interp.Translator, i, slot) -> bool:
         """A tcgen05.alloc of `slot` precedes i in i's basic block, a barrier sync that

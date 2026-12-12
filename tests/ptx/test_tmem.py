@@ -921,6 +921,109 @@ USE:
         self.assertIn("R1", refusal(self.translate(body=mma)))
 
 
+class PublishedByClusterBarrier(unittest.TestCase):
+    # CuTe's 2-CTA TmemAllocator (jagged flash attention's k_kvn): warp 0 allocates in a
+    # block of its own, then every thread runs tcgen05.fence::before_thread_sync,
+    # barrier.cluster.arrive.release / wait.acquire, tcgen05.fence::after_thread_sync and
+    # reads the slot back
+    BODY = """
+    @%p12 mbarrier.arrive.shared::cta.b64 _, [%r10];
+    setp.ne.s32 %p30, %r3, 0;
+    @%p30 bra L100;
+    mov.b32 %r9, 128;
+    tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%r10+16], %r9;
+L100:
+    tcgen05.fence::before_thread_sync;
+    ARRIVE
+    WAIT
+    tcgen05.fence::after_thread_sync;
+    ld.shared.b32 %r40, [smem+16];
+    add.s32 %r41, %r40, 64;
+    and.b32 %r20, %r3, 3;
+    shl.b32 %r21, %r20, 21;
+    add.s32 %r22, %r41, %r21;
+    tcgen05.ld.sync.aligned.32x32b.x2.b32 {%r30, %r31}, [%r22];
+    tcgen05.wait::ld.sync.aligned;"""
+    ARRIVE = "barrier.cluster.arrive.release.aligned;"
+    WAIT = "barrier.cluster.wait.acquire.aligned;"
+
+    def translate(self, arrive=ARRIVE, wait=WAIT, body=None):
+        body = (body or self.BODY).replace("ARRIVE", arrive).replace("WAIT", wait)
+        return p1(body, alloc="", threads=160, cluster=(2, 1, 1))
+
+    def test_read_after_the_first_cluster_barrier(self):
+        f = self.translate()
+        self.assertEqual((f.refusals, f.tmem), ([], {"cols": 128, "base": "relative"}))
+        self.assertEqual(kir_errors(f), [])
+        # the default semantics (release, acquire) spelled out or not
+        f = self.translate(
+            "barrier.cluster.arrive.aligned;", "barrier.cluster.wait.aligned;"
+        )
+        self.assertEqual(f.refusals, [])
+
+    def test_refusals(self):
+        why = "R1: tcgen05.alloc's address read back after a cluster barrier: "
+        data = "R1: tcgen05.ld: data value from ld.shared.b32"
+        cases = {
+            # a relaxed arrive does not order the allocation's write of the slot
+            ("barrier.cluster.arrive.relaxed.aligned;", self.WAIT, None): data,
+            # an earlier phase: every thread arrives and waits before the allocation
+            (self.ARRIVE, self.WAIT, self.BODY.replace(
+                "    @%p12 mbarrier.arrive", "    barrier.cluster.arrive.release.aligned;\n"
+                "    barrier.cluster.wait.acquire.aligned;\n    @%p12 mbarrier.arrive")):
+                why + "the allocating warp's first barrier.cluster.arrive is not the one "
+                "after its allocation, or does not release",
+            # a shared write between the wait and the read
+            (self.ARRIVE, self.WAIT + "\n    st.shared.u32 [smem+32], %r1;", None): data,
+        }  # fmt: skip
+        for (arrive, wait, body), want in cases.items():
+            with self.subTest(arrive=arrive, wait=wait, early=body is not None):
+                self.assertIn(want, refusal(self.translate(arrive, wait, body)))
+
+    def test_rules_each_case_pins(self):
+        why = "R1: tcgen05.alloc's address read back after a cluster barrier: "
+        data = "R1: tcgen05.ld: data value from ld.shared.b32"
+        first_op = (
+            why
+            + "a role's first cluster barrier operation is no arrive of every thread"
+        )
+        body = self.BODY
+        cases = {
+            # an arrive between the wait and the read: no wait right before the read
+            "wait, arrive, read": (self.WAIT + "\n    " + self.ARRIVE, body, data),
+            # a guarded wait
+            "guarded wait": ("setp.gt.s32 %p25, %r2, 0;\n    @%p25 " + self.WAIT, body, data),
+            # the read's wait is the role's second
+            "second wait": (self.WAIT + "\n    " + self.ARRIVE + "\n    " + self.WAIT, body,
+                            why + "the reader's barrier.cluster.wait is not its role's first"),
+            # a slot the allocation does not write
+            "other slot": (self.WAIT, body.replace("[smem+16];", "[smem+24];"), data),
+        }  # fmt: skip
+        # warp 4 reads nothing; its first cluster barrier operation is a wait, an arrive in
+        # a loop, or a guarded arrive
+        quiet = body.replace(
+            "    tcgen05.fence::after_thread_sync;\n",
+            "    tcgen05.fence::after_thread_sync;\n    setp.eq.s32 %p21, %r3, 4;\n"
+            "    @%p21 bra L300;\n") + "\nL300:"  # fmt: skip
+        warp4 = "    setp.eq.s32 %p22, %r3, 4;\n    @!%p22 bra L301;\nOPS\nL301:\n    @%p12 mbarrier.arrive"
+        for what, ops in (
+            ("wait first", "    " + self.WAIT + "\n    " + self.ARRIVE),
+            ("arrive in a loop", "    mov.u32 %r50, 0;\nL302:\n    " + self.ARRIVE + "\n    " + self.WAIT
+             + "\n    add.s32 %r50, %r50, 1;\n    setp.lt.s32 %p23, %r50, %r2;\n    @%p23 bra L302;"),
+            ("guarded arrive", "    setp.gt.s32 %p24, %r2, 0;\n    @%p24 " + self.ARRIVE + "\n    " + self.WAIT),
+        ):  # fmt: skip
+            cases[what] = (self.WAIT, quiet.replace(
+                "    @%p12 mbarrier.arrive", warp4.replace("OPS", ops), 1), first_op)  # fmt: skip
+        for what, (wait, b, want) in cases.items():
+            with self.subTest(what):
+                self.assertIn(want, refusal(self.translate(wait=wait, body=b)))
+        # warp 4 reading nothing, with no cluster barrier operation of its own before:
+        # translated (a role of its own)
+        f = self.translate(body=quiet)
+        self.assertEqual(f.refusals, [])
+        self.assertIn("warps4_4", [r["name"] for r in f.roles])
+
+
 class NamedBarriers(unittest.TestCase):
     def test_ids_and_counts(self):
         f = p1(

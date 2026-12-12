@@ -1346,3 +1346,10 @@ First public release.
   without an elect symbol (a scheduler in CTA rank 0 only) is one of the CTAs where it holds.
   Before, only an st.async at a constant offset under a lane condition alone was a put
   (`tests/ptx/test_handoffs.py` `AsyncPuts.test_puts_into_a_ring`).
+- P1-1 (R1): tcgen05.alloc's address read back after a full cluster barrier (CuTe's 2-CTA
+  TmemAllocator: `barrier.cluster.arrive.release` and `barrier.cluster.wait.acquire` of
+  every thread between the allocation and the read) is the allocation's address, as after a
+  publishing named barrier: the allocating role's first cluster arrive follows its
+  allocation, the reader's wait is its role's first, and every role's first cluster
+  barrier operation is an arrive of every thread outside loops. Before, the read was data
+  and its TMEM addresses refused (`tests/ptx/test_tmem.py` `PublishedByClusterBarrier`).

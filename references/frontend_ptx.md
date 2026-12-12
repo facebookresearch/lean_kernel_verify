@@ -1237,7 +1237,19 @@ every role is translated; quack's MMA warp later arrives on the same barrier). B
 phase then holds every thread's first sync of B, the allocating warp's after its
 allocation (a sync blocks until its phase completes, so no thread's later arrive or sync
 can count toward the first). Else it is refused (R1, "tcgen05.alloc's address read back after a named
-barrier: ..."). After only a `bar.arrive`, a guarded barrier or a smaller count, or with
+barrier: ..."). A full cluster barrier publishes the slot the same way (CuTe's 2-CTA
+TmemAllocator: warp 0 allocates, then every thread runs `tcgen05.fence::before_thread_sync`,
+`barrier.cluster.arrive.release` and `barrier.cluster.wait.acquire`,
+`tcgen05.fence::after_thread_sync`, and loads the slot): every path to the load runs an
+unguarded `barrier.cluster.wait` outside loops with no shared write after it; the first
+barrier after the allocation on its path is an unguarded `barrier.cluster.arrive` that
+releases (not `.relaxed`), the allocating role's first cluster arrive; the reader's wait is
+its role's first cluster wait; and every role's first cluster barrier operation is an
+arrive of every thread, outside loops (`tmem.P1._published_cluster`). A thread arrives once
+per phase of the cluster barrier, so a role's first wait waits for the first phase, which
+completes only once every thread of the cluster made its first arrive, the allocating
+warp's after its allocation. Else refused (R1, "... after a cluster barrier: ...").
+After only a `bar.arrive`, a guarded barrier or a smaller count, or with
 the alloc's address register written in between, the load is a plain shared load: a TMEM
 address from it is data (R1). A TMEM address is that base plus an offset,
 carried through loop-carried slots like any address and forwarded whole through
