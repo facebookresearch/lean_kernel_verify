@@ -389,10 +389,14 @@ def build_ptx(
                         "segments": ann.get("segments"), "metadata": name in metadata})  # fmt: skip
         if name in metadata and name in written:  # kir.md change 41
             tensors[-1]["metadata_written"] = True
-        if name in facts.sync:
-            tensors[-1].update(role="workspace", metadata=False, segments=None,
+        if name in facts.sync:  # metadata where the kernel also reads words of it
+            # plainly, then `metadata_written` (kir.md change 41)
+            tensors[-1].update(role="workspace", segments=None,
                                elem_bytes=facts.sync[name] // 8, sync={"width": facts.sync[name]})  # fmt: skip
-            tensors[-1].pop("metadata_written", None)
+            if name in metadata:
+                tensors[-1]["metadata_written"] = True
+            else:
+                tensors[-1].pop("metadata_written", None)
         params += [{"name": f"{name}.{f}.{i}", "type": "i64"}
                    for i in range(rank) for f in ("shape", "stride")]  # fmt: skip
     synthetic = [dict(v) for v in (facts.values or [{}] * len(launches))]

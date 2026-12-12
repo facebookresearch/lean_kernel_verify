@@ -504,6 +504,97 @@ class Claims(unittest.TestCase):
         self.assertTrue(self.claim().refusals)
 
 
+# CLAIM with its loop bounded by word 1 of the claim counter, read plainly beside the claims
+# on word 0 (FlashAttention's mSchedCounter: [cursor, number of valid items]).
+CLAIM_BOUND = CLAIM.replace(
+    "$LOOP:\n",
+    "    ld.global.u32 %r10, [%rd1+4];\n$LOOP:\n",
+).replace("setp.ge.u32 %p2, %r3, 4;", "setp.ge.u32 %p2, %r3, %r10;")
+
+
+class SyncWordReads(unittest.TestCase):
+    """A plain read of a sync word outside a spin wait (mem.py _sync_read): a metadata load
+    of the word's launch-time contents, the tensor metadata and (in the KIR) metadata_written
+    (KIR change 41)."""
+
+    def run_bound(self, body: str = CLAIM_BOUND) -> "T.Facts":
+        return run(body, family="ttgir", ptrs=("ctr", "out"), scalars=(), threads=32,
+                   gsync=True, claims="representative")  # fmt: skip
+
+    def test_a_word_no_claim_names(self) -> None:
+        f = self.run_bound()
+        self.assertEqual(f.refusals, [])
+        self.assertEqual(f.sync, {"ctr": 32})
+        self.assertTrue(f.tensors["ctr"]["metadata"])
+        (c,) = events(f, "gclaim")
+        self.assertEqual(c["index"]["v"], 0)
+        (g,) = [e for e in events(f, "gload") if e["tensor"] == "ctr"]
+        self.assertEqual(json.dumps(g["offsets"]).count('"v": 1'), 1)
+        loads = [n for r in f.roles for st in statements(r["body"]) for n in _loads(st)]
+        self.assertIn(("ctr", 1), loads)
+        self.assertEqual(kir_errors(f), [])
+
+    def test_a_word_a_claim_names(self) -> None:
+        # the plain read of the cursor itself: refused (Lean would leave every input undecided)
+        f = self.run_bound(CLAIM_BOUND.replace("[%rd1+4];", "[%rd1];"))
+        self.assertIn(
+            "a read of the sync tensor ctr outside a spin wait",
+            " ".join(r["msg"] for r in f.refusals),
+        )
+
+    def test_a_claim_at_a_word_that_varies(self) -> None:
+        # claims of a word that varies between the CTAs (its index no constant): it may be the
+        # word read, so the read is refused
+        body = CLAIM_BOUND.replace(
+            "    @%p1 atom.global.add.u32 %r2, [%rd1], 1;",
+            "    mov.u32 %r11, %ctaid.x;\n    and.b32 %r12, %r11, 1;\n"
+            "    mul.wide.u32 %rd10, %r12, 8;\n    add.s64 %rd11, %rd1, %rd10;\n"
+            "    @%p1 atom.global.add.u32 %r2, [%rd11], 1;",
+        )
+        self.assertNotEqual(body, CLAIM_BOUND)
+        f = self.run_bound(body)
+        self.assertIn("a read of the sync tensor ctr outside a spin wait",
+                      " ".join(r["msg"] for r in f.refusals))  # fmt: skip
+
+    def test_reads_that_stay_refused(self) -> None:
+        # a part of a word, two words, a word at an offset that varies
+        f = self.run_bound(CLAIM_BOUND.replace("ld.global.u32 %r10, [%rd1+4];",
+                                               "ld.global.u16 %r10, [%rd1+4];"))  # fmt: skip
+        self.assertTrue(f.refusals)
+        f = self.run_bound(CLAIM_BOUND.replace("ld.global.u32 %r10, [%rd1+4];",
+                                               "ld.global.v2.u32 {%r10, %r13}, [%rd1+4];"))  # fmt: skip
+        self.assertIn("a read of the sync tensor ctr outside a spin wait",
+                      " ".join(r["msg"] for r in f.refusals))  # fmt: skip
+        f = self.run_bound(CLAIM_BOUND.replace(
+            "    ld.global.u32 %r10, [%rd1+4];",
+            "    mul.wide.u32 %rd8, %r1, 4;\n    add.s64 %rd9, %rd1, %rd8;\n"
+            "    ld.global.u32 %r10, [%rd9+4];"))  # fmt: skip
+        self.assertIn(
+            "a read of the sync tensor ctr outside a spin wait",
+            " ".join(r["msg"] for r in f.refusals),
+        )
+
+
+def _loads(stmt: dict) -> list:
+    """(tensor, constant index) of the `load` Exprs in a statement's own fields."""
+    out = []
+
+    def walk(x):
+        if isinstance(x, dict):
+            if x.get("e") == "load":
+                idx = x["index"][0] if x.get("index") else {}
+                out.append((x["tensor"], idx.get("v")))
+            for k, v in x.items():
+                if k not in ("then", "else", "body"):
+                    walk(v)
+        elif isinstance(x, list):
+            for v in x:
+                walk(v)
+
+    walk(stmt)
+    return out
+
+
 # A last-arriver ticket (Triton's `if tl.atomic_add(cnt, 1) == tl.num_programs(0) - 1:`):
 # thread 0 takes a ticket, the CTA whose ticket is the last one stores out[0].
 TICKET = """

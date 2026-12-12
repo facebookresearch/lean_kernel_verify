@@ -599,7 +599,10 @@ class Memory:
 
             if gring.load(tr, i, arms, regs):  # a handoff ring's get
                 return
-            tr.fail(i, f"a read of the sync tensor {arms[0][1][0]} outside a spin wait")
+            if not self._sync_read(tr, i, arms, regs, bits):
+                tr.fail(
+                    i, f"a read of the sync tensor {arms[0][1][0]} outside a spin wait"
+                )
         vals = [self._under(tr, c, lambda g=g: self._load_values(tr, i, regs, bits, g, len(arms) == 1))
                 for c, g in arms]  # fmt: skip
         for k, r in enumerate(regs):
@@ -613,6 +616,32 @@ class Memory:
                 for (c, _g), x in zip(arms[-2::-1], vs[-2::-1]):
                     v = E.select(c, x, v)
                 tr.write(r[1], _extend(tr, r[1], v, _signed(i.opcode)))
+
+    def _sync_read(self, tr: Translator, i, arms: list, regs: list, bits: int) -> bool:
+        """A plain read of one sync word (outside a spin wait, no ring's get) at a constant
+        element offset c, the whole word into one register: read as metadata, the word's
+        launch-time contents (True: the caller loads it as any metadata). The tensor is
+        then metadata (translate.py) and `metadata_written` (KIR change 41), so Lean leaves an
+        input undecided where a sync event of any CTA names a word such a load read; the
+        frontend refuses it already where a sync event of the translation may name word c
+        (translate.py _check_sync_reads). Any other read: False (refused by the caller)."""
+        if (
+            len(arms) != 1
+            or arms[0][0] is not None
+            or len(regs) != 1
+            or regs[0][0] != "reg"
+        ):
+            return False
+        tensor, off, n = arms[0][1]
+        if (
+            n != 1
+            or bits != self.tensors[tensor]["elem_bytes"] * 8
+            or not E.is_const(off)
+        ):
+            return False
+        loc = f"{tr.loc(i)} (PTX line {i.line})"
+        tr.k.sync_reads.setdefault(tensor, {}).setdefault(off[2], (i.opcode, loc))
+        return True
 
     def _load_values(
         self, tr: Translator, i, regs: list, bits: int, g, anchor: bool

@@ -1678,10 +1678,16 @@ def build_ptx(
                         "segments": ann.get("segments"), "metadata": name in metadata})  # fmt: skip
         if name in metadata and name in written:  # kir.md change 41
             tensors[-1]["metadata_written"] = True
-        if name in facts.sync:  # kir.md change 18: a sync tensor
-            tensors[-1].update(role="workspace", metadata=False, segments=None,
+        if (
+            name in facts.sync
+        ):  # kir.md change 18: a sync tensor; metadata where the kernel
+            # also reads words of it plainly, then `metadata_written` (kir.md change 41)
+            tensors[-1].update(role="workspace", segments=None,
                                elem_bytes=facts.sync[name] // 8, sync={"width": facts.sync[name]})  # fmt: skip
-            tensors[-1].pop("metadata_written", None)
+            if name in metadata:
+                tensors[-1]["metadata_written"] = True
+            else:
+                tensors[-1].pop("metadata_written", None)
         params += [{"name": f"{name}.{f}.{i}", "type": "i64"}
                    for i in range(rank) for f in ("shape", "stride")]  # fmt: skip
     tensors += _desc_tensors(facts.descs, annotations, written)
@@ -1988,14 +1994,17 @@ def _nb_document(facts, dump: dict, case: dict, launches: list, what: tuple,
     from ..ptx import nbar
 
     key, spec, written, name = what
+    sync = facts.sync if witness else {}
     tensors = [{"name": n, "kind": "global", "elem_bytes": eb,
                 "shape": [K.var(f"{n}.shape.0", 64)], "strides": [K.var(f"{n}.stride.0", 64)],
                 "role": "input", "segments": None, "metadata": True}
-               for n, eb in facts.meta.items()]  # fmt: skip
+               for n, eb in facts.meta.items() if n not in sync]  # fmt: skip
+    # a sync tensor also read as metadata: one tensor, `metadata_written` (kir.md change 41)
     tensors += [{"name": n, "kind": "global", "elem_bytes": w // 8,
                  "shape": [K.var(f"{n}.shape.0", 64)], "strides": [K.var(f"{n}.stride.0", 64)],
-                 "role": "workspace", "segments": None, "metadata": False, "sync": {"width": w}}
-                for n, w in facts.sync.items() if witness]  # fmt: skip
+                 "role": "workspace", "segments": None, "metadata": n in facts.meta,
+                 "sync": {"width": w}} | ({"metadata_written": True} if n in facts.meta else {})
+                for n, w in sync.items()]  # fmt: skip
     declared = [t["name"] for t in tensors]
     tparams = {f"{n}.{f}.0": 64 for n in declared for f in ("shape", "stride")}
     params = [

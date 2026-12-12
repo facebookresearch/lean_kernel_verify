@@ -861,9 +861,38 @@ def _translate(
             t = facts.tensors.setdefault(
                 n, {"uses": [], "elem_bytes": mem.tensors[n]["elem_bytes"]}
             )
-            t["metadata"] = False
+            # no metadata, unless the kernel also reads some of its words plainly (mem.py
+            # _sync_read: their launch-time contents; the KIR marks it metadata_written)
+            t["metadata"] = n in k.sync_reads
+        _check_sync_reads(k, facts)
     _check_write_only(k, mem, loaded)
     facts.counter_cands, facts.counters = set(k.counter_cands), dict(k.counters)
+
+
+# the events that name a sync word (kir.md change 18; frontend/kir.py SYNC_EVENTS)
+_GSYNC_EVENTS = ("gsig", "gwait", "gclaim", "gtake", "gdirty")
+
+
+def _check_sync_reads(k, facts) -> None:
+    """Refuse a plain read of word c of a sync tensor (mem.py _sync_read) where a sync event
+    of the translation may name word c: each such event's index must be a constant other
+    than c. (Lean checks it again on every input, KIR change 41; refusing here spares a
+    KIR whose every input would be undecided, e.g. a read of a ring's words that no ring
+    get covers.)"""
+    for name, reads in sorted(k.sync_reads.items()):
+        for r in facts.roles:
+            for s in _statements(r["body"]):
+                if s.get("op") != "event" or s.get("ev") not in _GSYNC_EVENTS:
+                    continue
+                if s.get("tensor") != name:
+                    continue
+                idx = s.get("index") or {}
+                if idx.get("e") == "const" and idx.get("v") not in reads:
+                    continue
+                c = idx.get("v") if idx.get("e") == "const" else min(reads)
+                op, loc = reads.get(c, reads[min(reads)])
+                raise interp.Unsupported(op, loc, f"a read of the sync tensor {name} outside a "
+                                                  "spin wait")  # fmt: skip
 
 
 def _check_write_only(k, mem, loaded: set) -> None:

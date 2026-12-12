@@ -338,6 +338,9 @@ class Kernel:
     gring_cands: dict = field(default_factory=dict)
     gring_loads: dict = field(default_factory=dict)
     gring_grids: list = field(default_factory=list)
+    # plain reads of sync words (mem.py _sync_read): tensor -> {constant element offset:
+    # (opcode, loc) of the first such read}; translate.py _check_sync_reads
+    sync_reads: dict = field(default_factory=dict)
     # the bytes (region, lo, hi) a ring load at a dynamic offset may read by its bounds
     # (Translator._ring_bounds) -> the roles loading them, and (region, c) of one without
     # bounds (c the constant of its offset) -> the roles loading it: the rings of one

@@ -479,7 +479,8 @@ follow items 1 to 3, 6 and 8.
     beside it stands for); `frontend/kir.py` checks the fields.
 41. **Metadata the launch writes.** A metadata tensor may carry `"metadata_written": true`
     (only on a metadata tensor): the launch may also write it (`gstore`, `gatomic`) or
-    synchronize on it (it may be a sync tensor, change 18, whose words its sync events name),
+    synchronize on it (it may be a sync tensor, change 18, whose words its sync events name,
+    and whose words it then also reads with `gload` events, P0-1's, beside its `load`s),
     and its `load`s read the contents the input gives, as for any metadata tensor. Without
     the flag a write event naming a metadata tensor is invalid (`frontend/kir.py`), and a
     sync tensor is not metadata. Lean records the elements the `load`s of such a tensor read,

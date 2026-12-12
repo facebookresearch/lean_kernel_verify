@@ -376,11 +376,15 @@ class Variant:
             if seg and seg["offsets"] in self.k.tensors:
                 self.k.tensors[seg["offsets"]]["metadata"] = True
 
-    def check_metadata_writes(self, launches: list) -> None:
+    def check_metadata_writes(self, launches: list, sync=()) -> None:
         """No metadata tensor is written by this kernel, or shares storage bytes with a
-        tensor it writes in one of its launches (the KIR reads the recorded contents)."""
+        tensor it writes in one of its launches (the KIR reads the recorded contents). A
+        sync tensor (`sync`) read as metadata is written only by sync events, which Lean
+        orders against those reads (kir.md change 41)."""
         written = {
-            n for n, t in self.k.tensors.items() if t["uses"] & {"gstore", "gatomic"}
+            n
+            for n, t in self.k.tensors.items()
+            if t["uses"] & {"gstore", "gatomic"} and n not in sync
         }
         meta = {n for n, t in self.k.tensors.items() if t["metadata"]}
         if meta & written:
@@ -655,7 +659,7 @@ class PtxVariant(Variant):
         self.dims = [{n: (a["shape"], a["stride"]) for n, a in _named_args(self.launched, args)
                       if a["kind"] == "tensor"} for _n, args in launches]  # fmt: skip
         self.mark_segment_offsets()
-        self.check_metadata_writes(launches)
+        self.check_metadata_writes(launches, set(facts.sync))
         inputs = self.inputs(launches)
         written = {
             n for n, t in self.k.tensors.items() if t["uses"] & {"gstore", "gatomic"}
@@ -720,9 +724,18 @@ class PtxVariant(Variant):
                         "segments": None, "role": "workspace", "metadata": False})  # fmt: skip
         for t in out:
             w = self.sync.get(t["name"])
-            if w:  # kir.md change 18: a sync tensor (Facts.sync, policy gsync)
-                t.update(role="workspace", metadata=False, segments=None, elem_bytes=w // 8,
-                         sync={"width": w})  # fmt: skip
+            if (
+                w
+            ):  # kir.md change 18: a sync tensor (Facts.sync, policy gsync); metadata
+                # where the kernel also reads words of it plainly (kir.md change 41)
+                t.update(
+                    role="workspace",
+                    segments=None,
+                    elem_bytes=w // 8,
+                    sync={"width": w},
+                )
+                if t["metadata"]:
+                    t["metadata_written"] = True
         return (
             out + [self._desc(n, d) for n, d in self.descs.items()] + self.clc_tensors
         )
@@ -1282,15 +1295,19 @@ def _nb_document(facts, what: tuple, witness: bool = False) -> dict:
     width; Unsupported if a sync tensor is not contiguous)."""
     nbar = _ptx("nbar")
     case, dump, recs, launches, records, args, table = what
+    sync = facts.sync if witness else {}
     tensors = [{"name": n, "kind": "global", "elem_bytes": eb,
                 "shape": [{"e": "var", "w": 64, "name": f"{n}.nb_len"}],
                 "strides": [{"e": "const", "w": 64, "v": 1}], "segments": None,
-                "role": "input", "metadata": True} for n, eb in facts.meta.items()]  # fmt: skip
+                "role": "input", "metadata": True} for n, eb in facts.meta.items()
+               if n not in sync]  # fmt: skip
+    # a sync tensor also read as metadata: one tensor, `metadata_written` (kir.md change 41)
     tensors += [{"name": n, "kind": "global", "elem_bytes": w // 8,
                  "shape": [{"e": "var", "w": 64, "name": f"{n}.nb_len"}],
                  "strides": [{"e": "const", "w": 64, "v": 1}], "segments": None,
-                 "role": "workspace", "metadata": False, "sync": {"width": w}}
-                for n, w in facts.sync.items() if witness]  # fmt: skip
+                 "role": "workspace", "metadata": n in facts.meta, "sync": {"width": w}}
+                | ({"metadata_written": True} if n in facts.meta else {})
+                for n, w in sync.items()]  # fmt: skip
     flat = [t["name"] for t in tensors]
     lens = [{n: _flat_len(a, n) for n in flat} for a in args]
     tparams = {f"{n}.nb_len": 64 for n in flat}

@@ -154,7 +154,8 @@ Rules of kir.md beyond its field tables, which lean/KV relies on:
   ignores them; scripts/lkv.py lists them in the report.
 * Metadata the launch may write (kir.md, change 41): a metadata tensor with
   "metadata_written": true (only on a metadata tensor) may also be written by `gstore` and
-  `gatomic` events, or be a sync tensor; without it a write event naming a metadata tensor is
+  `gatomic` events, or be a sync tensor (whose words it then also reads with `gload` events,
+  P0-1's, beside its `load`s); without it a write event naming a metadata tensor is
   invalid. On an input where an element a `load` of it read is written or named by a sync event
   of any CTA, no spec is decided (Eval.lean `checkMetaWritten`).
 * Store sources without static bounds (kir.md, change 19): a `bulk_store` may carry "misses",
@@ -848,10 +849,13 @@ class _Checker:
                     f"{s['tensor']!r} is a metadata tensor: a write of it needs "
                     "metadata_written (change 41)",
                 )
-            elif "sync" in t:
+            elif "sync" in t and not (
+                ev == "gload" and t.get("metadata_written") is True
+            ):
                 self.err(
                     f"{path}.tensor",
-                    f"{s['tensor']!r} is a sync tensor: only sync events access it",
+                    f"{s['tensor']!r} is a sync tensor: only sync events access it "
+                    "(and gload, on a metadata_written one: change 41)",
                 )
             part = s.get("part")
             eb = t.get("elem_bytes") if t is not None else None

@@ -50,12 +50,25 @@ def gs_ev(k, ev):  # the first `ev` event of any role
     return next(e for r in k["roles"] if (e := first_ev(r["body"], ev)) is not None)
 
 
+def sync_gload(k, tensor):
+    """A gload of word 1 of `tensor` at the start of the first role (a plain read)."""
+    e = {"op": "event", "ev": "gload", "tensor": tensor, "mask": None, "loc": "ms.py:8",
+         "offsets": {"t": "splat", "a": c(1), "shape": [1], "w": 32}}  # fmt: skip
+    k["roles"][0]["body"].insert(0, e)
+
+
 GSYNC_MUTATIONS = [
     (
         "meta_sync",
         "a metadata sync tensor without metadata_written (KIR change 41)",
         lambda k: k["tensors"][0].pop("metadata_written"),
         "not metadata unless metadata_written",
+    ),
+    (
+        "tagged",
+        "a gload of a sync tensor that is not metadata_written (KIR change 41)",
+        lambda k: sync_gload(k, "mail"),
+        "'mail' is a sync tensor: only sync events access it",
     ),
     (
         "tagged",
@@ -1129,6 +1142,11 @@ ACCEPTED = [
         ),
     ),
     ("handoff", "the putters of a channel: the parts of one role group", split_putter),
+    (
+        "gsync/meta_sync",
+        "a gload of a metadata_written sync tensor's word, beside its load (KIR change 41)",
+        lambda k: sync_gload(k, "sched"),
+    ),
     (
         "pipeline_ok",
         "spins (KIR change 29)",

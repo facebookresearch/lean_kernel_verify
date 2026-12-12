@@ -14,7 +14,14 @@ expressions, and refuses every other shape:
   targets it (one the variant reads as metadata and writes stays metadata, marked
   `metadata_written`: KIR change 41); the case may add more
   (`sync_tensors`). The set is found by translating again (Restart) until it is stable. Every
-  access of a sync tensor is a sync event: never a data event, never a metadata load.
+  access of a sync tensor is a sync event, never a data event; the one exception is a plain
+  read of a whole word at a constant offset outside a spin wait that no handoff ring's get
+  covers (mem.py `_sync_read`, after gring.py): a metadata load of the word's launch-time
+  contents (FlashAttention's `mSchedCounter[1]`, the count a scheduler's claims are bounded
+  by, beside the claim cursor `mSchedCounter[0]`). The tensor is then metadata and
+  `metadata_written` (KIR change 41): Lean leaves an input undecided where a sync event of any
+  CTA names a word such a load read, and the translation is refused where a sync event of it
+  may name that word (translate.py `_check_sync_reads`).
 * Tagged words: a spin over 64-bit words (regions.GSpin, the census's `tag_eq` idiom) that exits
   once every word's high half (its tag) equals its target is one `gwait` per word, binding the
   low half (tag_spin); a store to a sync word is a `gsig`; a store of a tagged word whose value
