@@ -795,13 +795,24 @@ def pairs (C : Ctx) : Array (Nat × Nat × PairKind) := Id.run do
   let may (gi : Nat) (x : Write) : Bool :=
     if x.tmap then gtm[gi]!.any fun (b, lo, hi) => b == x.sym && overlaps lo hi x.ranges
     else gcta[gi]! == x.cta && gsrc[gi]!.any fun (sym, lo, hi) => sym == x.sym && overlaps lo hi x.ranges
+  -- every group's sources per CTA and symbol, and tensormaps per buffer, in one hull: a write
+  -- outside them is outside every group's (`may`), and is skipped (most writes of a large kernel)
+  let allSrc : Array (Nat × String × Int × Int) := (gcta.zip gsrc).foldl (init := #[]) fun acc (c, ss) =>
+    ss.foldl (init := acc) fun acc (sym, lo, hi) =>
+      match acc.findIdx? fun (c', s', _, _) => c' == c && s' == sym with
+      | some k => acc.modify k fun (c', s', a, b) => (c', s', min a lo, max b hi)
+      | none => acc.push (c, sym, lo, hi)
+  let allTm : Array (String × Int × Int) := unionBySym gtm.flatten
+  let anyMay (x : Write) : Bool :=
+    if x.tmap then allTm.any fun (b, lo, hi) => b == x.sym && overlaps lo hi x.ranges
+    else allSrc.any fun (c, sym, lo, hi) => c == x.cta && sym == x.sym && overlaps lo hi x.ranges
   let fresh : Array (Nat × Nat) := Array.replicate (5 * groups.size) (0, 0)
   let mut cur := fresh
   let mut role := C.roles.size
   let mut wk := 0
   let mut memo : Std.HashMap (Nat × Nat) (Array Nat × Bool) := {}
   let mut out : Array (Nat × Nat × PairKind) := #[]
-  for (x, j) in C.writes.zipIdx do
+  for x in C.writes, j in [0:C.writes.size] do
     if x.role != role then
       role := x.role
       cur := fresh
@@ -810,6 +821,7 @@ def pairs (C : Ctx) : Array (Nat × Nat × PairKind) := Id.run do
     let ws := C.waits[x.role]!
     while wk < ws.size && ws[wk]!.1 < x.pos do
       wk := wk + 1
+    if !anyMay x then continue
     let bx := H[x.role]![wk]!
     let load := if x.async then landingLoad C x else none
     for gi in [0:groups.size] do
@@ -1027,12 +1039,14 @@ builds it) with its P1 ledger `L` and its pairs (`pairs`); the decision's fields
 well, so that `holdsOnB_eq` reads them without `summarize`. -/
 def outOf (h : Host) (kroles : Array Role) (cta : Option Nat) (c : ClusterTrace) (L : Array SlotLedger) : Out :=
   let C := build c L kroles cta
-  let o := summarize h C (pairs C)
-  { o with ok := ctxOk C, tm := TmInfo.of C }
+  let ps := pairs C
+  let o := summarize h C ps
+  -- (`ctxOk C`, from the pairs searched once)
+  { o with ok := ps.isEmpty && C.stores.all (·.meets.isEmpty), tm := TmInfo.of C }
 
 theorem outOf_ok (h : Host) (kroles : Array Role) (cta : Option Nat) (c : ClusterTrace) (L : Array SlotLedger) :
     (outOf h kroles cta c L).ok = ctxOk (build c L kroles cta) := by
-  simp only [outOf]
+  simp only [outOf, ctxOk]
 
 theorem outOf_tm (h : Host) (kroles : Array Role) (cta : Option Nat) (c : ClusterTrace) (L : Array SlotLedger) :
     (outOf h kroles cta c L).tm = TmInfo.of (build c L kroles cta) := by
