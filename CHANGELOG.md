@@ -1099,3 +1099,12 @@ First public release.
   (`tests/ptx/test_interp.py` `FloatMetadata`, `tests/ptx/test_nbar.py`
   `test_float_metadata_flag_is_exact`, `tests/ptx/test_integration.py` `GivenContents`,
   `test_nb_metadata_contents_given_without_records`).
+- KIR change 41, metadata the launch writes: a metadata tensor may carry
+  `"metadata_written": true` and then also be written (`gstore`, `gatomic`) or be a sync
+  tensor. Lean records the elements its `load`s read, and on an input where a write or sync
+  event of any CTA names one of them no spec is decided (`Eval.lean` `checkMetaWritten`, a
+  model limit). The PTX translation marks a metadata tensor the kernel writes; before, the
+  TTGIR and raw-PTX assembly refused the input, and under the gsync policy such a tensor
+  became a sync tensor whose loads were refused outside a spin wait (`tests/lean`
+  `metadata_written`, `gsync/meta_sync`; `kir_negative.py`; `tests/ptx/test_proto.py`
+  `test_metadata_the_kernel_writes`).

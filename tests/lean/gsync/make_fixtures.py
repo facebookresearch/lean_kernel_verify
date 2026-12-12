@@ -8,8 +8,9 @@ words (a take of a stored tag, of a tag no CTA stores, of tag 0), co-residency, 
 named barrier keeps its store from (a hang), claims (feasible, a CTA that stops early, CTAs
 that synchronize), last-arriver tickets, claim turns the tagged words may contradict, relay slots (written,
 unwritten), a long take chain, a take of data, a store after the waits of an mbarrier's
-lifetimes and tickets of the CTAs of a cluster (quiet claims, none in a KIR that drops a
-spin or after a counter add).
+lifetimes, tickets of the CTAs of a cluster (quiet claims, none in a KIR that drops a
+spin or after a counter add) and a claim counter whose other word is read as metadata (KIR
+change 41).
 
     python3 -I tests/lean/gsync/make_fixtures.py OUT_DIR    (writes OUT_DIR/<fixture>.kir.json)
 
@@ -360,6 +361,43 @@ FIX["cluster_tickets_counter"] = {
              "inputs": [inp(name, {"MODE": m}, intended_writes={"out": "all"}, capacity={"ctas": 4})
                         for name, m in (("counter_before", 0), ("counter_after", 1))]},
 }  # fmt: skip
+
+
+# KIR change 41: word 1 of the claim counter is read as metadata (the scheduler's base, as
+# FlashAttention's mSchedCounter) and never written: PASS (loaded); a CTA's store to word 1
+# meets the element the loads read: no spec is decided (signalled).
+SCHED = dict(tensor("sched", 2, sync=32), metadata=True, metadata_written=True)
+BASE = {
+    "op": "let",
+    "var": "base",
+    "expr": {"e": "load", "tensor": "sched", "index": [c(1)], "w": 32},
+    "loc": "ms.py:8",
+}
+MLOOP = {
+    "op": "while",
+    "cond": cmp("ne", var("go"), c(0)),
+    "max_iters": 16,
+    "loc": "ms.py:10",
+    "body": [
+        claim("sched", "k", "ms.py:11"),
+        iff(
+            cmp("slt", var("k"), var("N")),
+            [gstore("out", add(var("k"), var("base")), "ms.py:12")],
+            [{"op": "let", "var": "go", "expr": c(0), "loc": "ms.py:13"}],
+        ),
+    ],
+}
+FIX["meta_sync"] = kernel(
+    "meta_sync", 2, ["N", "WRITE"], [SCHED, tensor("out", 4, role="output")],
+    [role("w", 1, [{"op": "let", "var": "go", "expr": c(1), "loc": "ms.py:7"}, BASE, MLOOP,
+                   iff(cmp("eq", add(pid(), var("WRITE")), c(2)),
+                       [ev("gsig", "ms.py:14", tensor="sched", index=c(1), value=c(0))])])],
+    [inp("loaded", {"N": 4, "WRITE": 0}, metadata={"sched": [0, 0]},
+         intended_writes={"out": [[0, 4]]}, capacity={"ctas": 2}),
+     inp("signalled", {"N": 4, "WRITE": 1}, metadata={"sched": [0, 0]},
+         intended_writes={"out": [[0, 4]]}, capacity={"ctas": 2})],
+)  # fmt: skip
+FIX["meta_sync"]["representative"] = ["claims"]
 
 
 def fixtures():

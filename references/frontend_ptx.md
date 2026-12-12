@@ -1543,9 +1543,11 @@ key is off.
 
 - *Sync tensors.* Seeded from gsync.py's census of the entry (spin waits, fetch-adds whose old
   value is used) through the parameter table, then grown by translating again
-  (`gsev.Restart`) when a sync site or a tensor the variant reads as metadata and writes
-  appears; the case may add `sync_tensors`. Every access of a sync tensor is a sync event; such
-  a tensor is never metadata, and any other load of it (outside a spin) is refused.
+  (`gsev.Restart`) when a sync site appears; the case may add `sync_tensors`. Every access of
+  a sync tensor is a sync event; such a tensor is never metadata, and any other load of it
+  (outside a spin) is refused. A tensor the variant reads as metadata and also writes stays
+  a metadata tensor, marked `metadata_written` (kir.md change 41: Lean leaves an input
+  undecided where a write or sync event meets an element a load read).
 - *Tagged words.* A spin loop of one block whose strong 64-bit loads of sync words feed only
   comparisons of their high halves (`mov.b64 {v, t}, d; setp.ne t, T`; tl.inline_asm spins
   such as `ld.relaxed.gpu.global.b64` / `@p bra`) for equality with targets that no load reads,

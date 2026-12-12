@@ -673,6 +673,8 @@ structure RoleTrace where
   the loc of its first `mbarrier.inval` and, if the role initialized it again after an inval
   (a second lifetime), of the first such `bar_init`; `checkRun` reads them. -/
   invals : Array ((Nat × Nat × Nat) × Loc × Option Loc) := #[]
+  /-- KIR change 41: the elements of `metadata_written` tensors its `load`s read (St). -/
+  metaReads : Std.HashMap (Nat × Int) Loc := {}
 
 /-- Where a stopped trace stopped: the `assume`'s or the blocked take's loc, else its last
 event's (the `metaOob` event). -/
@@ -826,6 +828,9 @@ structure St where
   /-- KIR change 25: the barrier indexes the role resolved by their address (`slotOf`), once
   per loc: the loc and what it addressed (`RoleTrace`). -/
   placed : Array (Loc × String) := #[]
+  /-- KIR change 41: the (tensor, element offset) pairs the role's `load`s of
+  `metadata_written` tensors read, with the loc of the first such read of each (`RoleTrace`). -/
+  metaReads : Std.HashMap (Nat × Int) Loc := {}
   /-- KIR change 26: the mbarrier objects of the issuing CTA (`Slot.obj`) the role invalidated
   (`mbarrier.inval`) and has not initialized again since, with the loc of the inval. -/
   invalid : Std.HashMap (Nat × Nat × Nat) Loc := {}
@@ -904,6 +909,9 @@ def loadMeta (loc : Loc) (name : String) (idx : List Int) : M Int := do
     emit loc (.metaOob ti idx t.shape)
     throw { msg := s!"load {name}{idx.toList} outside the tensor", loc, context := "", stop := true }
   let off := (idx.zip t.strides).foldl (fun (acc : Int) (i, s) => acc + i * s) 0
+  if t.decl.metadataWritten then
+    modify fun s => if s.metaReads.contains (ti, off) then s
+      else { s with metaReads := s.metaReads.insert (ti, off) loc }
   match t.contents[off.toNat]? with
   | some v => if off ≥ 0 then pure v else throwAt loc s!"load {name}{idx.toList}: negative offset {off}"
   | none => throwAt loc s!"load {name}{idx.toList}: offset {off}, but the input gives {t.contents.size} values"
@@ -1757,7 +1765,7 @@ def runRoleRun (h : Host) (pid : Nat × Nat × Nat) (ri : Nat) (role : Role) (ra
   let trace (s : St) (stopped : Bool) (why : StopWhy) (blocked : Bool) : RoleTrace :=
     { role := ri, events := s.trace, stopped, why, claimed := s.claimed, puts := s.puts,
       claimWords := s.claimWords, blocked, stores := s.stores, dirty := s.dirty, placed := s.placed,
-      invals := s.invals }
+      invals := s.invals, metaReads := s.metaReads }
   match runM h pid role true (execBlock role.body) rank records cta relay prof ref with
   | .ok () s => { trace := .ok (trace s false .metaOob false), records := s.records, relay := s.relay,
                   evals := s.evals, profLoc := s.profLoc }
@@ -2585,6 +2593,38 @@ def checkRun (k : Kernel) (r : Run) (putters : Std.HashMap String (List Nat)) : 
     throw { msg := s!"the representative claim order: {why}", loc := "", context := "run", kind := .limit }
   pure r
 
+/-- KIR change 41: no element that a `load` of a `metadata_written` tensor read (in any role
+of any CTA) is written by a data event (`gstore`, `gatomic`; a TMA store or reduce of the
+tensor meets every element read: its box is not resolved here) or named by a sync event
+(`gsig`, `gwait`, `gclaim`, `gtake`, `gdirty`) of any CTA of the run; else a model limit: the
+metadata contents the input gives need not be what the kernel read, so no spec is decided. -/
+def checkMetaWritten (r : Run) : Except EvalError Unit := do
+  let mut reads : Std.HashMap (Nat × Int) Loc := {}
+  let mut tensors : Std.HashSet Nat := {}
+  for c in r.ctas do
+    for t in c.roles do
+      for (k, loc) in t.metaReads.toList do
+        unless reads.contains k do reads := reads.insert k loc
+        tensors := tensors.insert k.1
+  if reads.isEmpty then return
+  for c in r.ctas do
+    for t in c.roles do
+      for e in t.events do
+        let hit : Option (Nat × Option Int) := match e.ev with
+          | .gstore ti offs | .gatomic ti offs =>
+            (offs.toList.find? fun o => reads.contains (ti, o)).map fun o => (ti, some o)
+          | .tmaStore ti _ | .tmaReduce ti _ => if tensors.contains ti then some (ti, none) else none
+          | .gsig w _ | .gwait w _ | .gclaim w _ _ | .gtake w _ | .gdirty w =>
+            if reads.contains (w.t, w.e) then some (w.t, some w.e) else none
+          | _ => none
+        if let some (ti, o) := hit then
+          let name := (r.host.tensors[ti]?.map (·.decl.name)).getD "?"
+          let what := match o with
+            | some o => s!"element {o}, which the load at {(reads.get? (ti, o)).getD ""} read,"
+            | none => "an element a load read (a TMA write of the tensor)"
+          throw { msg := s!"metadata tensor {name}: {what} is also written or synchronized on by the launch (KIR change 41)",
+                  loc := e.loc, context := s!"cta {pidStr c.pid}", kind := .limit }
+
 /-- The claimed words of a run that some role also stores to (a store the representative
 schedule's turns do not account for). -/
 def claimedStored (r : Run) : Array Word := Id.run do
@@ -2630,10 +2670,14 @@ def evalWith (all : Host → List Nat → Except EvalError (Array CtaTrace)) (k 
   let order ← roleOrder k putters order
   if k.witness then
     let r ← evalWitness all h order
-    return if putters.isEmpty then r else { r with opens := checkHandoffs k r putters }
+    let r := if putters.isEmpty then r else { r with opens := checkHandoffs k r putters }
+    checkMetaWritten r
+    return r
   let r : Run ← if h.hasSync then (·.1) <$> evalSyncPassesWith (all · order) h
     else pure { host := h, ctas := ← all h order }
-  checkRun k r putters
+  let r ← checkRun k r putters
+  checkMetaWritten r
+  pure r
 
 /-- Evaluate every role of every CTA of `k` on `inp` (`evalAll`; a kernel with sync tensors in
 passes, `evalSyncPasses`). -/

@@ -95,9 +95,14 @@ def kir_errors(facts) -> list:
                 "segments": None, "role": "output" if n in facts.written else "input",
                 "metadata": t["metadata"]} for n, t in facts.tensors.items()]  # fmt: skip
     for t in tensors:  # policy gsync: sync tensors (kir.md change 18)
+        if (
+            t["metadata"] and t["name"] in facts.written
+        ):  # change 41, as to_kir.py marks it
+            t["metadata_written"] = True
         if t["name"] in facts.sync:
             t.update(role="workspace", metadata=False, sync={"width": facts.sync[t["name"]]},
                      elem_bytes=facts.sync[t["name"]] // 8)  # fmt: skip
+            t.pop("metadata_written", None)
     metadata = {n: [0] * 4096 for n, t in facts.tensors.items() if t["metadata"]}
     if facts.clc:  # what frontend/ttgir/to_kir.py declares for CLC (sync.py)
         c = lambda v, w=64: {"e": "const", "w": w, "v": v}  # noqa: E731

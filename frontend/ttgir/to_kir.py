@@ -1657,7 +1657,7 @@ def build_ptx(
              for r in facts.roles]  # fmt: skip
     metadata = {n for n, t in facts.tensors.items() if t["metadata"]}
     written = set(facts.written)
-    _check_roles(dump, roles, work, facts.work_events, metadata, written)
+    _check_roles(dump, roles, work, facts.work_events, metadata, written, marked=True)
     elem_bytes = {n: t["elem_bytes"] for n, t in facts.tensors.items()}
     for ann in annotations.values():  # segment offsets are metadata (as in build)
         seg = ann.get("segments")
@@ -1676,9 +1676,12 @@ def build_ptx(
                         "strides": [K.var(f"{name}.stride.{i}", 64) for i in range(rank)],
                         "role": ann.get("role", "output" if name in written else "input"),
                         "segments": ann.get("segments"), "metadata": name in metadata})  # fmt: skip
+        if name in metadata and name in written:  # kir.md change 41
+            tensors[-1]["metadata_written"] = True
         if name in facts.sync:  # kir.md change 18: a sync tensor
             tensors[-1].update(role="workspace", metadata=False, segments=None,
                                elem_bytes=facts.sync[name] // 8, sync={"width": facts.sync[name]})  # fmt: skip
+            tensors[-1].pop("metadata_written", None)
         params += [{"name": f"{name}.{f}.{i}", "type": "i64"}
                    for i in range(rank) for f in ("shape", "stride")]  # fmt: skip
     tensors += _desc_tensors(facts.descs, annotations, written)
@@ -2418,7 +2421,13 @@ def _launches(dump: dict, key: str) -> list:
 
 
 def _check_roles(
-    dump: dict, roles: list, work_fields, work_events: int, metadata: set, written: set
+    dump: dict,
+    roles: list,
+    work_fields,
+    work_events: int,
+    metadata: set,
+    written: set,
+    marked: bool = False,
 ) -> None:
     generated = dump.get("generated_sources") or {}
     for role in roles:
@@ -2433,9 +2442,11 @@ def _check_roles(
     if work_fields and not work_events:
         raise KirError(f"no block defines all work fields {work_fields}", kind="error")
     # Metadata contents are the values at launch time; a launch that also writes them
-    # (directly, or through storage they share, checked per input in _input) breaks that.
+    # (directly, or through storage they share, checked per input in _input) breaks that,
+    # unless the KIR marks them `metadata_written` (`marked`: the PTX translation's; kir.md
+    # change 41, Lean checks the elements its loads read).
     rewritten = metadata & written
-    if rewritten:
+    if rewritten and not marked:
         raise KirError(
             f"metadata tensor(s) {sorted(rewritten)} are written by {dump['kernel']} itself, "
             "so their contents during the launch are not the recorded ones"
@@ -2762,7 +2773,10 @@ def _input(
             metadata[t["name"]] = given
             continue
         if t["metadata"]:
-            problem = _metadata_problem(t["name"], launch, written)
+            # (a metadata tensor the kernel writes: Lean checks its loads' elements, KIR
+            # change 41; another written tensor over its storage stays a problem)
+            mine = {t["name"]} if t.get("metadata_written") else set()
+            problem = _metadata_problem(t["name"], launch, written - mine)
             if problem is not None:
                 raise KirError(f"input {name}: {problem}")
             metadata[t["name"]] = rec["values"]

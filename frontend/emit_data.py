@@ -360,6 +360,7 @@ def _tensor(d: Data, t):
     d.put(_b(t["metadata"]))
     d.seq(t.get("box", []), d.nat)
     d.opt(t["sync"]["width"] if "sync" in t else None, d.nat)
+    d.put(_b(t.get("metadata_written") is True))  # change 41
 
 
 def _barrier(d: Data, b):

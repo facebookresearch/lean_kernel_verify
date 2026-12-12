@@ -523,6 +523,19 @@ class Tickets(unittest.TestCase):
         self.assertEqual(len(events(f, "gclaim")), 1)
         self.assertIn("only claims", self.ticket(RELAY, gsync=True).refusals[0]["msg"])
 
+    def test_metadata_the_kernel_writes(self) -> None:
+        # a tensor read as metadata (out[1] decides a branch) and written (out[0]) stays a
+        # metadata tensor, not a sync tensor (whose read would be refused outside a spin
+        # wait): its KIR marks it metadata_written (KIR change 41), and Lean leaves an input
+        # undecided where a write meets a loaded element
+        meta = ("ld.global.u32 %r10, [%rd3+4];\n    setp.eq.s32 %p5, %r10, 0;\n"
+                "    @%p5 bra $END;\n    ")  # fmt: skip
+        f = self.ticket(meta + LAST_ARRIVER, gsync=True, claims="representative")
+        self.assertEqual((f.refusals, f.sync), ([], {"cnt": 32}))
+        self.assertTrue(f.tensors["out"]["metadata"])
+        self.assertIn("out", f.written)
+        self.assertEqual(kir_errors(f), [])
+
     def test_reset_by_exchange_is_a_store(self) -> None:
         # the last arriver leaves the word at 0 for the next launch (tl.atomic_xchg): a gsig of
         # 0 after the claim; its old value is Data (a use of it is refused)

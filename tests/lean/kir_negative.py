@@ -52,6 +52,12 @@ def gs_ev(k, ev):  # the first `ev` event of any role
 
 GSYNC_MUTATIONS = [
     (
+        "meta_sync",
+        "a metadata sync tensor without metadata_written (KIR change 41)",
+        lambda k: k["tensors"][0].pop("metadata_written"),
+        "not metadata unless metadata_written",
+    ),
+    (
         "tagged",
         "a store to a data tensor (KIR change 18)",
         lambda k: gs_ev(k, "gsig").update(tensor="out"),
@@ -484,6 +490,24 @@ MUTATIONS = [
         "a spin without its PTX line",
         lambda k: k.update(spins=[{"role": "producer", "loc": "k.py:1"}]),
         "expected {role: a role's name",
+    ),
+    (
+        "metadata_written",
+        "metadata_written on a tensor that is not metadata (KIR change 41)",
+        lambda k: k["tensors"][1].update(metadata_written=True),
+        "true, only on a metadata tensor",
+    ),
+    (
+        "metadata_written",
+        "metadata_written false",
+        lambda k: k["tensors"][0].update(metadata_written=False),
+        "true, only on a metadata tensor",
+    ),
+    (
+        "metadata_written",
+        "a write of a metadata tensor without metadata_written",
+        lambda k: k["tensors"][0].pop("metadata_written"),
+        "'m' is a metadata tensor: a write of it needs metadata_written",
     ),
     (
         "inval_lifetime",

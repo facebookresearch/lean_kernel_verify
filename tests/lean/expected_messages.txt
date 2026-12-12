@@ -194,3 +194,5 @@ shrunk_shift shrunk_shift.py:3: cta (0,0,0) role w: not decided on this input: i
 shrunk_shift shrunk_shift.py:3: cta (0,0,0) role w: i32 wrap in address arithmetic: shl(33554432, 8) = 0
 shrunk_shift shrunk_shift.py:5: cta (0,0,0) role w: i32 wrap in address arithmetic: shl(33554432, 8) = 0
 cluster_clc_local phase 1: expect_tx 16 bytes != tma_load 0 bytes landing in it
+metadata_written mw.py:5: cta (0,0,0): metadata tensor m: element 0, which the load at mw.py:3 read, is also written or synchronized on by the launch (KIR change 41)
+metadata_written mw.py:5: cta (0,0,0): metadata tensor m: element 4, which the load at mw.py:3 read, is also written or synchronized on by the launch (KIR change 41)

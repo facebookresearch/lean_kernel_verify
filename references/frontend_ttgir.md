@@ -664,9 +664,11 @@ module and unsupported constructs it has its own rules and refusals (`frontend_p
   with both locs (`slice error: %x is defined by dropped op arith.mulf at ... but
   reaches the kept slice (mask of tt.load at ...)`).
 * Metadata provenance and host reads against skipped launches (above).
-* Metadata written in the analyzed launch: a metadata tensor the kernel itself writes,
-  or (per input) one whose storage overlaps a written tensor's or a written
-  descriptor's base, is refused: its recorded contents are not what the kernel reads.
+* Metadata written in the analyzed launch: a metadata tensor whose storage (per input)
+  overlaps another written tensor's or a written descriptor's base is refused: its
+  recorded contents need not be what the kernel reads. One the kernel itself writes is
+  marked `metadata_written` in the PTX translation's KIR (kir.md change 41): Lean leaves
+  an input undecided where a write meets an element a load read.
 * Metadata layout: contents are recorded in index order and `load` indices are element
   offsets from the tensor's data pointer, so a metadata tensor must be contiguous (stride
   1; a view at a storage offset too, whose recorded contents are its own elements), with

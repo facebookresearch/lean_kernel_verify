@@ -1,0 +1,254 @@
+{
+ "kir_version": 1,
+ "kernel": "metadata_written",
+ "source": "tests/lean/metadata_written.kir.json",
+ "ir": "ttgir",
+ "grid": [
+  {
+   "e": "const",
+   "v": 2,
+   "w": 32
+  },
+  {
+   "e": "const",
+   "v": 1,
+   "w": 32
+  },
+  {
+   "e": "const",
+   "v": 1,
+   "w": 32
+  }
+ ],
+ "params": [
+  {
+   "name": "W",
+   "type": "i32"
+  }
+ ],
+ "tensors": [
+  {
+   "name": "m",
+   "kind": "global",
+   "elem_bytes": 4,
+   "shape": [
+    {
+     "e": "const",
+     "v": 12,
+     "w": 32
+    }
+   ],
+   "strides": [
+    {
+     "e": "const",
+     "v": 1,
+     "w": 32
+    }
+   ],
+   "segments": null,
+   "role": "workspace",
+   "metadata": true,
+   "metadata_written": true
+  },
+  {
+   "name": "out",
+   "kind": "global",
+   "elem_bytes": 4,
+   "shape": [
+    {
+     "e": "const",
+     "v": 2,
+     "w": 32
+    }
+   ],
+   "strides": [
+    {
+     "e": "const",
+     "v": 1,
+     "w": 32
+    }
+   ],
+   "segments": null,
+   "role": "output",
+   "metadata": false
+  }
+ ],
+ "barriers": [],
+ "roles": [
+  {
+   "name": "default",
+   "warps": 1,
+   "threads_per_issue": 1,
+   "body": [
+    {
+     "op": "let",
+     "var": "v",
+     "loc": "mw.py:3",
+     "expr": {
+      "e": "load",
+      "tensor": "m",
+      "w": 32,
+      "index": [
+       {
+        "e": "bin",
+        "o": "mul",
+        "a": {
+         "e": "pid",
+         "axis": 0,
+         "w": 32
+        },
+        "b": {
+         "e": "const",
+         "v": 4,
+         "w": 32
+        },
+        "w": 32,
+        "addr": true
+       }
+      ]
+     }
+    },
+    {
+     "op": "event",
+     "ev": "gstore",
+     "loc": "mw.py:4",
+     "tensor": "out",
+     "offsets": {
+      "t": "splat",
+      "a": {
+       "e": "var",
+       "name": "v",
+       "w": 32
+      },
+      "shape": [
+       1
+      ],
+      "w": 32
+     },
+     "mask": null
+    },
+    {
+     "op": "event",
+     "ev": "gstore",
+     "loc": "mw.py:5",
+     "tensor": "m",
+     "offsets": {
+      "t": "splat",
+      "a": {
+       "e": "bin",
+       "o": "add",
+       "a": {
+        "e": "bin",
+        "o": "mul",
+        "a": {
+         "e": "pid",
+         "axis": 0,
+         "w": 32
+        },
+        "b": {
+         "e": "const",
+         "v": 4,
+         "w": 32
+        },
+        "w": 32,
+        "addr": true
+       },
+       "b": {
+        "e": "var",
+        "name": "W",
+        "w": 32
+       },
+       "w": 32,
+       "addr": true
+      },
+      "shape": [
+       1
+      ],
+      "w": 32
+     },
+     "mask": null
+    }
+   ]
+  }
+ ],
+ "case": {
+  "name": "metadata_written",
+  "inputs": [
+   {
+    "name": "disjoint",
+    "params": {
+     "W": 1
+    },
+    "metadata": {
+     "m": [
+      0,
+      0,
+      0,
+      0,
+      1,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0
+     ]
+    },
+    "intended_writes": {
+     "out": "all"
+    }
+   },
+   {
+    "name": "same_cta",
+    "params": {
+     "W": 0
+    },
+    "metadata": {
+     "m": [
+      0,
+      0,
+      0,
+      0,
+      1,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0
+     ]
+    },
+    "intended_writes": {
+     "out": "all"
+    }
+   },
+   {
+    "name": "other_cta",
+    "params": {
+     "W": 4
+    },
+    "metadata": {
+     "m": [
+      0,
+      0,
+      0,
+      0,
+      1,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0
+     ]
+    },
+    "intended_writes": {
+     "out": "all"
+    }
+   }
+  ]
+ }
+}

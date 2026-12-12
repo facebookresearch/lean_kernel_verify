@@ -332,6 +332,10 @@ structure Tensor where
   /-- A sync tensor's word width in bits (32 or 64; KIR change 18): every element is a sync
   word, accessed only by sync events. `none`: a data tensor. -/
   sync : Option Nat := none
+  /-- KIR change 41: a metadata tensor the launch may also write or synchronize on (a sync
+  tensor too): the elements its `load`s read must be ones no write or sync event of any CTA
+  touches (`checkMetaWritten`), else no spec is decided on the input. -/
+  metadataWritten : Bool := false
   deriving Repr, Inhabited
 
 structure Barrier where

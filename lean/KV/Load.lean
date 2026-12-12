@@ -349,7 +349,7 @@ def tensor (t : Tables) : P Tensor := do
   let role ← match ← nat with
     | 0 => pure TensorRole.input | 1 => pure .output | 2 => pure .workspace
     | k => throw s!"LKVD: TensorRole tag {k}"
-  return ⟨name, kind, elem_bytes, shape, strides, segments, role, ← bool, ← list nat, ← opt nat⟩
+  return ⟨name, kind, elem_bytes, shape, strides, segments, role, ← bool, ← list nat, ← opt nat, ← bool⟩
 
 def barrier (t : Tables) : P Barrier := do
   return ⟨← t.str, ← t.expr, ← t.expr, ← opt (do return (← t.str, ← nat))⟩

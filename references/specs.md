@@ -1547,7 +1547,9 @@ no counterexample is listed. The error's kind (`Eval.lean` `ErrKind`, printed as
   change 17: no value recorded at the arrive a get's wait pairs with, putters that
   recorded different values, waits that do not pair with the putters' arrives, or a
   putter's next put not ordered after the get; for a ring, change 22, of the element
-  the get reads).
+  the get reads); an element of a `metadata_written` tensor that a `load` read and that
+  a write or sync event of the launch names (kir.md change 41: its contents need not be
+  what the kernel read).
 - `unexpected`: the case or LKV must be fixed, so no spec is decided and it is
   an ERROR: a `while` exceeding `max_iters` (a hang of the kernel, or a budget
   too small for the input), an in-extent metadata `load` at a negative offset

@@ -472,3 +472,9 @@ handoff_ring              ring             PASS PASS PASS PASS PASS
 handoff_ring              no_waits         PASS PASS PASS PASS PASS
 handoff_ring              wrap_unordered   UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED
 handoff_ring              wrong_element    UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED
+# KIR change 41: a metadata tensor the launch also writes, at other elements (disjoint), at the
+# element the CTA's load read (same_cta), at the one another CTA's load read (other_cta): no
+# spec is decided where a write meets a loaded element.
+metadata_written          disjoint         PASS PASS PASS PASS PASS
+metadata_written          same_cta         UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED
+metadata_written          other_cta        UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED

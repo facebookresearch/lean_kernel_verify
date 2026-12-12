@@ -11,7 +11,8 @@ the role being translated (interp.py), with the existing slicing and exact integ
 expressions, and refuses every other shape:
 
 * Sync tensors. A tensor is a sync tensor (KIR `sync`) if a spin wait loads it or a claim
-  targets it, or the variant reads it as metadata and writes it; the case may add more
+  targets it (one the variant reads as metadata and writes stays metadata, marked
+  `metadata_written`: KIR change 41); the case may add more
   (`sync_tensors`). The set is found by translating again (Restart) until it is stable. Every
   access of a sync tensor is a sync event: never a data event, never a metadata load.
 * Tagged words: a spin over 64-bit words (regions.GSpin, the census's `tag_eq` idiom) that exits

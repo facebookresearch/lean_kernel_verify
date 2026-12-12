@@ -527,8 +527,10 @@ def guarded(facts, run) -> bool:
 def _translate_gsync(facts, ptx_text, entry, records, pol, handoffs=None,
                      module=None) -> None:  # fmt: skip
     """_translate with the global-synchronization events (policy gsync): again with more
-    sync tensors while a translation finds some (gsev.Restart, or a tensor the variant
-    reads as metadata and writes), at most 8 times."""
+    sync tensors while a translation finds some (gsev.Restart), at most 8 times. A tensor
+    the variant reads as metadata and also writes stays a metadata tensor: its KIR marks
+    it `metadata_written` (KIR change 41), and Lean leaves an input undecided where a
+    write or sync event meets an element a load read."""
     sync = set(pol.get("sync_tensors") or ())
     confined = {
         p["tensor"] for p in pol.get("protocols") or ()
@@ -555,12 +557,6 @@ def _translate_gsync(facts, ptx_text, entry, records, pol, handoffs=None,
                 raise interp.Unsupported("protocol", entry, f"the protocol tensors "
                                          f"{sorted(r.names & confined)} would be sync tensors")  # fmt: skip
             sync |= r.names
-            continue
-        meta_written = {n for n, t in f.tensors.items() if t["metadata"]} & set(
-            f.written
-        )
-        if meta_written - sync:
-            sync |= meta_written
             continue
         facts.__dict__.update(f.__dict__)
         return

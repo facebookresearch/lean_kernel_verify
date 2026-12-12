@@ -387,9 +387,12 @@ def build_ptx(
                         "strides": [K.var(f"{name}.stride.{i}", 64) for i in range(rank)],
                         "role": ann.get("role", "output" if name in written else "input"),
                         "segments": ann.get("segments"), "metadata": name in metadata})  # fmt: skip
+        if name in metadata and name in written:  # kir.md change 41
+            tensors[-1]["metadata_written"] = True
         if name in facts.sync:
             tensors[-1].update(role="workspace", metadata=False, segments=None,
                                elem_bytes=facts.sync[name] // 8, sync={"width": facts.sync[name]})  # fmt: skip
+            tensors[-1].pop("metadata_written", None)
         params += [{"name": f"{name}.{f}.{i}", "type": "i64"}
                    for i in range(rank) for f in ("shape", "stride")]  # fmt: skip
     synthetic = [dict(v) for v in (facts.values or [{}] * len(launches))]
@@ -437,11 +440,7 @@ def _check_roles(
                                f"not a line of {ptx_loc}", kind="error")  # fmt: skip
     if work and not work_events:
         raise KirError(f"no block defines all work fields {sorted(work)}", kind="error")
-    rewritten = metadata & written
-    if rewritten:
-        raise KirError(f"metadata tensor(s) {sorted(rewritten)} are written by "
-                       f"{dump['kernel']} itself, so their contents during the launch are not "
-                       "the recorded ones")  # fmt: skip
+    # (a metadata tensor the kernel writes is marked `metadata_written`: kir.md change 41)
 
 
 def _span(shape, strides) -> int:

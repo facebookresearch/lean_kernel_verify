@@ -14,3 +14,4 @@ claim_turns the representative claim order: CTA 1 reaches CTA 0 (tagged words, c
 stale st.py:23: cta (1,0,0) role w: tagged word mail[0]: the store of tag 2 carries data, not the integer this take's value is used as
 cluster_tickets the representative claim order: CTA 1 reaches CTA 0 (tagged words, cluster or protocol region), but claims on cnt[0] 1 time(s) in turn 1 against turn 0
 cluster_tickets_spins the representative claim order: CTA 1 reaches CTA 0 (tagged words, cluster or protocol region), but claims on cnt[0] 1 time(s) in turn 1 against turn 0
+meta_sync ms.py:14: cta (1,0,0): metadata tensor sched: element 1, which the load at ms.py:8 read, is also written or synchronized on by the launch (KIR change 41)

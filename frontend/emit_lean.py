@@ -522,6 +522,7 @@ def tensor(t):
         f"      segments := {seg_l}, role := .{t['role']}, metadata := {lbool(t['metadata'])},\n"
         f"      box := {llist(map(str, t.get('box', [])))}"
         + (f", sync := some {t['sync']['width']}" if "sync" in t else "")
+        + (", metadataWritten := true" if t.get("metadata_written") else "")
         + " }"
     )
 

@@ -71,3 +71,7 @@ cluster_tickets_spins     quiet            UNDECIDED UNDECIDED UNDECIDED UNDECID
 # after it a release that orders the claims: a limit (counter_after).
 cluster_tickets_counter   counter_before   PASS PASS PASS PASS PASS PASS
 cluster_tickets_counter   counter_after    UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED
+# KIR change 41: word 1 of the claim counter read as metadata, never written (loaded); a store
+# to it meets the loaded element: no spec is decided (signalled).
+meta_sync                 loaded           PASS PASS PASS PASS PASS PASS
+meta_sync                 signalled        UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED

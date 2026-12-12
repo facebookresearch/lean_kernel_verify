@@ -461,6 +461,23 @@ follow items 1 to 3, 6 and 8.
     them at the start of the role's body, before any other statement, for an array every
     `wait` of the role on which has an index it bounds in each CTA (`sync.wait_reaches`,
     `frontend_ptx.md`, "Memory"); `frontend/kir.py` checks the fields.
+41. **Metadata the launch writes.** A metadata tensor may carry `"metadata_written": true`
+    (only on a metadata tensor): the launch may also write it (`gstore`, `gatomic`) or
+    synchronize on it (it may be a sync tensor, change 18, whose words its sync events name),
+    and its `load`s read the contents the input gives, as for any metadata tensor. Without
+    the flag a write event naming a metadata tensor is invalid (`frontend/kir.py`), and a
+    sync tensor is not metadata. Lean records the elements the `load`s of such a tensor read,
+    in every role of every CTA, and on an input where a write event (`gstore`, `gatomic`) or
+    a sync event (`gsig`, `gwait`, `gclaim`, `gtake`, `gdirty`) of any CTA names one of them,
+    no spec is decided (a model limit, Eval.lean `checkMetaWritten`: the contents need not
+    be what the kernel read there); elements nothing writes keep their contents, so the
+    verdicts stand. TMA writes name descriptor tensors, never a metadata tensor: a frontend
+    keeps any other tensor over a metadata tensor's storage from being written (TTGIR
+    `_metadata_problem`). The PTX translation marks a metadata tensor the kernel writes
+    (before, the TTGIR and raw-PTX assembly refused the input, and under the gsync policy
+    such a tensor became a sync tensor, whose loads it refused outside a spin wait).
+    IR.lean's `Tensor` gained `metadataWritten`, which `emit_lean.py` emits only where true:
+    old KIR stays valid and is decided as before.
 
 32. **Handoff reads at the most recent recorded wait, shown by the barrier ledgers.** A
     `handoff_get` (change 17) reads the value recorded at the putters' k-th `arrive` on s for

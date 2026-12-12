@@ -122,7 +122,8 @@ Rules of kir.md beyond its field tables, which lean/KV relies on:
   string); every read channel has a putter. A role may read channels it or another role
   puts (change 28; putters that read each other's channels are a limit Lean reports).
 * Global synchronization (kir.md, change 18): a `global` tensor with "sync" {"width": 32|64}
-  is a sync tensor: elem_bytes = width / 8, role "workspace", not metadata; only the sync events
+  is a sync tensor: elem_bytes = width / 8, role "workspace", not metadata (but with
+  "metadata_written", change 41); only the sync events
   `gsig`, `gwait` and `gclaim` name it (no data event), and those name only sync tensors. Their
   `index` is a w=32 or w=64 Expr (an element offset). `gsig` stores `value` (the word's width;
   "data_lo": on a 64-bit word, its low half is data); `gwait` on a 64-bit word waits until the
@@ -142,6 +143,11 @@ Rules of kir.md beyond its field tables, which lean/KV relies on:
   "msg": string}: findings of the frontend that are not violations of a spec and block no
   verdict (a .aligned instruction whose lanes reach it on different paths). Layer 2
   ignores them; scripts/lkv.py lists them in the report.
+* Metadata the launch may write (kir.md, change 41): a metadata tensor with
+  "metadata_written": true (only on a metadata tensor) may also be written by `gstore` and
+  `gatomic` events, or be a sync tensor; without it a write event naming a metadata tensor is
+  invalid. On an input where an element a `load` of it read is written or named by a sync event
+  of any CTA, no spec is decided (Eval.lean `checkMetaWritten`).
 * Store sources without static bounds (kir.md, change 19): a `bulk_store` may carry "misses",
   a non-empty list of byte runs {"lo": int, "hi": int, "what": string} (lo < hi) of its
   `sym` written outside the P1-2 events, `what` naming the writes; on an input where the
@@ -800,6 +806,16 @@ class _Checker:
             t = self.tensors.get(s["tensor"]) if isinstance(s["tensor"], str) else None
             if t is None or t.get("kind") != "global":
                 self.err(f"{path}.tensor", f"{s['tensor']!r} is not a global tensor")
+            elif (
+                ev != "gload"
+                and t.get("metadata") is True
+                and t.get("metadata_written") is not True
+            ):
+                self.err(
+                    f"{path}.tensor",
+                    f"{s['tensor']!r} is a metadata tensor: a write of it needs "
+                    "metadata_written (change 41)",
+                )
             elif "sync" in t:
                 self.err(
                     f"{path}.tensor",
@@ -1542,7 +1558,7 @@ class _Checker:
             path,
             t,
             TENSOR_FIELDS | ({"box"} if is_desc else set()),
-            {"sync"} | ({"origin"} if is_desc else set()),
+            {"sync", "metadata_written"} | ({"origin"} if is_desc else set()),
         ):
             return
         if "origin" in t:  # change 21: a host-encoded tensormap in global memory
@@ -1574,6 +1590,13 @@ class _Checker:
         self.bool_field(f"{path}.metadata", t["metadata"])
         if t["metadata"] is True and t["kind"] != "global":
             self.err(f"{path}.metadata", "metadata tensors must be global")
+        if "metadata_written" in t and (  # change 41
+            t["metadata_written"] is not True or t["metadata"] is not True
+        ):
+            self.err(
+                f"{path}.metadata_written",
+                "true, only on a metadata tensor (one the launch may write)",
+            )
         if "sync" in t:  # change 18
             sy = t["sync"]
             if not (
@@ -1586,10 +1609,17 @@ class _Checker:
                 self.err(
                     f"{path}.elem_bytes", "a sync tensor's elem_bytes is its width / 8"
                 )
-            if (t["kind"], t["metadata"], t["role"]) != ("global", False, "workspace"):
+            if (
+                t["kind"] != "global"
+                or t["role"] != "workspace"
+                or (
+                    t["metadata"] is not False and t.get("metadata_written") is not True
+                )
+            ):
                 self.err(
                     f"{path}.sync",
-                    "a sync tensor is global, not metadata, with role 'workspace'",
+                    "a sync tensor is global, with role 'workspace', not metadata unless "
+                    "metadata_written (change 41)",
                 )
         if is_desc:
             box = t["box"]

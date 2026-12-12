@@ -169,6 +169,8 @@ EVAL_ERROR_KINDS = {
     ("handoff_group", "parts_differ"): "limit",
     ("handoff_ring", "wrap_unordered"): "limit",
     ("handoff_ring", "wrong_element"): "limit",
+    ("metadata_written", "same_cta"): "limit",
+    ("metadata_written", "other_cta"): "limit",
 }
 
 
