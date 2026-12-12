@@ -911,7 +911,11 @@ WAIT:
             f = bars(self.WAIT_PAIR, family=family)
             self.assertEqual((f.refusals, kir_errors(f)), ([], []), family)
             (reach,) = events(f, "wait_reach")
-            self.assertIs(f.roles[0]["body"][0], reach)
+            body = f.roles[0][
+                "body"
+            ]  # (before the loop around its wait: sync._anchors)
+            k = next(i for i, s in enumerate(body) if s["op"] in ("for", "while"))
+            self.assertIs(body[k - 1], reach)
             self.assertEqual(reach["bar"], events(f, "wait")[0]["bar"])
             got = [[t for t in evaluate(f, {"n": 3}, pid=(c, 0, 0), reach=True)
                     if t[0] == "wait_reach"] for c in range(3)]  # fmt: skip
@@ -926,6 +930,61 @@ WAIT:
         f = bars(body)
         self.assertEqual((f.refusals, kir_errors(f)), ([], []))
         self.assertEqual(events(f, "wait_reach"), [])
+
+    def test_wait_reach_runs_where_its_waits_run(self):
+        # CTAs 2 and up skip the loop: its bound sits in the branch that runs it, so they
+        # run neither (P0-2 then counts the role as a waiter of no slot there)
+        body = self.WAIT_PAIR.replace("    mov.b32 %r21, 0;\n", "    setp.ge.u32 %p20, %r30, 2;\n"
+                                      "    @%p20 bra SKIP;\n    mov.b32 %r21, 0;\n") + "SKIP:\n"  # fmt: skip
+        f = bars(body)
+        self.assertEqual((f.refusals, kir_errors(f)), ([], []))
+        (reach,) = events(f, "wait_reach")
+        self.assertNotIn(reach, f.roles[0]["body"])
+        got = [[t[0] for t in evaluate(f, {"n": 3}, pid=(c, 0, 0), reach=True)
+                if t[0] in ("wait_reach", "wait")] for c in range(4)]  # fmt: skip
+        self.assertEqual(got, [["wait_reach"] + ["wait"] * 3] * 2 + [[]] * 2)
+
+    STAGE_WRAP = """
+    @%p12 mbarrier.init.shared::cta.b64 [%r10], 1;
+    @%p12 mbarrier.init.shared::cta.b64 [%r10+8], 1;
+    @%p12 mbarrier.init.shared::cta.b64 [%r10+16], 1;
+    @%p12 mbarrier.init.shared::cta.b64 [%r10+24], 1;
+    mov.b32 %r21, 1;
+LOOP:
+    add.s32 %r27, %r21, -3;
+    min.u32 %r28, %r21, %r27;
+    shl.b32 %r23, %r28, 3;
+    add.s32 %r24, %r10, %r23;
+{
+    .reg .pred P1;
+WAIT:
+    mbarrier.try_wait.parity.shared::cta.b64 P1, [%r24], 0;
+    @!P1 bra.uni WAIT;
+}
+    add.s32 %r21, %r21, 1;
+    setp.ne.s32 %p14, %r21, 6;
+    @%p14 bra LOOP;
+"""
+
+    def test_wait_reach_through_a_counting_while(self):
+        # stages c = 1 .. 5 (the latch c + 1 != 6: a KIR `while`) wait on slot umin(c, c -
+        # 3), LLVM's c >= 3 ? c - 3 : c: the counter's values inside the loop (sync.py
+        # _counted_whiles) bound it to [0, 2] of the 4 slots; with the latch c + 1 != 7 it
+        # may reach slot 3 (c = 6), and with != 6 by 2 from 1 the counter wraps: no bound
+        for family in ("ttgir", "cute"):
+            f = bars(self.STAGE_WRAP, family=family)
+            self.assertEqual((f.refusals, kir_errors(f)), ([], []), family)
+            self.assertEqual([s["op"] for s in f.roles[0]["body"] if s["op"] in ("for", "while")],
+                             ["while"], family)  # fmt: skip
+            (reach,) = events(f, "wait_reach")
+            self.assertEqual((reach["lo"]["v"], reach["hi"]["v"]), (0, 2), family)
+        f = bars(self.STAGE_WRAP.replace("%r21, 6;", "%r21, 7;"))
+        (reach,) = events(f, "wait_reach")
+        self.assertEqual((reach["lo"]["v"], reach["hi"]["v"]), (0, 3))
+        f = bars(
+            self.STAGE_WRAP.replace("add.s32 %r21, %r21, 1;", "add.s32 %r21, %r21, 2;")
+        )
+        self.assertEqual((f.refusals, events(f, "wait_reach")), ([], []))
 
     def test_split_by_uses_under_the_cute_policy(self):
         body = """

@@ -872,11 +872,12 @@ class ZeroRounds(unittest.TestCase):
         f = ws_facts(ZERO)
         self.assertEqual(f.refusals, [])
         self.assertEqual(kir_errors(f), [])
-        # partition0's region (its wait) is a KIR `if` on the default's decision (n >= 1,
-        # the default's round side); the code before it runs in either case
+        # partition0's region (its wait, and the wait's bound, KIR change 37) is a KIR `if`
+        # on the default's decision (n >= 1, the default's round side); the code before it
+        # runs in either case
         (top,) = [s for s in f.roles[1]["body"] if s["op"] == "if"]
         self.assertEqual([s["ev"] for s in statements(top["then"]) if s["op"] == "event"],
-                         ["wait"])  # fmt: skip
+                         ["wait_reach", "wait"])  # fmt: skip
         self.assertEqual(top["else"], [])
         for n, worker, default in ((0, [], ["bar_init"]),
                                    (1, ["wait"], ["bar_init", "gstore", "arrive"]),

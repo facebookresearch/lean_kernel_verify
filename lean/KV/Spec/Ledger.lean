@@ -458,9 +458,16 @@ structure SlotLedger where
   roles : Array RoleSlot
   /-- Roles whose code waits on this barrier array, or that waited on one of its slots in
   their CTA in this run (an index that leaves its array: KIR change 25); a role with
-  `wait_reach` events on the array (KIR change 37) only where one of them in the slot's CTA
-  holds the slot's index, unless a wait of the role in the run left them (`reachOk`). -/
+  `wait_reach` events on the array (KIR change 37) only where one of them it ran in the slot's
+  CTA holds the slot's index (none ran there: no slot, see `skippedWaiters`), unless a wait of
+  the role in the run left them or came before them (`reachOk`). -/
   staticWaiters : Array Nat
+  /-- Roles whose code bounds their waits on this barrier array (`wait_reach`, KIR change 37)
+  but that ran none of those bounds in the slot's CTA, so that none of their waits on it ran
+  there either: no static waiters of the slot, but P0-2 is not decided where such a role
+  misses a slot that completes, receives TMA bytes and no role waits on
+  (`TripCount.MissedSkipped`): a missing wait, or waits the role skips there by design. -/
+  skippedWaiters : Array Nat := #[]
   /-- Some role's code initializes this barrier array: the slot needs exactly one
   `bar_init` in its CTA (an array no `bar_init` names, as in hand-written fixtures, is taken
   as initialized once before the roles start). -/
@@ -1529,9 +1536,30 @@ def barsOf (init : Bool) : List Stmt → List String
   | s :: ss => s.bars init ++ barsOf init ss
 end
 
+mutual
+/-- Names of the barriers a statement's `wait_reach` events bound (in any branch or loop
+body, KIR change 37). -/
+def Stmt.reachBars : Stmt → List String
+  | .event (.wait_reach bar _ _ _) => [bar]
+  | .«for» _ _ _ _ body _ => reachBarsOf body
+  | .«while» _ body _ _ => reachBarsOf body
+  | .«if» _ t e _ => reachBarsOf t ++ reachBarsOf e
+  | _ => []
+
+def reachBarsOf : List Stmt → List String
+  | [] => []
+  | s :: ss => s.reachBars ++ reachBarsOf ss
+end
+
 /-- Per barrier array of the host, the roles whose code waits on it. -/
 def staticWaiters (h : Host) : Array (Array Nat) :=
   let bars := h.kernel.roles.toArray.map (barsOf false ·.body)
+  h.barriers.map fun b => (Array.range bars.size).filter fun r => bars[r]!.contains b.decl.name
+
+/-- Per barrier array of the host, the roles whose code bounds their waits on it
+(`wait_reach`, KIR change 37). -/
+def reachRoles (h : Host) : Array (Array Nat) :=
+  let bars := h.kernel.roles.toArray.map (reachBarsOf ·.body)
   h.barriers.map fun b => (Array.range bars.size).filter fun r => bars[r]!.contains b.decl.name
 
 /-- Per barrier array of the host, whether some role's code initializes it. -/
@@ -1601,10 +1629,11 @@ def ledger (h : Host) (c : ClusterTrace) (precise : Bool := false) (ref : Bool :
   -- slot, KIR change 25; otherwise the role's code names the array anyway)
   let mut waited : Array (Array Nat) := Array.replicate nb #[]
   -- KIR change 37: per (role, array) the index ranges of the role's waits in its CTA, and
-  -- the pairs where a wait of the run left them or a range's evaluated `lo` exceeds its `hi`
-  -- (those ranges are then not used)
+  -- the pairs where a wait of the run left them or came before any of them, or a range's
+  -- evaluated `lo` exceeds its `hi` (those ranges are then not used)
   let mut reaches : Std.HashMap (Nat × Nat) (Array (Int × Int)) := {}
   let mut leftReach : Std.HashSet (Nat × Nat) := {}
+  let bounded := reachRoles h
   for rt in roles do
     let r := rt.role
     for (e, pos) in rt.events.zipIdx do
@@ -1630,8 +1659,12 @@ def ledger (h : Host) (c : ClusterTrace) (precise : Bool := false) (ref : Bool :
         if s.cta == r / nr && !waited[s.bar]!.contains (r % nr) then
           waited := waited.modify s.bar (·.push (r % nr))
         if s.cta == r / nr then
-          if let some rs := reaches[(r, s.bar)]? then
+          match reaches[(r, s.bar)]? with
+          | some rs =>
             if !rs.any (fun (lo, hi) => lo ≤ s.idx ∧ (s.idx : Int) ≤ hi) then
+              leftReach := leftReach.insert (r, s.bar)
+          | none =>
+            if (bounded[s.bar]?.getD #[]).contains (r % nr) then
               leftReach := leftReach.insert (r, s.bar)
       | .tmaLoad _ _ s n | .landTx s n =>
         L := bump L (slot s) e.loc r (tx true n e.loc pos) fun l => { l with tmaBytes := l.tmaBytes + n }
@@ -1676,10 +1709,15 @@ def ledger (h : Host) (c : ClusterTrace) (precise : Bool := false) (ref : Bool :
   let sw := (staticWaiters h).zipIdx.map fun (rs, b) =>
     rs ++ (waited[b]?.getD #[]).filter (!rs.contains ·)
   -- KIR change 37: role `g` of the cluster is a static waiter of slot `i` of array `b` in its
-  -- CTA only where one of its `wait_reach` ranges on `b` holds `i` (none: every slot)
+  -- CTA only where one of the `wait_reach` ranges on `b` it ran there holds `i`; where it ran
+  -- none, of no slot if its code has some (they run on every path to its waits on `b`: it
+  -- ran none of those waits there; it is then a skipped waiter, `skippedWaiters`), else of
+  -- every slot
+  let skipped (g b : Nat) : Bool := !leftReach.contains (g, b) && (reaches[(g, b)]?).isNone &&
+    (bounded[b]?.getD #[]).contains (g % nr)
   let reachOk (g b i : Nat) : Bool := leftReach.contains (g, b) ||
     match reaches[(g, b)]? with
-    | none => true
+    | none => !skipped g b
     | some rs => rs.any fun (lo, hi) => lo ≤ i ∧ (i : Int) ≤ hi
   let inited := initDeclared h
   let mark (rs : RoleSlot) : RoleSlot := { rs with waits := rs.waits.map fun w =>
@@ -1713,6 +1751,8 @@ def ledger (h : Host) (c : ClusterTrace) (precise : Bool := false) (ref : Bool :
     let l := fin[i]!
     SlotLedger.attribute { l with staticWaiters := ((sw[l.slot.bar]!).map (· + l.slot.cta * nr)).filter
                                     (reachOk · l.slot.bar l.slot.idx),
+                                  skippedWaiters := ((sw[l.slot.bar]!).map (· + l.slot.cta * nr)).filter
+                                    (skipped · l.slot.bar),
                                   initDeclared := inited[l.slot.bar]!, converged,
                                   roles := l.roles.map fun rs => if !rs.lander then rs else
                                     { rs with tx := rs.tx.map fun x => { x with floor := fl rs.role x.pos } } }

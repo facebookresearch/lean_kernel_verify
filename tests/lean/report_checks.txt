@@ -51,6 +51,10 @@ split_slots !receives 8192 TMA bytes (a data-ready barrier)
 split_slots UNDECIDED split_t2 P0-2
 wait_reach UNDECIDED wide P0-2
 wait_reach !UNDECIDED split P0-2
+wait_reach UNDECIDED early P0-2
+wait_reach !UNDECIDED gate P0-2
+wait_reach UNDECIDED third P0-2
+wait_reach but ran none of those bounds in this CTA, so none of its waits on it ran here
 cross_role_arming !tma_load not covered by an earlier expect_tx of this role
 cluster_multicast_arming !tma_load not covered by an earlier expect_tx of this role
 shrunk_shift UNDECIDED shrunk_shl P0-1

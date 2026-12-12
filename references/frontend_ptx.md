@@ -803,13 +803,24 @@ it: `mem._nominal`), and Lean resolves its index by the places as above (an addr
 holds, e.g. a data buffer's, is a kernel error there); a symbol without an array refuses the
 use.
 
-Per role and array its waits name, `wait_reach` events (`kir.md` change 37) at the start of
-the role's body bound the indices those waits take in each CTA, for P0-2's static waiters
-(`sync.wait_reaches`). A wait's bound is its index's top-level sum, with the lets its
-variables are assigned once by inlined: the terms that read only constants, `pid`,
-`nprog` and kernel parameters (and divide only by nonzero constants) stay expressions,
-which each CTA evaluates at the role's start, and every other term contributes its bounds
-over the role's variable ranges (the ranges of stage slots above, flow-insensitive). The
+Per role and array its waits name, `wait_reach` events (`kir.md` change 37) bound the
+indices those waits take in each CTA, for P0-2's static waiters (`sync.wait_reaches`): each
+before the outermost loop around its wait, in the block that holds that loop, or before the
+wait outside loops (`sync._anchors`), so a CTA that does not reach a role's waits runs
+none of its bounds either (P0-2 then counts the role as a waiter of no slot there, and is
+not decided on a slot there that receives TMA bytes and no role waits on). A
+wait's bound is its index's top-level sum, with the lets its variables are assigned once
+by inlined: the terms that read only constants, `pid`, `nprog` and kernel parameters (and
+divide only by nonzero constants) stay expressions, which each CTA evaluates where the
+bound runs, and every other term contributes its bounds over the role's variable ranges
+(the ranges of stage slots above, flow-insensitive), a counting loop's counter with its
+values inside the loop: a `while` whose body ends in the latch test of `c + s` against a
+constant N (s a constant > 0; one arm goes on with `c = c + s`, the other also sets the
+exit flag), from a constant c0, holds c in [c0, N - s] in its body where it goes on while
+`c + s != N` (N - c0 a multiple of s), in [c0, N - 1] while `c + s < N` and [c0, N] while
+`c + s <= N` (signed or unsigned, where the sum does not wrap; `sync._counted_whiles`,
+`_counter`), a stage counter LLVM turned into such a loop (c = 1 .. 5 while c + 1 != 6,
+the stage `umin(c, c - 3)`). The
 ranges also hold an expression's value at every combination of its variables' values in
 their ranges (at most 4096; 64 within the fixed point, the lets read inlined so that
 `umin(c, c - 3)`, LLVM's `c >= 3 ? c - 3 : c`, keeps its correlation), or of the low k bits

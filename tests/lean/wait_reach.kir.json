@@ -44,6 +44,10 @@
   {
    "name": "THIRD",
    "type": "i32"
+  },
+  {
+   "name": "GATE",
+   "type": "i32"
   }
  ],
  "tensors": [
@@ -958,6 +962,175 @@
      "loc": "wait_reach.py:23"
     }
    ]
+  },
+  {
+   "name": "cons_c",
+   "warps": 1,
+   "threads_per_issue": 1,
+   "body": [
+    {
+     "op": "if",
+     "cond": {
+      "e": "cmp",
+      "o": "eq",
+      "a": {
+       "e": "var",
+       "name": "GATE",
+       "w": 32
+      },
+      "b": {
+       "e": "const",
+       "v": 1,
+       "w": 32
+      },
+      "w": 1
+     },
+     "then": [
+      {
+       "op": "event",
+       "ev": "wait_reach",
+       "bar": "full",
+       "lo": {
+        "e": "const",
+        "v": 2,
+        "w": 32
+       },
+       "hi": {
+        "e": "const",
+        "v": 2,
+        "w": 32
+       },
+       "loc": "wait_reach.py:24"
+      },
+      {
+       "op": "for",
+       "var": "i",
+       "lb": {
+        "e": "const",
+        "v": 0,
+        "w": 32
+       },
+       "ub": {
+        "e": "var",
+        "name": "T",
+        "w": 32
+       },
+       "step": {
+        "e": "const",
+        "v": 1,
+        "w": 32
+       },
+       "body": [
+        {
+         "op": "event",
+         "ev": "wait",
+         "bar": "full",
+         "idx": {
+          "e": "const",
+          "v": 2,
+          "w": 32
+         },
+         "parity": {
+          "e": "bin",
+          "o": "and",
+          "a": {
+           "e": "var",
+           "name": "i",
+           "w": 32
+          },
+          "b": {
+           "e": "const",
+           "v": 1,
+           "w": 32
+          },
+          "w": 32
+         },
+         "loc": "wait_reach.py:25"
+        },
+        {
+         "op": "event",
+         "ev": "arrive",
+         "bar": "empty",
+         "idx": {
+          "e": "const",
+          "v": 2,
+          "w": 32
+         },
+         "loc": "wait_reach.py:26"
+        }
+       ],
+       "loc": "wait_reach.py:27"
+      }
+     ],
+     "else": [],
+     "loc": "wait_reach.py:28"
+    },
+    {
+     "op": "if",
+     "cond": {
+      "e": "cmp",
+      "o": "eq",
+      "a": {
+       "e": "var",
+       "name": "GATE",
+       "w": 32
+      },
+      "b": {
+       "e": "const",
+       "v": 2,
+       "w": 32
+      },
+      "w": 1
+     },
+     "then": [
+      {
+       "op": "event",
+       "ev": "wait",
+       "bar": "full",
+       "idx": {
+        "e": "const",
+        "v": 2,
+        "w": 32
+       },
+       "parity": {
+        "e": "const",
+        "v": 0,
+        "w": 32
+       },
+       "loc": "wait_reach.py:29"
+      },
+      {
+       "op": "event",
+       "ev": "arrive",
+       "bar": "empty",
+       "idx": {
+        "e": "const",
+        "v": 2,
+        "w": 32
+       },
+       "loc": "wait_reach.py:30"
+      },
+      {
+       "op": "event",
+       "ev": "wait_reach",
+       "bar": "full",
+       "lo": {
+        "e": "const",
+        "v": 2,
+        "w": 32
+       },
+       "hi": {
+        "e": "const",
+        "v": 2,
+        "w": 32
+       },
+       "loc": "wait_reach.py:31"
+      }
+     ],
+     "else": [],
+     "loc": "wait_reach.py:32"
+    }
+   ]
   }
  ],
  "case": {
@@ -971,7 +1144,8 @@
      "WIDE": 0,
      "SKIP": 0,
      "INV": 0,
-     "THIRD": 0
+     "THIRD": 0,
+     "GATE": 0
     },
     "intended_writes": {
      "out": "all"
@@ -985,7 +1159,8 @@
      "WIDE": 1,
      "SKIP": 0,
      "INV": 0,
-     "THIRD": 0
+     "THIRD": 0,
+     "GATE": 0
     },
     "intended_writes": {
      "out": "all"
@@ -999,7 +1174,8 @@
      "WIDE": 0,
      "SKIP": 1,
      "INV": 0,
-     "THIRD": 0
+     "THIRD": 0,
+     "GATE": 0
     },
     "intended_writes": {
      "out": "all"
@@ -1013,7 +1189,8 @@
      "WIDE": 0,
      "SKIP": 1,
      "INV": 1,
-     "THIRD": 0
+     "THIRD": 0,
+     "GATE": 0
     },
     "intended_writes": {
      "out": "all"
@@ -1027,7 +1204,8 @@
      "WIDE": 0,
      "SKIP": 0,
      "INV": 0,
-     "THIRD": 1
+     "THIRD": 1,
+     "GATE": 0
     },
     "intended_writes": {
      "out": "all"
@@ -1041,7 +1219,38 @@
      "WIDE": 0,
      "SKIP": 0,
      "INV": 0,
-     "THIRD": 1
+     "THIRD": 1,
+     "GATE": 0
+    },
+    "intended_writes": {
+     "out": "all"
+    }
+   },
+   {
+    "name": "gate",
+    "params": {
+     "T": 1,
+     "OFF": 0,
+     "WIDE": 0,
+     "SKIP": 0,
+     "INV": 0,
+     "THIRD": 1,
+     "GATE": 1
+    },
+    "intended_writes": {
+     "out": "all"
+    }
+   },
+   {
+    "name": "early",
+    "params": {
+     "T": 1,
+     "OFF": 0,
+     "WIDE": 0,
+     "SKIP": 0,
+     "INV": 0,
+     "THIRD": 1,
+     "GATE": 2
     },
     "intended_writes": {
      "out": "all"

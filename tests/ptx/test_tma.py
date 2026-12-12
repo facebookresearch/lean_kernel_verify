@@ -406,7 +406,8 @@ class HostTtgir(unittest.TestCase):
         self.assertEqual(evs, [("smem_write", "mbar_0", 1024), ("smem_write", "mbar_0", 5120),
                                ("tma_load", "mbar_0", None)])  # fmt: skip
         p0 = run(body, TTGIR_PARAMS, blocks=blocks)
-        self.assertEqual([e["ev"] for e in events(p0)][-2:], ["tma_load", "wait"])
+        self.assertEqual([e["ev"] for e in events(p0) if e["ev"] != "wait_reach"][-2:],
+                         ["tma_load", "wait"])  # fmt: skip
         # a later message that no thread executes leaves the event after the first's landing
         never = body.replace("@%p2 cp.async.bulk.tensor.2d.shared::cta.global.mbarrier::"
                              "complete_tx::bytes [%r9]", "@%p31 cp.async.bulk.tensor.2d.shared"

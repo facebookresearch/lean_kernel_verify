@@ -47,7 +47,10 @@ extracted model:
   barriers do. Where another role waits on the slot, the static waiter's missing event is
   either a missing wait or the array's slots split between roles by design (replicated or
   ping-pong consumers, each waiting on its own slice): P0-2 is then not decided on the input
-  (`undecided`), not refuted with a certain counterexample.
+  (`undecided`), not refuted with a certain counterexample. So is a slot that completes,
+  receives TMA bytes and no role waits on, which a role misses that bounds its waits on the
+  array but ran none of those bounds in the slot's CTA (`SlotLedger.skippedWaiters`: none of
+  its waits on the array ran there, by a missing wait or by design: `skippedSlot`).
 
 P0-2 is decided on the CTAs whose roles all ran to their end; an input with a stopped
 role trace (an out-of-bounds metadata load, P0-1, or an assumption that does not hold)
@@ -71,13 +74,19 @@ def RoleOk (L : SlotLedger) (rs : RoleSlot) : Prop :=
 def MissedDataWait (L : SlotLedger) (r : Nat) : Prop :=
   L.touches r = false ∧ 0 < L.completions ∧ 0 < L.tmaBytes
 
+/-- Skipped waiter `r` (`SlotLedger.skippedWaiters`: it ran none of its `wait_reach` bounds on
+the array in the slot's CTA) has no event on the slot, which completes, receives TMA bytes and
+no role waits on (KIR change 37). -/
+def MissedSkipped (L : SlotLedger) (r : Nat) : Prop := MissedDataWait L r ∧ L.waitedOn = false
+
 def SlotOk (L : SlotLedger) : Prop :=
   L.converged ∧ 0 < L.count ∧ (L.initDeclared → L.inits.size = 1) ∧
   (∀ i ∈ L.inits, i.1 = L.count) ∧ (∀ rs ∈ L.roles, RoleOk L rs) ∧
-  (0 < L.lockstep → L.contents.isSome ∨ L.sequential ∨ L.phased) ∧ ∀ r ∈ L.staticWaiters, ¬ MissedDataWait L r
+  (0 < L.lockstep → L.contents.isSome ∨ L.sequential ∨ L.phased) ∧ (∀ r ∈ L.staticWaiters, ¬ MissedDataWait L r) ∧
+  ∀ r ∈ L.skippedWaiters, ¬ MissedSkipped L r
 
 instance (L : SlotLedger) : Decidable (SlotOk L) := by
-  unfold SlotOk RoleOk MissedDataWait; infer_instance
+  unfold SlotOk RoleOk MissedSkipped MissedDataWait; infer_instance
 
 def HoldsWith (Ls : Ledgers) : Prop := ∀ c ∈ Ls, ∀ L ∈ c.2, SlotOk L
 
@@ -161,6 +170,17 @@ def undecidedSlot (h : Host) (pid : Nat × Nat × Nat) (L : SlotLedger) : Array 
                         msg := s!"not decided on this input: {missedWait h pid L r} and receives {L.tmaBytes} TMA bytes, which role(s) {waiters} wait on: a missing wait of this role, or the slots of one barrier array split between roles by design (each waiting on its own slots), which the barrier events do not tell apart; the lines of this spec that are not `not decided` lines are certain counterexamples" }
   return out
 
+/-- The `not decided` lines of a skipped waiter (`MissedSkipped`) that misses a slot which
+completes, receives TMA bytes and no role waits on: a missing wait, or waits the role skips in
+this CTA by design. -/
+def skippedSlot (h : Host) (pid : Nat × Nat × Nat) (L : SlotLedger) : Array Issue :=
+  if L.count ≤ 0 || L.waitedOn then #[] else
+  L.skippedWaiters.filterMap fun r =>
+    if !L.touches r && 0 < L.completions && 0 < L.tmaBytes then
+      some { loc := L.firstLoc, context := h.slotCtx pid L.slot,
+             msg := s!"not decided on this input: role {h.gRoleName pid r} bounds its waits on {h.barriers[L.slot.bar]!.decl.name} (wait_reach) but ran none of those bounds in this CTA, so none of its waits on it ran here, and no role waits on {h.slotName L.slot}, while {completes L} and receives {L.tmaBytes} TMA bytes: a missing wait of this role, or waits it skips in this CTA by design, which the barrier events do not tell apart; the lines of this spec that are not `not decided` lines are certain counterexamples" }
+    else none
+
 def slotNotes (h : Host) (pid : Nat × Nat × Nat) (L : SlotLedger) : Array Issue := Id.run do
   let note (loc : Loc) (msg : String) : Issue := { loc, context := h.slotCtx pid L.slot, msg }
   if L.count ≤ 0 then return #[]
@@ -181,8 +201,9 @@ def slotNotes (h : Host) (pid : Nat × Nat × Nat) (L : SlotLedger) : Array Issu
 /-- Counterexamples of P0-2 on the ledgers `Ls` of a run on host `h`. -/
 def issues (h : Host) (Ls : Ledgers) : Array Issue := forSlots Ls (slotIssues h)
 
-/-- `not decided` lines of P0-2 on the ledgers `Ls` (`undecidedSlot`). -/
-def undecided (h : Host) (Ls : Ledgers) : Array Issue := forSlots Ls (undecidedSlot h)
+/-- `not decided` lines of P0-2 on the ledgers `Ls` (`undecidedSlot`, `skippedSlot`). -/
+def undecided (h : Host) (Ls : Ledgers) : Array Issue :=
+  forSlots Ls fun pid L => undecidedSlot h pid L ++ skippedSlot h pid L
 
 /-- Notes of P0-2 on the ledgers `Ls` of a run on host `h`. -/
 def notes (h : Host) (Ls : Ledgers) : Array Issue := forSlots Ls (slotNotes h)

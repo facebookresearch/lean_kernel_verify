@@ -147,13 +147,21 @@ split_slots               skip_t1          PASS FAIL PASS FAIL PASS
 # certain (skip), also where the reach's lo exceeds its hi, whose bounds are not used
 # (inverted); a wait of the run outside the role's reach voids it, so the role waits on
 # every slot again (left: certain on slot 2, which nobody waits on); a slot no reach holds is
-# P0-4's unobserved bytes only (third).
+# P0-4's unobserved bytes, and P0-2 not decided there (third: see cons_c). A role whose bound
+# and waits sit in a branch it does not take in a CTA (cons_c: every input but gate and early)
+# is a static waiter of no slot there, but a slot that completes with TMA bytes and that no
+# role waits on is then not decided (a missing wait, or waits skipped by design: third),
+# while one another role waits on stays decided (split); where it takes the branch, it waits
+# on slot 2 only (gate); a wait before the role's bound voids it (early, which the frontend
+# never writes: cons_c waits on every slot again).
 wait_reach                split            PASS PASS PASS PASS PASS
 wait_reach                wide             PASS UNDECIDED PASS PASS PASS
 wait_reach                skip             PASS FAIL PASS FAIL PASS
 wait_reach                inverted         PASS FAIL PASS FAIL PASS
 wait_reach                left             PASS FAIL PASS FAIL PASS
-wait_reach                third            PASS PASS PASS FAIL PASS
+wait_reach                third            PASS UNDECIDED PASS FAIL PASS
+wait_reach                gate             PASS PASS PASS PASS PASS
+wait_reach                early            PASS UNDECIDED PASS PASS PASS
 # Barrier arrays with their places (KIR change 25): an index that leaves its array addresses
 # the slot of the array of that symbol that holds it (in_b); an address no array holds is a
 # kernel error (outside). A role whose wait resolves so is a static waiter of that array.

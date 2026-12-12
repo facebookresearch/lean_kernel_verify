@@ -452,14 +452,21 @@ follow items 1 to 3, 6 and 8.
     translation for its jit tensors (`frontend_cute.md`).
 37. **Wait reach (P0-2).** A new event `wait_reach` {`bar`, `lo`, `hi`} (w=32 Exprs): the
     role's `wait` events on barrier array `bar` take indices in `[lo, hi]` in this CTA
-    (several events: the union of their ranges). P0-2 counts a role with `wait_reach`
-    events on an array as a static waiter of a slot of it only where one of them, in the
-    slot's CTA, holds the slot's index (`Ledger.lean`, `reachOk`); a role without them on
-    the array counts for every slot, as before, and so does one whose wait in the run
-    takes an index outside them, or whose evaluated `lo` exceeds `hi` (the bounds are then
-    not used for that role and array). No other spec reads them. The PTX translation emits
-    them at the start of the role's body, before any other statement, for an array every
-    `wait` of the role on which has an index it bounds in each CTA (`sync.wait_reaches`,
+    (several events: the union of their ranges), and a role runs one on every path to
+    each of its waits on `bar`, before the wait. P0-2 counts a role whose code has
+    `wait_reach` events on an array as a static waiter of a slot of it only where one of
+    them it ran in the slot's CTA holds the slot's index, and of no slot where it ran none
+    there (it ran none of its waits on the array there) (`Ledger.lean`, `reachOk`), but a
+    slot that completes, receives TMA bytes and no role waits on is then not decided where
+    such a role misses it (a missing wait, or waits skipped there by design:
+    `TripCount.MissedSkipped`); a role
+    without them in its code counts for every slot, as before, and so does one whose wait
+    in the run takes an index outside the ones it ran before it, or comes before any of
+    them, or whose evaluated `lo` exceeds `hi` (the bounds are then not used for that role
+    and array). No other spec reads them. The PTX translation emits them, for an array
+    every `wait` of the role on which has an index it bounds in each CTA, before the
+    outermost loop around each wait, in the block that holds that loop (an `if` arm or
+    the role's body), or before the wait outside loops (`sync.wait_reaches`,
     `frontend_ptx.md`, "Memory"); `frontend/kir.py` checks the fields.
 41. **Metadata the launch writes.** A metadata tensor may carry `"metadata_written": true`
     (only on a metadata tensor): the launch may also write it (`gstore`, `gatomic`) or

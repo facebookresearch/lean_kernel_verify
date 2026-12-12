@@ -935,18 +935,154 @@ def _var_ranges(stmts: list) -> tuple:
     return env, defs
 
 
+def _counted_whiles(stmts: list) -> dict:
+    """{id(event): {counter: (lo, hi)}}: for each event inside the body of a `while` that
+    counts (_counter), the values each enclosing such loop's counter takes there."""
+    out: dict = {}
+
+    def walk(ss, inside):
+        for k, s in enumerate(ss):
+            if s.get("op") == "event" and inside:
+                out[id(s)] = inside
+            body = inside
+            if s.get("op") == "while":
+                got = _counter(s, ss[:k])
+                if got is not None:
+                    body = {**inside, got[0]: got[1]}
+            for key in ("then", "else"):
+                walk(s.get(key) or [], inside)
+            walk(s.get("body") or [], body)
+
+    walk(stmts, {})
+    return out
+
+
+def _counter(w: dict, before: list):
+    """(c, (lo, hi)) if `while` w counts with variable c, as the PTX translation writes a
+    loop whose latch test steps a counter (interp.run_loop's `while` on its exit flag): the
+    body ends in an `if` whose condition, through the body's lets, compares c + s (s a
+    constant > 0) with a constant N, one arm only `let c = <that sum>` (the loop goes on),
+    the other that and `let go = 0` (go the flag w tests); the last `let c` before the loop
+    in its statement list is a constant c0 and no other statement of the body, nor one after
+    that let, binds c. The body then runs with c = c0, c0 + s, ...: in [c0, N - s] where it
+    goes on while c + s != N (c0 < N, N - c0 a multiple of s: else the sum wraps past N), in
+    [c0, max(c0, N - 1)] while c + s < N and [c0, max(c0, N)] while c + s <= N (signed or
+    unsigned, where the sum does not wrap). Other exits only end the loop earlier."""
+    cond, body = w.get("cond") or {}, w.get("body") or []
+    go = cond.get("a", {}).get("name")
+    if not (cond.get("e") == "cmp" and cond.get("o") == "ne" and go and
+            cond["b"] == {**cond["b"], "e": "const", "v": 0} and body and body[-1]["op"] == "if"):  # fmt: skip
+        return None
+    latch = body[-1]
+    lets = {s["var"]: s["expr"] for s in body[:-1] if s["op"] == "let"}
+    test = _through(latch["cond"], lets)
+    if test.get("e") != "cmp" or test["b"].get("e") != "const":
+        return None
+    total = _through(test["a"], lets)
+    if not (total.get("e") == "bin" and total["o"] == "add" and total["a"].get("e") == "var"
+            and total["b"].get("e") == "const"):  # fmt: skip
+        return None
+    c, s, n = total["a"]["name"], total["b"]["v"], test["b"]["v"]
+    arms = {k: latch.get(k) or [] for k in ("then", "else")}
+    stop = [k for k, ss in arms.items() if _sets(ss, go, {"e": "const", "v": 0})]
+    if len(stop) != 1:
+        return None
+    on = "else" if stop[0] == "then" else "then"
+    sums = {test["a"].get("name"), None} - {None}
+    if not all(len(ss) == want and any(_sets(ss, c, {"e": "var", "name": v}) for v in sums)
+               for ss, want in ((arms[on], 1), (arms[stop[0]], 2))):  # fmt: skip
+        return None
+    if _binds(body[:-1], c):
+        return None
+    entry = next(
+        (x for x in reversed(before) if x.get("op") == "let" and x["var"] == c), None
+    )
+    if (
+        entry is None
+        or entry["expr"].get("e") != "const"
+        or _binds_after(before, c, entry)
+    ):
+        return None
+    op = test["o"] if on == "then" else _NEGATED.get(test["o"])
+    return (c, r) if (r := _counter_range(op, entry["expr"]["v"], s, n)) else None
+
+
+_NEGATED = {"eq": "ne", "ne": "eq", "sge": "slt", "slt": "sge", "sgt": "sle", "sle": "sgt",
+            "uge": "ult", "ult": "uge", "ugt": "ule", "ule": "ugt"}  # fmt: skip
+
+
+def _counter_range(op, c0: int, s: int, n: int) -> tuple | None:
+    """_counter's [lo, hi] for a 32-bit counter from c0 stepped by s while `c + s op n`
+    (the constants read as signed, unsigned for ult/ule, whichever way the KIR writes
+    them): None where the sum may wrap."""
+    u = (lambda v: v & 0xFFFFFFFF) if op in ("ult", "ule") else _s32
+    c0, n = u(c0), u(n)
+    if not 0 < _s32(s) <= 1 << 16:
+        return None
+    if op == "ne":
+        ok = 0 <= c0 < n and (n - c0) % s == 0
+        return (c0, n - s) if ok else None
+    if op not in ("slt", "sle", "ult", "ule"):
+        return None
+    top = (1 << 32) - 1 if op[0] == "u" else (1 << 31) - 1
+    hi = max(c0, n - 1 if op[1:] == "lt" else n)
+    return (c0, hi) if hi + s <= top else None
+
+
+def _s32(v: int) -> int:
+    v &= 0xFFFFFFFF
+    return v - (1 << 32) if v >> 31 else v
+
+
+def _through(e: dict, lets: dict) -> dict:
+    """e, a variable of `lets` replaced by its expression (one step: the latch's test and
+    sum are lets of the body)."""
+    return lets.get(e.get("name"), e) if e.get("e") == "var" else e
+
+
+def _sets(ss: list, var: str, value: dict) -> bool:
+    """One of the statements is `let var = value` (value's fields matched, widths aside)."""
+    return any(s["op"] == "let" and s["var"] == var
+               and all(s["expr"].get(k) == v for k, v in value.items()) for s in ss)  # fmt: skip
+
+
+def _binds(ss: list, var: str) -> bool:
+    """A statement of ss, at any depth, binds var (a let; a `for` variable)."""
+    for s in ss:
+        if (s["op"] == "let" and s["var"] == var) or (
+            s["op"] == "for" and s["var"] == var
+        ):
+            return True
+        if any(_binds(s.get(k) or [], var) for k in ("then", "else", "body")):
+            return True
+    return False
+
+
+def _binds_after(ss: list, var: str, entry: dict) -> bool:
+    """A statement of ss after `entry` binds var (in a nested block, or as a `for`
+    variable: a value the loop's entry may see instead of entry's)."""
+    return _binds(ss[next(k for k, s in enumerate(ss) if s is entry) + 1 :], var)
+
+
 def wait_reaches(translators: list, arrays: list, params) -> None:
     """KIR change 37: per role and barrier array its `wait` events name, `wait_reach`
-    events at the start of the role's body that bound the indices those waits take in each
-    CTA (_reach): one per distinct bound, for an array every such wait of the role has one
-    for; none for the array otherwise (P0-2 then counts the role as a static waiter of
-    every slot of it, as without them)."""
+    events that bound the indices those waits take in each CTA (_reach; in a counting loop
+    with its counter's values there, _counted_whiles), each before the outermost loop around
+    its wait, in the block holding that loop, or before the wait outside loops (_anchors):
+    one per distinct bound and place, for an array every such wait of the role has one for;
+    none for the array otherwise (P0-2 then counts the role as a static waiter of every slot
+    of it, as without them). A role that runs none of its bounds on an array in a CTA runs
+    none of its waits on it there (one runs on every path to each), so P0-2 counts it as a
+    waiter of no slot of it there (and is not decided on a data-ready slot there no role
+    waits on)."""
     nums = {a["name"]: a["num"]["v"] for a in arrays if a["num"]["e"] == "const"}
     for tr in translators:
         waits = [x for x in _events(tr.stmts) if x["ev"] == "wait"]
         if not waits:
             continue
         env, defs = _var_ranges(tr.stmts)
+        counted = _counted_whiles(tr.stmts)
+        anchors = _anchors(tr.stmts)
         by: dict = {}
         for x in waits:
             by.setdefault(x["bar"], []).append(x)
@@ -954,17 +1090,41 @@ def wait_reaches(translators: list, arrays: list, params) -> None:
         for bar, evs in by.items():
             num = nums.get(bar)
             got = [None if num is None or x.get("cta") is not None
-                   else _reach(x["idx"], env, defs, params, num) for x in evs]  # fmt: skip
+                   else _reach(x["idx"], {**env, **counted.get(id(x), {})}, defs, params, num)
+                   for x in evs]  # fmt: skip
             bounds = [g for g in got if g is not None]
             if len(bounds) < len(got):
                 continue
             for (lo, hi), x in zip(bounds, evs):
-                key = json.dumps([bar, lo, hi], sort_keys=True)
+                ss, k = anchors[id(x)]
+                key = (id(ss), k, json.dumps([bar, lo, hi], sort_keys=True))
                 if key not in seen:
                     seen.add(key)
-                    out.append({"op": "event", "ev": "wait_reach", "bar": bar,
-                                "lo": lo, "hi": hi, "loc": x["loc"]})  # fmt: skip
-        tr.stmts[:0] = out
+                    out.append((ss, k, {"op": "event", "ev": "wait_reach", "bar": bar,
+                                        "lo": lo, "hi": hi, "loc": x["loc"]}))  # fmt: skip
+        # (from the last place in each list, so the earlier indices stay valid)
+        for ss, k, ev in sorted(out, key=lambda t: -t[1]):
+            ss.insert(k, ev)
+
+
+def _anchors(stmts: list) -> dict:
+    """{id(event): (statement list, index)}: where a bound of the event goes (wait_reaches):
+    before the outermost loop around it, in the block that holds that loop (an `if` arm or
+    the role's body), else before the event itself. Control reaches that place on every
+    path to the event, and only where it reaches the block."""
+    out: dict = {}
+
+    def walk(ss, at):
+        for k, s in enumerate(ss):
+            here = at if at is not None else (ss, k)
+            if s.get("op") == "event":
+                out[id(s)] = here
+            for key in ("then", "else"):
+                walk(s.get(key) or [], at)
+            walk(s.get("body") or [], here if s.get("op") in ("for", "while") else at)
+
+    walk(stmts, None)
+    return out
 
 
 def _events(stmts: list):
@@ -981,11 +1141,13 @@ def _reach(idx: dict, env: dict, defs: dict, params, num: int) -> tuple | None:
     parameters and constants, which a CTA evaluates, plus the sum of the bounds of its
     other terms over the role's variables' ranges. None unless the index lies in its array
     in every CTA (its own bounds, the array's `num` slots)."""
-    full = _meet(_range(idx, env, defs), _boxed(idx, env))
-    if full in (None, _BOTTOM) or full[0] < 0 or full[1] >= num:
-        return None
     e = _inlined(idx, defs, params, set(), [0])
     if e is None:
+        return None
+    # (the inlined index's values: a counter's range inside its loop, _counted_whiles, holds
+    # there only, so the lets reading it may have no range of their own)
+    full = _meet(_meet(_range(idx, env, defs), _boxed(idx, env)), _boxed(e, env))
+    if full in (None, _BOTTOM) or full[0] < 0 or full[1] >= num:
         return None
     uni, lo, hi = [], 0, 0
     for sign, t in _terms(e, 1):

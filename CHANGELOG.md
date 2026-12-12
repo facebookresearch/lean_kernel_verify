@@ -37,6 +37,18 @@ First public release.
   waiter only of the slots those bounds hold, so one array's slots split between roles
   by design (each role's own constant slots, a group the CTA's rank selects) is decided
   instead of not decided.
+- KIR change 37, wait reaches where the waits run: the PTX translation emits a role's
+  `wait_reach` events before the outermost loop around each wait, in the block holding it
+  (before, at the role's start), and bounds a counting loop's counter by its latch test
+  (a `while` stepping c by s from c0 while `c + s != N`: c in [c0, N - s] in its body);
+  P0-2 counts a role that ran none of its bounds on an array in a CTA as a waiter of no
+  slot of it there (its waits on it do not run there), but is not decided on a slot there
+  that completes, receives TMA bytes and no role waits on (a missing wait, or waits the
+  role skips there by design), and counts one whose wait comes before its bounds as a
+  waiter of every slot. So a role whose waits run only in some CTAs (TLX's
+  per-rank roles) or on the stages of a counted loop is no static waiter of the other
+  slots (`tests/ptx/test_sync.py` `CountedWhiles`, `tests/ptx/test_mem.py`,
+  `tests/lean/wait_reach` `gate`, `early`, `third`).
 - KIR changes 14 (the P0-6 KIR: top-level `nbar`, events `named_bar`, `nb_open`,
   `nb_rep`), 15 (P1-2: top-level `p1` and `cta_threads`, events `bulk_store`,
   `bulk_commit`, `bulk_wait`, `smem_write`, `tmap_write`), 16 (the statement

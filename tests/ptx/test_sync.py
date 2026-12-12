@@ -1603,6 +1603,99 @@ class Ranges(unittest.TestCase):
         self.assertIsNone(S._reach(_b("add", _v("i"), _c(0)), env, defs, set(), 4))
 
 
+def _cmp(o, a, b):
+    return {"e": "cmp", "o": o, "a": a, "b": b, "w": 1}
+
+
+def _counting(
+    test=("ne", 6), c0=None, step=1, on="then", body=(), stop_flag=True, flag="go"
+):
+    """[c = c0, go = 1, while go != 0 { body..., a wait at slot umin(c, c - 3), s = c + step,
+    t = (s test), if t { c = s } else { c = s; go = 0 } }] (`on`: the arm going on; `flag`:
+    the variable the stopping arm zeroes), as interp.run_loop writes a loop on its latch
+    test, and the wait."""
+    wait = {"op": "event", "ev": "wait", "bar": "b", "idx": _v("v"), "parity": _c(0),
+            "loc": "k.py:2"}  # fmt: skip
+    go_on = [_let("c", _v("s"))]
+    stop = [_let("c", _v("s"))] + [_let(flag, _c(0))] * stop_flag
+    latch = {"op": "if", "cond": _v("t"), "then": go_on if on == "then" else stop,
+             "else": stop if on == "then" else go_on}  # fmt: skip
+    loop = {"op": "while", "cond": _cmp("ne", _v("go"), _c(0)), "max_iters": 99, "body": [
+        *body, _let("d", _b("add", _v("c"), _c(-3))), _let("v", _b("umin", _v("c"), _v("d"))),
+        wait, _let("s", _b("add", _v("c"), _c(step))), _let("t", _cmp(test[0], _v("s"), _c(test[1]))),
+        latch]}  # fmt: skip
+    return [_let("c", _c(1) if c0 is None else c0), _let("go", _c(1)), loop], wait
+
+
+class CountedWhiles(unittest.TestCase):
+    """A `while` that steps a counter to a constant (S._counted_whiles, _counter): the
+    counter's values inside its body, for the wait reaches (KIR change 37)."""
+
+    def test_counter_values_inside_the_body(self):
+        # c = 1, 2, ... while c + 1 != 6: c in [1, 5] in the body, so umin(c, c - 3) (LLVM's
+        # c >= 3 ? c - 3 : c) in [0, 2]; the role's ranges alone (c's exit value 6 too, and
+        # growing) bound nothing
+        stmts, wait = _counting()
+        env, defs = S._var_ranges(stmts)
+        got = S._counted_whiles(stmts)
+        self.assertEqual(got, {id(wait): {"c": (1, 5)}})
+        reach = S._reach(wait["idx"], {**env, **got[id(wait)]}, defs, set(), 3)
+        self.assertEqual([x["v"] for x in reach], [0, 2])
+        self.assertIsNone(S._reach(wait["idx"], env, defs, set(), 3))
+        # ... and with c in [1, 6], 3 would be in reach: the exit value is not a body value
+        self.assertIsNone(S._reach(wait["idx"], {**env, "c": (1, 6)}, defs, set(), 3))
+
+    def test_tests_and_arms(self):
+        # the test negated where the arm going on is the else; < and <= (signed or unsigned:
+        # -1 is 2^32 - 1 to ult)
+        for test, on, want in ((("ne", 6), "then", (1, 5)), (("eq", 6), "else", (1, 5)),
+                               (("slt", 6), "then", (1, 5)), (("sge", 6), "else", (1, 5)),
+                               (("sle", 6), "then", (1, 6)), (("ult", 6), "then", (1, 5)),
+                               (("ule", 6), "then", (1, 6)), (("slt", 0), "then", (1, 1)),
+                               (("ult", -1), "then", (1, (1 << 32) - 2))):  # fmt: skip
+            with self.subTest(test=test, on=on):
+                stmts, wait = _counting(test=test, on=on)
+                self.assertEqual(S._counted_whiles(stmts), {id(wait): {"c": want}})
+        stmts, wait = _counting(test=("ne", 9), step=2, c0=_c(1))
+        self.assertEqual(S._counted_whiles(stmts), {id(wait): {"c": (1, 7)}})
+
+    def test_no_bound(self):
+        # != with a step that skips N, or from N or above, wraps; a test a counter add can
+        # wrap past (-1 is 2^32 - 1 unsigned: c + 1 <= it holds up to the wrap), a step that
+        # is no positive constant; a body binding c elsewhere; no `go = 0` in the stopping
+        # arm (none, or another variable's: the loop goes on past N); an entry that is no
+        # constant; a while on another condition
+        inner = {"op": "if", "cond": _v("x"), "then": [_let("c", _c(0))], "else": []}
+        for kw in ({"test": ("ne", 6), "step": 2}, {"test": ("ne", 6), "c0": _c(6)},
+                   {"test": ("sle", (1 << 31) - 1)}, {"test": ("ule", -1)},
+                   {"test": ("ne", 6), "step": -1},
+                   {"test": ("sgt", 6)}, {"body": [inner]}, {"stop_flag": False},
+                   {"flag": "y"}, {"c0": _v("x")}):  # fmt: skip
+            with self.subTest(**{k: str(v) for k, v in kw.items()}):
+                stmts, _wait = _counting(**kw)
+                self.assertEqual(S._counted_whiles(stmts), {})
+        stmts, _wait = _counting()
+        stmts[2]["cond"] = _c(1)
+        self.assertEqual(S._counted_whiles(stmts), {})
+        # c bound again after its constant entry, inside a block before the loop
+        stmts, _wait = _counting()
+        stmts.insert(1, inner)
+        self.assertEqual(S._counted_whiles(stmts), {})
+
+    def test_nested_and_after(self):
+        # an event in an inner loop of the body has the counter's range, one after it not
+        late = {"op": "event", "ev": "wait", "bar": "b", "idx": _v("c"), "parity": _c(0),
+                "loc": "k.py:9"}  # fmt: skip
+        deep = dict(late, loc="k.py:3")
+        inner = {"op": "for", "var": "j", "lb": _c(0), "ub": _c(2), "step": _c(1),
+                 "body": [deep]}  # fmt: skip
+        stmts, wait = _counting(body=[inner])
+        stmts.append(late)
+        got = S._counted_whiles(stmts)
+        self.assertEqual((got.get(id(deep)), got.get(id(wait)), got.get(id(late))),
+                         ({"c": (1, 5)}, {"c": (1, 5)}, None))  # fmt: skip
+
+
 def _subst_pid(e, k):
     if not isinstance(e, dict):
         return e
