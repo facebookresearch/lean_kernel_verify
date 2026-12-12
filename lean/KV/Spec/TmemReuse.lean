@@ -980,6 +980,47 @@ def pairs (C : P1Cta) (cols : Nat) : Pairs := Id.run do
     return out.qsort (· < ·)
   return { base := B, data := (parMap search (Array.range nb)).flatten }
 
+/-- `searchFirst xs p` (the first index of `xs` whose element `p` holds of, `p` false then true
+along `xs`), searched outward from `hint` (doubling steps, then halving) instead of over all of
+`xs`; the same for every `hint` (tests/lean/fast_paths.lean). `pairAgg`'s window bounds move
+little from one later access to the next. -/
+@[specialize] def searchFirstFrom {α : Type} [Inhabited α] (xs : Array α) (p : α → Bool) (hint : Nat) :
+    Nat := Id.run do
+  let n := xs.size
+  let h := min hint n
+  -- the answer lies in [lo, hi]
+  let mut lo := 0
+  let mut hi := n
+  if h < n && !p xs[h]! then
+    -- above h: the first probe h + 2^k that `p` holds of, or n
+    lo := h + 1
+    let mut step := 1
+    for _ in [0:64] do
+      let q := h + step
+      if q ≥ n then break
+      if p xs[q]! then
+        hi := q
+        break
+      lo := q + 1
+      step := 2 * step
+  else
+    -- at or below h: the last probe h - 2^k that `p` fails on, or 0
+    hi := h
+    let mut step := 1
+    for _ in [0:64] do
+      if step > h then break
+      let q := h - step
+      if !p xs[q]! then
+        lo := q + 1
+        break
+      hi := q
+      step := 2 * step
+  for _ in [0:n + 1] do
+    if lo ≥ hi then break
+    let mid := (lo + hi) / 2
+    if p xs[mid]! then hi := mid else lo := mid + 1
+  return lo
+
 /-- `PairAgg.ofPairs C (pairs C cols)`, without the list of pairs: `pairs`' search (its body is
 the reference this one is compared with, KV/SelfCheck.lean), where each pair it finds is
 tallied under its key (`locIds`) instead of pushed. Parallel tasks of at most 2048 later
@@ -1045,6 +1086,14 @@ def pairAgg (C : P1Cta) (cols : Nat) : PairAgg := Id.run do
     -- shared, the reads update the same reference counts at once
     let kr := (keys[g]!.zip (runs[g]!.map (·.map id))).zip (classes[g]!.map (·.map (·.map id)))
     let mut tally : GroupTally := {}
+    -- each window bound's last value per run, and per class of a run, where its next search
+    -- starts (`searchFirstFrom`)
+    let mut crossLo : Array Nat := Array.replicate kr.size 0
+    let mut crossHi : Array Nat := Array.replicate kr.size 0
+    let mut sameLo : Array Nat := Array.replicate kr.size 0
+    let mut sameHi : Array Nat := Array.replicate kr.size 0
+    let mut clsLo : Array (Array Nat) := kr.map fun (_, cls) => Array.replicate cls.size 0
+    let mut clsHi : Array (Array Nat) := kr.map fun (_, cls) => Array.replicate cls.size 0
     for j in all[g]!.extract lo hi do
       let b := C.accesses[j]!
       -- the role's last bar.sync before b (N2)
@@ -1052,12 +1101,15 @@ def pairAgg (C : P1Cta) (cols : Nat) : PairAgg := Id.run do
       let k := searchFirst ss (· ≥ b.pos)
       let lastSync := if k == 0 then none else ss[k - 1]?
       -- (a run's accesses have its CTAs: they share one with b, `Access.shareCta`)
-      for (((r, w, kind, cs), run), cls) in kr do
+      for t in [0:kr.size] do
+        let (((r, w, kind, cs), run), cls) := kr[t]!
         if r > b.role || !cs.any (b.ctas.contains ·) then continue
         if r < b.role then
           -- across roles: neither completes before the other is issued under `sound`
-          let lo := searchFirst run fun i => !completes C.accesses[i]! H[j]!
-          let hi := searchFirst run fun i => completes b H[i]!
+          let lo := searchFirstFrom run (fun i => !completes C.accesses[i]! H[j]!) crossLo[t]!
+          let hi := searchFirstFrom run (fun i => completes b H[i]!) crossHi[t]!
+          crossLo := crossLo.set! t lo
+          crossHi := crossHi.set! t hi
           for u in [lo:hi] do
             let i := run[u]!
             let a := C.accesses[i]!
@@ -1071,28 +1123,41 @@ def pairAgg (C : P1Cta) (cols : Nat) : PairAgg := Id.run do
               tally := tally.add (keyOf i j k) (pack i j k)
         else
           -- one role: a issued before b
-          let hi := searchFirst run (· ≥ j)
+          let hi := searchFirstFrom run (· ≥ j) sameHi[t]!
+          sameHi := sameHi.set! t hi
           if !b.async && kind != 2 then
             -- ld/st pairs: of b's warp the ISA pipelines; of another warp, N2
             if w == b.warp then continue
             let lo := match lastSync with
-              | some p => searchFirst run fun i => C.accesses[i]!.done ≥ p
+              | some p => searchFirstFrom run (fun i => C.accesses[i]!.done ≥ p) sameLo[t]!
               | none => 0
+            sameLo := sameLo.set! t lo
             -- per class, its accesses in the window all conflict with b or none does: the class's
             -- first one is tested, and the pairs of all of them are counted (where `pairs` tries
-            -- each)
-            for ms in cls do
-              let f := searchFirst ms (· ≥ lo)
-              let e := searchFirst ms (· ≥ hi)
+            -- each); a class all of whose accesses lie outside the window has none in it
+            if hi ≤ lo then continue
+            for c in [0:cls.size] do
+              let ms := cls[c]!
+              if ms.back! < lo || hi ≤ ms[0]! then continue
+              let f := searchFirstFrom ms (· ≥ lo) clsLo[t]![c]!
+              let e := searchFirstFrom ms (· ≥ hi) clsHi[t]![c]!
+              clsLo := clsLo.modify t (·.set! c f)
+              clsHi := clsHi.modify t (·.set! c e)
               if f < e then
                 let i := run[ms[f]!]!
                 if firstConflictIs nb C.accesses[i]! b (fun _ _ => false) g then
                   tally := tally.add (keyOf i j .crossWarp) (pack i j .crossWarp) (e - f)
           else
-            let lo := searchFirst run fun i => !completes C.accesses[i]! H[j]!
-            for ms in cls do
-              let f := searchFirst ms (· ≥ lo)
-              let e := searchFirst ms (· ≥ hi)
+            let lo := searchFirstFrom run (fun i => !completes C.accesses[i]! H[j]!) sameLo[t]!
+            sameLo := sameLo.set! t lo
+            if hi ≤ lo then continue
+            for c in [0:cls.size] do
+              let ms := cls[c]!
+              if ms.back! < lo || hi ≤ ms[0]! then continue
+              let f := searchFirstFrom ms (· ≥ lo) clsLo[t]![c]!
+              let e := searchFirstFrom ms (· ≥ hi) clsHi[t]![c]!
+              clsLo := clsLo.modify t (·.set! c f)
+              clsHi := clsHi.modify t (·.set! c e)
               if f < e then
                 let i := run[ms[f]!]!
                 let a := C.accesses[i]!

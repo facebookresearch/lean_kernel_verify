@@ -399,4 +399,14 @@ def monoAgrees (seed : Nat) : Bool :=
 
 #guard (List.range 400).all monoAgrees
 
+/-- `TmemReuse.searchFirstFrom` against `searchFirst` from every hint, on a pseudo-random sorted
+array of seed `seed` (up to 40 elements in [0, 30)) and every threshold. -/
+def searchFromAgrees (seed : Nat) : Bool :=
+  let p := nats 41 30 (seed + 11)
+  let xs := ((List.range (p[40]! % 41)).map (p[·]!)).toArray.qsort (· < ·)
+  (List.range 32).all fun v => (List.range (xs.size + 3)).all fun h =>
+    TmemReuse.searchFirstFrom xs (· ≥ v) h == searchFirst xs (· ≥ v)
+
+#guard (List.range 200).all searchFromAgrees
+
 end KV.FastPaths
