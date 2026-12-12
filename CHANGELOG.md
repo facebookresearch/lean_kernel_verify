@@ -422,6 +422,13 @@ First public release.
   phases with the ledger without runs; `tests/lean/cluster_landing_runs` has runs, landings that
   form none (alternating slots or sizes, a predicated half of the threads) and a run the
   candidate phases split.
+- P1 at scale, the same pairs and reports: P1-1's window search keeps its runs per CTA set too
+  and skips the runs of CTAs an access does not share, and packs each classified pair as one
+  `Nat` (`TmemReuse.Pairs`; a backward-attention kernel's P1 KIR has 81M pairs per cluster,
+  mostly N1 notes); the pair lines group through a hash map (`groupPairsWith`); P1-3's
+  landing waits get their cuts from below per role in one least-fixpoint chain
+  (`returnCutsLeastChain`), the clusters' contexts in parallel. The self-check compares the
+  landing waits with one `returnCutsLeast` per wait (`withShown` with `ref`).
 - Lean: P0-1's decision computes a tensor's span and the work item's segment once per
   access instead of once per lane (`Bounds.eventOkB_eq`); P1-1's and P1-2's pair
   searches run per CTA or cluster in parallel and serve the decision and the report alike

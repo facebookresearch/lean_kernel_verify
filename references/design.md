@@ -300,8 +300,10 @@ and per-wait needs from the arrivals that may precede the wait's return, partial
 credit of a multi-warp role's arrivals, plus commit landing; trust item 6), and
 every access is inside the allocation and its warp's lane quarter; the Prop is stated
 over the window search (`TmemReuse.pairs`), which finds those pairs without trying
-every pair: that it misses none is argued in its docstring and tested against the
-all-pairs reference (the self-check above), not proved (trust item 6). FAIL (F1) on
+every pair (per column group, runs of one role, warp, completion kind and CTA set, the runs
+of other CTAs skipped; the pairs packed one per `Nat`, `TmemReuse.Pairs`): that it misses
+none is argued in its docstring and tested against the all-pairs reference (the self-check
+above), not proved (trust item 6). FAIL (F1) on
 a pair unordered even under the most generous lockstep reading, neither access after a
 wait the P1 ledger finds blocked; undecided on a pair only that reading orders (U1) or
 an unordered one with an access after such a wait (U2, as P1-2's U4); notes for

@@ -362,12 +362,52 @@ def returnCutsLeast (L : Array SlotLedger) (named : Array TmemReuse.NamedSlot) (
     if !changed then break
   return cutsOf at_
 
-/-- P1-2's `Core.landingWait` with the cuts from below (`returnCutsLeast`): the wait at position
-`p` of role `r` on ledger slot `si`, with phase bound `k`, shows the loads that may land before
-its return complete. -/
-def landingWait (C : Ctx) (si r p : Nat) (k : Int) : Array Nat × Bool :=
+/-- `returnCutsLeast L named mw sizes role p` for each position `p` of `ps` (positions of `role`'s
+waits, ascending). Its rounds raise the other roles' cuts from the trace starts to the least
+fixpoint, which grows with `p` (more of `role`'s events lie before its cut, the other roles pass
+more waits), so the rounds for a position start from the fixpoint of the one before and reach
+the same fixpoint (iterating the monotone rounds from below it), and each role passes each of its
+waits once for all of `ps` instead of once per position. -/
+def returnCutsLeastChain (L : Array SlotLedger) (named : Array TmemReuse.NamedSlot)
+    (mw : Array (Array (Nat × Bool × Nat × Int))) (sizes : Array Nat) (role : Nat) (ps : Array Nat)
+    (ix : Array TxIndex := #[]) : Array (Array Nat) := Id.run do
+  let n := sizes.size
+  let mut at_ : Array Nat := Array.replicate n 0
+  let mut out : Array (Array Nat) := Array.emptyWithCapacity ps.size
+  for pos in ps do
+    let cutsOf (at_ : Array Nat) : Array Nat := (Array.range n).map fun r =>
+      if r == role then pos else match mw[r]![at_[r]!]? with
+        | some (p, _, _, _) => p
+        | none => sizes[r]!
+    for _ in [0:mw.foldl (fun k ws => k + ws.size) 1] do
+      let cuts := cutsOf at_
+      let mut changed := false
+      for r in [0:n] do
+        if r == role then continue
+        let mut i := at_[r]!
+        while i < mw[r]!.size do
+          let (_, isNamed, s, k) := mw[r]![i]!
+          if isNamed then
+            if !(named[s]!.roles.all fun nr => match nr.syncs[(k - 1).toNat]? with
+                | some q => q ≤ cuts[nr.role]!
+                | none => false) then break
+          else if 0 < k && L[s]!.arrivedBefore cuts < k * L[s]!.count then break
+          else if 0 < k && L[s]!.expectBytes > 0 && s < ix.size
+              && L[s]!.landedBefore ix[s]! cuts < L[s]!.bytesNeeded ix[s]! k then break
+          i := i + 1
+        if i != at_[r]! then
+          at_ := at_.set! r i
+          changed := true
+      if !changed then break
+    out := out.push (cutsOf at_)
+  return out
+
+/-- P1-2's `Core.landingWait` with the cuts from below (`returnCutsLeast`, or `cuts` if given):
+the wait at position `p` of role `r` on ledger slot `si`, with phase bound `k`, shows the loads
+that may land before its return complete. -/
+def landingWait (C : Ctx) (si r p : Nat) (k : Int) (cuts : Option (Array Nat) := none) : Array Nat × Bool :=
   let L := C.ledger[si]!
-  let cuts := returnCutsLeast C.ledger C.named C.mwaits C.sizes r p C.ix
+  let cuts := cuts.getD (returnCutsLeast C.ledger C.named C.mwaits C.sizes r p C.ix)
   (cuts, 0 < k && L.landedBefore C.ix[si]! cuts ≤ StoreReuse.bytesIn L C.ix[si]! k)
 
 /-- `a`'s landing (load `load`) completed before `g` under `H`: some wait on its slot that surely
@@ -509,7 +549,8 @@ def fenceCut (C : Ctx) (hb : Hb) (r cta : Nat) : Nat := Id.run do
 /-- Per role `r'`, the position of its first wait on slot `si` that shows the landing of the
 load at position `t` of role `ar` complete (by its phase, `Core.landedByPhase`, or by the bytes
 that may land before its return, `landingWait`), the waits' byte results memoized in `memo`. -/
-def shownBy (C : Ctx) (si t ar : Nat) (memo : Std.HashMap (Nat × Nat) (Array Nat × Bool)) :
+def shownBy (C : Ctx) (si t ar : Nat) (memo : Std.HashMap (Nat × Nat) (Array Nat × Bool))
+    (least : Std.HashMap (Nat × Nat) (Array Nat) := {}) :
     Array (Nat × Nat) × Std.HashMap (Nat × Nat) (Array Nat × Bool) := Id.run do
   let mut memo := memo
   let mut out := #[]
@@ -523,7 +564,7 @@ def shownBy (C : Ctx) (si t ar : Nat) (memo : Std.HashMap (Nat × Nat) (Array Na
         let w ← match memo.get? (r', p) with
           | some w => pure w
           | none =>
-            let w := landingWait C si r' p k
+            let w := landingWait C si r' p k least[(r', p)]?
             memo := memo.insert (r', p) w
             pure w
         if t < w.1[ar]! && w.2 then
@@ -608,22 +649,34 @@ def pairs (C : Ctx) : Array (Nat × Nat × PairKind) := Id.run do
 
 /-! ## Decision -/
 
-/-- `C` with each landing's `shown` (`shownBy`), the waits' results shared over the landings. -/
-def withShown (C : Ctx) : Ctx := Id.run do
+/-- `C` with each landing's `shown` (`shownBy`), the waits' results shared over the landings; the
+cuts from below of every wait on a landing's slot computed per role in one chain
+(`returnCutsLeastChain`, the roles in parallel; `ref`: one `returnCutsLeast` per wait). -/
+def withShown (C : Ctx) (ref : Bool := false) : Ctx := Id.run do
+  let slots : Std.HashSet Nat := C.asys.foldl (init := {}) fun s a =>
+    match landingLoadOf C a with
+    | some (si, _) => s.insert si
+    | none => s
+  let least : Std.HashMap (Nat × Nat) (Array Nat) := if ref then {} else
+    let per := parMap (fun r' =>
+      let ps := ((C.ws[r']!.filter fun (s', _) => slots.contains s').flatMap (·.2.map (·.1))).qsort (· < ·)
+      (ps.zip (returnCutsLeastChain C.ledger C.named C.mwaits C.sizes r' ps C.ix)).map fun (p, c) => ((r', p), c))
+      (Array.range C.ws.size)
+    per.foldl (init := {}) fun m xs => xs.foldl (init := m) fun m (key, c) => m.insert key c
   let mut memo : Std.HashMap (Nat × Nat) (Array Nat × Bool) := {}
   let mut asys := #[]
   for a in C.asys do
     match landingLoadOf C a with
     | some (si, t) =>
-      let (sw, memo') := shownBy C si t a.role memo
+      let (sw, memo') := shownBy C si t a.role memo least
       memo := memo'
       asys := asys.push { a with shown := sw }
     | none => asys := asys.push a
   return { C with asys }
 
-def ctxs (r : Run) (Ls : Ledgers) : Array Ctx :=
+def ctxs (r : Run) (Ls : Ledgers) (ref : Bool := false) : Array Ctx :=
   let kroles := r.host.kernel.roles.toArray
-  (r.clusters.zip Ls).map fun (c, (_, L)) => withShown (build c L kroles r.host.kernel.cta_threads)
+  parMap (fun (c, (_, L)) => withShown (build c L kroles r.host.kernel.cta_threads) ref) (r.clusters.zip Ls)
 
 /-- In every cluster of `Cs` every conflicting pair is ordered in the sound reading and no
 async-proxy access meets a run of its `misses` (U5). -/
