@@ -1462,7 +1462,11 @@ per executing thread; `cluster` for no state space and `.shared::cluster`.
 and `fence.mbarrier_init` order no async-proxy shared-memory access and are no event (the P0
 pass drops every fence). An arrive is `every` (`tmem.P1.every`) where every thread of the
 role issues it (TLX's `alloc_warp_barrier` release), or one lane of each warp right after a
-`warp_sync` of the role (TLX's per-warp arrive: `bar.warp.sync -1` then lane 0's arrive):
+`warp_sync` of the role (TLX's per-warp arrive: `bar.warp.sync -1` then lane 0's arrive),
+or, with fixed lanes, when its issuers include every thread that issued an instruction that
+may be or order a P1-2 or P1-3 event since the role's last rendezvous ("Partial waits"; the
+other threads passed all their events at it). Inside a loop that counts the whole loop body,
+whose instructions after the arrive run before it in the next iteration.
 P1-3 then takes the arrive as one every thread of its role passed.
 
 Pruning. An `smem_read` that cannot meet an async-proxy landing of its symbol is dropped (a

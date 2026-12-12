@@ -1034,6 +1034,18 @@ class PartialWaits(unittest.TestCase):
                 f = p12(body + WRITE, threads=32)
                 self.assertIn(f"is followed by {at[name]}", refusal(f))
 
+    def test_cluster_arrive_off_the_top_level(self) -> None:
+        # every lane arrives at the cluster barrier, but under a uniform branch: on some
+        # paths it does not run, so the later cluster wait pairs with an arrive from
+        # before lane 0's wait and is no rendezvous
+        branch = ("    ld.param.u32 %r20, [k_param_1];\n    setp.eq.s32 %p9, %r20, 0;\n"
+                  "    @%p9 bra SKIP;\n    barrier.cluster.arrive.release.aligned;\nSKIP:\n")  # fmt: skip
+        f = p12(
+            LANE0 + branch + "    barrier.cluster.wait.acquire.aligned;\n" + WRITE,
+            threads=32,
+        )
+        self.assertIn("is followed by barrier.cluster.wait", refusal(f))
+
     def test_cluster_arrive_before_a_second_wait(self) -> None:
         # every lane arrives at the cluster barrier after lane 0's first wait, then lane 0
         # waits again: the cluster wait pairs with an arrive from before that second wait,
@@ -1144,6 +1156,97 @@ W2:
 D2:
 """  # fmt: skip
         self.assertIn("part of a warp", refusal(p12(other, threads=32)))
+
+
+def _arrives(f):
+    """The arrives on the barrier array at smem+4096 (slot 1 at +4104), by slot."""
+    got = [e for e in events(f, "arrive") if e["bar"] == "mbar_4096"]
+    return sorted(got, key=lambda e: e["idx"]["v"])
+
+
+class IdleEvery(unittest.TestCase):
+    """tmem.py, an arrive's `every` on `busy`: lane 0's arrives are every thread's while the
+    other lanes issued nothing since the role's last rendezvous (PRE's full-mask
+    elect.sync), not once they did, and not inside a loop whose body they run in."""
+
+    RELEASE = "    mbarrier.arrive.shared::cta.b64 _, [%r10+4104];\n"
+    # LANE0 with a second barrier (slot 1) lane 0 releases inside its region
+    FIRST = "    @%p12 mbarrier.init.shared::cta.b64 [%r10+4096], 1;\n"
+    BODY = LANE0.replace(FIRST, FIRST + FIRST.replace("4096", "4104")).replace(
+        "DONE:", RELEASE + "DONE:"
+    )
+
+    def test_idle_other_lanes(self) -> None:
+        body = self.BODY + "    bar.warp.sync -1;\n"
+        for spec in ("P1-2", "P1-3"):
+            with self.subTest(spec=spec):
+                f = run(PRE + body + WRITE + "\n    ret;\n", threads=32, p1=[spec])
+                self.assertEqual(f.refusals, [])
+                # lane 0's arrive before its region (slot 0) and the one inside it (slot 1)
+                self.assertEqual([a.get("every") for a in _arrives(f)], [True, True])
+                self.assertEqual(kir_errors(f), [])
+
+    def test_busy_other_lanes(self) -> None:
+        body = WRITE + self.BODY + "    bar.warp.sync -1;\n"
+        f = p12(body, threads=32)
+        self.assertEqual(f.refusals, [])
+        self.assertEqual([a.get("every") for a in _arrives(f)], [None, None])
+
+    def test_after_a_cluster_barrier(self) -> None:
+        # every lane's cluster barrier (and the tcgen05 fences around it, which P1-2 and
+        # P1-3 do not model) after a write of every lane: lane 0's arrives are every
+        # thread's again
+        sync = ("    tcgen05.fence::before_thread_sync;\n" + CLUSTER
+                + "    tcgen05.fence::after_thread_sync;\n")  # fmt: skip
+        f = p12(WRITE + sync + self.BODY + "    bar.warp.sync -1;\n", threads=32)
+        self.assertEqual(f.refusals, [])
+        self.assertEqual([a.get("every") for a in _arrives(f)], [True, True])
+        f = p12(WRITE + CLUSTER.split("\n")[0] + "\n" + self.BODY + "    bar.warp.sync -1;\n",
+                threads=32)  # an arrive alone: no rendezvous  # fmt: skip
+        self.assertEqual([a.get("every") for a in _arrives(f)], [None, None])
+
+    def test_tensormap_write_of_another_lane(self) -> None:
+        # lane 1 replaces a field of a tensormap in shared memory (a staging buffer P1-2
+        # checks) after PRE's rendezvous, then lane 0 arrives: lane 1 is busy since that
+        # rendezvous, so the arrives are no every thread's (tensormap.* instructions may be
+        # P1-2 events or order one, _MAY_ORDER)
+        # (the warp zeroes the staging buffer at smem+8192 first, then syncs)
+        zero = ("    add.s32 %r40, %r10, 8192;\n    shl.b32 %r41, %r1, 2;\n"
+                "    add.s32 %r42, %r40, %r41;\n    mov.b32 %r43, 0;\n"
+                "    st.shared.b32 [%r42], %r43;\n    bar.warp.sync -1;\n")  # fmt: skip
+        replace = ("    setp.eq.s32 %p20, %r1, 1;\n    @!%p20 bra SKIPR;\n"
+                   "    cvt.u64.u32 %rd15, %r40;\n"
+                   "    tensormap.replace.tile.global_address.shared::cta.b1024.b64 [%rd15], %rd1;\n"
+                   "SKIPR:\n")  # fmt: skip
+        f = p12(zero + replace + self.BODY + "    bar.warp.sync -1;\n", threads=32)
+        self.assertEqual(f.refusals, [])
+        self.assertEqual([a.get("every") for a in _arrives(f)], [None, None])
+
+    def test_loop_body_of_other_lanes(self) -> None:
+        body = """
+    setp.eq.s32 %p12, %r1, 0;
+    @%p12 mbarrier.init.shared::cta.b64 [%r10+4096], 32;
+    mov.u32 %r20, 0;
+LOOP:
+    @%p12 mbarrier.arrive.shared::cta.b64 _, [%r10+4096];
+    st.shared.v4.b32 [%r6+8192], {%r1, %r1, %r1, %r1};
+    add.s32 %r20, %r20, 1;
+    setp.lt.s32 %p8, %r20, 2;
+    @%p8 bra LOOP;
+    bar.warp.sync -1;
+    @%p12 cp.async.bulk.global.shared::cta.bulk_group [%rd1], [%r10], 2048;
+    @%p12 cp.async.bulk.commit_group;
+"""  # fmt: skip
+        f = p12(body, threads=32)
+        self.assertEqual(f.refusals, [])
+        (a,) = _arrives(f)
+        self.assertNotIn(
+            "every", a
+        )  # revoked: the next iteration runs the write before it
+        f = p12(body.replace("    st.shared.v4.b32 [%r6+8192], {%r1, %r1, %r1, %r1};\n", ""),
+                threads=32)  # fmt: skip
+        (a,) = _arrives(f)
+        self.assertEqual(a.get("every"), True)
 
 
 # In-kernel descriptor (tests/ptx/test_tma.py's): warp 0 zeroes the staging buffer

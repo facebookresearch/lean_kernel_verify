@@ -24,6 +24,13 @@ First public release.
   pointer into the tensor points at the region holding it, a 1-D tensor of the region's
   dtype, so P0-1 checks the accesses through it against its region and the other checks
   see one tensor per region; an earlier write of any region makes all of them stale.
+- PTX translation (P1-2, P1-3): an arrive whose issuers include every thread that issued an
+  event or synchronization since the role's last rendezvous (a full-mask warp sync, or a
+  cluster wait after every thread's cluster arrive, on every path) is `every`: the other
+  threads passed all their events at that rendezvous. Inside a loop, the whole loop body
+  counts. Before, only an arrive of every thread, or of one lane per warp right after a warp
+  sync, was.
+
 - PTX translation (P1-2, P1-3): an mbarrier wait executed by a fixed set of lanes (e.g. a
   producer loop under `if lane == 0:`) is checked when no other thread of the role issues an
   event or synchronization before the role meets those lanes again: at a full-mask warp sync,

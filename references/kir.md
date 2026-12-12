@@ -310,7 +310,8 @@ follow items 1 to 3, 6 and 8.
     without static bounds must not meet; P1-3 is undecided, U5, on an input where it does);
     and an `arrive` may carry `every` (bool): when its
     arrivals happen, every thread of the role passed the role's events before it (every
-    thread issues it, or one lane of each warp right after a `warp_sync`). `frontend/kir.py`
+    thread issues it, one lane of each warp right after a `warp_sync`, or threads that
+    include every thread that ran an event since the role's last rendezvous). `frontend/kir.py`
     rejects these events and fields in a KIR whose `p1` does not name P1-3, a `mask` of
     another shape or width, a `lane` without `warp`, a `proxy` other than `"async"` or
     without `async`, a slot with `cta` without `proxy` or with `leader`, and `misses` on an

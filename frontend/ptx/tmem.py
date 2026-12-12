@@ -88,6 +88,15 @@ too, after the wait) and the tcgen05.fence::* that P1-2 and P1-3 do not model. A
 inside a loop also needs the instructions of the loop body before it to be S's (the next
 iteration runs them after it).
 
+An arrive's `every` (kir.md changes 24, 39: every thread of the role passed the role's
+events before it) holds when every thread that issued an instruction that _may_order since
+the role's last such rendezvous (or since the role's start) issues the arrive: the other
+threads passed all their events at that rendezvous, which the arrive's issuers left only
+after every thread arrived (P1.every, "busy"; S's arrives in a partial wait's window).
+Inside a loop, the threads of the whole loop body count (its instructions after the arrive
+run before it in the next iteration): top() revokes an `every` whose loop body runs
+instructions on other threads.
+
 TMEM addresses are absolute (the CuTe DSL's fake-zero-base idiom: constants and the
 integer arithmetic on them), KIR `tmem.base` "zero" with a 512-column allocation, or
 relative to the allocation, `tmem.base` "relative" (Triton's): an ld.shared.b32 of the slot
@@ -205,7 +214,15 @@ class _Role:
     # first one's loc, whether every thread issued a barrier.cluster.arrive since
     partial: frozenset | None = None
     partial_loc: str = ""
-    cluster_arrived: bool = False
+    # an every-thread barrier.cluster.arrive outside loops and uniform branches since the
+    # window opened and since the last rendezvous
+    arrived: bool = False
+    # the threads that issued an instruction that _may_order since the role's last
+    # rendezvous (module doc; the role's start: none), over every path translated since
+    busy: set = field(default_factory=set)
+    # (arrive statement, its issuers, the loops open at it) of each `every` granted on
+    # `busy` inside loops (top() revokes it if a loop body runs other threads' instructions)
+    grants: list = field(default_factory=list)
     # rendezvous kinds some but not every thread of the role executed
     uneven: set = field(default_factory=set)
     # id(loop) -> (the loop, the threads of its body's instructions that _may_order)
@@ -558,43 +575,43 @@ class P1:
                                 f"threads {why}")  # fmt: skip
         # (a wait opens the window, or restarts it: only a cluster arrive after the role's
         # latest partial wait makes the next cluster wait a rendezvous for it)
-        r.partial, r.partial_loc, r.cluster_arrived = lanes, tr.loc(), False
+        r.partial, r.partial_loc, r.arrived = lanes, tr.loc(), False
 
     def _window(self, tr: interp.Translator, i, mn: str) -> None:
         """P1-2, P1-3: instruction i in the role (module doc, "Partial waits"): the
-        rendezvous kinds a thread subset executed and the threads of each open loop's
-        instructions are recorded; inside a partial wait's window, an instruction of a
-        thread outside its lanes ends the window if it is the rendezvous, else it is refused
-        unless the window allows it."""
-        if not _may_order(mn):
+        rendezvous kinds a thread subset executed, the threads busy since the last
+        rendezvous and those of each open loop's instructions are recorded; a rendezvous
+        clears `busy` and ends a partial wait's window; inside the window, an instruction
+        of a thread outside its lanes is refused unless the window allows it."""
+        if not _may_order(mn) or mn.startswith("tcgen05.fence::"):  # (not modeled)
             return
         r = self._role(tr)
-        kind = _rendezvous(mn)
-        if r.partial is None and not tr.loops and kind is None:
+        kind, n = _rendezvous(mn), 32 * tr.nw
+        sync = kind is not None or mn.startswith("barrier.cluster.wait")
+        if r.partial is None and not tr.loops and not sync and len(r.busy) == n:
             return
         uni, var = tr.split_mask()
         act = None if interp._has_elect(var) else tr.active(var)
-        every = act is not None and len(act) == 32 * tr.nw
+        every = act is not None and len(act) == n
         if kind is not None and not every:
             r.uneven.add(kind)
+        touched = range(n) if act is None else act
+        r.busy.update(touched)
         for lp in tr.loops:
-            r.loop_threads.setdefault(id(lp), (lp, set()))[1].update(
-                range(32 * tr.nw) if act is None else act
-            )
-        if r.partial is None or (act is not None and r.partial.issuperset(act)):
-            return
+            r.loop_threads.setdefault(id(lp), (lp, set()))[1].update(touched)
         top = every and E.is_const(uni, 1) and not tr.uconds and not tr.loops
-        if every and kind == "cluster" and kind not in r.uneven:
-            r.cluster_arrived = r.cluster_arrived or top
-            return
-        if mn.startswith("tcgen05.fence::"):
-            return
+        if top and kind == "cluster" and kind not in r.uneven:
+            r.arrived = True
         if top and (
             (kind in bulk.WARP_SYNC and kind not in r.uneven and _full_mask(tr, i, mn))
-            or (mn.startswith("barrier.cluster.wait") and r.cluster_arrived
+            or (mn.startswith("barrier.cluster.wait") and r.arrived
                 and "cluster" not in r.uneven)
         ):  # fmt: skip
-            r.partial = None
+            r.partial, r.busy, r.arrived = None, set(), False
+            return
+        if r.partial is None or (act is not None and r.partial.issuperset(act)):
+            return
+        if every and kind == "cluster" and kind not in r.uneven:
             return
         tr.fail(i, f"{bulk.tag(self.bulk)}an mbarrier wait executed by part of a warp "
                    f"(at {r.partial_loc}) is followed by {mn} on other threads of the role "
@@ -610,7 +627,8 @@ class P1:
         every lane of its warp arrived, the trust item P1-2's warp syncs rest on; TLX turns an
         arrive of every thread into one per warp so). The `let`s bind its fields (e.g. the
         CTA rank of a remote arrive) and are no events: nothing runs between the warp sync
-        and the arrive."""
+        and the arrive. Else it is `every` when its issuers are every thread busy since the
+        role's last rendezvous (module doc), its lanes fixed (no elect.sync)."""
         if (
             not {"P1-2", "P1-3"} & set(self.specs)
             or stmt["ev"] != "arrive"
@@ -621,20 +639,35 @@ class P1:
             stmt["every"] = True
             return
         warps = {tr.threads()[t][0] for t in act}
-        if not (len(act) == tr.nw and len(warps) == tr.nw):
+        if len(act) == tr.nw and len(warps) == tr.nw:
+            tr.flush()
+            last = next((s for s in reversed(tr.stmts) if s.get("op") != "let"), None)
+            if (
+                last is not None
+                and last.get("op") == "event"
+                and last.get("ev") == "warp_sync"
+            ):
+                stmt["every"] = True
+                return
+        if interp._has_elect(var):
             return
-        tr.flush()
-        last = next((s for s in reversed(tr.stmts) if s.get("op") != "let"), None)
-        if (
-            last is not None
-            and last.get("op") == "event"
-            and last.get("ev") == "warp_sync"
-        ):
+        r = self._role(tr)
+        if r.busy <= set(act):
             stmt["every"] = True
+            if tr.loops:
+                r.grants.append((stmt, frozenset(act), list(tr.loops)))
 
     def top(self, translators: list):
         """The P1 KIR's top-level `tmem` from the final roles' allocations and accesses;
-        None if there are neither (ops_tmem.tmem_top)."""
+        None if there are neither (ops_tmem.tmem_top). First, the final roles' `every`
+        granted inside loops on `busy` whose loop body runs instructions on other threads
+        than the arrive's are revoked (module doc)."""
+        for tr in translators:
+            r = self._role(tr)
+            for stmt, issuers, loops in r.grants:
+                if any(not r.loop_threads.get(id(lp), (lp, set()))[1] <= issuers
+                       for lp in loops):  # fmt: skip
+                    stmt.pop("every", None)
         if "P1-1" not in self.specs:
             return None
         roles = [self._role(tr) for tr in translators]
