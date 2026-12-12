@@ -952,12 +952,12 @@ class Memory:
         where Lean finds the slot of an index that leaves the array (_resolve)."""
         uses = [u for tr in translators for u in tr.barriers]
         inits = _inits(uses)
-        for count, u in inits.values():  # (KIR barrier counts are host-side Exprs)
+        for count, u in inits.values():  # (KIR barrier counts: kir.md, change 49)
             why = _not_of_the_launch(count, self.used_params)
             if why is not None:
                 raise _err(u, f"mbarrier initialized with a count that {why}: a KIR "
-                              "barrier count is one value of the launch (its parameters "
-                              "and constants)")  # fmt: skip
+                              "barrier count is a value of the launch and the CTA (its "
+                              "parameters, constants and program id)")  # fmt: skip
         arrays = _runs(inits)
         if self.policy.get("barrier_split"):
             sync.use_ranges(translators)  # sync.py: offsets over stage slots
@@ -1229,30 +1229,29 @@ def _reg_type(tr: Translator, reg: str) -> str:
 
 
 def _inits(uses) -> dict:
-    """{(symbol, offset): (count, first init)}: every initialized slot, with one count
-    (frontend/cute/to_kir.py _barrier_runs: a slot initialized twice keeps its first
-    site)."""
+    """{(symbol, offset): (count, first init)}: every initialized slot, with one count, the
+    init's count inline where it has that form (BarrierUse.count: no role's lets, change
+    49), else as the event has it (frontend/cute/to_kir.py _barrier_runs: a slot
+    initialized twice keeps its first site)."""
     out = {}
     for u in uses:
         if u.init is None:
             continue
-        count = u.event["count"]
+        count = u.event["count"] if u.count is None else u.count
         if out.setdefault((u.sym, u.init), (count, u))[0] != count:
             raise _err(u, f"{u.sym}+{u.init} initialized with two counts")
     return out
 
 
 def _not_of_the_launch(x, params) -> str | None:
-    """Why the KIR Expr x (JSON) is no host-side Expr, one value of the launch (only
-    parameters and constants, kir.md), or None: a CTA's index or count, a load, or a value
-    the kernel computes (a let or loop variable of a role)."""
+    """Why the KIR Expr x (JSON) is no KIR barrier count, a value of the launch and the CTA
+    (parameters, constants and the CTA's program id and the grid's size, kir.md change 49),
+    or None: a load, or a value the kernel computes (a let or loop variable of a role)."""
     if isinstance(x, list):
         return next((w for y in x if (w := _not_of_the_launch(y, params))), None)
     if not isinstance(x, dict):
         return None
     e = x.get("e")
-    if e in ("pid", "nprog"):
-        return "depends on the CTA"
     if e == "load":
         return "depends on a tensor's contents"
     if e == "var" and x.get("name") not in params:

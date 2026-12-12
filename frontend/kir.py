@@ -28,8 +28,10 @@ Rules of kir.md beyond its field tables, which lean/KV relies on:
 * `expect_tx` only raises the expected transaction bytes; it is not an arrival. An
   `mbarrier.arrive.expect_tx` is emitted as `expect_tx` followed by `arrive`, in the role
   that arrives for that phase.
-* Host-side Exprs (grid, tensor shape/strides, barrier count/num) may use only params:
-  no pid, nprog, load or loop variables.
+* Host-side Exprs (grid, tensor shape/strides, barrier num) may use only params: no pid,
+  nprog, load or loop variables. A barrier's count may also use pid and nprog (change 49:
+  one value per CTA, e.g. a count that depends on the CTA's rank in its cluster), but no
+  load or loop variable.
 * A barrier array may carry `place` (change 25): {"sym": its shared-memory symbol, "off":
   the byte offset of slot 0, a multiple of 8}; the arrays of one symbol with a const `num`
   cover disjoint bytes.
@@ -486,7 +488,9 @@ class _Checker:
     # ---------------------------------------------------------------- expressions
 
     def expr(self, path, e, scope, device=True):
-        """Check a scalar Expr; return its width or None."""
+        """Check a scalar Expr; return its width or None. `device`: True, a device-side
+        Expr; False, a host-side one (params and constants); "cta", a barrier count (those
+        and pid, nprog: one value per CTA, change 49)."""
         if not isinstance(e, dict) or tag(e, "e") not in EXPR_FIELDS:
             self.err(path, f"expected an Expr with 'e' in {sorted(EXPR_FIELDS)}")
             return None
@@ -567,9 +571,11 @@ class _Checker:
             if wx is not None and wx != w:
                 self.err(path, f"operand {side} has w={wx}, node has w={w}")
 
-    def _check_load(self, path: str, e: dict, scope: dict, device: bool) -> None:
+    def _check_load(self, path: str, e: dict, scope: dict, device) -> None:
         if not device:
             self.err(path, "'load' is not allowed in a host-side expression")
+        elif device == "cta":
+            self.err(path, "'load' is not allowed in a barrier count (change 49)")
         t = self.tensors.get(e["tensor"]) if isinstance(e["tensor"], str) else None
         if t is None:
             self.err(f"{path}.tensor", f"unknown tensor {e['tensor']!r}")
@@ -1528,7 +1534,7 @@ class _Checker:
                     if b["name"] in self.barriers:
                         self.err(f"{path}.name", f"duplicate barrier '{b['name']}'")
                     self.barriers.add(b["name"])
-                    self.expr(f"{path}.count", b["count"], host, device=False)
+                    self.expr(f"{path}.count", b["count"], host, device="cta")
                     self.expr(f"{path}.num", b["num"], host, device=False)
                     if "place" in b:
                         self.place(f"{path}.place", b["place"])

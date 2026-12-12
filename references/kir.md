@@ -661,6 +661,20 @@ follow items 1 to 3, 6 and 8.
     coordinate times a large stride wraps), without a mark; elsewhere it marks a TMA
     footprint's own arithmetic `"tma"`, in bytes too, with a check of a negative base offset
     (`frontend_ptx.md`, "TMA").
+49. **Per-CTA barrier counts.** A barrier's `count` may read `pid` and `nprog` besides the
+    params and constants (no `load`, no role's variable): its value in each CTA is that
+    CTA's count, for the slots of the CTA (CuTe's 2-CTA GEMM initializes its pipeline
+    barriers with `(2 * (ctaid.x & 1)) ^ 130`: 130 in even CTAs, 128 in odd ones). P0-2's
+    phase counting and its check of each `bar_init` against the declared count, P0-4's
+    arrival and transaction accounting, and the P1 ledgers use each CTA's own count (Eval.lean
+    `BarrierInfo.countAt`, Ledger.lean `ledger`). A cluster rank is `pid` arithmetic (the
+    frontends' `%cluster_ctarank`: the sum of `pid.a urem cluster[a]` times the lower
+    dims). No new field: IR.lean's `Barrier.count` and its encoders (`emit_lean.py`,
+    `emit_data.py`, `Load.lean`) carry any Expr; `frontend/kir.py` accepts `pid`/`nprog`
+    in a count only. Old KIR stays valid and is decided as before. The PTX translation
+    gives a barrier the count of its `mbarrier.init` inline (no role's `let`) where that
+    reads only params, constants and the CTA's ids, and still refuses one that reads a
+    tensor or a value the kernel computes (`mem.Memory.barriers`).
 
 ## Top level
 
@@ -713,8 +727,9 @@ follow items 1 to 3, 6 and 8.
   cluster, or a mask bit at or above the cluster size, is a kernel error. The
   `cta`, `cta_mask` and `complete_tx` forms need a cluster of more than one CTA,
   `leader` an even cluster size.
-- Host-side Exprs (`grid`, tensor `shape`/`strides`, barrier `count`/`num`) may
-  use only params and constants (no `pid`, `nprog`, `load` or loop variables).
+- Host-side Exprs (`grid`, tensor `shape`/`strides`, barrier `num`) may use only
+  params and constants (no `pid`, `nprog`, `load` or loop variables). A barrier's
+  `count` may also use `pid` and `nprog` (change 49): one value per CTA.
   They wrap like role Exprs but record no events: an `addr` wrap in them is not
   reported.
 - `Tensor = {"name", "kind": "global" | "desc", "elem_bytes", "shape": [Expr], "strides": [Expr], "segments": Segments | null, "role": "input" | "output" | "workspace", "metadata": bool}`.

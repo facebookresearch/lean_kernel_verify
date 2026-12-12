@@ -27,7 +27,8 @@ def kernel(
     k = {"kir_version": 1, "kernel": name, "source": f"tests/lean/p0_2/{name}", "ir": "ptx",
          "grid": [c(grid), c(1), c(1)], "params": [{"name": p, "type": "i32"} for p in params],
          "tensors": list(tensors),
-         "barriers": [{"name": n, "count": c(k), "num": c(m)} for n, k, m in barriers],
+         "barriers": [{"name": n, "count": k if isinstance(k, dict) else c(k), "num": c(m)}
+                      for n, k, m in barriers],
          "roles": roles, "case": {"name": name, "inputs": inputs}}  # fmt: skip
     if cluster:
         k["cluster"] = [cluster, 1, 1]
@@ -270,6 +271,61 @@ REMOTE_INIT = kernel(
 )  # fmt: skip
 
 
+# cta_counts (kir.md change 49): slot full's count reads the CTA's program id, as CuTe's 2-CTA
+# GEMM initializes its pipeline barriers (`(2 * (pid.x & 1)) ^ 130` there): here (2 * (pid.x &
+# 1)) ^ 128, 128 in CTA 0 and 130 in CTA 1, each CTA's own (role p's bar_init gives the same
+# count). p arrives K times per round for two rounds, q waits for phases 1 and 2. MODE 0
+# own_counts: K is the CTA's count (PASS); MODE 1 count_mismatch: K = 127, short of both counts
+# (q's first wait never returns: FAIL); MODE 2 uniform_arrivals: K = 128, CTA 1's count is 130
+# (its q hangs: FAIL; with CTA 0's count in both CTAs it would pass).
+PID_X = {"e": "pid", "axis": 0, "w": 32}
+CTA_COUNT = b("xor", b("mul", c(2), bit(PID_X)), c(128))
+ARRIVALS = {"e": "select", "c": mode_is(0), "a": CTA_COUNT, "w": 32,
+            "b": {"e": "select", "c": mode_is(1), "a": c(127), "b": c(128), "w": 32}}  # fmt: skip
+CTA_COUNTS = kernel(
+    "cta_counts",
+    [role("p", 1, [ev("bar_init", "cc.py:10", bar="full", idx=c(0), count=CTA_COUNT),
+                   arrive("go", "cc.py:11"),
+                   for_("r", c(0), c(2), [for_("k", c(0), ARRIVALS, [arrive("full", "cc.py:12")],
+                                                "cc.py:12")], "cc.py:12")]),
+     role("q", 1, [wait("go", c(0), "cc.py:20"),
+                   for_("r", c(0), c(2), [wait("full", bit(var("r")), "cc.py:21")], "cc.py:21")])],
+    [("full", CTA_COUNT, 1), ("go", 1, 1)],
+    [inp("own_counts", MODE=0), inp("count_mismatch", MODE=1), inp("uniform_arrivals", MODE=2)],
+    grid=2,
+)  # fmt: skip
+
+
+# cta_counts_decl: cta_counts with no bar_init (the declaration initializes full, as in a KIR
+# whose kernel initializes no mbarrier): own_counts PASS, uniform_arrivals FAIL (CTA 1's q hangs;
+# with CTA 0's count in both CTAs it would pass, and no bar_init's count would tell).
+CTA_COUNTS_DECL = {**CTA_COUNTS, "kernel": "cta_counts_decl", "source": "tests/lean/p0_2/cta_counts_decl",
+                   "roles": [{**CTA_COUNTS["roles"][0], "body": CTA_COUNTS["roles"][0]["body"][1:]},
+                             CTA_COUNTS["roles"][1]],
+                   "case": {"name": "cta_counts_decl", "inputs": [inp("own_counts", MODE=0),
+                                                                   inp("uniform_arrivals", MODE=2)]}}  # fmt: skip
+
+
+# cta_counts_tx (change 49, P0-4): slot t's count is 1 + (pid.x & 1), 1 in CTA 0 and 2 in CTA 1.
+# Role p arms t for its phase and then, once per arrival the CTA's count needs, loads 128 bytes
+# onto it and arrives; q waits for phase 1. MODE 0 balanced: p arms 128 bytes per arrival, its
+# landings (PASS); MODE 1 over_armed: p arms 256 bytes in both CTAs, so CTA 0's phase expects
+# 256 bytes and receives 128 (FAIL).
+TX_C = b("add", c(1), bit(PID_X))
+TX_LOAD = ev("tma_load", "tx.py:12", desc="a", coords=[c(0)], bar="t", idx=c(0))
+CTA_COUNTS_TX = kernel(
+    "cta_counts_tx",
+    [role("p", 1, [ev("expect_tx", "tx.py:10", bar="t", idx=c(0),
+                      bytes={"e": "select", "c": mode_is(0), "a": b("mul", c(128), TX_C), "b": c(256), "w": 32}),
+                   for_("k", c(0), TX_C, [TX_LOAD, arrive("t", "tx.py:13")], "tx.py:11")]),
+     role("q", 1, [wait("t", c(0), "tx.py:20")])],
+    [("t", TX_C, 1)],
+    [inp("balanced", MODE=0), inp("over_armed", MODE=1)],
+    grid=2,
+    tensors=[A],
+)  # fmt: skip
+
+
 def fixtures():
     fixtures = (
         PHASE_GROUPS,
@@ -279,6 +335,9 @@ def fixtures():
         UNPROVEN_LANDING,
         REMOTE_SKIP,
         REMOTE_INIT,
+        CTA_COUNTS,
+        CTA_COUNTS_DECL,
+        CTA_COUNTS_TX,
     )
     return {k["kernel"]: k for k in fixtures}
 

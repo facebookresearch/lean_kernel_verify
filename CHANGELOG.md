@@ -1525,3 +1525,39 @@ First public release.
   GEMM's `130 ^ 2 * (ctaid.x & 1)`) refuses the variant. Before, the KIR barrier's count
   named a role's value, and `frontend/kir.py` rejected the KIR as an error
   (`tests/ptx/test_mem.py` `Barriers.test_init_counts_of_the_launch`).
+- PTX translation: a plain read of a sync word outside a spin wait (a whole word at a constant
+  offset, no handoff ring's get) is a metadata load of the word's launch-time contents, as
+  FlashAttention's scheduler reads `mSchedCounter[1]` beside its claims of `mSchedCounter[0]`:
+  the tensor is metadata and `metadata_written` (KIR change 41, whose `gload` of such a word
+  frontend/kir.py now accepts), and the read is refused where a sync event of the translation
+  may name its word. It was refused (`tests/ptx/test_proto.py` `SyncWordReads`,
+  `tests/lean/kir_negative.py`).
+  CUDA 13.4's ptxas (13.4.92), whose issuing `tests/ptx/test_gpu_tma_issue.py` measured on a
+  GB300 (sm_103a) and a GB200 (sm_100a); `tma.ISSUE_ONLY` names the targets of a compiler
+  measured on some targets only (none now) (`tests/ptx/test_tma.py`
+  `test_unvalidated_target_refused`).
+- PTX translation, P1-2/P1-3: the induction variables' bounds only narrow a bulk store
+  source's or an async-proxy landing's static bounds (`bulk._range_iv`). A source without
+  static bounds stays checked on each input (`misses`). Before, its induction footprint
+  stood in as a static bound, and that footprint can be as wide as the counters' types
+  allow: a variant was refused where it covered an mbarrier object or tcgen05.alloc's slot
+  that no input reaches (`tests/ptx/test_bulk.py` `InductionBoundsOfSources`).
+- P0-6 pass: a class loop's fixed point starts a register its header writes before any read
+  on every path (a copy of the loop counter) as uniform rather than at its value before
+  the loop, which reaches no read: a branch after a loop whose exit is uniform on that
+  copy (LLVM's overflow guard `count > 2^31 - 2` behind a CLC loop) is an `nb_rep`
+  region. Before, the copy took the class of whatever the register held before the loop
+  (each thread's value, or none), and the branch's barriers were `nb_open`
+  (`tests/ptx/test_nbar.py` `test_header_copy_of_a_uniform_loop_counter`).
+  such run must hold the P1 specs the representative run holds (`certifyP1`, capped; in a
+  cluster only when no outcome branch holds a named barrier); named barriers private to the
+  parts of a split role count as private (`tests/lean/p1` `ticket_tmem*`,
+  `tests/lean/ticket_rules.py`).
+- Per-CTA barrier counts (KIR change 49): a barrier's `count` may read `pid` and `nprog`, one
+  value per CTA, which P0-2, P0-4 and the P1 ledgers use for that CTA's slots
+  (`BarrierInfo.countAt`). The PTX translation gives a barrier its `mbarrier.init` count
+  inline where that reads only params, constants and the CTA's ids, e.g. CuTe's 2-CTA GEMM's
+  `(2 * (ctaid.x & 1)) ^ 130`, which it refused before; a count that reads a tensor or a value
+  the kernel computes is still refused (`tests/ptx/test_mem.py`
+  `Barriers.test_init_counts_of_the_launch`; `tests/lean/p0_2` `cta_counts`,
+  `cta_counts_decl`, `cta_counts_tx`).

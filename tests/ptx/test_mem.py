@@ -1033,6 +1033,19 @@ class LocalMemory(unittest.TestCase):
         self.assertIn("local depot", f.refusals[0]["msg"])
 
 
+def _count_at(e: dict, pid_x: int) -> int:
+    """A KIR barrier count's value in CTA (pid_x, 0, 0): the nodes such a count uses."""
+    k = e["e"]
+    if k == "const":
+        return e["v"]
+    if k == "pid":
+        return pid_x if e["axis"] == 0 else 0
+    a, b = _count_at(e["a"], pid_x), _count_at(e["b"], pid_x)
+    return {"add": a + b, "mul": a * b, "and": a & b, "xor": a ^ b, "shl": a << b}[
+        e["o"]
+    ]
+
+
 def bars(body, family="ttgir", **pol):
     return run(
         PRE
@@ -1085,8 +1098,9 @@ WAIT:
         f = bars("    @%p12 mbarrier.init.shared::cta.b64 [%r10], %r2;")
         self.assertEqual((f.refusals, kir_errors(f)), ([], []))
         self.assertEqual(f.barriers[0]["count"]["e"], "var")
-        # one from the CTA's index (CuTe's 2-CTA GEMM: 130 ^ 2 * (ctaid.x & 1)) is not:
-        # refused, not a KIR naming a role's value
+        # one from the CTA's index (CuTe's 2-CTA GEMM: 130 ^ 2 * (ctaid.x & 1)): the KIR
+        # barrier's count reads pid, inline, no role's let (change 49: one value per CTA),
+        # 130 in even CTAs and 128 in odd ones
         f = bars("""
     mov.u32 %r41, %ctaid.x;
     and.b32 %r42, %r41, 1;
@@ -1095,7 +1109,23 @@ WAIT:
     @%p12 mbarrier.init.shared::cta.b64 [%r10], %r44;
     @%p12 mbarrier.init.shared::cta.b64 [%r10+8], %r44;
 """)
-        self.assertIn("mbarrier initialized with a count that depends on",
+        self.assertEqual((f.refusals, kir_errors(f)), ([], []))
+        (array,) = f.barriers
+        self.assertEqual(array["num"]["v"], 2)
+        self.assertEqual(
+            [_count_at(array["count"], x) for x in range(4)], [130, 128, 130, 128]
+        )
+        # one the role computes from a parameter (2 n): inline too
+        f = bars(
+            "    add.s32 %r44, %r2, %r2;\n    @%p12 mbarrier.init.shared::cta.b64 [%r10], %r44;"
+        )
+        self.assertEqual((f.refusals, kir_errors(f)), ([], []))
+        self.assertEqual(f.barriers[0]["count"]["e"], "bin")
+        # one from a tensor's contents: refused
+        f = bars(
+            "    ld.global.u32 %r44, [%rd1];\n    @%p12 mbarrier.init.shared::cta.b64 [%r10], %r44;"
+        )
+        self.assertIn("mbarrier initialized with a count that depends on a tensor's contents",
                       f.refusals[0]["msg"] if f.refusals else "")  # fmt: skip
 
     def test_threads_per_issue_counts_thread_loop_arrives(self):

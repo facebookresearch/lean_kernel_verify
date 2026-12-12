@@ -430,6 +430,9 @@ class BarrierUse:
     readings: tuple = ()
     select: tuple | None = None
     forks: int = 0
+    # a bar_init's count without the role's lets (its value inline), or None where it has
+    # no such form: the KIR barrier's count (mem.Memory.barriers; change 49)
+    count: dict | None = None
 
 
 def _whole(bs: list, w: int):
@@ -3176,6 +3179,7 @@ class Translator:
                 self.cur, "mbarrier address varies across the threads of the role"
             )
         stmt: dict = {"op": "event", "ev": ev, "bar": None, "idx": None}
+        count = None  # a bar_init's count, inline (BarrierUse.count)
         per = []  # `lanes`: (field, its expressions, a list?) of each thread's own
         for key, v in fields.items():
             if isinstance(v, (str, bool)):  # a name (desc) or a flag (leader)
@@ -3199,6 +3203,8 @@ class Translator:
                         f"mbarrier event operand '{key}' varies across the threads of the role",
                     )
                 us.append(self.json(u))
+                if ev == "bar_init" and key == "count":
+                    count = _inline_json(u)
             stmt[key] = us if isinstance(v, list) else us[0]
         stmt["loc"] = self.loc()
         issued = self._issue(stmt, mode, per, extra)
@@ -3224,7 +3230,7 @@ class Translator:
             stmt, sym, c, restj, E.interval(a), issued[2], stmt["loc"], init,
             self.k.srclocs.get(id(self.cur)) if init is not None else None,
             self.k.mem.init_key(self) if init is not None else (),
-            self._readings(c, rest, a), forks=self.forks))  # fmt: skip
+            self._readings(c, rest, a), forks=self.forks, count=count))  # fmt: skip
         self._emit_under(issued[0], issued[1])
 
     def one_issuer(self, var):
@@ -6480,6 +6486,15 @@ def _c32(v: int) -> dict:
 
 def _lowered(e):
     return E.lower_narrow(e) if E.has_narrow(e) else e
+
+
+def _inline_json(e) -> dict | None:
+    """KIR JSON of the thread-uniform expression e with no `let` (every subexpression
+    inline), or None where it has none (BarrierUse.count)."""
+    try:
+        return E.to_json(_lowered(e))
+    except E.ExprError:
+        return None
 
 
 def _conjuncts(c) -> list:

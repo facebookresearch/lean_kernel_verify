@@ -60,3 +60,13 @@ remote_init            local            PASS PASS PASS PASS PASS
 remote_init            remote           PASS FAIL PASS PASS PASS
 remote_init            remote_commits   PASS FAIL PASS PASS PASS
 remote_init            local_commits    PASS PASS PASS PASS PASS
+#
+# KIR change 49, a barrier count with one value per CTA (cta_counts, cta_counts_decl, cta_counts_tx in
+# make_fixtures.py): each CTA's slots take its own count.
+cta_counts             own_counts       PASS PASS PASS PASS PASS
+cta_counts             count_mismatch   PASS FAIL PASS PASS PASS
+cta_counts             uniform_arrivals PASS FAIL PASS PASS PASS
+cta_counts_decl        own_counts       PASS PASS PASS PASS PASS
+cta_counts_decl        uniform_arrivals PASS FAIL PASS PASS PASS
+cta_counts_tx          balanced         PASS PASS PASS PASS PASS
+cta_counts_tx          over_armed       PASS PASS PASS FAIL PASS

@@ -298,6 +298,23 @@ def shiftOf (o : BinOp) (bk ak : Option Int) (w : Nat) : Option (Nat × Bool) :=
   | .mul, none, some v => (pow v).map (·, false)
   | _, _, _ => none
 
+/-- The expression reads the CTA's program id or the grid's size (`pid`, `nprog`): a KIR
+barrier count that does has one value per CTA (KIR change 49). -/
+def Expr.readsCta : Expr → Bool
+  | .pid .. | .nprog .. => true
+  | .bin _ a b _ _ | .cmp _ a b _ => a.readsCta || b.readsCta
+  | .select c a b _ => c.readsCta || a.readsCta || b.readsCta
+  | .ext _ a _ | .trunc a _ _ => a.readsCta
+  | .const .. | .var .. | .load .. => false  -- (no barrier count reads a tensor: readsLoad)
+
+/-- The expression reads a metadata tensor (`load`): no KIR barrier count does. -/
+def Expr.readsLoad : Expr → Bool
+  | .load .. => true
+  | .bin _ a b _ _ | .cmp _ a b _ => a.readsLoad || b.readsLoad
+  | .select c a b _ => c.readsLoad || a.readsLoad || b.readsLoad
+  | .ext _ a _ | .trunc a _ _ => a.readsLoad
+  | .const .. | .var .. | .pid .. | .nprog .. => false
+
 /-- The constant of a scalar or tensor constant expression. -/
 def Expr.constOf : Expr → Option Int
   | .const v _ => some v
@@ -408,7 +425,13 @@ structure BarrierInfo where
   decl : Barrier
   count : Int
   num : Nat
+  /-- KIR change 49: a count that reads the CTA's program id (`Expr.readsCta`) per CTA, by
+  linear index (x fastest); empty: `count` in every CTA (`countAt`). -/
+  counts : Array Int := #[]
   deriving Inhabited
+
+/-- The barrier's count in CTA number `ci` (linear, x fastest; KIR change 49). -/
+def BarrierInfo.countAt (b : BarrierInfo) (ci : Nat) : Int := b.counts.getD ci b.count
 
 /-- A sync word: element offset `e` of sync tensor number `t` (KIR change 18). -/
 structure Word where
@@ -1883,6 +1906,14 @@ def hostInts (h : Host) (es : List Expr) : Except EvalError (Array Int) :=
   | .ok vs _ => .ok (vs.map Val.int).toArray
   | .error e _ => .error { e with context := "host" }
 
+/-- Values of Exprs of the launch and the CTA (params, constants, `pid`, `nprog`; KIR change 49)
+in CTA `pid`. -/
+def ctaInts (h : Host) (pid : Nat × Nat × Nat) (es : List Expr) : Except EvalError (Array Int) :=
+  let noRole : Role := { name := "host", warps := 1, threads_per_issue := 1, body := [] }
+  match runM h pid noRole true (evalExprs "" es) with
+  | .ok vs _ => .ok (vs.map Val.int).toArray
+  | .error e _ => .error { e with context := s!"host, cta ({pid.1},{pid.2.1},{pid.2.2})" }
+
 /-- One run of a role (`runRoleRun`): its trace (or error), the CTA's handoff records and relay
 slots after it (by an error too), and under `prof` its expression nodes and per-loc statement
 counts (KV/Profile.lean). -/
@@ -1980,12 +2011,20 @@ def setupHost (k : Kernel) (inp : Input) : Except EvalError Host := do
     tensors := tensors.push info
   let mut barriers := #[]
   let mut barIdx : Std.HashMap String Nat := {}
+  let (gx, gy, gz) := grid
   for b in k.barriers do
-    let v ← host [b.count, b.num]
-    let (count, num) := (v.getD 0 0, v.getD 1 0)
+    if b.count.readsLoad then hostErr s!"barrier {b.name}: its count reads a tensor"
+    let num := (← host [b.num]).getD 0 0
     if num < 0 then hostErr s!"barrier {b.name}: negative num {num}"
+    -- KIR change 49: a count that reads the CTA's program id, in each CTA (x fastest)
+    let counts ← if b.count.readsCta then
+        (Array.range (gx * gy * gz)).mapM fun ci => do
+          pure ((← ctaInts { h0 with grid } (ci % gx, (ci / gx) % gy, ci / (gx * gy)) [b.count]).getD 0 0)
+      else pure #[]
+    let count ← if b.count.readsCta then pure (counts.getD 0 0)
+      else do pure ((← host [b.count]).getD 0 0)
     barIdx := barIdx.insert b.name barriers.size
-    barriers := barriers.push { decl := b, count, num := num.toNat }
+    barriers := barriers.push { decl := b, count, num := num.toNat, counts }
   let cluster ← match k.cluster with
     | [x, y, z] =>
       if x = 0 || y = 0 || z = 0 then hostErr s!"cluster dims {k.cluster} must be positive" else pure (x, y, z)
@@ -1994,6 +2033,10 @@ def setupHost (k : Kernel) (inp : Input) : Except EvalError Host := do
   if gx % cluster.1 != 0 || gy % cluster.2.1 != 0 || gz % cluster.2.2 != 0 then
     hostErr s!"grid {pidStr grid} is not a multiple of the cluster dims {pidStr cluster}: the launch fails" .kernel
   pure { h0 with grid, cluster, tensors, tensorIdx, barriers, barIdx }
+
+/-- Linear index (x fastest) of CTA `pid` (`Host.pidAt`'s inverse). -/
+def Host.ctaIndex (h : Host) (pid : Nat × Nat × Nat) : Nat :=
+  pid.1 + pid.2.1 * h.grid.1 + pid.2.2 * h.grid.1 * h.grid.2.1
 
 /-- Rank of CTA `pid` in its cluster. -/
 def Host.rankOf (h : Host) (pid : Nat × Nat × Nat) : Nat :=

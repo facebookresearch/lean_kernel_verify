@@ -1932,11 +1932,13 @@ def ledger (h : Host) (c : ClusterTrace) (precise : Bool := false) (ref : Bool :
   let roles := c.roles nr
   let mut base : Array Nat := #[]
   let mut L : Array SlotLedger := #[]
+  -- KIR change 49: each CTA's own count
+  let ci (rank : Nat) : Nat := (c.ctas[rank]?.map (h.ctaIndex ·.pid)).getD 0
   for rank in [0:c.ctas.size] do
     for (b, bi) in h.barriers.zipIdx do
       base := base.push L.size
       for i in [0:b.num] do
-        L := L.push { slot := { bar := bi, idx := i, cta := rank }, count := b.count, used := false,
+        L := L.push { slot := { bar := bi, idx := i, cta := rank }, count := b.countAt (ci rank), used := false,
                       firstLoc := "", inits := #[], arrivals := 0, async := false, expectBytes := 0,
                       tmaBytes := 0, roles := #[], staticWaiters := #[], initDeclared := false,
                       contents := none, txPhases := #[], uncovered := #[], unattributed := #[] }
@@ -1959,7 +1961,7 @@ def ledger (h : Host) (c : ClusterTrace) (precise : Bool := false) (ref : Bool :
     for (cta, bi, i, life) in keys.qsort lt do
       let s : Slot := { bar := bi, idx := i, cta, life }
       later := later.insert s.key L.size
-      L := L.push { slot := s, count := (h.barriers[bi]?.map (·.count)).getD 0, used := false,
+      L := L.push { slot := s, count := (h.barriers[bi]?.map (·.countAt (ci cta))).getD 0, used := false,
                     firstLoc := "", inits := #[], arrivals := 0, async := false, expectBytes := 0,
                     tmaBytes := 0, roles := #[], staticWaiters := #[], initDeclared := false,
                     contents := none, txPhases := #[], uncovered := #[], unattributed := #[] }

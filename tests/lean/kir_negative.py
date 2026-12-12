@@ -593,6 +593,26 @@ MUTATIONS = [
     ),
     (
         "barrier_place",
+        "a barrier count that reads a tensor (KIR change 49: pid and nprog only)",
+        lambda k: k["barriers"][0].update(
+            count={"e": "load", "tensor": "out", "index": [c(0)], "w": 32}
+        ),
+        "'load' is not allowed in a barrier count",
+    ),
+    (
+        "barrier_place",
+        "a barrier count that reads a role's variable",
+        lambda k: k["barriers"][0].update(count={"e": "var", "name": "v", "w": 32}),
+        "unbound variable 'v'",
+    ),
+    (
+        "barrier_place",
+        "a barrier num that reads the program id (only the count may)",
+        lambda k: k["barriers"][0].update(num={"e": "pid", "axis": 0, "w": 32}),
+        "'pid' is not allowed in a host-side expression",
+    ),
+    (
+        "barrier_place",
         "a barrier place that is no object (KIR change 25)",
         lambda k: k["barriers"][0].update(place="smem"),
         "expected an object",
@@ -1069,6 +1089,31 @@ MUTATIONS = [
 
 # (fixture, description, mutation): valid KIR after the mutation
 ACCEPTED = [
+    (
+        "barrier_place",
+        "a barrier count of the CTA's program id and the grid size (KIR change 49)",
+        lambda k: k["barriers"][0].update(
+            count={
+                "e": "bin",
+                "o": "xor",
+                "w": 32,
+                "b": c(130),
+                "a": {
+                    "e": "bin",
+                    "o": "mul",
+                    "w": 32,
+                    "a": c(2),
+                    "b": {
+                        "e": "bin",
+                        "o": "and",
+                        "w": 32,
+                        "b": {"e": "nprog", "axis": 0, "w": 32},
+                        "a": {"e": "pid", "axis": 0, "w": 32},
+                    },
+                },
+            }  # fmt: skip
+        ),
+    ),
     (
         "tma_wrap",
         "a scalar Expr with a tma addr mark (KIR change 47)",
