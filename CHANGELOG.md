@@ -1164,3 +1164,9 @@ First public release.
   sender arms no slot: its copies were put a phase early and P0-4 was not decided ("phase 1
   receives 3072 bytes for expect_tx 2048"). A sender that does not wait for the
   acknowledgements stays not decided (`tests/lean/cluster_ack_rounds`).
+- TLX dump: a tensor descriptor inside a tuple kernel argument is a leaf `<arg>.i`, expanded
+  in place as Triton's launcher does (its CUtensorMap record, then `<arg>.i.shape.k` and
+  `<arg>.i.stride.k`), and a launch through a CompiledKernel or the driver binds tuple
+  arguments (`capture._device_params`, `_direct_values`). Both were refused
+  (`tests/ttgir/test_ptx_capture.py` `test_tuple_with_a_descriptor`,
+  `test_bound_launcher_of_tuple_arguments`).

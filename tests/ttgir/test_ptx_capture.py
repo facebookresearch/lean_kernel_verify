@@ -137,6 +137,39 @@ def run_tuple(x, out, BLOCK=128):
     )
 
 
+_BOUND_TUPLE = {}
+
+
+def run_bound_tuple(x, out, BLOCK=128):
+    # a bound launcher of a kernel with tuple arguments: the runner takes each tuple as one
+    # argument (and the constexpr tuple too)
+    key = (tuple(x.shape), x.dtype)
+    bound = _BOUND_TUPLE.get(key)
+    if bound is not None:
+        return bound(x, out)
+    grid = (triton.cdiv(x.numel(), BLOCK), 1, 1)
+    compiled = tuple_copy[grid]((x, out), (x.numel(), 1), Config=(BLOCK, 7))
+    if compiled is not None:
+        _BOUND_TUPLE[key] = lambda a, o: compiled[grid]((a, o), (a.numel(), 1), (BLOCK, 7))
+
+
+@triton.jit
+def tuple_desc_copy(io, n, BLOCK: tl.constexpr):
+    row = tl.program_id(0) * BLOCK
+    tile = io[0].load([row, 0])
+    rows = row + tl.arange(0, BLOCK)
+    offs = rows[:, None] * BLOCK + tl.arange(0, BLOCK)[None, :]
+    tl.store(io[1] + offs, tile, mask=rows[:, None] < n)
+
+
+def run_tuple_desc(x, out, BLOCK=32):
+    # a host tensor descriptor inside a tuple argument, beside a pointer
+    triton.set_allocator(lambda size, align, stream: torch.empty(size, dtype=torch.int8))
+    desc = TensorDescriptor.from_tensor(x, [BLOCK, BLOCK])
+    n = x.shape[0]
+    tuple_desc_copy[(triton.cdiv(n, BLOCK),)]((desc, out), n, BLOCK=BLOCK)
+
+
 @triton.jit
 def zero_bytes(p, N: tl.constexpr):
     tl.store(p + tl.arange(0, N), tl.zeros([N], tl.uint8))
@@ -534,6 +567,62 @@ class PtxCaptureTest(unittest.TestCase):
         ttgir = (out / spec["ttgir"]).read_text()
         self.assertEqual(provenance.written_params(ttgir), {"io.1"})
 
+    def test_tuple_with_a_descriptor(self):
+        # a host descriptor inside a tuple argument is the leaf `io.0`, which the launcher
+        # expands in place (its CUtensorMap, then shape and strides), as a top-level one
+        c = case(
+            self.root,
+            "run_tuple_desc",
+            "tuple_desc_copy",
+            [
+                {
+                    "name": "rows96",
+                    "args": {
+                        "x": {"dtype": "float32", "shape": [96, 32]},
+                        "out": {"dtype": "float32", "shape": [96, 32]},
+                    },
+                }
+            ],
+        )
+        d, out = self.dump(c)
+        (la,) = d["inputs"][0]["launches"]
+        rec = la["launch"]
+        spec = d["specs"][la["spec"]]
+        self.assert_matches_ptx(rec, (out / spec["ptx"]).read_text())
+        self.assertEqual(
+            [p["name"] for p in rec["params"]],
+            ["io.0", "io.0.shape.0", "io.0.shape.1", "io.0.stride.0", "io.0.stride.1",
+             "io.1", "n", "__global_scratch", "__profile_scratch"],
+        )  # fmt: skip
+        self.assertEqual(
+            [(p["type"], p["size"]) for p in rec["params"][:5]],
+            [("nvTmaDesc", 128), ("i32", 4), ("i32", 4), ("i64", 8), ("i64", 8)],
+        )
+        self.assertEqual(la["args"]["io.0"]["kind"], "desc")
+        self.assertEqual(la["args"]["io.0"]["shape"], [96, 32])
+        self.assertTrue(spec["signature"]["io.0"].startswith("tensordesc"))
+        self.assertEqual(rec["params"][5]["value"], la["args"]["io.1"]["data_ptr"])
+
+    def test_bound_launcher_of_tuple_arguments(self):
+        # a launch through the CompiledKernel of a kernel with tuple arguments is recorded
+        # as the same launch through the JIT (_direct_values binds each tuple)
+        x = {"dtype": "float32", "shape": [300]}
+        c = case(self.root, "run_bound_tuple", "tuple_copy",
+                 [{"name": n, "args": {"x": x, "out": x}} for n in ("first", "second")])  # fmt: skip
+        d, out = self.dump(c)
+        (jit,), (own,) = (i["launches"] for i in d["inputs"])
+        self.assertTrue(all("host_error" not in i for i in d["inputs"]))
+        self.assertEqual((own["via"], own["spec"], own["grid"]),
+                         ("compiled_kernel", jit["spec"], jit["grid"]))  # fmt: skip
+        self.assertEqual(
+            [p["name"] for p in own["launch"]["params"]],
+            [p["name"] for p in jit["launch"]["params"]],
+        )
+        self.assertEqual(own["args"]["meta.0"]["value"], 300)
+        self.assert_matches_ptx(
+            own["launch"], (out / d["specs"][own["spec"]]["ptx"]).read_text()
+        )
+
     def test_tuple_leaves_helpers(self):
         from collections import namedtuple
 
@@ -555,16 +644,13 @@ class PtxCaptureTest(unittest.TestCase):
             {"x.0": "*fp32", "x.1.0": "i32", "x.1.1": "constexpr", "p.a": "*fp16",
              "p.b": "i64", "c": "constexpr"},
         )  # fmt: skip
+        # a descriptor inside a tuple is one leaf (_device_params expands it in place)
         self.assertEqual(
-            capture._tuple_leaves("k", "p", sig["p"], Pair(0, 9)),
-            [("p.a", "*fp16", 0), ("p.b", "i64", 9)],
-        )
-        with self.assertRaisesRegex(RuntimeError, "descriptor inside tuple"):
             capture._leaf_names(
-                "k", {"t": ("tensordesc<fp16[64, 64]>",)}, {"t": (None,)}
-            )
-        with self.assertRaisesRegex(RuntimeError, "does not match its signature"):
-            capture._tuple_leaves("k", "x", ("*fp32", "i32"), (0,))
+                "k", {"t": ("tensordesc<fp16[64, 64]>", "i32")}, {"t": (None, 1)}
+            ),
+            {(0, 0): "t.0", (0, 1): "t.1"},
+        )
 
     def test_parameters_disagreeing_with_the_ptx_fail(self):
         decls = ptx_launch.ptx_params(

@@ -510,7 +510,11 @@ launched with a preferred cluster of 3 that may fall back to single CTAs has
 `[1, 1, 1]`). Its `params` follow Triton's launcher, with one tensor-descriptor ABI per
 kernel: with the kernel's `tensordesc_meta` a host descriptor is its CUtensorMap record
 (patch 14) plus `<d>.shape.i` / `<d>.stride.i`, without it decomposed into `<d>.<j>` (a
-kernel mixing the two fails the dump). A pointer parameter whose argument's first 128
+kernel mixing the two fails the dump). A tuple argument's leaves are parameters named as
+the TTGIR names them (`<arg>.i`, `<arg>.<field>` of a named tuple), a descriptor among
+them expanded in place as the launcher does (`<arg>.i.shape.0` ...); a launch through a
+CompiledKernel or the driver (patch 17) passes a tuple argument as one value holding its
+leaves'. A pointer parameter whose argument's first 128
 bytes are a host-encoded tensormap's blob at the launch (patch 15) has `tensormap`: the
 record (patch 15's fields, `index`, `loc`, `storage`) and `at`, the blob's byte offset in
 its storage.

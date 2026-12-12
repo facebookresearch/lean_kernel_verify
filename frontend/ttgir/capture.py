@@ -913,47 +913,54 @@ def _direct_values(
     constexpr takes a parameter whose value the launcher ignores). A pointer argument
     given as an address is the CUDA tensor host code read that data pointer from
     (_pointee); a descriptor given as a CUtensorMap is rebuilt from it (_descriptor_of); a
-    constexpr is its compiled value."""
-    cex = {names[path[0]]: value for path, value in constexprs.items()}
+    constexpr is its compiled value. A tuple argument is one value holding its leaves'
+    (as JITFunction.run binds it; flat, a descriptor's parameters spliced in where it
+    stands), of the type given (a named tuple's leaves keep their field names)."""
+    cex = dict(constexprs)
     meta = getattr(md, "tensordesc_meta", None)
+    k = 0
+
+    def value(path: tuple, param: str, ty, it):
+        nonlocal k
+        if isinstance(ty, tuple):
+            v = next(it)
+            if not isinstance(v, tuple):
+                raise RuntimeError(f"{name}: tuple argument {param} passed as {v!r}")
+            sub = iter(v)
+            vals = [value((*path, j), f"{param}.{j}", t, sub) for j, t in enumerate(ty)]
+            if next(sub, sub) is not sub:
+                raise RuntimeError(f"{name}: tuple argument {param}: more values than "
+                                   "its signature takes")  # fmt: skip
+            return type(v)(*vals) if hasattr(type(v), "_fields") else tuple(vals)
+        if ty == "constexpr":
+            next(it)
+            return cex[path]
+        if ty.startswith("tensordesc"):
+            desc_meta = meta[k] if meta else None
+            k += 1
+            if not expanded:
+                v = next(it)
+                if not isinstance(v, TensorDescriptor):
+                    raise RuntimeError(f"{name}: descriptor {param} passed as {v!r}")
+                return v
+            if desc_meta is None:
+                raise RuntimeError(
+                    f"{name}: a decomposed descriptor ({param}) in a driver launch is "
+                    "not modeled"
+                )
+            types = _expand_descriptor(name, ty, meta, desc_meta)
+            leaves = [next(it) for _ in types]
+            return _descriptor_of(name, param, ty, leaves, reads)
+        if ty.startswith("*"):
+            v = next(it)
+            return v if isinstance(v, torch.Tensor) else _pointee(name, param, v, reads)
+        return next(it)
+
     it = iter(args)
     out = {}
-    k = 0
     try:
-        for param, ty in signature.items():
-            if not isinstance(ty, str):
-                raise RuntimeError(f"{name}: tuple kernel arguments are not supported")
-            if ty == "constexpr":
-                next(it)
-                out[param] = cex[param]
-            elif ty.startswith("tensordesc"):
-                desc_meta = meta[k] if meta else None
-                k += 1
-                if not expanded:
-                    v = next(it)
-                    if not isinstance(v, TensorDescriptor):
-                        raise RuntimeError(
-                            f"{name}: descriptor {param} passed as {v!r}"
-                        )
-                    out[param] = v
-                    continue
-                if desc_meta is None:
-                    raise RuntimeError(
-                        f"{name}: a decomposed descriptor ({param}) in a driver launch is "
-                        "not modeled"
-                    )
-                types = _expand_descriptor(name, ty, meta, desc_meta)
-                leaves = [next(it) for _ in types]
-                out[param] = _descriptor_of(name, param, ty, leaves, reads)
-            elif ty.startswith("*"):
-                v = next(it)
-                out[param] = (
-                    v
-                    if isinstance(v, torch.Tensor)
-                    else _pointee(name, param, v, reads)
-                )
-            else:
-                out[param] = next(it)
+        for i, (param, ty) in enumerate(signature.items()):
+            out[param] = value((i,), param, ty, it)
     except StopIteration:
         raise RuntimeError(
             f"{name}: fewer launch arguments than its signature takes"
@@ -1081,17 +1088,12 @@ def _leaf_names(kernel: str, signature: dict, bound: dict) -> dict:
     """{path: name} of every leaf of the signature, in the launcher's order (Triton's
     find_paths_if, as get_kernel_argument_layout): a top-level argument is its own name, a
     tuple element `name.i` (`name.field` of a named tuple), as tuple._set_name names its
-    TTGIR block arguments. A tensor descriptor inside a tuple is not supported (the
-    launcher expands it in place: make_tensordesc_args)."""
+    TTGIR block arguments. A tensor descriptor is one leaf wherever it is (the launcher
+    expands it in place, inside a tuple too: make_tensordesc_args, _device_params)."""
     out: dict = {}
 
     def walk(path: tuple, name: str, ty, value) -> None:
         if not isinstance(ty, tuple):
-            if len(path) > 1 and str(ty).startswith("tensordesc"):
-                raise RuntimeError(
-                    f"{kernel}: a tensor descriptor inside tuple argument {name}: not "
-                    "supported"
-                )
             out[path] = name
             return
         fields = getattr(type(value), "_fields", None)
@@ -1131,30 +1133,6 @@ def _flat_specialization(names: list, specialization, leaf_names: dict) -> dict:
             continue
         ty, key = specialization[path[0]][:2]
         out[name] = [_plain(_at(ty, path[1:])), _plain(_at(key, path[1:]))]
-    return out
-
-
-def _tuple_leaves(kernel: str, name: str, ty: tuple, value) -> list:
-    """(leaf name, type, value) of a tuple argument as the launcher passes it, depth first
-    (annotate_arguments; constexpr leaves included, the caller drops them), named as
-    _leaf_names names them."""
-    if not isinstance(value, tuple) or len(value) != len(ty):
-        raise RuntimeError(
-            f"{kernel}: tuple argument {name}: value {value!r} does not match its "
-            f"signature {ty}"
-        )
-    fields = getattr(type(value), "_fields", None)
-    out = []
-    for i, (sub, v) in enumerate(zip(ty, value)):
-        leaf = f"{name}.{fields[i] if fields else i}"
-        if isinstance(sub, tuple):
-            out += _tuple_leaves(kernel, leaf, sub, v)
-        elif str(sub).startswith("tensordesc"):
-            raise RuntimeError(
-                f"{kernel}: a tensor descriptor inside tuple argument {name}: not supported"
-            )
-        else:
-            out.append((leaf, sub, v))
     return out
 
 
@@ -1285,19 +1263,25 @@ def _device_params(launch: Launch, md, programs: int) -> list:
         wrap_handle_tensordesc(lambda *a: wrapped.extend(a[-1]), signature, meta)(
             launch.values
         )
-    values = iter(wrapped)
+    # The launcher's values: a tuple argument is one value holding its leaves' values, a
+    # descriptor's expansion spliced in where it stands (inside a tuple too), a constexpr
+    # one value (a tuple of them too).
+    leaves = _leaf_names(launch.kernel, signature, dict(zip(signature, launch.values)))
     params = []
-    k = 0  # tensor descriptors so far
-    for name, ty in signature.items():
-        if isinstance(ty, tuple):  # a tuple argument: one launcher value
-            for leaf, leaf_ty, value in _tuple_leaves(
-                launch.kernel, name, ty, next(values)
-            ):
-                if leaf_ty == "constexpr":
-                    continue
-                params.append(_param(leaf, leaf_ty, value))
-            continue
-        if ty.startswith("tensordesc"):
+    k = 0  # tensor descriptors so far, depth first (tensordesc_meta's order)
+
+    def emit(path: tuple, ty, values) -> None:
+        nonlocal k
+        if isinstance(ty, tuple):
+            sub = iter(next(values))
+            for j, t in enumerate(ty):
+                emit((*path, j), t, sub)
+            if next(sub, sub) is not sub:
+                raise RuntimeError(f"{launch.kernel}: more launcher values in tuple "
+                                   f"argument {leaves.get((*path, 0), path)} than its leaves")  # fmt: skip
+            return
+        name = leaves[path]
+        if str(ty).startswith("tensordesc"):
             desc_meta = meta[k] if meta else None
             types = _expand_descriptor(launch.kernel, ty, meta, desc_meta)
             k += 1
@@ -1312,10 +1296,18 @@ def _device_params(launch: Launch, md, programs: int) -> list:
         else:
             types, names = [ty], [name]
         for leaf, leaf_ty in zip(names, types):
-            value = next(values)
+            value = next(values, values)
+            if value is values:
+                raise RuntimeError(
+                    f"{launch.kernel}: fewer launcher arguments than signature leaves"
+                )
             if leaf_ty == "constexpr":
                 continue
             params.append(_param(leaf, leaf_ty, value))
+
+    values = iter(wrapped)
+    for i, ty in enumerate(signature.values()):
+        emit((i,), ty, values)
     if next(values, values) is not values:
         raise RuntimeError(
             f"{launch.kernel}: more launcher arguments than signature leaves"
