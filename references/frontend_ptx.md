@@ -1149,7 +1149,13 @@ without a fork barrier after its last mbarrier event (the direct dispatch's work
   differing in box or data type.
 * **Bulk copies** (non-tensor `cp.async.bulk` global -> shared): the 1-D descriptor
   `bulk_<T>_<n>` over T's storage (box n elements), for the transaction bytes, plus the
-  footprint `gload`.
+  footprint `gload`. A size that is no constant but a count of the model times a constant
+  chunk of whole elements (`tma._chunks`: the rows a tile holds times its row bytes) is
+  `count` such copies of the chunk, one after the other, in a KIR `for` (each a `gload`
+  and a `tma_load` of `bulk_<T>_<chunk>` at chunk j past the start: the same bytes read
+  and landing on the mbarrier); in the translation with handoff channels such a copy
+  misses each channel of its region under a KIR assume (`_sized_footprint`). Not in a P1
+  pass (refused: its landing's bytes per chunk).
 
 Coordinates, footprints, transaction bytes, issuing threads, sub-byte formats:
 `ir_ops_ptx.md`, "TMA and bulk copies".

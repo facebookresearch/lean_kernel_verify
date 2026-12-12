@@ -4016,7 +4016,10 @@ class Translator:
             return
         fp = self._footprint(a, nbytes)
         if handoffs:
-            self._handoff_clobber(i, self._handoff_footprint(a, nbytes), a, nbytes)
+            fh = self._handoff_footprint(a, nbytes)
+            if fh is None and nbytes is None:  # a copy of a size of the model
+                fh = self._sized_footprint(i, a)
+            self._handoff_clobber(i, fh, a, nbytes)
         if caps is None or fp == () or (self.forks > 1 and not remote):
             return
         if (fp is not None and fp[0] != "dyn" and self.k.capture_forwarded
@@ -4501,6 +4504,28 @@ class Translator:
             return fp
         return self._footprint(a, nbytes, self.iv_bounds)
 
+    def _sized_footprint(self, i, a):
+        """("dyn", region, offset, size) of a bulk copy into shared memory whose size is a
+        value of the model (a register: tma._chunks, the rows a tile holds times its row
+        bytes) at an offset the same in every thread, for _handoff_clobber's KIR assume
+        that its bytes miss a channel; None otherwise (any byte)."""
+        from .mem import peel
+
+        if shared_write(i.opcode) not in ("bulk.load", "bulk.cluster") \
+                or len(i.operands) < 3 or i.operands[2][0] != "reg":  # fmt: skip
+            return None
+        size = self.operand_value(i.operands[2], 32)
+        if size is None or isinstance(size, Data) or _has_elect(size) \
+                or E.thread_varying(size):  # fmt: skip
+            return None
+        p = None if a is None or isinstance(a, Data) else peel(a)
+        if p is None or p[0][2][:3] not in ("%s:", "%S:"):
+            return None
+        off = E.resize(p[1], 32, False)
+        if _has_elect(off) or E.thread_varying(off):
+            return None
+        return ("dyn", self._region(p[0][2][3:]), off, size)
+
     def _handoff_clobber(self, i, fp, a=None, nb: int | None = None) -> None:
         """A shared write other than a handoff put, with footprint fp (_footprint), in the
         translation with channels: refused if it may touch a channel (fp None: any
@@ -4519,9 +4544,9 @@ class Translator:
             if fp is not None and fp[0] == "dyn":
                 if fp[1] == region:
                     o, n = E.ext(fp[2], 64, True), fp[3]
-                    below = E.cmp(
-                        "sle", E.bin("add", o, E.const(n, 64)), E.const(lo, 64)
-                    )
+                    # (a copy's size of the model: _sized_footprint)
+                    n = E.const(n, 64) if isinstance(n, int) else E.ext(n, 64, False)
+                    below = E.cmp("sle", E.bin("add", o, n), E.const(lo, 64))
                     self.assume(E.bin("or", below, E.cmp("sge", o, E.const(hi, 64))),
                                 f"a shared write misses the handoff channel {name}")  # fmt: skip
             elif fp is None or (fp[0] == region and fp[1] < hi and lo < fp[2]):

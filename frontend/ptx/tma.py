@@ -1377,9 +1377,33 @@ class Tma:
             )
         return name, off, n // eb, eb
 
+    def _chunks(self, tr: Translator, i, k: int, size_k: int):
+        """A bulk copy whose size operand is no constant but a count of the model times a
+        constant chunk of whole elements (`(count, chunk)`: the rows a tile holds times
+        its row bytes, each a separate copy of chunk bytes after the last): (tensor,
+        element offset, chunk elements, element bytes, count); None otherwise."""
+        if tr.copy_size(i, size_k) is not None or len(i.operands) <= size_k:
+            return None
+        v = tr.operand_value(i.operands[size_k], 32)
+        if v is None or isinstance(v, Data) or E.thread_varying(v) \
+                or any(x.startswith("%elect") for x in E.free_vars(v)):  # fmt: skip
+            return None
+        count, chunk = _factor(v)
+        g = self.mem._global(tr, i, i.operands[k], 0)
+        if g is None or chunk <= 1 or count is None:
+            return None
+        name, off, _n = g
+        eb = self.mem.tensors[name]["elem_bytes"]
+        return None if chunk % eb else (name, off, chunk // eb, eb, count)
+
     def _bulk_load(self, tr: Translator, i) -> None:
         """cp.async.bulk.shared(::cluster).global.mbarrier::complete_tx::bytes [dst], [src],
-        size, [mbar] {, cache-policy}: gload of the elements, tma_load of bulk_<T>_<n>."""
+        size, [mbar] {, cache-policy}: gload of the elements, tma_load of bulk_<T>_<n>; a
+        size of count x chunk bytes (_chunks): `count` such copies of chunk bytes, one
+        after the other, in a KIR loop (the same bytes read and landing on the mbarrier)."""
+        got = self._chunks(tr, i, 1, 2)
+        if got is not None:
+            return self._bulk_load_chunks(tr, i, *got)
         name, off, n, eb = self._bulk(tr, i, 1, 2)
         lanes = self._lanes(tr, i, "bulk copy") or _one_thread(tr)
         self.mem._event(tr, "gload", name, off, n)
@@ -1392,6 +1416,39 @@ class Tma:
         tr.barrier_event("tma_load", sym, boff, "thread", lanes=lanes, desc=d.name,
                          coords=[off])  # fmt: skip
         self._landed_on(tr, i, nb)
+
+    def _bulk_load_chunks(self, tr: Translator, i, name, off, n, eb, count) -> None:
+        """_bulk_load of `count` copies of n elements at off + j n (j the KIR loop's
+        variable), each landing its bytes on the copy's mbarrier."""
+        if bulk.of(tr) is not None:
+            tr.fail(i, "bulk copy of a size of the model in a P1 pass (gap: its landing's "
+                       "bytes per chunk)")  # fmt: skip
+        lanes = self._lanes(tr, i, "bulk copy") or _one_thread(tr)
+        d = self.bulk.setdefault(
+            f"bulk_{name}_{n}", Desc(f"bulk_{name}_{n}", "bulk", name, eb, [n])
+        )
+        d.uses.add("tma_load")
+        sym, boff = self.mem._smem(tr, i, i.operands[3])
+        j = tr.fresh("chunk")
+        w = E.width(off)
+        at = E.bin(
+            "add", off, E.bin("mul", E.resize(E.var(j, 32), w, False), E.const(n, w))
+        )
+        ub = tr.json(E.resize(count, 32, False))  # (bound before the loop)
+        tr.flush()
+        saved, tr.stmts = tr.stmts, []
+        mark = tr.push_scope()
+        try:
+            self.mem._event(tr, "gload", name, at, n)
+            tr.barrier_event("tma_load", sym, boff, "thread", lanes=lanes, desc=d.name,
+                             coords=[at])  # fmt: skip
+            tr.flush()
+        finally:
+            tr.pop_scope(mark)
+            body, tr.stmts = tr.stmts, saved
+        one = {"e": "const", "w": 32, "v": 1}
+        tr.stmts.append({"op": "for", "var": j, "lb": {"e": "const", "w": 32, "v": 0},
+                         "ub": ub, "step": one, "body": body, "loc": tr.loc()})  # fmt: skip
 
     @staticmethod
     def _landed_on(tr: Translator, i, nb: int) -> None:
@@ -1555,6 +1612,24 @@ def _one_lane_per_warp(tr: Translator) -> bool:
     """At most one lane of each warp issues under the current mask (statically)."""
     act = tr.active(tr.split_mask()[1])
     return act is not None and len({t // 32 for t in act}) == len(act)
+
+
+def _factor(v) -> tuple:
+    """(x, c): v as x times the product c of the constants of nested muls by a constant and
+    shls by one around x ((None, 1) for a constant v)."""
+    if E.is_const(v):
+        return None, 1
+    c = 1
+    while v[0] == "bin":
+        if v[2] == "mul" and E.is_const(v[4]) and v[4][2] > 0:
+            c, v = c * v[4][2], v[3]
+        elif v[2] == "mul" and E.is_const(v[3]) and v[3][2] > 0:
+            c, v = c * v[3][2], v[4]
+        elif v[2] == "shl" and E.is_const(v[4]) and 0 <= v[4][2] < E.width(v):
+            c, v = c << v[4][2], v[3]
+        else:
+            break
+    return v, c
 
 
 def _one_thread(tr: Translator) -> bool:

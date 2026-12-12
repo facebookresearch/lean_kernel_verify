@@ -1642,6 +1642,34 @@ class Bulk(unittest.TestCase):
         )
         self.assertEqual(kir_errors(f, {"x": 4}), [])
 
+    def test_g2s_of_chunks(self):
+        # a size of n rows of 256 bytes (n a parameter): n copies of 64 elements, one after
+        # the other, in a KIR loop, each a gload and a tma_load of bulk_x_64 at 64 j past
+        # the start; a size of no constant chunk of whole elements stays refused
+        body = (
+            PRE.format(n=1)
+            + BULK
+            + """
+    shl.b32 %r24, %r5, 8;
+    @%p2 mbarrier.arrive.expect_tx.shared::cta.b64 _, [%r2], %r24;
+    @%p2 cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [%r22], [%rd5], %r24, [%r2];
+"""
+        )
+        f = run(body, self.P, tensors={"x": 4})
+        self.assertEqual(f.refusals, [])
+        loops = [s for r in f.roles for s in statements(r["body"]) if s.get("op") == "for"
+                 and any(x.get("ev") == "tma_load" for x in statements(s["body"]))]  # fmt: skip
+        (lp,) = loops
+        self.assertEqual([x["ev"] for x in statements(lp["body"]) if x.get("op") == "event"],
+                         ["gload", "tma_load"])  # fmt: skip
+        self.assertEqual(f.descs["bulk_x_64"]["box"], [64])
+        self.assertEqual(kir_errors(f, {"x": 4}), [])
+        odd = body.replace("shl.b32 %r24, %r5, 8;", "add.s32 %r24, %r5, 8;")
+        self.assertIn(
+            "not a constant number",
+            run(odd, self.P, tensors={"x": 4}).refusals[0]["msg"],
+        )
+
     def test_s2g_and_reduce(self):
         body = (
             PRE.format(n=1)

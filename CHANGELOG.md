@@ -1610,3 +1610,7 @@ First public release.
   the fields' rings overlapped as intervals and none was a channel
   (`tests/ptx/test_handoffs.py` `Records.test_rings_of_a_stage_struct`,
   `Records.test_strided_ring_accesses_assume_its_elements`).
+- PTX translation: a bulk copy (global -> shared) of a size of the model, a count times a
+  constant chunk of whole elements (the rows a tile holds times its row bytes), is that
+  many copies of the chunk in a KIR loop; beside handoff channels it misses them under a
+  KIR assume. It was refused (`tests/ptx/test_tma.py` `Bulk.test_g2s_of_chunks`).
