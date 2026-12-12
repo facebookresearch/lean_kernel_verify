@@ -114,7 +114,8 @@ class Global(unittest.TestCase):
 """
         )
         self.assertIn("not provably a multiple", f.refusals[0]["msg"])
-        f = run(PRE + "    @%p9 ld.global.u8 %rs1, [%rd1];\n    ret;\n")
+        # a sub-element store is refused (a load reads its element: test_sub_element_loads)
+        f = run(PRE + "    @%p9 st.global.u8 [%rd1], %rs1;\n    ret;\n")
         self.assertIn("sub-element access", f.refusals[0]["msg"])
 
     def test_offsets_through_a_right_shift_and_a_lane_table(self):
@@ -268,6 +269,46 @@ LOOP:
                 self.assertEqual(sorted(got), sorted([("x", 16 + t) for t in range(n)]
                                                      + [("y", 16 + t) for t in range(n, 128)]),
                                  (limit, family, access))  # fmt: skip
+
+    def test_sub_element_loads(self):
+        # a byte-wise copy of an int32 tensor (a host's copy kernel for a misaligned
+        # input): each u8 load reads element floor(b / 4) of x, exactly for P0-1 (a byte
+        # past the tensor is an element past it); its value is Data; the u8 stores of the
+        # byte tensor y are whole elements
+        body = """
+    mov.u32 %r1, %tid.x;
+    ld.param.u64 %rd1, [k_param_0];
+    ld.param.u64 %rd2, [k_param_1];
+    ld.param.b32 %r2, [k_param_2];
+    add.s32 %r3, %r1, %r2;
+    cvt.s64.s32 %rd3, %r3;
+    add.s64 %rd4, %rd1, %rd3;
+    ld.global.u8 %rs1, [%rd4];
+    add.s64 %rd5, %rd2, %rd3;
+    st.global.u8 [%rd5], %rs1;
+    ret;
+"""
+        f = run(body, ptrs=("x", "y"), scalars=("n",), elem={"x": 4, "y": 1})
+        self.assertEqual((f.refusals, kir_errors(f)), ([], []))
+        for n in (0, 5, -3):
+            with self.subTest(n=n):
+                trace = evaluate(f, {"n": n})
+                loads = sorted(
+                    o for t in trace if t[0] == "gload" and t[1] == "x" for o in t[2]
+                )
+                self.assertEqual(loads, sorted((t + n) // 4 for t in range(128)))
+                stores = sorted(o for t in trace if t[0] == "gstore" for o in t[2])
+                self.assertEqual(stores, sorted(t + n for t in range(128)))
+        # a 2-byte load at an odd byte offset may straddle two elements: refused; a
+        # sub-element store is refused (P0-3 counts writes per element)
+        odd = body.replace(
+            "ld.global.u8 %rs1, [%rd4];", "ld.global.u16 %rs1, [%rd4+1];"
+        )
+        self.assertIn("may straddle", run(odd, ptrs=("x", "y"), scalars=("n",),
+                                          elem={"x": 4, "y": 1}).refusals[0]["msg"])  # fmt: skip
+        st = run(body, ptrs=("x", "y"), scalars=("n",), elem={"x": 4, "y": 4})
+        self.assertIn("1-byte access of 4-byte elements of y (sub-element access)",
+                      st.refusals[0]["msg"])  # fmt: skip
 
     def test_thread_varying_nested_selects_between_tensors(self):
         # a prologue that loads each thread's 16 bytes from one of three tensors picked by

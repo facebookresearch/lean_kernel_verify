@@ -1254,3 +1254,9 @@ First public release.
   by `tid / 48`) was refused for an address without tensor provenance
   (`tests/ptx/test_mem.py` `test_select_between_tensors`,
   `test_thread_varying_nested_selects_between_tensors`).
+- PTX translation: a global load of a part of one element (an `ld` of fewer bytes than the
+  element, a divisor of its power-of-two size, at a byte offset provably a multiple of the
+  load's size) reads the element floor(offset / element size) for P0-1, an element before the
+  tensor for a negative offset; its value is data. Before, every sub-element access was
+  refused (a host's byte-wise copy of an int32 tensor); a sub-element store, atomic or copy
+  still is (`tests/ptx/test_mem.py` `test_sub_element_loads`).

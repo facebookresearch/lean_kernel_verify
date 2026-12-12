@@ -47,7 +47,10 @@ Global accesses (ld/st.global, generic ld/st whose address peels to a tensor, at
 cp.async) are events of the issuing threads on the tensor (interp.Translator.mem_event):
 element offset = byte offset / element bytes, which must be provably exact
 (expr.div_exact), else the access is refused (a sub-element access, as the CuTe frontend
-refuses it); a vector access covers its consecutive elements with a `range`. A loaded
+refuses it), but for a load of a part of one element (nbytes dividing the element size, at a
+byte offset provably a multiple of nbytes: Memory._sub_element), which reads the element
+floor(offset / element size), its value Data; a vector access covers its consecutive
+elements with a `range`. A loaded
 value is extended to its register by the load type's signedness (ISA ld). An integer ld.global whose
 elements are the register's width also yields `load(T, [index])` as its value: a value
 the role uses only for data costs nothing, one that reaches a root makes T a metadata
@@ -513,12 +516,17 @@ class Memory:
         name = base[2][3:]
         t = self.tensors[name]
         eb = t["elem_bytes"]
-        if nbytes % eb:
+        if nbytes % eb and _sub_element_load(i, nbytes, eb):
+            q = self._sub_element(tr, i, off, nbytes, eb, name)
+        elif nbytes % eb:
             tr.fail(
                 i,
                 f"{nbytes}-byte access of {eb}-byte elements of {name} (sub-element access)",
             )
-        q = E.div_exact(off, eb, tr.slot_facts)  # loop-carried pointers: their facts
+        else:
+            q = E.div_exact(
+                off, eb, tr.slot_facts
+            )  # loop-carried pointers: their facts
         if q is None:
             tr.fail(
                 i,
@@ -526,7 +534,21 @@ class Memory:
             )
         if t.get("elem_off"):
             q = E.bin("add", E.const(t["elem_off"], 64), q)
-        return name, E.resize(q, 64), nbytes // eb
+        return name, E.resize(q, 64), max(nbytes // eb, 1)
+
+    def _sub_element(self, tr: Translator, i, off, nbytes: int, eb: int, name: str):
+        """The element a load of nbytes < eb at byte offset `off` of tensor `name` reads
+        from: floor(off / eb) (an arithmetic shift: a negative offset is the element
+        before the tensor, which P0-1 then reports), where `off` is provably a multiple
+        of nbytes, so that the access lies inside that one element (nbytes divides eb);
+        else the access is refused. Its value is Data (_load_values: the element width is
+        not the access's)."""
+        if E.div_exact(off, nbytes, tr.slot_facts) is None:
+            tr.fail(i, f"{nbytes}-byte load of {eb}-byte elements of {name} at a byte "
+                       f"offset not provably a multiple of {nbytes} (it may straddle "
+                       "two elements)")  # fmt: skip
+        k = eb.bit_length() - 1
+        return E.bin("ashr", E.resize(off, 64), E.const(k, 64))
 
     def _event(self, tr: Translator, kind: str, name: str, off, n: int) -> None:
         self.tensors[name]["uses"].add(kind)
@@ -1013,6 +1035,14 @@ def _peel_arms(e):
     if e[0] == "select":
         return ps[0][0], E.select(e[2], *offs)
     return ps[0][0], E.table(e[2], tuple(offs))
+
+
+def _sub_element_load(i, nbytes: int, eb: int) -> bool:
+    """A global ld (not a store, an atomic or a copy: P0-3 counts writes per element) of
+    nbytes < eb bytes, nbytes dividing eb, eb a power of two: a sub-element load whose
+    element Memory._sub_element names."""
+    return (ops.mnemonic(i.opcode).split(".")[0] == "ld" and nbytes < eb
+            and eb % nbytes == 0 and eb & (eb - 1) == 0)  # fmt: skip
 
 
 def _select_arms(tr: Translator, a):
