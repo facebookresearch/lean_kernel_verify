@@ -1688,7 +1688,10 @@ the named barriers and the values that decide them.
   region, with the innermost reason, else with the innermost condition that is not
   certain. A loop is exact (KIR `for`/`while`) if interp's `run_loop` takes it, else
   iterated to a class fixed point (at most 8 rounds) and translated once more: an
-  `nb_rep` region if its exit is uniform, divergent (`nb_open` kind `loop`) if not. Each
+  `nb_rep` region if its exit is uniform, divergent (`nb_open` kind `loop`) if not. A
+  register the loop's header writes before any read on every path (a copy of its counter
+  that LLVM reads after the loop, e.g. an overflow guard `count > 2^31 - 2` behind a CLC
+  loop) starts the fixed point as uniform: its value before the loop reaches no read. Each
   class also records whether the value is uniform over the role before warp splitting
   (thread-index instances over all its warps; symbols and loads inherit it); an `nb_rep`
   region whose condition is gets the key `<role>@<PTX line>`, the same in every split

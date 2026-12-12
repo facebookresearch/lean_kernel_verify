@@ -124,8 +124,10 @@ Control flow (regions.py tree; registers live across it as in interp.py):
   holding one, on an exact value computed from it raises _Fallback (as one live after
   the loop does at its slot), so only values depend on it. Else its classes are
   iterated to a fixed point (the registers it writes that are live at its header or
-  after its exit start as their entry classes, every back and exit edge joins in; the
-  others reach no barrier decision and are not classified) and its exit class is the
+  after its exit start as their entry classes, every back and exit edge joins in; one
+  the header writes before any read on every path, a counter's copy, starts as u, its
+  entry value reaching no read in the loop or after it; the others reach no barrier
+  decision and are not classified) and its exit class is the
   join of its exit conditions' classes: a loop holding a barrier is an `nb_rep` region
   (its body once, between `nb_rep` begin and end events) if that class is u, else
   divergent (its body once, every barrier an `nb_open`). A loop without a barrier only
@@ -1675,9 +1677,13 @@ class _Nb(interp.Translator):
         written = sorted(self.tree.defs[node.header])
         live = self.tree.live_in.get(node.header, frozenset()) | self.tree.live_in.get(
             node.exit, frozenset())  # fmt: skip
+        # (a register the header does not read before writing it, on every path: its value
+        # at the header never reaches a read, in the loop or after its exits)
+        at_head = self.tree.live_in.get(node.header, frozenset())
         classes = {
-            r: self.klass(self.env.get(r)) if r in live else _DEAD for r in written
-        }
+            r: (self.klass(self.env.get(r)) if r in at_head else _UO) if r in live
+            else _DEAD for r in written
+        }  # fmt: skip
         # a strong load's value as loaded, or (at the entry) one value over the role: at
         # an exit, either one is what the spin accepted (_spin)
         entry = {r: self.env.get(r) for r in written if r in live}

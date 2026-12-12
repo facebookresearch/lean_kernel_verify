@@ -924,6 +924,42 @@ $LOOP:
                and "%lane" in nbar.E.free_vars(v) and "mul" in str(v)]  # fmt: skip
         self.assertEqual(tid, [])  # %r9 = tid * 4 and %r10 are dead: not classified
 
+    def test_header_copy_of_a_uniform_loop_counter(self) -> None:
+        """A loop whose exit reads uniform data (a shared load at a uniform address after a
+        barrier) copies its counter at the header, and a branch after the loop reads the
+        copy (LLVM's guard `count > 2^31 - 2` after a CLC loop): the copy is written before
+        any read on every path from the header, so its value before the loop never reaches
+        a read; at the exit it is the counter's, one value over the role, and the branch's
+        barrier is a repeated region. Where the copy is written on some paths only, its
+        value before the loop (each thread's) reaches the branch: open."""
+        body = """
+    mov.u32 %r1, %tid.x;
+    mov.u32 %r5, 0;
+{entry}$LOOP:
+{copy}    bar.sync 2, 128;
+    ld.shared.b32 %r40, [smem+0];
+    add.s32 %r5, %r5, 1;
+    setp.ne.s32 %p1, %r40, 0;
+    @%p1 bra $LOOP;
+    setp.gt.u32 %p2, %r6, 2147483646;
+    @%p2 bra $SKIP;
+    bar.sync 3, 128;
+$SKIP:
+    ret;"""
+        f = facts(body.format(entry="", copy="    mov.u32 %r6, %r5;\n"))
+        self.ok(f)
+        self.assertEqual(sites(f, "open"), [])
+        (s,) = [s for s in sites(f) if s["id"] == 3]
+        self.assertEqual((s["status"], s["rep"]), ("counted", True))
+        # ... the copy on some paths only, each thread's value before the loop
+        some = body.format(entry="    mov.u32 %r6, %r1;\n",
+                           copy="    setp.eq.s32 %p3, %r40, 7;\n    @%p3 bra $C;\n"
+                                "    mov.u32 %r6, %r5;\n$C:\n")  # fmt: skip
+        f = facts(some)
+        self.ok(f)
+        (s,) = [s for s in sites(f) if s["id"] == 3]
+        self.assertEqual(s["status"], "open")
+
     def test_irreducible_cycle_is_split(self) -> None:
         f = facts("""
     ld.param.u32 %r1, [k_param_1];
