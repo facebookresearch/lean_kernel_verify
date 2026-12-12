@@ -189,6 +189,22 @@ later is emitted on each path. `interp.py` translates it:
   exit. Its body may not hold a synchronization event (an mbarrier operation, a barrier,
   TMA, tensor memory, a handoff, a global synchronization): refused, as such an event
   needs every thread of the role or a protocol the per-thread iterations do not model.
+* A masked if's arm that holds a loop and no elect.sync, and that exactly one thread t of
+  the role may run (the mask's thread-varying part is false in every other thread: a CuTe
+  scheduler's `if lane == 0` loop), runs as t (`Translator._run_masked_arm`): every
+  register holds its value in t (its elect symbols kept: which lane elect.sync elects is
+  unspecified, so a value that depends on it stays elect-dependent and keeps the elected
+  lane's rules; a register the arm does not write keeps its value from before the arm),
+  its mask is the thread-uniform part and t's condition there (thread-uniform: e.g. the
+  lane's activity in an enclosing divergent loop), with `%warp == w and %lane == l`
+  keeping its events to t's, and the thread-uniform values it computes are guarded
+  without that thread condition (`value_mask`): they are t's, read by t alone, as the
+  if's join selects them by the arm's condition, which only t meets. A thread-varying
+  value there (the arm reads `%tid` again) keeps the whole mask in its guards, so other
+  lanes evaluate none of its loads. Its loops are then uniform (no per-lane family, no
+  divergent loop), so they may synchronize; a `while` among them starts only where t
+  runs the arm (its `go` slot starts as the mask's uniform part). Two or more threads
+  that may run it keep the rules above.
 * After a loop, a register that every back and exit edge leaves at one loop-invariant
   value is that value (LLVM rematerializes `mov r, 0` or `mov r, %tid.x` in a loop body
   and reads it after the loop).

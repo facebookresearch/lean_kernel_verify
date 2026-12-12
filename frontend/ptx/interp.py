@@ -546,6 +546,9 @@ class Translator:
         # _Ctx.open_at: a branch of another If on the very same condition, same side)
         self.region_cond: dict = {}
         self.uconds: list = []  # the conditions of the open uniform If arms (the captures)
+        # the `%warp == w`, `%lane == l` of the open arms specialized to one thread
+        # (_run_masked_arm, value_mask)
+        self.spec: list = []
         self.gated = False  # in a worker's region under the dispatch's gate (run_gated)
         self.work_scopes: list = [{}]  # work fields defined in each open region
         self.work_events = 0
@@ -844,9 +847,24 @@ class Translator:
 
     def guard(self, x, safe: int):
         """`x` where the current mask holds, `safe` elsewhere (operands of partial ops)."""
-        if E.is_const(self.mask, 1):
+        m = self.mask if E.thread_varying(x) else self.value_mask()
+        if E.is_const(m, 1):
             return x
-        return E.select(self.mask, x, E.const(safe, E.width(x)))
+        return E.select(m, x, E.const(safe, E.width(x)))
+
+    def value_mask(self):
+        """The mask a value computed here is guarded by: the current mask, but in an arm
+        specialized to one thread (_run_masked_arm) without the `%warp == w and %lane == l` that
+        keeps its events to that thread: its values are that thread's, used by it alone
+        (the If's join selects them by the arm's condition), so they stay uniform."""
+        if not self.spec:
+            return self.mask
+        drop = set(self.spec[-1])
+        out = E.TRUE
+        for c in _conjuncts(self.mask):
+            if c not in drop:
+                out = E.and1(out, c)
+        return out
 
     # --------------------------------------------------------------- threads
     def threads(self) -> list[tuple[int, int]]:
@@ -1743,7 +1761,7 @@ class Translator:
         self.env = dict(env0)
         self.mask = E.and1(saved, c)
         self.regions.append((id(node), 1))
-        self.run(node.then)
+        self._run_masked_arm(node.then)
         env_t = self.env
         self.env = dict(env0)
         self.mask = E.and1(saved, E.not1(c))
@@ -1752,7 +1770,7 @@ class Translator:
             self.forks,
             f0,
         )  # (each arm from the fork barriers before the If)
-        self.run(node.else_)
+        self._run_masked_arm(node.else_)
         self.forks = max(f1, self.forks)
         self.regions.pop()
         env_e = self.env
@@ -1761,6 +1779,65 @@ class Translator:
         self.cur = node.branch
         for r in self._live(node):
             self.env[r] = self._select(c, env_t.get(r), env_e.get(r), r)
+
+    def _run_masked_arm(self, seq) -> None:
+        """An arm of a masked If under the current mask. Where exactly one thread t of the
+        role may run it (the mask's thread-varying part is false in every other thread:
+        one_issuer; a CuTe scheduler's `if lane == 0` loop), it runs specialized to t: each
+        register holds its value in t, so the arm's values, branches and loops are uniform
+        (no per-lane families, no divergent loop), and its mask is the thread-uniform part
+        and t's condition there, with `%warp == w and %lane == l` keeping its events to t's.
+        That mask holds exactly where the arm's does (in every other thread both are false),
+        and the If's join selects the arm's values by its condition, which only t meets; a
+        register the arm leaves as it found it keeps its value from before the arm (the
+        same in t). Else as any arm."""
+        uni, var = self.split_mask()
+        got = self.one_issuer(var) if self._lane_loop(seq) else None
+        if got is None:
+            self.run(seq)
+            return
+        t, cond, one = got
+        w, ln = self.threads()[t]
+        before = self.env
+        entry = {r: one(v) if isinstance(v, tuple) else v for r, v in before.items()}
+        self.env = dict(entry)
+        only = (E.cmp("eq", E.var("%warp", 32), E.const(w, 32)),
+                E.cmp("eq", E.var("%lane", 32), E.const(ln, 32)))  # fmt: skip
+        self.mask = E.and1(E.and1(uni, cond), E.and1(*only))
+        self.spec.append(only)
+        try:
+            self.run(seq)
+        finally:
+            self.spec.pop()
+        for r, v in entry.items():
+            if self.env.get(r) is v:
+                self.env[r] = before[r]
+
+    def _lane_loop(self, seq) -> bool:
+        """The arm `seq` holds a loop and no elect.sync (_run_masked_arm specializes such
+        arms only: a loop one thread runs, whose values a masked translation keeps per
+        lane, a divergent loop; an elected lane's events keep their own rules)."""
+        cfg = self.k.mem.cfg
+        loop, elect = False, False
+
+        def walk(nodes) -> None:
+            nonlocal loop, elect
+            for n in nodes:
+                if isinstance(n, R.Loop):
+                    loop = True
+                    for b in n.blocks:
+                        elect = elect or any(i.opcode.startswith("elect.sync")
+                                             for i in cfg.blocks[b].instrs)  # fmt: skip
+                elif isinstance(n, R.If):
+                    walk(n.then)
+                    walk(n.else_)
+                elif isinstance(n, R.Block):
+                    elect = elect or any(
+                        i.opcode.startswith("elect.sync") for i in n.instrs
+                    )
+
+        walk(seq)
+        return loop and not elect
 
     # ------------------------------------------------------------- loops
     def run_loop(self, node: R.Loop) -> None:
@@ -2049,7 +2126,12 @@ class Translator:
             self.stmts += self.assign(go, self._any(act))
         elif counted is None:
             go = self.new_slot(E.const(1, 32), "u", "go")
-            self.stmts += self.assign(go, E.const(1, 32))
+            start = E.const(1, 32)
+            if self.spec:  # a one-thread arm's loop runs where its thread runs the arm
+                u, _v = self.split_mask()
+                if not E.is_const(u, 1):
+                    start = E.select(u, E.const(1, 32), E.const(0, 32))
+            self.stmts += self.assign(go, start)
         # a `for` runs at least once too (_counted: lb < ub)
         saved, self.stmts = self.stmts, []
         self.hoist.append((saved, before, len(self.scopes) - 1, self.stmts))
@@ -3083,6 +3165,27 @@ class Translator:
             self.k.mem.init_key(self) if init is not None else (),
             self._readings(c, rest, a)))  # fmt: skip
         self._emit_under(issued[0], issued[1])
+
+    def one_issuer(self, var):
+        """(t, cond, one) if only thread t (threads() order) of the role may run under the
+        thread-varying condition var (false in every other thread): cond, its condition in
+        that thread (thread-uniform: a divergent loop's runtime activity of the lane), and
+        one(x), expression x in that thread, its elect symbols kept (which lane elect.sync
+        elects is unspecified: a value from one, e.g. an elect.sync's predicate computed
+        before the arm, stays elect-dependent, judged by the rules of the elected lane);
+        else None."""
+        if _has_elect(var) or E.is_const(var, 1):
+            return None
+        may = [t for t, x in enumerate(self.instances(var)) if not E.is_const(x, 0)]
+        if len(may) != 1:
+            return None
+        wl = self.threads()[may[0]]
+
+        def one(x):
+            return E.subst(x, self.thread_subst(*wl))
+
+        cond = one(var)
+        return None if E.thread_varying(cond) else (may[0], cond, one)
 
     def _inits_per_thread(self, addr):
         """The addresses of an mbarrier.init whose address varies across the issuing

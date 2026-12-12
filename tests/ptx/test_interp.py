@@ -1862,6 +1862,386 @@ class LazyLets(unittest.TestCase):
         self.assertEqual([t for t in trace if t[0] == "gstore"], [("gstore", "x", [0])])
 
 
+ARM_HEAD = """
+    mov.u32 %r1, %tid.x;
+    ld.param.u64 %rd1, [k_param_0];
+    ld.param.b32 %r2, [k_param_1];
+    mov.u32 %r10, smem;
+    setp.eq.s32 %p12, %r1, 0;
+    @%p12 mbarrier.init.shared::cta.b64 [%r10], 1;
+    bar.sync 0;
+"""
+ARM_LOOP = """    mov.u32 %r3, 0;
+LOOP:
+    mbarrier.arrive.shared::cta.b64 _, [%r10];
+BODY    add.s32 %r3, %r3, 1;
+    setp.lt.s32 %p2, %r3, %r2;
+    @%p2 bra LOOP;
+"""
+
+
+def arm_stores(trace):
+    return sorted(o for t in trace if t[0] == "gstore" for o in t[2])
+
+
+class OneThreadArms(unittest.TestCase):
+    """A masked If's arm that one thread may run is translated as that thread
+    (Translator._run_masked_arm): a lane-0 loop's values stay uniform, so its trips and
+    synchronization events are that thread's, not a divergent loop's."""
+
+    # thread 0 runs `for (i = tid; i < n; i += 32) { x[i] = n; arrive(bar) }`; the loop's
+    # counter starts at tid, so translated over the warp it differs between the lanes
+    LANE0 = (
+        PRE
+        + """
+    mov.u32 %r10, smem;
+    setp.eq.s32 %p12, %r1, 0;
+    @%p12 mbarrier.init.shared::cta.b64 [%r10], 1;
+    bar.sync 0;
+    setp.GUARD.s32 %p1, %r1, BOUND;
+    @%p1 bra DONE;
+    mov.u32 %r3, %r1;
+LOOP:
+    mul.wide.s32 %rd2, %r3, 4;
+    add.s64 %rd3, %rd1, %rd2;
+    st.global.b32 [%rd3], %r2;
+    mbarrier.arrive.shared::cta.b64 _, [%r10];
+    add.s32 %r3, %r3, 32;
+    setp.lt.s32 %p2, %r3, %r2;
+    @%p2 bra LOOP;
+DONE:
+    ret;
+"""
+    )
+
+    def test_lane_zero_loop(self):
+        f = run(self.LANE0.replace("GUARD", "ne").replace("BOUND", "0"), threads=32)
+        self.assertEqual((f.refusals, kir_errors(f)), ([], []))
+        lets = {s["var"] for s in statements(f.roles[0]["body"]) if s["op"] == "let"}
+        self.assertFalse([v for v in lets if v.startswith("act")])  # not divergent
+        trace = evaluate(f, {"n": 70})
+        self.assertEqual(sorted(o for t in trace if t[0] == "gstore" for o in t[2]),
+                         [0, 32, 64])  # fmt: skip
+        self.assertEqual(sum(1 for t in trace if t[0] == "arrive"), 3)
+
+    def test_lane_zero_loop_over_loaded_bounds(self):
+        # thread 0 loops until m[i] == 0 (a metadata load at the counter, guarded by the
+        # arm's mask without its thread condition: a uniform exit)
+        body = """
+    mov.u32 %r1, %tid.x;
+    ld.param.u64 %rd1, [k_param_0];
+    ld.param.u64 %rd4, [k_param_1];
+    ld.param.b32 %r2, [k_param_2];
+    mov.u32 %r10, smem;
+    setp.eq.s32 %p12, %r1, 0;
+    @%p12 mbarrier.init.shared::cta.b64 [%r10], 1;
+    bar.sync 0;
+    setp.ne.s32 %p1, %r1, 0;
+    @%p1 bra DONE;
+    mov.u32 %r3, 0;
+LOOP:
+    mbarrier.arrive.shared::cta.b64 _, [%r10];
+    mul.wide.s32 %rd5, %r3, 4;
+    add.s64 %rd6, %rd4, %rd5;
+    ld.global.u32 %r5, [%rd6];
+    add.s32 %r3, %r3, 1;
+    setp.ne.s32 %p2, %r5, 0;
+    @%p2 bra LOOP;
+DONE:
+    ret;
+"""
+        f = run(body, ptrs=("x", "m"), threads=32)
+        self.assertEqual((f.refusals, kir_errors(f)), ([], []))
+        trace = evaluate(f, {"n": 5}, metadata={"m": {0: 1, 1: 1, 2: 1, 3: 0}})
+        self.assertEqual(sum(1 for t in trace if t[0] == "arrive"), 4)
+
+    # review (G1-B child C): lanes outside the arm, a loop no thread enters, the arm's
+    # uniform part and thread condition, its issuer, elected lanes
+    def test_lanes_outside_the_arm_load_nothing(self):
+        body = (
+            """
+    mov.u32 %r1, %tid.x;
+    ld.param.u64 %rd1, [k_param_0];
+    ld.param.u64 %rd4, [k_param_1];
+    ld.param.b32 %r2, [k_param_2];
+    mov.u32 %r10, smem;
+    setp.eq.s32 %p12, %r1, 0;
+    @%p12 mbarrier.init.shared::cta.b64 [%r10], 1;
+    bar.sync 0;
+    mov.u32 %r5, 0;
+    setp.gt.u32 %p3, %r1, 1;
+    @%p3 bra DONE;
+    setp.eq.s32 %p1, %r1, 1;
+    @%p1 bra JOIN;
+    mov.u32 %r20, %tid.x;
+    mul.wide.u32 %rd5, %r20, 4;
+    add.s64 %rd6, %rd4, %rd5;
+    ld.global.u32 %r5, [%rd6];
+"""
+            + ARM_LOOP.replace("BODY", "")
+            + """JOIN:
+    mul.wide.s32 %rd7, %r5, 4;
+    add.s64 %rd8, %rd1, %rd7;
+    st.global.b32 [%rd8], %r2;
+DONE:
+    ret;
+"""
+        )
+        for fam in ("ttgir", "cute"):
+            f = run(body, family=fam, ptrs=("x", "m"), threads=32)
+            self.assertEqual(f.refusals, [])
+            trace = evaluate(f, {"n": 2}, metadata={"m": {0: 0}})
+            self.assertFalse([t for t in trace if t[0] == "meta_oob"], (fam, trace))
+
+    def test_lanes_outside_the_arm_load_nothing_in_its_loop(self):
+        # as above, with lane 0's load of m[tid] in the arm's loop (a loop slot's value)
+        body = """
+    mov.u32 %r1, %tid.x;
+    ld.param.u64 %rd1, [k_param_0];
+    ld.param.u64 %rd4, [k_param_1];
+    ld.param.b32 %r2, [k_param_2];
+    mov.u32 %r10, smem;
+    setp.eq.s32 %p12, %r1, 0;
+    @%p12 mbarrier.init.shared::cta.b64 [%r10], 1;
+    bar.sync 0;
+    mov.u32 %r5, 0;
+    setp.gt.u32 %p3, %r1, 1;
+    @%p3 bra DONE;
+    setp.eq.s32 %p1, %r1, 1;
+    @%p1 bra JOIN;
+    mov.u32 %r3, 0;
+LOOP:
+    mov.u32 %r20, %tid.x;
+    mul.wide.u32 %rd5, %r20, 4;
+    add.s64 %rd6, %rd4, %rd5;
+    ld.global.u32 %r5, [%rd6];
+    mbarrier.arrive.shared::cta.b64 _, [%r10];
+    add.s32 %r3, %r3, 1;
+    setp.lt.s32 %p2, %r3, %r2;
+    @%p2 bra LOOP;
+JOIN:
+    mul.wide.s32 %rd7, %r5, 4;
+    add.s64 %rd8, %rd1, %rd7;
+    st.global.b32 [%rd8], %r2;
+DONE:
+    ret;
+"""
+        for fam in ("ttgir", "cute"):
+            f = run(body, family=fam, ptrs=("x", "m"), threads=32)
+            self.assertEqual(f.refusals, [])
+            trace = evaluate(f, {"n": 2}, metadata={"m": {0: 0}})
+            self.assertFalse([t for t in trace if t[0] == "meta_oob"], (fam, trace))
+
+    def test_lanes_outside_the_arm_divide_by_nothing(self):
+        # lane 0's arm divides n by 1 - tid (re-read in the arm): 1 there, 0 in lane 1,
+        # which runs no part of the arm, so the division's guard keeps lane 1 out
+        body = (
+            ARM_HEAD
+            + """    mov.u32 %r5, 0;
+    setp.ne.s32 %p1, %r1, 0;
+    @%p1 bra JOIN;
+    mov.u32 %r3, 0;
+LOOP:
+    mov.u32 %r20, %tid.x;
+    sub.s32 %r21, 1, %r20;
+    div.u32 %r5, %r2, %r21;
+    mbarrier.arrive.shared::cta.b64 _, [%r10];
+    add.s32 %r3, %r3, 1;
+    setp.lt.s32 %p2, %r3, %r2;
+    @%p2 bra LOOP;
+JOIN:
+    mul.wide.u32 %rd7, %r5, 4;
+    add.s64 %rd8, %rd1, %rd7;
+    st.global.b32 [%rd8], %r2;
+    ret;
+"""
+        )
+        f = run(body, threads=32)
+        self.assertEqual((f.refusals, kir_errors(f)), ([], []))
+        self.assertEqual(arm_stores(evaluate(f, {"n": 2})), [0] * 31 + [2])
+
+    def test_registers_the_arm_leaves_keep_their_values(self):
+        # after lane 0's arm every thread stores x[tid]: tid, which the arm does not write,
+        # keeps its value from before the arm (not the join's select of lane 0's 0)
+        body = (
+            ARM_HEAD
+            + """    setp.ne.s32 %p1, %r1, 0;
+    @%p1 bra JOIN;
+"""
+            + ARM_LOOP.replace("BODY", "")
+            + """JOIN:
+    mul.wide.u32 %rd7, %r1, 4;
+    add.s64 %rd8, %rd1, %rd7;
+    st.global.b32 [%rd8], %r2;
+    ret;
+"""
+        )
+        f = run(body, threads=32)
+        self.assertEqual((f.refusals, kir_errors(f)), ([], []))
+        (st,) = events(f, "gstore")
+        self.assertNotIn("select", json.dumps(st["offsets"]))
+        self.assertEqual(arm_stores(evaluate(f, {"n": 2})), list(range(32)))
+
+    def test_no_loop_where_no_thread_enters(self):
+        body = """
+    mov.u32 %r1, %tid.x;
+    ld.param.u64 %rd1, [k_param_0];
+    ld.param.u64 %rd4, [k_param_1];
+    ld.param.b32 %r2, [k_param_2];
+    setp.eq.s32 %p5, %r1, 0;
+    setp.gt.s32 %p6, %r2, 2;
+    and.pred %p7, %p5, %p6;
+    @!%p7 bra DONE;
+    mov.u32 %r4, 0;
+INNER:
+    add.s32 %r4, %r4, 1;
+    mul.wide.u32 %rd7, %r4, 4;
+    add.s64 %rd8, %rd4, %rd7;
+    ld.global.u32 %r5, [%rd8];
+    setp.ne.s32 %p2, %r5, 0;
+    @%p2 bra INNER;
+    mul.wide.u32 %rd9, %r4, 4;
+    add.s64 %rd10, %rd1, %rd9;
+    st.global.b32 [%rd10], %r2;
+DONE:
+    ret;
+"""
+        f = run(body, ptrs=("x", "m"), threads=32)
+        self.assertEqual(f.refusals, [])
+        m = {0: 5, 1: 5, 2: 0, 3: 0}
+        self.assertEqual(arm_stores(evaluate(f, {"n": 5}, metadata={"m": m})), [2])
+        self.assertEqual(evaluate(f, {"n": 2}, metadata={"m": m}), [])
+
+    def test_uniform_part_gates_the_arm(self):
+        body = (
+            ARM_HEAD.replace("    bar.sync 0;\n", "")
+            + """    setp.eq.s32 %p5, %r1, 0;
+    setp.gt.s32 %p6, %r2, 2;
+    and.pred %p7, %p5, %p6;
+    @!%p7 bra DONE;
+    mov.u32 %r3, %r1;
+LOOP:
+    mul.wide.s32 %rd2, %r3, 4;
+    add.s64 %rd3, %rd1, %rd2;
+    st.global.b32 [%rd3], %r2;
+    add.s32 %r3, %r3, 32;
+    setp.lt.s32 %p2, %r3, %r2;
+    @%p2 bra LOOP;
+DONE:
+    ret;
+"""
+        )
+        f = run(body, threads=32)
+        self.assertEqual(f.refusals, [])
+        self.assertEqual(arm_stores(evaluate(f, {"n": 2})), [])
+        self.assertEqual(arm_stores(evaluate(f, {"n": 70})), [0, 32, 64])
+
+    def test_thread_condition_in_a_divergent_loop(self):
+        body = """
+    mov.u32 %r1, %tid.x;
+    ld.param.u64 %rd1, [k_param_0];
+    ld.param.b32 %r2, [k_param_1];
+    mov.u32 %r3, 0;
+    add.s32 %r9, %r2, %r1;
+OUTER:
+    setp.ne.s32 %p1, %r1, 0;
+    @%p1 bra SKIP;
+    mov.u32 %r4, 0;
+INNER:
+    mul.wide.u32 %rd7, %r3, 4;
+    add.s64 %rd8, %rd1, %rd7;
+    st.global.b32 [%rd8], %r4;
+    add.s32 %r4, %r4, 1;
+    setp.lt.s32 %p2, %r4, 2;
+    @%p2 bra INNER;
+SKIP:
+    add.s32 %r3, %r3, 1;
+    setp.lt.s32 %p3, %r3, %r9;
+    @%p3 bra OUTER;
+    ret;
+"""
+        f = run(body, threads=32)
+        self.assertEqual(f.refusals, [])
+        self.assertEqual(arm_stores(evaluate(f, {"n": 2})), [0, 0, 1, 1])
+
+    def test_issuer_is_not_thread_0(self):
+        for reread, want in ((False, [33, 65, 97]), (True, [33, 33, 33])):
+            st = (
+                "    mov.u32 %r21, %tid.x;\n    mul.wide.u32 %rd2, %r21, 4;\n"
+                if reread
+                else "    mul.wide.s32 %rd2, %r3, 4;\n"
+            )
+            body = (
+                ARM_HEAD
+                + """    setp.ne.s32 %p1, %r1, 33;
+    @%p1 bra DONE;
+    mov.u32 %r3, %r1;
+LOOP:
+"""
+                + st
+                + """    add.s64 %rd3, %rd1, %rd2;
+    st.global.b32 [%rd3], %r2;
+    mbarrier.arrive.shared::cta.b64 _, [%r10];
+    add.s32 %r3, %r3, 32;
+    setp.lt.s32 %p2, %r3, %r2;
+    @%p2 bra LOOP;
+DONE:
+    ret;
+"""
+            )
+            f = run(body, threads=64)
+            self.assertEqual(f.refusals, [])
+            trace = evaluate(f, {"n": 100})
+            self.assertEqual(
+                (arm_stores(trace), sum(t[0] == "arrive" for t in trace)), (want, 3)
+            )
+
+    def test_elected_lane_arm_stays_refused(self):
+        body = """
+    mov.u32 %r1, %tid.x;
+    ld.param.b32 %r2, [k_param_1];
+    ld.param.u64 %rd1, [k_param_0];
+    elect.sync %r9|%p9, -1;
+    @!%p9 bra DONE;
+    mov.u32 %r3, 0;
+LOOP:
+    mul.wide.u32 %rd2, %r1, 4;
+    add.s64 %rd3, %rd1, %rd2;
+    st.global.b32 [%rd3], %r2;
+    add.s32 %r3, %r3, 1;
+    setp.lt.s32 %p2, %r3, %r2;
+    @%p2 bra LOOP;
+DONE:
+    ret;
+"""
+        self.assertTrue(run(body, threads=32).refusals)
+
+    def test_elected_lane_before_the_arm(self):
+        # an elect.sync's predicate computed before thread 0's arm guards a store in it:
+        # which lane is elected is unspecified, so the store stays elect-dependent (refused
+        # with a lane condition, H1), not issued by thread 0 as if it were the elected lane
+        body = self.LANE0.replace("GUARD", "ne").replace("BOUND", "0")
+        body = body.replace(
+            "    bar.sync 0;\n", "    bar.sync 0;\n    elect.sync %r9|%p9, -1;\n"
+        )
+        body = body.replace(
+            "    st.global.b32 [%rd3], %r2;\n", "    @%p9 st.global.b32 [%rd3], %r2;\n"
+        )
+        f = run(body, threads=32)
+        self.assertRegex(f.refusals[0]["msg"] if f.refusals else "",
+                         r"an event under elect.sync is also guarded by a condition that "
+                         r"depends on the lane")  # fmt: skip
+        for fam in ("ttgir", "cute"):  # (also in a CuTe role)
+            self.assertTrue(run(body, family=fam, threads=32).refusals, fam)
+
+    def test_two_threads_stay_a_divergent_loop(self):
+        # threads 0 and 1 may run it: a divergent loop, its arrive refused as before
+        f = run(self.LANE0.replace("GUARD", "gt").replace("BOUND", "1"), threads=32)
+        self.assertRegex(
+            f.refusals[0]["msg"], r"divergent loop\) and its body has \['arrive'\]"
+        )
+
+
 class Review(unittest.TestCase):
     """Regressions found by adversarial reviews (values checked with evaluate())."""
 

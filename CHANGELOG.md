@@ -1332,3 +1332,11 @@ First public release.
   that condition, its value bound to 0 before the `if`. Lean's claimers are the CTAs that
   claim. Before, it was refused "under a uniform mask" (`tests/ptx/test_proto.py`
   `test_claim_under_a_cta_uniform_condition`).
+- PTX translation: a masked if's arm that holds a loop and that exactly one thread may run
+  (a CuTe scheduler's `if lane == 0` loop) is translated as that thread: its values are
+  uniform, so its loop is no divergent loop and may hold synchronization events (waits,
+  arrivals, claims, asynchronous puts). Elect-dependent values stay elect-dependent, a
+  value that reads the thread index again keeps the whole mask in its guards, and its
+  `while` loops start only where the thread runs the arm. Before, such a loop's values were
+  per-lane tables and it was refused as a divergent loop that synchronizes
+  (`tests/ptx/test_interp.py` `OneThreadArms`).
