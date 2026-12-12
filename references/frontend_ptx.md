@@ -288,7 +288,10 @@ reductions substitute lanes, and a value computed from per-lane loads and shuffl
 values, so warp-cooperative code (a varlen tile scheduler's per-lane `cu_seqlens` loads,
 prefix sums and ballots) is exact. Each bound entry keeps the trailing zeros of its value,
 so an address offset read through the table stays a provable multiple of its elements. The block must be (32k, 1, 1), and every launch of a
-variant must have the same block and cluster.
+variant must have the same block and cluster. A mask is split into its thread-uniform and
+thread-varying conjuncts (`interp._conjuncts`): the operands of its `and`s, by De Morgan
+the negated operands of a negated `or`, and `(a | b) == 0` as `a == 0` and `b == 0` (LLVM's
+integer test of `a == 0 && b == 0`, a CuTe scheduler's `cta_rank == 0 and lane == 0`).
 
 * **TLX/Triton.** A kernel without a warp-specialize dispatch (the switch loop's `brx.idx`
   or compare chain, or the direct dispatch, below; a switch `brx.idx`, "Control flow", is

@@ -1323,3 +1323,7 @@ First public release.
   `tests/ptx/test_exchange.py` `test_landing_after_a_read_without_a_value`,
   `test_in_flight_across_trips`). A limit: a replayed read whose value nothing needs still
   refuses another part's later write of its bytes.
+- PTX translation: a mask `(a | b) == 0` (LLVM's integer test of `a == 0 && b == 0`, a CuTe
+  scheduler's `cta_rank == 0 and lane == 0`) is split into `a == 0` and `b == 0`, so its
+  CTA-uniform and lane parts separate. Before, an event under it was refused for a lane
+  condition that depends on runtime values (`tests/ptx/test_interp.py` `MaskConjuncts`).

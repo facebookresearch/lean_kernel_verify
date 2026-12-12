@@ -6236,7 +6236,10 @@ def _lowered(e):
 def _conjuncts(c) -> list:
     """The conjuncts of a mask: the operands of its `and`s and, by De Morgan, the negated
     operands of a negated `or` with no elect symbol (not(a | b) = not a & not b: LLVM's
-    `@p bra` past the body of `if (a && b)`, with p = or.pred(!a, !b))."""
+    `@p bra` past the body of `if (a && b)`, with p = or.pred(!a, !b)); and `(a | b) == 0`
+    as `a == 0` and `b == 0` (LLVM's test of `a == 0 && b == 0` on integers: a CuTe
+    scheduler's `cta_rank == 0 and lane == 0`, whose CTA-uniform and lane parts then
+    split)."""
     if c[0] == "bin" and c[1] == 1:
         if c[2] == "and":
             return _conjuncts(c[3]) + _conjuncts(c[4])
@@ -6244,6 +6247,14 @@ def _conjuncts(c) -> list:
         if (c[2] == "xor" and E.is_const(c[4], 1) and x[0] == "bin" and x[2] == "or"
                 and not _has_elect(x)):  # fmt: skip
             return _conjuncts(E.not1(x[3])) + _conjuncts(E.not1(x[4]))
+        if (c[2] == "xor" and E.is_const(c[4], 1) and x[0] == "cmp" and x[1] == "ne"
+                and E.is_const(x[3], 0) and x[2][0] == "bin" and x[2][2] == "or"):  # fmt: skip
+            return _conjuncts(E.cmp("eq", x[2], x[3]))
+    if (c[0] == "cmp" and c[1] == "eq" and E.is_const(c[3], 0) and c[2][0] == "bin"
+            and c[2][2] == "or" and not _has_elect(c[2])):  # fmt: skip
+        w = E.width(c[2])
+        return (_conjuncts(E.cmp("eq", c[2][3], E.const(0, w)))
+                + _conjuncts(E.cmp("eq", c[2][4], E.const(0, w))))  # fmt: skip
     return [] if E.is_const(c, 1) else [c]
 
 

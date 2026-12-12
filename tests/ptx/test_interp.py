@@ -1425,6 +1425,54 @@ class MaskConjuncts(unittest.TestCase):
                   nt(E.bin("or", nt(E.ELECT), B))):  # fmt: skip
             self.assertEqual(interp._conjuncts(m), [m])
 
+    def test_integer_or_equal_to_zero_splits(self):
+        # LLVM's `rank == 0 && lane == 0` on integers: (rank | lane) == 0, or the negation
+        # of (rank | lane) != 0 (`@p bra` past the body): rank == 0 and lane == 0
+        rank, z = E.var("rank", 32), E.const(0, 32)
+        both = E.bin("or", rank, E.LANE)
+        want = [E.cmp("eq", rank, z), E.cmp("eq", E.LANE, z)]
+        self.assertEqual(interp._conjuncts(E.cmp("eq", both, z)), want)
+        self.assertEqual(interp._conjuncts(E.not1(E.cmp("ne", both, z))), want)
+        self.assertEqual(interp._conjuncts(E.cmp("eq", E.bin("or", both, E.WARP), z)),
+                         want + [E.cmp("eq", E.WARP, z)])  # fmt: skip
+        # equal to another constant, an and, a not-equal: whole
+        for m in (E.cmp("eq", both, E.const(1, 32)), E.cmp("eq", E.bin("and", rank, E.LANE), z),
+                  E.cmp("ne", both, z)):  # fmt: skip
+            self.assertEqual(interp._conjuncts(m), [m])
+
+    def test_cta_and_lane_condition_of_an_event(self):
+        # a wait under `(cta_rank | lane) == 0` (a CuTe scheduler's): issued by lane 0 under
+        # the CTA's rank, not refused for a lane condition that depends on runtime values
+        f = run(PRE + """
+    mov.u32 %r5, %cluster_ctarank;
+    mov.u32 %r10, smem;
+    setp.eq.s32 %p12, %r1, 0;
+    @%p12 mbarrier.init.shared::cta.b64 [%r10], 1;
+    bar.sync 0;
+    and.b32 %r6, %r1, 31;
+    or.b32 %r7, %r5, %r6;
+    setp.ne.s32 %p1, %r7, 0;
+    @%p1 bra DONE;
+    mbarrier.arrive.shared::cta.b64 _, [%r10];
+{
+    .reg .pred P1;
+W:
+    mbarrier.try_wait.parity.shared::cta.b64 P1, [%r10], 0;
+    @!P1 bra.uni W;
+}
+DONE:
+    ret;
+""", threads=32, cluster=(2, 1, 1))  # fmt: skip
+        self.assertEqual((f.refusals, kir_errors(f)), ([], []))
+        (wait,) = [s for s in statements(f.roles[0]["body"]) if s.get("ev") == "wait"]
+        (gate,) = [s for s in statements(f.roles[0]["body"]) if s["op"] == "if"
+                   and any(x.get("ev") == "wait" for x in statements(s["then"]))]  # fmt: skip
+        # the CTA rank's part a KIR `if` (thread-uniform), the lane's the wait's issuer
+        self.assertFalse(
+            {"%lane", "%warp", "%t"} & set(json.dumps(gate["cond"]).split('"'))
+        )
+        self.assertIn(wait, list(statements(gate["then"])))
+
 
 class DivergentLoops(unittest.TestCase):
     """Loops whose edges some of the threads that run them take (run_loop): each thread
