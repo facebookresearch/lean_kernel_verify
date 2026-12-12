@@ -1474,7 +1474,8 @@ count 1 one thread per warp arrives on; with Triton's fence insertion on, PASS.
 Decided on a P0 KIR with sync tensors only (the PTX core's policy `gsync`, frontend_ptx.md
 "Global synchronization"), one theorem per input after P0-1..P0-5, from the same evaluation
 of the input (`#lkv_check ... gwait`). The run is one launch of every CTA of the grid; every
-sync word starts at 0.
+sync word starts at 0. A claim on a word the input starts at another value (the word's metadata
+contents, KIR change 41) is a limit of the model: the claims count from 0.
 
 Evaluation (lean/KV/Eval.lean). The roles of a CTA run in order, the roles that put relay
 slots first; a relay slot is written once per CTA (trusted, as the ring's handshake delivers
@@ -1560,9 +1561,8 @@ claims read their pins and exactly 0, v, ..., (N - 1) v on each claimed word, no
 is written otherwise, it passes the checks above but the representative turn order (which it
 does not follow), and it holds every spec that holds on the representative run, each checked
 on it; a representative run that fails or has an open handoff read (its UNDECIDEDs stay), a
-P0-6 witness KIR, takes or tagged stores, a claimed word that is also stored to or whose start
-value the input gives as other than 0, no spec holding on the representative run (nothing to
-keep), a failing complete run (not a FAIL: the run need not be feasible), more claim orders than `cap` (512)
+P0-6 witness KIR, takes or tagged stores, a claimed word that is also stored to, no spec
+holding on the representative run (nothing to keep), a failing complete run (not a FAIL: the run need not be feasible), more claim orders than `cap` (512)
 estimated from the representative run (per word the multinomial of its claimers' claim counts,
 before any run is evaluated: a heuristic, as the counts depend on the order, but refusing is
 always sound) and more than `cap` evaluated runs (one per prefix of a claim order, each about

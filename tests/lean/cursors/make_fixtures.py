@@ -530,7 +530,8 @@ FIX["missing_record"] = missing_record()
 
 # start_value: the cursor's counter is also read as metadata (KIR change 41, as a scheduler's
 # counter whose other word the host fills), so the input may give its contents: 0 (the claims'
-# start: certified as `cursor`), or 5, which the claims do not start from (refused).
+# start: certified as `cursor`), or 5, which the claims would not start from: a limit of the
+# model on every run (a claim on a word the input does not start at 0), so no certificate.
 def start_value():
     k = cursor("start_value", 2, 2, [0, 0])
     k["tensors"][0].update(metadata=True, metadata_written=True)

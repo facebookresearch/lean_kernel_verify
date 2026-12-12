@@ -2,10 +2,10 @@
 # fixture, input, then the verdicts of P0-1 P0-2 P0-3 P0-4 P0-5 P0-7 on the representative claim
 # schedule (run_all.sh, as tests/lean/gsync); scripts/lkv.py reports these PASSes as UNDECIDED
 # unless the input's ticket or cursor certificate holds, whose CURSORS lines are in
-# expected_messages.txt. stops_early's claims skip values and grouped's CTAs synchronize outside
-# the model: limits of the model on the representative schedule. missing_record's role z waits on
-# a slot no role arrives on (P0-2 FAIL); relay skip_ack_alone's role z waits with parity 2 (P0-2
-# and P0-4 FAIL).
+# expected_messages.txt. stops_early's claims skip values, grouped's CTAs synchronize outside
+# the model, and starts_at_5's input starts the claimed word at 5: limits of the model.
+# missing_record's role z waits on a slot no role arrives on (P0-2 FAIL); relay
+# skip_ack_alone's role z waits with parity 2 (P0-2 and P0-4 FAIL).
 # fixture              input                P0-1 P0-2 P0-3 P0-4 P0-5 P0-7
 cap                    every_order          PASS PASS PASS PASS PASS PASS
 cap_nodes              every_order          PASS PASS PASS PASS PASS PASS
@@ -32,7 +32,7 @@ missing_record         one_round_more       PASS FAIL PASS PASS PASS PASS
 relay                  skip_ack             PASS PASS PASS PASS PASS PASS
 roles                  two_roles            PASS PASS PASS PASS PASS PASS
 start_value            starts_at_0          PASS PASS PASS PASS PASS PASS
-start_value            starts_at_5          PASS PASS PASS PASS PASS PASS
+start_value            starts_at_5          UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED
 leaf_reset             reset_in_other_order PASS PASS PASS PASS PASS PASS
 relay                  skip_ack_alone       PASS FAIL PASS FAIL PASS PASS
 cursor                 add_other_order_alone PASS PASS PASS PASS PASS PASS

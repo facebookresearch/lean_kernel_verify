@@ -53,9 +53,8 @@ on a leaf only leaves the input not certified (the leaf need not be feasible).
 Not certified, with the reason: a P0-6 witness KIR; a representative run that fails or has an
 open handoff read (no upgrade of its UNDECIDEDs); takes or tagged stores (values one CTA reads
 from another's sync-word stores); a claimed word that is also written otherwise (a store, or a
-write the model does not fix, in the representative run or a leaf), or whose start value the
-input gives as other than 0; no spec holding on the representative run (nothing to keep); a
-failing leaf; more claim
+write the model does not fix, in the representative run or a leaf); no spec holding on the
+representative run (nothing to keep); a failing leaf; more claim
 orders than `cap` estimated from the representative run (`estimate`: per word the multinomial
 of its claimers' claim counts, before any node is evaluated; a heuristic, since the counts
 depend on the order, but refusing is always sound: it only loses a certificate); and more than
@@ -178,16 +177,6 @@ def storedClaimed (r : Run) : Option Word := Id.run do
         | _ => pure ()
   return none
 
-/-- A claimed word of run `r` whose start value the input gives (its metadata contents, KIR
-change 41) as other than 0, with that value: the claims are counted from 0 (KIR change 18). -/
-def startNonZero (r : Run) : Option (Word × Int) := Id.run do
-  for c in r.ctas do
-    for t in c.roles do
-      for (w, _, _) in t.claimed do
-        if let some v := (r.host.tensors[w.t]?.bind (·.contents[w.e.toNat]?)) then
-          if v != 0 then return some (w, v)
-  return none
-
 /-- Why complete run `r` (a leaf, under pins `p`) does not certify the specs `holds0` (`none`:
 it does): a stopped role or a handoff read with no record (an incomplete run), its claims and
 pins (`pinsRead`), a claimed word written otherwise (`storedClaimed`), `checkRun`'s checks but
@@ -285,9 +274,6 @@ def certify (ss : List SpecId) (k : Kernel) (i : Input) : Tickets.Cert := Id.run
     let name := s!"{(r0.host.tensors[w.t]?.map (·.decl.name)).getD "?"}[{w.e}]"
     return fail 1 s!"the claimed word {name} is also stored to"
   if r0.host.claimOrder.isEmpty then return fail 1 "the representative run claims nothing"
-  if let some (w, v) := startNonZero r0 then
-    let name := s!"{(r0.host.tensors[w.t]?.map (·.decl.name)).getD "?"}[{w.e}]"
-    return fail 1 s!"the claimed word {name} starts at {v}, not 0 (the input's metadata contents)"
   let est := estimate r0
   if est > cap then
     let shown := if est > 10 ^ 12 then "more than 10^12" else toString est

@@ -1761,6 +1761,11 @@ def execEvent : Event → M Unit
     let w ← wordOf loc tensor (← evalInt loc idx)
     let add ← evalInt loc v
     let c ← read
+    -- the claims count from the word's start value 0 (KIR change 18); an input that starts it at
+    -- another value (the word's metadata contents, KIR change 41) would give them other values
+    if let some v0 := (c.host.tensors[w.t]?).bind (·.contents[w.e.toNat]?) then
+      if v0 != 0 then
+        throwK loc .limit s!"claim on {tensor}[{w.e}]: the input starts the word at {v0}, but the claims count from 0 (KIR change 18)"
     if let some pins := c.host.cursor then
       -- the cursor certificate: the role's k-th claim on the word reads its pinned position;
       -- an unpinned one stops the role there (the certificate's frontier, KV/Cursors.lean)

@@ -1646,3 +1646,7 @@ First public release.
   representative claims do, so no role's access after its claim counts as certain on every
   execution (`RoleTrace.exact`); the certificate keeps no verdict of a run that stops or fails,
   so its results are unchanged (`tests/lean/cursors/enumerate.py`, `Cursors.exactClaimers`).
+- A claim on a sync word that the input starts at another value than 0 (its metadata contents,
+  KIR change 41) is a limit of the model: the claims count from 0 (KIR change 18), so such an
+  input's verdicts could rest on other claim values than the launch's (`tests/lean/cursors`
+  `start_value`).
