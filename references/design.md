@@ -184,7 +184,8 @@ UNDECIDED; an instruction without a row of the PTX op table is an error, ERROR).
   (`Check.lean` `Shared`; `checkAll_snd` proves the decisions are the specs' decisions); P0-1's
   decision computes a tensor's span and the segment of the work item once per access, not
   per lane (`Bounds.eventOkB_eq`), and P0-3's works on intervals of offsets, not on
-  elements (`Coverage.okIv_eq`, lean/KV/Ivs.lean; an output that part stores write, per element);
+  elements (`Coverage.okIv_eq`, lean/KV/Ivs.lean; an output that part stores write, per element),
+  its passes over every event per CTA in parallel (`Coverage.allEvents`, `allEvents_eq`);
   independent CTAs (with sync tensors, the CTAs
   of one pass: they read only the previous pass's stores and claimers; the passes run one after
   another), cluster ledgers, P0-1's per-CTA checks, P0-3's per-CTA written intervals, both

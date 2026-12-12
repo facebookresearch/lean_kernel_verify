@@ -1752,3 +1752,13 @@ First public release.
   tile, and its events were checked one after another in a single task. The chunks give the
   plain loop's result (`eventsOkChunks_eq`), so `eventsOkPar_eq` is proved as before; the
   self-check compares 2 and 3 chunks with the plain loop on every trace.
+- P0-3 (and P0-5's coverage part): the passes over every event run per CTA in parallel and make
+  no closure per event: whether no store has an unknown footprint (`Coverage.allEvents`, proved
+  equal to the sequential pass, `allEvents_eq`), whether part stores exist at all (`anyPart`: if
+  none, every target is decided over intervals without a pass per target, `partFrees_eq`), which
+  tensors stores of unknown footprint write, and the outside-region lines and notes, where an
+  event's kind is tested before any call. A CTA's written intervals are sorted with touching
+  neighbours joined (`coalesce`, the same integers: `perm_coalesce`), so the sort and sweeps of
+  the run see fewer. Where the shared decision holds, the report skips the counterexample lines,
+  which are then none (`Coverage.okIssues_of_ok`). `Coverage.okIv_eq` still proves the decision.
+  Same verdicts and reports.

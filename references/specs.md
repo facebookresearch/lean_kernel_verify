@@ -318,7 +318,9 @@ cost grows with the intervals (lane runs, boxes, runs of intended rows), not wit
 elements, and so does the report's: its lines come from the same intervals, listing a
 tensor's elements only where its strides overlap or intended rows lie past the row
 extent; a tensor that part stores write (kir.md change 48) is decided and reported per
-element, on its own (`Coverage.targetOkElems`). Writes outside the segment of their work item are
+element, on its own (`Coverage.targetOkElems`). A CTA's intervals are sorted with touching
+neighbours joined before the run's are (`coalesce`), and where the decision holds the report
+has no counterexample line to compute (`Coverage.okIssues_of_ok`). Writes outside the segment of their work item are
 P0-1. Two written tensors whose memory overlaps on an input are counted in one: the
 input's `views` (kir.md change 31) make one a view of the other, its element o the
 other's element o + offset (`Coverage.viewOf`), so an element written once through

@@ -320,9 +320,11 @@ def SpecId.resultWith (s : SpecId) (r : Run) (sh : Shared) : SpecResult :=
   | .coverage =>
     -- `Coverage.issues r.certainPart` and `Coverage.notes r` from the shared intervals:
     -- `r.certainPart` is `r` unless a trace stopped at an `assume` (`Run.certainPart_eq_self`);
-    -- then its written intervals differ and are computed apart
+    -- then its written intervals differ and are computed apart; none where the shared decision
+    -- holds, as `Ok r` leaves none (`Coverage.okIssues_of_ok`, `Coverage.okIv_eq`)
     let issues := if r.elided then #[]
       else if r.assumeStopped then Coverage.okIssuesFast r.certainPart
+      else if sh.covOk.get then #[]
       else Coverage.okIssuesIv sh.covIvs.get sh.covWritten.get sh.covPartFree.get r
     let notes := if r.elided then #[] else Coverage.okNotesIv sh.covIvs.get r
     p0 issues notes (if r.elided then #[] else Coverage.unknownUndecided r)
@@ -335,7 +337,7 @@ def SpecId.resultWith (s : SpecId) (r : Run) (sh : Shared) : SpecResult :=
     -- for P0-3
     let issues := if !r.elided then #[]
       else if r.assumeStopped then Bounds.eventsIssues r.certainPart ++ Coverage.okIssuesFast r.certainPart
-      else Bounds.eventsIssues r ++ Coverage.okIssuesIv sh.covIvs.get sh.covWritten.get sh.covPartFree.get r
+      else Bounds.eventsIssues r ++ (if sh.covOk.get then #[] else Coverage.okIssuesIv sh.covIvs.get sh.covWritten.get sh.covPartFree.get r)
     let notes := if !r.elided then #[] else Bounds.eventsNotes r ++ Coverage.okNotesIv sh.covIvs.get r
     p0 issues notes (if !r.elided then #[] else
       Bounds.eventsUndecided r.certainPart ++ Coverage.unknownUndecided r)

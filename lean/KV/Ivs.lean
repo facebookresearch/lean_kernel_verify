@@ -589,6 +589,22 @@ theorem pts_pushMerge (acc : Array Iv) (v : Iv) :
 /-- The integers of `xs` in order, as runs of consecutive integers (`pts_toRuns`). -/
 def toRuns (xs : Array Int) : Array Iv := xs.foldl (fun acc x => pushMerge acc (x, x + 1)) #[]
 
+theorem pts_foldl_pushMerge : ∀ (l : List Iv) (acc : Array Iv),
+    ivsPts (l.foldl pushMerge acc).toList = ivsPts acc.toList ++ ivsPts l
+  | [], acc => by simp [ivsPts]
+  | v :: l, acc => by
+    rw [List.foldl_cons, pts_foldl_pushMerge l, pts_pushMerge]
+    simp [ivsPts, List.append_assoc]
+
+/-- `ws` sorted by lower end, with touching neighbours joined: the same integers in fewer
+intervals where they run on (`perm_coalesce`). -/
+def coalesce (ws : Array Iv) : Array Iv := (sortIvs ws).foldl pushMerge #[]
+
+theorem perm_coalesce (ws : Array Iv) : (ivsPts (coalesce ws).toList).Perm (ivsPts ws.toList) := by
+  unfold coalesce
+  rw [← Array.foldl_toList, pts_foldl_pushMerge]
+  simpa using sortIvs_perm ws
+
 theorem pts_toRuns (xs : Array Int) : ivsPts (toRuns xs).toList = xs.toList := by
   suffices h : ∀ (l : List Int) (acc : Array Iv),
       ivsPts (l.foldl (fun acc x => pushMerge acc (x, x + 1)) acc).toList = ivsPts acc.toList ++ l by

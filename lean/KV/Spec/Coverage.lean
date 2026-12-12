@@ -563,9 +563,11 @@ theorem perm_foldl_evIvs (h : Host) (itgs : Array ITarget) (tgs : Array Target)
     rw [List.flatMap_cons, ← List.append_assoc]
     exact List.Perm.append_right _ (perm_evIvs h itgs tgs ht i hI acc e)
 
-/-- The intervals of the offsets the plain stores of CTA `c` write in the target `itgs[i]`. -/
+/-- The intervals of the offsets the plain stores of CTA `c` write in the target `itgs[i]`, sorted
+with touching neighbours joined (`coalesce`): a CTA's stores often tile whole rows and row blocks
+in pieces no event writes alone, so the run's sort and sweeps see few intervals. -/
 def ctaIvs (h : Host) (itgs : Array ITarget) (i : Nat) (c : CtaTrace) : Array Iv :=
-  c.roles.foldl (fun acc t => t.events.foldl (evIvs h itgs i) acc) #[]
+  coalesce (c.roles.foldl (fun acc t => t.events.foldl (evIvs h itgs i) acc) #[])
 
 /-- The intervals of the offsets the plain stores of `r` write in the target `itgs[i]`, the CTAs
 in parallel (`perm_wIvs`). -/
@@ -598,7 +600,8 @@ theorem perm_wIvs (r : Run) (itgs : Array ITarget) (tgs : Array Target) (ht : it
   refine perm_flatMap fun c _ => ?_
   have := perm_foldl_evIvs r.host itgs tgs ht i hI (c.roles.toList.flatMap fun t => t.events.toList) #[]
   simp only [List.foldl_flatMap, Array.foldl_toList, ivsPts_nil, List.nil_append] at this
-  simpa [ctaIvs, ← Array.foldl_toList] using this
+  refine (perm_coalesce _).trans ?_
+  simpa [← Array.foldl_toList] using this
 
 /-! ## The plain-store ledgers count the written offsets -/
 
@@ -1123,21 +1126,35 @@ theorem partTargetI_eq (h : Host) (itgs : Array ITarget) (tgs : Array Target) (h
   rename_i t us n
   rcases hv : viewOf h t with _ | ⟨u, k⟩ <;> simp [findIdx?_t_eq ht]
 
+/-- `p` holds for every event of `r`, the CTAs in parallel (`allEvents_eq`). Specialized at each
+call site, so that the CTAs' tasks make no closure per event. -/
+@[specialize] def allEvents (r : Run) (p : TEvent → Bool) : Bool :=
+  (parMap (fun c => c.roles.all fun rt => rt.events.all p) r.ctas).all id
+
+theorem allEvents_eq (r : Run) (p : TEvent → Bool) :
+    allEvents r p = r.ctas.all fun c => c.roles.all fun rt => rt.events.all p := by
+  simp only [allEvents, parMap_eq, Array.all_map]
+  rfl
+
 /-- Target `i` of `r` as `ok_iff` states it, decided per element: the part of `Ok` for a target a
 part store writes (KIR change 48), computed for that target alone (`ledgerAt`). -/
 def targetOkElems (r : Run) (itgs : Array ITarget) (i : Nat) : Bool :=
   let tgt := Target.ofIntent (intents r.host)[i]!
   let L := ledgerAt r itgs tgt i
   tgt.elems.all (fun y => L.onceB y.1) &&
-    r.ctas.all fun c => c.roles.all fun rt => rt.events.all fun e =>
-      throughUncheckedView r.host e || (evWrittenI r.host itgs i e).all tgt.set.contains
+    allEvents r fun e => throughUncheckedView r.host e || (evWrittenI r.host itgs i e).all tgt.set.contains
 
 /-- No part store writes target `i` (KIR change 48). -/
 def partFree (r : Run) (itgs : Array ITarget) (i : Nat) : Bool :=
-  r.ctas.all fun c => c.roles.all fun rt => rt.events.all fun e => partTargetI r.host itgs e != some i
+  allEvents r fun e => partTargetI r.host itgs e != some i
 
-/-- `partFree` of every target of `itgs`. -/
-def partFrees (r : Run) (itgs : Array ITarget) : Array Bool := (Array.range itgs.size).map (partFree r itgs)
+/-- Some event of `r` is a part store (KIR change 48). -/
+def anyPart (r : Run) : Bool := !allEvents r fun e => !isPart e
+
+/-- `partFree` of every target of `itgs` (`partFrees_eq`): all of them, without a pass per target,
+when no event is a part store. -/
+def partFrees (r : Run) (itgs : Array ITarget) : Array Bool :=
+  if anyPart r then (Array.range itgs.size).map (partFree r itgs) else Array.replicate itgs.size true
 
 /-- Per target `i` of `itgs`, the intervals of the offsets the plain stores of `r` write in it,
 sorted by lower end. -/
@@ -1151,7 +1168,7 @@ def okIvWith (itgs : Array ITarget) (ws : Array (Array Iv)) (pf : Array Bool) (r
   (r.host.tensors.all fun t => decide (HasIntent r.host t)) &&
     ((Array.range itgs.size).all fun i =>
       if pf[i]! then mergesTo ws[i]! itgs[i]!.ivs else targetOkElems r itgs i) &&
-    r.ctas.all fun c => c.roles.all fun rt => rt.events.all fun e => (unknownStore r.host e).isNone
+    allEvents r fun e => (unknownStore r.host e).isNone
 
 /-- `decide (Ok r)` over intervals (`okIv_eq`): every output tensor has an intent, and for each
 target the intervals of the offsets the plain stores write hold every intended offset once and no
@@ -1168,6 +1185,24 @@ theorem all_events_iff (r : Run) (p : TEvent → Bool) :
   constructor
   · rintro H e ⟨c, hc, t, ht, he⟩; exact H c hc t ht e he
   · intro H c hc t ht e he; exact H e ⟨c, hc, t, ht, he⟩
+
+theorem allEvents_iff (r : Run) (p : TEvent → Bool) : allEvents r p = true ↔ ∀ e ∈ evList r, p e = true := by
+  rw [allEvents_eq, all_events_iff]
+
+theorem partFrees_eq (r : Run) (itgs : Array ITarget) (i : Nat) (hi : i < itgs.size) :
+    (partFrees r itgs)[i]! = partFree r itgs i := by
+  unfold partFrees
+  split
+  · rw [getElem!_pos _ i (by simpa using hi)]
+    simp
+  · rename_i hp
+    rw [getElem!_pos _ i (by simpa using hi), Array.getElem_replicate]
+    symm
+    rw [partFree, allEvents_iff]
+    intro e he
+    have := (allEvents_iff r _).mp (by simpa [anyPart] using hp) e he
+    obtain ⟨ev, loc, work, who⟩ := e
+    cases ev <;> simp_all [partTargetI, isPart]
 
 theorem flatMap_congr_mem {α β : Type} {f g : α → List β} : ∀ {l : List α}, (∀ a ∈ l, f a = g a) →
     l.flatMap f = l.flatMap g
@@ -1213,10 +1248,8 @@ theorem okIv_eq (r : Run) : okIv r = decide (Ok r) := by
     rw [getElem!_pos _ i (by simpa [sortedWs] using hi)]
     simp [sortedWs]
   have hpf : ∀ i (hi : i < (itargets r.host).size),
-      (partFrees r (itargets r.host))[i]! = partFree r (itargets r.host) i := by
-    intro i hi
-    rw [getElem!_pos _ i (by simpa [partFrees] using hi)]
-    simp [partFrees]
+      (partFrees r (itargets r.host))[i]! = partFree r (itargets r.host) i := fun i hi =>
+    partFrees_eq r _ i hi
   obtain ⟨hLs, hL⟩ := ledgers_spec r (targets r.host)
   -- one target: over intervals if no part store writes it, else per element
   have key : ∀ i (hi : i < (itargets r.host).size) (hi' : i < (targets r.host).size),
@@ -1234,7 +1267,7 @@ theorem okIv_eq (r : Run) : okIv r = decide (Ok r) := by
     · rename_i hpf
       have hfree : ∀ e ∈ evList r, partTarget r.host (targets r.host) e ≠ some i := by
         intro e he
-        have := (all_events_iff r _).mp hpf e he
+        have := (allEvents_iff r _).mp hpf e he
         rw [partTargetI_eq _ _ _ ht] at this
         simpa using this
       have hpart : (ledgers r (targets r.host))[i]!.parts = {} := by
@@ -1294,7 +1327,7 @@ theorem okIv_eq (r : Run) : okIv r = decide (Ok r) := by
         ledgerAt_eq r _ _ ht i hi'
       unfold targetOkElems
       simp only [htg, hle, Bool.and_eq_true]
-      rw [all_events_iff]
+      rw [allEvents_iff]
       apply and_congr
       · rw [Array.all_eq_true']
         constructor
@@ -1342,7 +1375,8 @@ theorem okIv_eq (r : Run) : okIv r = decide (Ok r) := by
     · intro H i hi
       rw [hpf i hi]
       exact (key i hi (by omega)).mpr (H i (by omega))
-  · simp only [Array.all_eq_true', Option.isNone_iff_eq_none]
+  · rw [allEvents_eq]
+    simp only [Array.all_eq_true', Option.isNone_iff_eq_none]
 
 /-! ## Counterexamples and notes -/
 
@@ -1448,12 +1482,17 @@ gives none (tested first: `writes` and the filter are per lane). -/
 def outsideWrites (h : Host) (tgs : Array Target) (plain : Bool) (e : TEvent) : Array String :=
   outsideWritesBy h (fun t => (tgs.find? (·.t == t)).map fun g => g.set.contains) plain e
 
-/-- KIR change 47: the tensors plain stores of unknown footprint write (`unknownStore`). -/
+/-- `unknownTensors`' tensors of one CTA. -/
+def unknownCta (h : Host) (c : CtaTrace) : Std.HashSet Nat :=
+  c.roles.foldl (init := {}) fun s t => t.events.foldl (init := s) fun s e =>
+    match unknownStore h e with
+    | some u => s.insert u
+    | none => s
+
+/-- KIR change 47: the tensors plain stores of unknown footprint write (`unknownStore`), the CTAs in
+parallel. -/
 def unknownTensors (r : Run) : Std.HashSet Nat :=
-  r.ctas.foldl (init := {}) fun s c => c.roles.foldl (init := s) fun s t =>
-    t.events.foldl (init := s) fun s e => match unknownStore r.host e with
-      | some u => s.insert u
-      | none => s
+  (parMap (unknownCta r.host) r.ctas).foldl (init := {}) fun s u => u.fold (init := s) fun s t => s.insert t
 
 /-- The `not decided` lines of the tensors plain stores of unknown footprint write (KIR change
 47), whose holes and duplicates the issues leave out. -/
@@ -1474,6 +1513,145 @@ def okIssuesWith (tgs : Array Target) (Ls : Array Ledger) (r : Run) : Array Issu
 def okIssues (r : Run) : Array Issue :=
   let tgs := targets r.host
   okIssuesWith tgs (ledgers r tgs) r
+
+/-- `collect` gives no line where `f` gives none for any event. -/
+theorem collect_empty (r : Run) (f : TEvent → Array String) (H : ∀ e ∈ evList r, f e = #[]) :
+    r.collect f = #[] := by
+  rw [Run.collect_eq, Run.collectRef]
+  let P : Array Issue → List TEvent → Prop := fun acc pre => (∀ e ∈ pre, f e = #[]) → acc = #[]
+  have : P (r.forEvents #[] fun acc pid role e =>
+      acc ++ (f e).map fun m => { loc := e.loc, context := r.host.roleCtx pid role, msg := m }) (evList r) :=
+    forEvents_inv r #[] (fun acc pid role e =>
+      acc ++ (f e).map fun m => { loc := e.loc, context := r.host.roleCtx pid role, msg := m }) P
+      (fun _ => rfl) (fun acc pre pid role e hp hpre => by
+        have h1 := hp fun e' he' => hpre e' (List.mem_append_left _ he')
+        have h2 := hpre e (by simp)
+        rw [h1, h2]; simp)
+  exact this H
+
+/-- A plain store that writes only intended elements (or writes through an unchecked view) has
+no line outside the intended region. -/
+theorem outsideWrites_of_writeOk (h : Host) (tgs : Array Target) (e : TEvent) (H : WriteOk h tgs e) :
+    outsideWrites h tgs true e = #[] := by
+  unfold outsideWrites outsideWritesBy
+  rcases H with hu | H
+  · simp [hu]
+  · split
+    · rfl
+    · unfold WriteOk₀ at H
+      split
+      · rename_i t p xs hw
+        rw [hw] at H
+        split
+        · rename_i mem hm
+          rw [Option.map_eq_some_iff] at hm
+          obtain ⟨g, hg, rfl⟩ := hm
+          cases p with
+          | false => simp
+          | true =>
+            simp only [hg] at H
+            have : (xs.filter fun (x : Int × Int) => !g.set.contains x.1) = #[] := by
+              rw [Array.filter_eq_empty_iff]
+              intro x hx
+              simp [Std.HashSet.mem_iff_contains.mp (H x hx)]
+            simp [this]
+        · rfl
+      · rfl
+
+/-- Where `OkWith tgs Ls r` holds, it has no counterexample line: the report leaves them out where
+the shared decision holds (`SpecId.resultWith`), the same lines. -/
+theorem okIssuesWith_of_ok (tgs : Array Target) (Ls : Array Ledger) (r : Run) (H : OkWith tgs Ls r) :
+    okIssuesWith tgs Ls r = #[] := by
+  obtain ⟨hI, hL, hW, _⟩ := H
+  have hint : intentIssues r.host = #[] := by
+    unfold intentIssues
+    rw [Array.map_eq_empty_iff, Array.filter_eq_empty_iff]
+    intro t ht
+    have := hI t ht
+    unfold HasIntent at this
+    by_cases hr : t.decl.role = .output
+    · have h2 := this hr
+      simp only [Bool.or_eq_true] at h2
+      rcases h2 with h2 | h2 <;> simp [hr, h2]
+    · simp [hr]
+  -- every ledger the lines read (those of `Ls`, some left out) writes its elements once
+  have honce : ∀ L ∈ Ls, ∀ x ∈ L.target.elems, L.once x.1 := hL
+  have hfilt : ∀ (Ls' : Array Ledger), (∀ L ∈ Ls', L ∈ Ls) →
+      holeIssues r.host Ls' = #[] ∧ partHoleIssues r.host Ls' = #[] ∧ dupIssues r.host Ls' = #[] ∧
+        partDupIssues r.host Ls' = #[] := by
+    intro Ls' hsub
+    have hx : ∀ L ∈ Ls', ∀ x ∈ L.target.elems, (match L.parts[x.1]? with
+        | some bs => L.plain x.1 = 0 ∧ ∀ b ∈ bs, b = 1
+        | none => L.plain x.1 = 1) := fun L hL x hx => honce L (hsub L hL) x hx
+    refine ⟨?_, ?_, ?_, ?_⟩ <;>
+      simp only [holeIssues, partHoleIssues, dupIssues, partDupIssues, Array.filterMap_eq_empty_iff] <;>
+      intro L hL'
+    · have : (L.target.elems.filter fun (o, _) => L.plain o == 0 && !L.parts.contains o) = #[] := by
+        rw [Array.filter_eq_empty_iff]
+        intro x hxe
+        have := hx L hL' x hxe
+        split at this
+        · rename_i bs hb
+          have : L.parts.contains x.1 = true := by
+            rw [Std.HashMap.contains_eq_isSome_getElem?, hb]; rfl
+          simp [this]
+        · simp [this]
+      simp [this]
+    · have : (L.target.elems.filter fun (o, _) =>
+          L.plain o == 0 && ((L.parts[o]?.map (·.any (· == 0))).getD false)) = #[] := by
+        rw [Array.filter_eq_empty_iff]
+        intro x hxe
+        have := hx L hL' x hxe
+        split at this
+        · rename_i bs hb
+          obtain ⟨_, hall⟩ := this
+          have : bs.any (· == 0) = false := by
+            rw [Array.any_eq_false]
+            intro i hi
+            simp [hall bs[i] (Array.getElem_mem hi)]
+          simp [hb, this]
+        · rename_i hb
+          simp [hb]
+      simp [this]
+    · have : (L.target.elems.filter fun (o, _) => decide (L.plain o ≥ 2)) = #[] := by
+        rw [Array.filter_eq_empty_iff]
+        intro x hxe
+        have := hx L hL' x hxe
+        split at this
+        · simp [this.1]
+        · simp [this]
+      simp [this]
+    · have : (L.target.elems.filter fun (o, _) =>
+          match L.parts[o]? with
+          | some bs => decide (L.plain o ≥ 1) || bs.any (· ≥ 2)
+          | none => false) = #[] := by
+        rw [Array.filter_eq_empty_iff]
+        intro x hxe
+        have := hx L hL' x hxe
+        split at this
+        · rename_i bs hb
+          obtain ⟨h0, hall⟩ := this
+          have : bs.any (· ≥ 2) = false := by
+            rw [Array.any_eq_false]
+            intro i hi
+            simp [hall bs[i] (Array.getElem_mem hi)]
+          simp [hb, h0, this]
+        · rename_i hb
+          simp [hb]
+      simp [this]
+  obtain ⟨h1, h2, h3, h4⟩ := hfilt (Ls.filter fun L => !(unknownTensors r).contains L.target.t)
+    (fun L hL => (Array.mem_filter.mp hL).1)
+  have hout : r.collect (outsideWrites r.host tgs true) = #[] :=
+    collect_empty r _ fun e he => by
+      obtain ⟨c, hc, t, ht, he⟩ := mem_evList.mp he
+      exact outsideWrites_of_writeOk r.host tgs e (hW c hc t ht e he)
+  unfold okIssuesWith
+  simp only [hint, h1, h2, h3, h4, hout]
+  split <;> rfl
+
+/-- Where `Ok r` holds, it has no counterexample line (`okIssuesWith_of_ok`). -/
+theorem okIssues_of_ok (r : Run) (H : Ok r) : okIssues r = #[] :=
+  okIssuesWith_of_ok _ _ r H
 
 /-- Tensors opted out with `unchecked`, and reductions that leave the intended regions `tgs`
 (`targets r.host`). -/
@@ -1706,30 +1884,39 @@ def dupIssuesIv (r : Run) (itgs : Array ITarget) (ws : Array (Array Iv)) (pf : A
       let times := w.foldl (init := 0) fun k v => if v.1 ≤ o && o < v.2 then k + 1 else k
       some (dupIssue r.host g.t n rowsStr o row times (firstWriters r itgs i o))
 
+/-- The intended intervals of the target of tensor `t` (that of the tensor it is a view of) and the
+view's offset, if it has one. -/
+def ivTarget (h : Host) (itgs : Array ITarget) (t : Nat) : Option (Array Iv × Int) :=
+  let (u, k) := (viewOf h t).getD (t, 0)
+  (itgs.find? (·.t == u)).map fun g => (g.ivs, k)
+
+/-- Every offset of `o` in tensor `t` lies in the intended intervals of its target (or it has
+none). -/
+def offsInside (h : Host) (itgs : Array ITarget) (t : Nat) (o : Offs) : Bool :=
+  match ivTarget h itgs t with
+  | some (I, k) => o.runs.all fun r =>
+    if r.len == 0 then true
+    else if r.step == 1 then coveredIvs I (r.start + k) (r.start + k + r.len)
+    else if r.step == -1 then coveredIvs I (r.start + k + 1 - r.len) (r.start + k + 1)
+    else r.all fun x => memIvs I (x + k)
+  | none => true
+
+/-- Every element of the TMA box at `cs` of tensor `t` lies in the intended intervals of its
+target (or it has none). -/
+def boxInside (h : Host) (itgs : Array ITarget) (t : Nat) (cs : Array Int) : Bool :=
+  match ivTarget h itgs t with
+  | some (I, k) =>
+    let info := h.tensors[t]!
+    (info.ivCartesian (info.boxRuns cs)).all fun v => v.2 ≤ v.1 || coveredIvs I (v.1 + k) (v.2 + k)
+  | none => true
+
 /-- Every offset the write event `e` writes lies in the intended intervals of its target (or it
 has none). -/
 def insideIv (h : Host) (itgs : Array ITarget) (e : TEvent) : Bool :=
-  let target (t : Nat) : Option (Array Iv × Int) :=
-    let (u, k) := (viewOf h t).getD (t, 0)
-    (itgs.find? (·.t == u)).map fun g => (g.ivs, k)
-  let offs (t : Nat) (o : Offs) : Bool :=
-    match target t with
-    | some (I, k) => o.runs.all fun r =>
-      if r.len == 0 then true
-      else if r.step == 1 then coveredIvs I (r.start + k) (r.start + k + r.len)
-      else if r.step == -1 then coveredIvs I (r.start + k + 1 - r.len) (r.start + k + 1)
-      else r.all fun x => memIvs I (x + k)
-    | none => true
-  let box (t : Nat) (cs : Array Int) : Bool :=
-    match target t with
-    | some (I, k) =>
-      let info := h.tensors[t]!
-      (info.ivCartesian (info.boxRuns cs)).all fun v => v.2 ≤ v.1 || coveredIvs I (v.1 + k) (v.2 + k)
-    | none => true
   match e.ev with
-  | .gstore t o | .gatomic t o => offs t o
-  | .gpart t us n => offs t (h.partOffs t us n)
-  | .tmaStore t cs | .tmaReduce t cs => box t cs
+  | .gstore t o | .gatomic t o => offsInside h itgs t o
+  | .gpart t us n => offsInside h itgs t (h.partOffs t us n)
+  | .tmaStore t cs | .tmaReduce t cs => boxInside h itgs t cs
   | _ => true
 
 /-- `outsideWrites` with the targets' intervals `itgs`. -/
@@ -1753,7 +1940,9 @@ def okIssuesIv (itgs : Array ITarget) (ws : Array (Array Iv)) (pf : Array Bool) 
     if unk.isEmpty then is
     else is.filter fun i => !unk.toArray.any fun t => i.context == s!"tensor {r.host.tensorName t}"
   intentIssues r.host ++ known ((if r.complete then holeIssuesIv r itgs ws pf ++ partIssuesIv r itgs pf true else #[]) ++
-    dupIssuesIv r itgs ws pf ++ partIssuesIv r itgs pf false) ++ r.collect (outsideWritesIv r.host itgs true)
+    dupIssuesIv r itgs ws pf ++ partIssuesIv r itgs pf false) ++
+    -- (the event's kind tested here, where `collect` is specialized: the other events make no call)
+    r.collect fun e => if writeKind e == some true then outsideWritesIv r.host itgs true e else #[]
 
 /-- `okIssues` over intervals. -/
 def okIssuesFast (r : Run) : Array Issue :=
@@ -1766,6 +1955,6 @@ def okNotesIv (itgs : Array ITarget) (r : Run) : Array Issue :=
     if let .unchecked := iw then
       some { loc := "", context := s!"tensor {name}", msg := "intended_writes is \"unchecked\": its coverage is not checked" }
     else none
-  unchecked ++ r.collect (outsideWritesIv r.host itgs false)
+  unchecked ++ r.collect fun e => if writeKind e == some false then outsideWritesIv r.host itgs false e else #[]
 
 end KV.Coverage
