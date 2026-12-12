@@ -33,7 +33,10 @@ Stdlib only: the dumps import it before torch, Triton and the CuTe DSL.
 
 import _collections_abc
 import ast
+import importlib
+import importlib.util
 import os
+import random
 import sys
 from collections.abc import Iterable, Iterator
 from pathlib import Path
@@ -278,3 +281,24 @@ def record(pinned: dict) -> dict:
         if k in reads or is_compiler_switch(k)
     }
     return {**pinned, "effective": effective, "read_at_runtime": dict(RUNTIME_READS)}
+
+
+# The seed of the random generators a case's inputs are drawn from (seed_rngs).
+SEED = 0
+
+
+def seed_rngs() -> None:
+    """Reset the random generators that host code and a case's setup draw from without a
+    generator of their own (`random.randint`, `numpy.random.*`, `torch.randperm`): Python's
+    `random`, NumPy's global generator and torch's default generator, to SEED. The dumps
+    call it before each input's setup, so an input's random values are the same in every
+    run, whichever other inputs run with it. NumPy is imported here if installed (an import
+    after the pin, as the dumps import torch); torch only if already imported. A generator
+    the setup makes itself without a seed (`numpy.random.default_rng()`, `random.Random()`,
+    a `torch.Generator` seeded from entropy) is not reset: its draws differ between runs."""
+    random.seed(SEED)
+    if importlib.util.find_spec("numpy") is not None:
+        importlib.import_module("numpy").random.seed(SEED)
+    torch = sys.modules.get("torch")
+    if torch is not None:
+        torch.manual_seed(SEED)

@@ -227,6 +227,7 @@ def _run(case: dict, out: Path, wanted: set | None, target: str) -> dict:
         if wanted is not None and inp["name"] not in wanted:
             continue
         rejected = None
+        host_env.seed_rngs()
         with mode, capture.Capture(tracker, compiles, functions, tmaps) as cap:
             call = case_args.build_call(case, inp, module)
             try:

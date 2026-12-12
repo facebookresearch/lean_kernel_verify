@@ -39,6 +39,9 @@ First public release.
   that embeds PTX, assembles it with ptxas and launches it through the CUDA driver
   (`cuda.bindings` or ctypes `libcuda`): the host runs on a CPU against a model of the
   driver and of ptxas, and its launches go through the PTX translation.
+- Every dump (TTGIR, CuTe, raw-PTX) resets Python's, NumPy's and torch's default random
+  generators to a fixed seed before each input's setup (`host_env.seed_rngs`), so inputs
+  that a case's setup draws at random are the same in every run.
 - `scripts/lkv.py`: `run` (case file to report), `check` (the Lean layer on KIR files)
   and `export`; `run` and `export` still need the monorepo LKV is developed in (see the
   README's Status section).

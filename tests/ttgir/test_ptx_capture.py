@@ -234,6 +234,23 @@ def run_split(out, BLOCK=32):
     split_capture[(triton.cdiv(out.shape[0], BLOCK),)](out, meta, out.shape[0], BLOCK=BLOCK)
 """
 
+SEEDED = """
+import random
+
+import torch
+
+DRAWS = []
+
+
+def run(x):
+    DRAWS.append([random.random(), torch.randint(0, 1 << 30, (4,)).tolist()])
+
+
+def churn():
+    random.random()
+    torch.rand(3)
+"""
+
 
 def case(root: Path, entry: str, kernel: str, inputs: list) -> dict:
     return {
@@ -671,6 +688,29 @@ class PtxCaptureTest(unittest.TestCase):
             [(p["i"], p["decl"]) for p in ours],
             [(i, d["decl"]) for i, d in enumerate(decls)],
         )
+
+
+class SeededInputs(unittest.TestCase):
+    """The dump resets the default random generators before each input's setup
+    (host_env.seed_rngs): a host that draws its inputs at random draws the same values for
+    every input and in every run, whatever was drawn before."""
+
+    def test_each_input_draws_the_same_values(self):
+        root = Path(tempfile.mkdtemp(prefix="lkv_seeded_src_"))
+        out = Path(tempfile.mkdtemp(prefix="lkv_seeded_out_"))
+        self.addCleanup(shutil.rmtree, root)
+        self.addCleanup(shutil.rmtree, out)
+        (root / "lkv_seeded_ttgir.py").write_text(textwrap.dedent(SEEDED))
+        x = {"x": {"dtype": "float32", "shape": [4]}}
+        c = {**case(root, "run", "none", [{"name": "a", "args": x}, {"name": "b", "args": x}]),
+             "module": "lkv_seeded_ttgir"}  # fmt: skip
+        dump.run(c, out / "ab")
+        host = sys.modules["lkv_seeded_ttgir"]
+        host.churn()  # the generators move on between the runs
+        dump.run({**c, "inputs": c["inputs"][1:]}, out / "b")
+        self.assertEqual(len(host.DRAWS), 3)
+        self.assertEqual(host.DRAWS[1], host.DRAWS[0])  # b after a
+        self.assertEqual(host.DRAWS[2], host.DRAWS[0])  # b alone, in a later run
 
 
 if __name__ == "__main__":

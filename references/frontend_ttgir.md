@@ -229,6 +229,15 @@ the case sets). `lkv.py run` copies the record into its report. A compiler switc
 that host code sets while it runs applies to the compiles of the launches it makes then
 ("Compiler settings at the launch").
 
+Before each input's setup (the case's arguments or builder, then the host), every dump
+(TTGIR, CuTe and raw-PTX) resets the random generators drawn from without a generator of
+their own, Python's `random`, NumPy's and torch's default ones, to a fixed seed
+(`host_env.seed_rngs`): an input whose setup draws values (a random permutation, random
+segment lengths) gets the same values in every run, whichever inputs run with it. A limit:
+a generator the setup makes itself without a seed (`numpy.random.default_rng()`,
+`random.Random()`, a `torch.Generator` seeded from entropy) is not reset, so its draws, and
+the input's values, may differ between runs; give it a seed in the case's setup.
+
 ## Compiler settings at the launch
 
 Triton reads part of what it compiles under when it compiles, not from the launch's

@@ -11,6 +11,7 @@ the replay in the CPU dump."""
 import ctypes
 import io
 import json
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -19,6 +20,23 @@ from types import SimpleNamespace
 import torch
 
 from ...frontend.rawptx import dump, record
+
+SEEDED = """
+import random
+
+import torch
+
+DRAWS = []
+
+
+def run(x):
+    DRAWS.append([random.random(), torch.randint(0, 1 << 30, (4,)).tolist()])
+
+
+def churn():
+    random.random()
+    torch.rand(3)
+"""
 
 
 def _launch_row(**kw) -> dict:
@@ -452,6 +470,29 @@ class Replay(unittest.TestCase):
             dump.apply_recording(records, inputs, {"inputs": {}}, self.MODULES), set()
         )
         self.assertNotIn("values", records[0]["args"]["cnt"])
+
+
+class SeededInputs(unittest.TestCase):
+    """The dump resets the default random generators before each input's setup
+    (host_env.seed_rngs): a host that draws its inputs at random draws the same values for
+    every input and in every run, whatever was drawn before."""
+
+    def test_each_input_draws_the_same_values(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d) / "src"
+            root.mkdir()
+            (root / "lkv_seeded_rawptx.py").write_text(SEEDED)
+            x = {"x": {"dtype": "float32", "shape": [4]}}
+            case = {"name": "seeded", "src_root": str(root), "module": "lkv_seeded_rawptx",
+                    "entry": "run", "arch": "sm_100a", "num_sms": 2,
+                    "inputs": [{"name": "a", "args": x}, {"name": "b", "args": x}]}  # fmt: skip
+            dump.run(case, Path(d) / "ab")
+            host = sys.modules["lkv_seeded_rawptx"]
+            host.churn()  # the generators move on between the runs
+            dump.run({**case, "inputs": case["inputs"][1:]}, Path(d) / "b")
+        self.assertEqual(len(host.DRAWS), 3)
+        self.assertEqual(host.DRAWS[1], host.DRAWS[0])  # b after a
+        self.assertEqual(host.DRAWS[2], host.DRAWS[0])  # b alone, in a later run
 
 
 if __name__ == "__main__":

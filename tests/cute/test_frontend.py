@@ -23,6 +23,7 @@ import os
 import platform
 import re
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -980,6 +981,52 @@ class CuteFrontendTest(unittest.TestCase):
             want = "FAIL" if inp["name"] == "local" else "PASS"
             self.assertEqual(verdicts[(inp["name"], "P0-2")], want, verdicts)
             self.assertEqual(verdicts[(inp["name"], "P0-4")], "PASS", verdicts)
+
+
+SEEDED = """
+import random
+
+import torch
+
+
+def run():
+    pass
+
+
+def draw(inp):
+    return (), {}, {"draws": [random.random(), torch.randint(0, 1 << 30, (4,)).tolist()]}
+
+
+def churn():
+    random.random()
+    torch.rand(3)
+"""
+
+
+class SeededInputs(unittest.TestCase):
+    """The dump resets the default random generators before each input's builder
+    (host_env.seed_rngs): a builder that draws its input at random draws the same values for
+    every input and in every run, whatever was drawn before."""
+
+    def test_each_input_draws_the_same_values(self):
+        with tempfile.TemporaryDirectory() as d:
+            src = Path(d)
+            (src / "lkv_seeded_cute.py").write_text(SEEDED)
+            case = {"name": "seeded", "source": {"package": "lkv_seeded_cute.py", "src": d},
+                    "env": {}, "entry": "lkv_seeded_cute:run",
+                    "builder": f"{src / 'lkv_seeded_cute.py'}:draw", "num_sms": 2, "dsl": DSL,
+                    "kernels": {}, "inputs": [{"name": "a"}, {"name": "b"}]}  # fmt: skip
+            path = src / "seeded.json"
+            path.write_text(json.dumps(case))
+            ab = dump.run(path, src / "ab")
+            sys.modules[
+                "lkv_seeded_cute"
+            ].churn()  # the generators move on between the runs
+            b = dump.run(path, src / "b", only=["b"])
+        draws = [i["meta"]["draws"] for i in ab["inputs"] + b["inputs"]]
+        self.assertEqual(len(draws), 3)
+        self.assertEqual(draws[1], draws[0])  # b after a
+        self.assertEqual(draws[2], draws[0])  # b alone, in a later run
 
 
 if __name__ == "__main__":

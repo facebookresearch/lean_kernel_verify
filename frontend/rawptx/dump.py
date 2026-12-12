@@ -129,6 +129,7 @@ def run(
                 continue
             rec.begin(inp["name"])
             rejected = None
+            host_env.seed_rngs()
             with mode, reads:
                 call = (
                     _recorded_call(case, replay, inp["name"])

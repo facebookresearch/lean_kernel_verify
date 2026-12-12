@@ -10,8 +10,10 @@ to_kir.build against a minimal dump record, and checks the KIR or the hard error
 sources of the op semantics are cited in references/ir_ops.md.
 """
 
+import importlib
 import importlib.util
 import os
+import random
 import tempfile
 import unittest
 from pathlib import Path
@@ -1444,6 +1446,22 @@ class PlacementTest(unittest.TestCase):
 
 class HostEnvTest(unittest.TestCase):
     """Environment pinning (host_env.py)."""
+
+    def test_seed_rngs_repeats_the_draws(self):
+        # each input's setup draws the same values (Python's, NumPy's and torch's default
+        # generators), whatever was drawn before
+        def draws():
+            got = [random.random()]
+            if importlib.util.find_spec("numpy") is not None:
+                got.append(float(importlib.import_module("numpy").random.random()))
+            got.append(torch.randint(0, 1 << 30, (4,)).tolist())
+            return got
+
+        host_env.seed_rngs()
+        first = draws()
+        draws()
+        host_env.seed_rngs()
+        self.assertEqual(draws(), first)
 
     SRC = """import os
 from os import environ, getenv

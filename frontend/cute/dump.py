@@ -327,6 +327,7 @@ def _run(
             # P14: the builder's tensors stand for tensors on CUDA
             # device 0 and CUDA placement requests are served on the CPU, as the TLX/Triton
             # dump's CudaOnCpu does (placement.py).
+            host_env.seed_rngs()
             with placement.CudaOnCpu(), rec.reads:
                 args, kwargs, record["meta"] = builder(inp)
                 placement.mark_tensors((args, kwargs))
