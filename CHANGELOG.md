@@ -1520,3 +1520,8 @@ First public release.
   provably a multiple of its size, which was refused before as a sub-element access
   (`tests/lean/part_stores.kir.json`, `tests/ptx/test_mem.py`
   `test_sub_element_stores`).
+- PTX translation, mbarriers: an `mbarrier.init` count that is no value of the launch (it
+  depends on the CTA, a tensor's contents or a value the kernel computes, e.g. CuTe's 2-CTA
+  GEMM's `130 ^ 2 * (ctaid.x & 1)`) refuses the variant. Before, the KIR barrier's count
+  named a role's value, and `frontend/kir.py` rejected the KIR as an error
+  (`tests/ptx/test_mem.py` `Barriers.test_init_counts_of_the_launch`).

@@ -1080,6 +1080,24 @@ WAIT:
         self.assertEqual(arrive["n"], 2)
         self.assertEqual(kir_errors(f), [])
 
+    def test_init_counts_of_the_launch(self):
+        # a count from a parameter is the KIR barrier's (a host-side Expr)
+        f = bars("    @%p12 mbarrier.init.shared::cta.b64 [%r10], %r2;")
+        self.assertEqual((f.refusals, kir_errors(f)), ([], []))
+        self.assertEqual(f.barriers[0]["count"]["e"], "var")
+        # one from the CTA's index (CuTe's 2-CTA GEMM: 130 ^ 2 * (ctaid.x & 1)) is not:
+        # refused, not a KIR naming a role's value
+        f = bars("""
+    mov.u32 %r41, %ctaid.x;
+    and.b32 %r42, %r41, 1;
+    add.s32 %r43, %r42, %r42;
+    xor.b32 %r44, %r43, 130;
+    @%p12 mbarrier.init.shared::cta.b64 [%r10], %r44;
+    @%p12 mbarrier.init.shared::cta.b64 [%r10+8], %r44;
+""")
+        self.assertIn("mbarrier initialized with a count that depends on",
+                      f.refusals[0]["msg"] if f.refusals else "")  # fmt: skip
+
     def test_threads_per_issue_counts_thread_loop_arrives(self):
         # CuTe policy: Lean multiplies every arrive by threads_per_issue, so an arrive
         # counted per thread in a thread loop (lanes known at runtime only) keeps it 1.

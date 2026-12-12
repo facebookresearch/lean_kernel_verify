@@ -853,6 +853,7 @@ contract:
 | scalar params | the jit argument names | `param<i>`, struct fields `param<i>_<off>` |
 | tensor shape params (i64) | `T.shape.i`, `T.stride.i` | `T_shape<i>`, `T_stride<i>` |
 | barrier arrays | one per init run (a TLX `alloc_barriers`) | init runs split by the slots their dynamic uses take |
+| barrier counts | the init's count, a value of the launch (parameters and constants: a KIR barrier count is host-side); a count that depends on the CTA, a tensor's contents or a value the kernel computes refuses the variant | as TLX/Triton |
 | barrier names | the assignment target of the init's source line (`k_fulls`), else `mbar_<offset>` | `mbar_<offset>` |
 | TMA | `tma_load` / `tma_store` / `tma_reduce` on the host descriptor; through an in-kernel descriptor footprint `gload` / `gstore` / `gatomic` on its base, a load also a `tma_load` of its box descriptor | `tma_load` plus its footprint `gload` on the base tensor; stores and reduces as footprint `gstore` / `gatomic` on the base |
 | descriptor dims | outermost first | innermost first |
