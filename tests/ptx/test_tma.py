@@ -47,12 +47,13 @@ shape and strides; refused: no record in some launch, a packed format, a tensorm
 aligned, launches differing in box, a store through it.
 """
 
+import json
 import math
 import struct
 import sys
 import unittest
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 
 if __package__ in (None, ""):
     sys.dont_write_bytecode = True
@@ -62,7 +63,7 @@ if __package__ in (None, ""):
     __package__ = "lkv_root.tests.ptx"  # noqa: A001
 
 from ...frontend import kir  # noqa: E402
-from ...frontend.ptx import interp, tma, translate as T  # noqa: E402
+from ...frontend.ptx import expr as E, interp, tma, translate as T  # noqa: E402
 
 SRC = "/src"
 _DECL = {
@@ -1069,6 +1070,96 @@ class HostCute(unittest.TestCase):
         self.assertEqual(
             writes(PRE.format(n=1) + TMAP64 + STORE, CUTE_PARAMS, "cute"), ["x"]
         )
+
+    def test_footprint_marks(self):
+        # KIR change 47: on a measured target (sm_100a here) the footprint's own arithmetic
+        # is the wrapped address, explicitly unmarked (mark_addr marks a node without a
+        # mark, whose wrap would be a certain overflow); the coordinates' own Exprs keep
+        # their address-path marks
+        f = run(PRE.format(n=1) + TMAP64 + STORE, CUTE_PARAMS, "cute", {"x": 2})
+        (st,) = events(f, "gstore")
+        marks, scalar = [], []
+
+        def walk(t, out):
+            if isinstance(t, list):
+                for v in t:
+                    walk(v, out)
+            elif isinstance(t, dict):
+                if t.get("t") == "bin" and t["o"] in ("add", "mul"):
+                    out[0].append(t.get("addr"))
+                if t.get("e") == "bin" and t.get("addr"):
+                    out[1].append(t["addr"])
+                for v in t.values():
+                    walk(v, out)
+
+        walk(st["offsets"], (marks, scalar))
+        self.assertTrue(marks)
+        self.assertEqual(set(marks), {False})
+        self.assertNotIn("tma", scalar)
+        self.assertEqual(kir_errors(f, {"x": 2}), [])
+        # elsewhere (wrap None) it is the TMA unit's ("addr": "tma"), in bytes too (the
+        # offset times the element bytes, divided again), with the check of a negative base
+        # offset (_below_zero: its two subs)
+        j = lambda e: E.to_json(e, {})  # noqa: E731
+        c64 = lambda v: E.const(v, 64)  # noqa: E731
+        fp = tma._box_footprint(j, [8, 1], [c64(0), E.var("r", 64)], [c64(8), c64(1 << 31)],
+                                [c64(1), c64(64)], E.var("off", 64), None, 4)  # fmt: skip
+        marks, scalar = [], []
+        walk(fp["offsets"], (marks, scalar))
+        self.assertEqual(
+            set(marks), {"tma", False}
+        )  # (the check's add and mul by 0: False)
+        self.assertEqual(scalar, ["tma", "tma"])
+        self.assertEqual(
+            (fp["offsets"]["a"]["o"], fp["offsets"]["a"]["b"]["v"]), ("sdiv", 4)
+        )
+        self.assertEqual(fp["offsets"]["a"]["a"]["addr"], "tma")
+
+    def test_wrapped_address_targets(self):
+        # measured on GB200 and GB300 (tests/ptx/test_gpu_tma_wrap.py); elements of no
+        # power-of-two size get no wrapped address
+        self.assertEqual(tma.WRAP_TARGETS, frozenset({"sm_100", "sm_103"}))
+        self.assertEqual([tma.wrap_of(t, 4) for t in ("sm_100", "sm_103", "sm_90", None)],
+                         [4, 4, None, None])  # fmt: skip
+        self.assertIsNone(tma.wrap_of("sm_100", 6))
+
+    def test_footprint_of_a_wrapped_address(self):
+        # a ragged descriptor (CuTe: the base shifted back by 2^30 rows, 2^30 added to the
+        # row coordinate) whose coordinate times stride wraps modulo 2^64: on a measured
+        # target the footprint is the wrapped address (tma.WRAP_TARGETS), the offset taken
+        # modulo 2^(64 - k) for 2^k-byte elements; elsewhere its arithmetic is marked "tma"
+        j = lambda e: E.to_json(e, {})  # noqa: E731
+        stride = 1 << 33  # elements (2^34 bytes of 2-byte elements)
+        c64 = lambda v: E.const(v, 64)  # noqa: E731
+        args = ([1 << 30], [8, 1 << 31], [1, stride], c64(-(1 << 30) * stride))
+
+        def offsets(wrap, col, args=args, eb=1):
+            fp = tma._box_footprint(j, [8, 1], [c64(col), c64(args[0][0])], [c64(x) for x in args[1]],
+                                    [c64(x) for x in args[2]], args[3], wrap, eb)  # fmt: skip
+            ev = {"op": "event", "ev": "gstore", "tensor": "x", **fp}
+            f = SimpleNamespace(roles=[{"body": [ev]}])
+            ((_ev, _t, offs),) = footprints(f, {})
+            return fp, offs
+
+        fp, offs = offsets(2, 0)
+        self.assertEqual(
+            offs, list(range(8))
+        )  # the base's first 8 elements, as measured
+        self.assertEqual(
+            (fp["offsets"]["o"], fp["offsets"]["b"]["v"]), ("and", (1 << 63) - 1)
+        )
+        self.assertNotIn('"tma"', json.dumps(fp))
+        _fp, offs = offsets(2, -8)  # 8 elements before the base: far outside the tensor
+        self.assertTrue(all(o >= 1 << 62 for o in offs))
+        fp, _offs = offsets(None, 0)
+        self.assertIn('"addr": "tma"', json.dumps(fp))
+        self.assertNotEqual(fp["offsets"]["o"], "and")
+        # the GPU test's "product" form, u32: 2^30 times 2^32 elements is byte 2^64, the
+        # base's element 0 (modulo 2^62 for 4-byte elements)
+        product = ([1 << 30], [8, 1 << 31], [1, 1 << 32], c64(0))
+        fp, offs = offsets(4, 0, product, 4)
+        self.assertEqual(offs, list(range(8)))
+        self.assertEqual(fp["offsets"]["b"]["v"], (1 << 62) - 1)
 
     def test_zero_length_descriptor(self):
         p = [

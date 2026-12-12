@@ -129,7 +129,12 @@ any event (`Bounds.EventOk`):
   access uses, nor in an operand of a `select` on the lanes that do not choose
   it (a scalar `select` does not evaluate it; Eval.lean `evalTExprC`). A wrap in
   a `let` counts on every lane. Host-side Exprs record no events, so a wrap in a
-  grid, extent, stride or barrier Expr is not reported (Limits).
+  grid, extent, stride or barrier Expr is not reported (Limits). A wrap of an
+  `"addr": "tma"` node (KIR change 47, the TMA unit's address computation) is no
+  overflow event: the global access being evaluated gets an unknown footprint
+  (`Ev.tmaWrap`, a `not decided` line; a model limit: the TMA unit's arithmetic on a
+  wrapped address is not modeled on that target), and a plain store's leaves its
+  tensor's P0-3 coverage not decided; the role goes on.
 
 UNDECIDED (a `not decided` line, Bounds.lean `undecided`): the wrap of an `addr`
 shift by a constant k (`shl`, or `mul` by `2^k`) at width w whose operand adds

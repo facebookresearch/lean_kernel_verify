@@ -22,8 +22,9 @@ Rules of kir.md beyond its field tables, which lean/KV relies on:
   threads_per_issue, elem_bytes, box, arrive n, max_iters, axis, range start/end,
   const/full v, segments dim.
 * Defaults: arrive "n" = 1, arrive "per_warp" = false, Expr/TExpr "addr" = false
-  ("addr" only has an effect on bin add/sub/mul/shl and on trunc). "loc" is required on
-  events and optional on the other statements.
+  ("addr" only has an effect on bin add/sub/mul/shl and on trunc; true, or "tma": change
+  47, the TMA unit's address computation, whose wrap makes the access's footprint unknown).
+  "loc" is required on events and optional on the other statements.
 * `expect_tx` only raises the expected transaction bytes; it is not an arrival. An
   `mbarrier.arrive.expect_tx` is emitted as `expect_tx` followed by `arrive`, in the role
   that arrives for that phase.
@@ -467,6 +468,13 @@ class _Checker:
             return False
         return True
 
+    def addr_field(self, path, x):
+        """An `addr` mark: a boolean, or "tma" (change 47: a TMA unit's address)."""
+        if not isinstance(x, bool) and x != "tma":
+            self.err(path, 'expected a boolean or "tma"')
+            return False
+        return True
+
     def list_field(self, path, x):
         if not isinstance(x, list):
             self.err(path, "expected a list")
@@ -488,7 +496,7 @@ class _Checker:
             self.err(path, f"'w' must be one of {WIDTHS}")
             return None
         if "addr" in e:
-            self.bool_field(f"{path}.addr", e["addr"])
+            self.addr_field(f"{path}.addr", e["addr"])
         if kind == "const":
             if self.int_field(f"{path}.v", e["v"]) and not fits(e["v"], w):
                 self.err(f"{path}.v", f"{e['v']} does not fit in {w} bits")
@@ -598,7 +606,7 @@ class _Checker:
             self.err(path, f"'w' must be one of {WIDTHS}")
             return None
         if "addr" in t:
-            self.bool_field(f"{path}.addr", t["addr"])
+            self.addr_field(f"{path}.addr", t["addr"])
 
         def sub(field):
             return self.texpr(f"{path}.{field}", t[field], scope)

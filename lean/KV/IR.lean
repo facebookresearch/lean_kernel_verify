@@ -35,19 +35,33 @@ inductive CmpOp where
   | eq | ne | slt | sle | sgt | sge | ult | ule | ugt | uge
   deriving Repr
 
+/-- The `addr` mark of a `bin` or `trunc` node: `no` none; `yes` an address path (its wrap or
+lossy truncation is an overflow event, P0-1); `tma` (KIR change 47) an address the TMA unit
+computes from a tensor map (coordinates times strides): its wrap stops the role as an
+`assume` that does not hold, a model limit (the TMA unit's arithmetic on a wrapped address is
+not modeled). -/
+inductive Addr where
+  | no | yes | tma
+  deriving Repr, Inhabited, BEq
+
+/-- The node is marked (`yes` or `tma`). -/
+def Addr.on : Addr → Bool
+  | .no => false
+  | _ => true
+
 /-- Scalar integer expression; `w` is the bit width (1, 32 or 64). `addr` is kept only on
 `bin` and `trunc`, the nodes where it has a meaning (overflow events for add/sub/mul/shl
-and lossy truncation). -/
+and lossy truncation, `Addr`). -/
 inductive Expr where
   | const (v : Int) (w : Nat)
   | var (name : String) (w : Nat)
   | pid (axis : Nat) (w : Nat)
   | nprog (axis : Nat) (w : Nat)
-  | bin (o : BinOp) (a b : Expr) (w : Nat) (addr : Bool)
+  | bin (o : BinOp) (a b : Expr) (w : Nat) (addr : Addr)
   | cmp (o : CmpOp) (a b : Expr) (w : Nat)
   | select (c a b : Expr) (w : Nat)
   | ext (signed : Bool) (a : Expr) (w : Nat)
-  | trunc (a : Expr) (w : Nat) (addr : Bool)
+  | trunc (a : Expr) (w : Nat) (addr : Addr)
   | load (tensor : String) (index : List Expr) (w : Nat)
   deriving Repr, Inhabited
 
@@ -57,12 +71,12 @@ inductive TExpr where
   | splat (a : Expr) (shape : List Nat) (w : Nat)
   | bcast (a : TExpr) (axis : Nat) (shape : List Nat) (w : Nat)
   | expand (a : TExpr) (axis : Nat) (shape : List Nat) (w : Nat)
-  | bin (o : BinOp) (a b : TExpr) (shape : List Nat) (w : Nat) (addr : Bool)
+  | bin (o : BinOp) (a b : TExpr) (shape : List Nat) (w : Nat) (addr : Addr)
   | cmp (o : CmpOp) (a b : TExpr) (shape : List Nat) (w : Nat)
   | select (c a b : TExpr) (shape : List Nat) (w : Nat)
   | full (v : Int) (shape : List Nat) (w : Nat)
   | ext (signed : Bool) (a : TExpr) (shape : List Nat) (w : Nat)
-  | trunc (a : TExpr) (shape : List Nat) (w : Nat) (addr : Bool)
+  | trunc (a : TExpr) (shape : List Nat) (w : Nat) (addr : Addr)
   deriving Repr, Inhabited
 
 /-- A tcgen05 instruction that accesses tensor memory (P1 KIR only, P1-1). -/

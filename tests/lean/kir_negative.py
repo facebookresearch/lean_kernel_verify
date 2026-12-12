@@ -468,6 +468,12 @@ def split_putter(k):  # handoff: the putter as two parts of one role group
 
 MUTATIONS = [
     (
+        "tma_wrap",
+        'an addr mark that is neither a boolean nor "tma" (KIR change 47)',
+        lambda k: k["roles"][0]["body"][0]["offsets"].update(addr="tmap"),
+        'expected a boolean or "tma"',
+    ),
+    (
         "pipeline_ok",
         "spins that are no list (KIR change 29)",
         lambda k: k.update(spins={"role": "producer", "loc": "k.py:1", "line": 3}),
@@ -1035,6 +1041,20 @@ MUTATIONS = [
 
 # (fixture, description, mutation): valid KIR after the mutation
 ACCEPTED = [
+    (
+        "tma_wrap",
+        "a scalar Expr with a tma addr mark (KIR change 47)",
+        lambda k: k["roles"][0]["body"][0]["offsets"]["b"].update(
+            a={
+                "e": "bin",
+                "o": "mul",
+                "a": c(2, 64),
+                "b": c(3, 64),
+                "w": 64,
+                "addr": "tma",
+            }
+        ),
+    ),
     ("handoff", "the putters of a channel: the parts of one role group", split_putter),
     (
         "pipeline_ok",

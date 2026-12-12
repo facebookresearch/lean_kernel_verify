@@ -320,7 +320,7 @@ def SpecId.resultWith (s : SpecId) (r : Run) (sh : Shared) : SpecResult :=
       else if r.assumeStopped then Coverage.okIssues r.certainPart
       else Coverage.okIssuesWith sh.covTargets.get sh.covLedgers.get r
     let notes := if r.elided then #[] else Coverage.okNotesWith sh.covTargets.get r
-    p0 issues notes
+    p0 issues notes (if r.elided then #[] else Coverage.unknownUndecided r.host sh.covLedgers.get)
   | .barrier =>
     let Ls := sh.ledgers.get
     p0 (Barrier.issues r.host Ls) (Barrier.notes r.host Ls ++ Barrier.placedNotes r)
@@ -332,7 +332,8 @@ def SpecId.resultWith (s : SpecId) (r : Run) (sh : Shared) : SpecResult :=
       else if r.assumeStopped then MaskElision.issues r.certainPart
       else Bounds.eventsIssues r ++ Coverage.okIssuesWith sh.covTargets.get sh.covLedgers.get r
     let notes := if !r.elided then #[] else Bounds.eventsNotes r ++ Coverage.okNotesWith sh.covTargets.get r
-    p0 issues notes (if !r.elided then #[] else Bounds.eventsUndecided r.certainPart)
+    p0 issues notes (if !r.elided then #[] else
+      Bounds.eventsUndecided r.certainPart ++ Coverage.unknownUndecided r.host sh.covLedgers.get)
   | .namedBarriers =>
     let o := sh.named.get
     { spec := s, holds, issues := un ++ o.certain ++ o.undecided, notes := #[], certain := !o.certain.isEmpty }

@@ -606,6 +606,29 @@ follow items 1 to 3, 6 and 8.
     model (no spec holds); so is a putter that reads what another CTA's putter puts
     asynchronously (the putters run before any record of the other's exists). IR.lean's
     `handoff_put` gained the field `async`.
+47. **TMA address arithmetic.** `addr` on `bin` and `trunc` (scalar and tensor) may also be
+    `"tma"`: the node is part of the address computation the TMA unit performs from a
+    tensor map (a footprint's box positions times its strides, their sum and the base
+    offset). Where such a node wraps (or a trunc loses bits) on a lane whose value is used
+    while a global access's offsets or mask are evaluated, the access's footprint is
+    unknown: an `Ev.tmaWrap` of its tensor replaces its event (Eval.lean `tmaWrap`,
+    `globalOrWrap`), a model limit, since LKV does not model how the TMA unit computes a
+    wrapped address there. P0-1 reports it as a `not decided` line; a plain store's leaves
+    its tensor's P0-3 coverage not decided (Coverage.lean `Ledger.unknown`: no holes or
+    duplicates listed for it). The role goes on, so the other specs, and the certain
+    violations elsewhere, are decided as before; every other analysis reads the event as the
+    access of an unknown element of its tensor (`Ev.tmaWrap`'s `ev`: change 41's metadata
+    check counts a write of any element, the claims and the P1 landing searches its kind).
+    An `addr: true` wrap stays an overflow event (a P0-1 FAIL unless not certain).
+    IR.lean's `bin`/`trunc` `addr` field is `Addr` (`no`,
+    `yes`, `tma`); `emit_lean.py` and `emit_data.py` emit it, `frontend/kir.py` accepts a
+    boolean or `"tma"`. Old KIR stays valid and is decided as before. The PTX translation
+    models the wrapped address exactly on the targets where the unit's wrap was measured
+    (sm_100, sm_103: CuTe's ragged descriptors shift the base back by 2^30 rows, so a
+    coordinate times a large stride wraps), without a mark; elsewhere it marks a TMA
+    footprint's own arithmetic `"tma"`, in bytes too, with a check of a negative base offset
+    (`frontend_ptx.md`, "TMA").
+
 ## Top level
 
 ```json
@@ -786,7 +809,11 @@ whenever a node marked `"addr": true` differs from the same operation on
 unbounded integers: a `bin` add/sub/mul/shl whose signed result wraps, or a
 `trunc` that changes the value. Frontends set `addr` on every
 add/sub/mul/shl/trunc that feeds an address, a TMA coordinate or a metadata
-index.
+index. A node marked `"addr": "tma"` (change 47) is the TMA unit's own address
+computation (a footprint's box positions times a tensor map's strides, their sum and
+base offset): where it wraps (or a trunc loses bits) on a used lane, the footprint of the
+global access being evaluated is unknown (`Ev.tmaWrap`: P0-1 and its tensor's P0-3 not
+decided).
 
 ### Tensor-valued expressions (TTGIR)
 

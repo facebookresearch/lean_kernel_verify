@@ -79,7 +79,7 @@ def reference(n):
                 )
             a, b = go(n["a"]), go(n["b"])
             return emit_lean._shared(
-                emit_lean.ctor("bin", "." + n["o"], a, b, w, emit_lean.lbool(False)),
+                emit_lean.ctor("bin", "." + n["o"], a, b, w, emit_lean.laddr(False)),
                 "KV.Expr",
             )
         k, shape, w = n["t"], emit_lean.llist(map(str, n["shape"])), str(n["w"])
@@ -94,7 +94,7 @@ def reference(n):
         else:
             a, b = go(n["a"]), go(n["b"])
             text = emit_lean.ctor(
-                "bin", "." + n["o"], a, b, shape, w, emit_lean.lbool(False)
+                "bin", "." + n["o"], a, b, shape, w, emit_lean.laddr(False)
             )
         return emit_lean._shared(text, "KV.TExpr")
 

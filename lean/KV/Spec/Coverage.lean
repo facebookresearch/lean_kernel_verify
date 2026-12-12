@@ -16,6 +16,10 @@ extracted model:
   than once;
 * a plain store to an element outside the intended region.
 
+A plain store whose footprint wrapped in the TMA unit's address arithmetic (KIR change 47,
+`Ev.tmaWrap`) leaves its tensor's coverage not decided (`Ledger.unknown`: no holes or
+duplicates listed for it).
+
 Notes (no effect on the verdict): gatomic/tma_reduce elements outside the intended region
 (harmless only if the reduced values are zero there) and output tensors opted out with
 `unchecked`. Plain writes outside the segment of their work item are P0-1.
@@ -136,29 +140,39 @@ structure Count where
 structure Ledger where
   target : Target
   counts : Std.HashMap Int Count
+  /-- KIR change 47: a plain store of the target's tensor has an unknown footprint
+  (`Ev.tmaWrap`): its coverage is not decided. -/
+  unknown : Bool := false
 
 def Ledger.plain (L : Ledger) (x : Int) : Nat := (L.counts[x]?.map (·.plain)).getD 0
 
 /-- Plain-store counts of the intended elements of every target, over all CTAs and roles. -/
 def ledgers (r : Run) (tgs : Array Target) : Array Ledger :=
-  let counts := r.forEvents (tgs.map fun _ => ({} : Std.HashMap Int Count)) fun acc pid role e =>
+  let counts := r.forEvents (tgs.map fun _ => (({} : Std.HashMap Int Count), false)) fun acc pid role e =>
     match writes r.host e with
     | some (t, true, xs) =>
       match tgs.findIdx? (·.t == t) with
       | some i =>
         let g := tgs[i]!
         let who := s!"{if e.loc.isEmpty then "?" else e.loc} ({r.host.roleCtx pid role})"
-        acc.modify i fun m => xs.foldl (init := m) fun m (o, _) =>
+        acc.modify i fun (m, u) => (xs.foldl (init := m) fun m (o, _) =>
           if !g.set.contains o then m
           else
             let c := m.getD o { plain := 0, writers := #[] }
-            m.insert o { plain := c.plain + 1, writers := if c.writers.size < 2 then c.writers.push who else c.writers }
+            m.insert o { plain := c.plain + 1, writers := if c.writers.size < 2 then c.writers.push who else c.writers }, u)
       | none => acc
-    | _ => acc
-  tgs.zipWith (fun target counts => { target, counts }) counts
+    | _ =>
+      match e.ev with
+      | .tmaWrap _ _ _ t "gstore" =>  -- (KIR change 47: a plain store of unknown footprint)
+        match tgs.findIdx? (·.t == ((viewOf r.host t).map (·.1)).getD t) with
+        | some i => acc.modify i fun (m, _) => (m, true)
+        | none => acc
+      | _ => acc
+  tgs.zipWith (fun target (counts, unknown) => { target, counts, unknown }) counts
 
 def OkWith (tgs : Array Target) (Ls : Array Ledger) (r : Run) : Prop :=
   (∀ t ∈ r.host.tensors, HasIntent r.host t) ∧
+  (∀ L ∈ Ls, L.unknown = false) ∧
   (∀ L ∈ Ls, ∀ x ∈ L.target.elems, L.plain x.1 = 1) ∧
   ∀ c ∈ r.ctas, ∀ t ∈ c.roles, ∀ e ∈ t.events, WriteOk r.host tgs e
 
@@ -223,6 +237,7 @@ instance (h : Host) (t : TensorInfo) : Decidable (HasIntent h t) := by
 (`okWithB_iff`). -/
 def okWithB (tgs : Array Target) (Ls : Array Ledger) (r : Run) : Bool :=
   (r.host.tensors.all fun t => decide (HasIntent r.host t)) &&
+    (Ls.all fun L => !L.unknown) &&
     (Ls.all fun L => L.target.elems.all fun x => L.plain x.1 == 1) &&
     (parMap (fun c => c.roles.all fun t => t.events.all (writeOkB r.host tgs)) r.ctas).all id
 
@@ -230,7 +245,7 @@ theorem okWithB_iff (tgs : Array Target) (Ls : Array Ledger) (r : Run) :
     okWithB tgs Ls r = true ↔ OkWith tgs Ls r := by
   unfold okWithB OkWith
   simp only [parMap_eq, Array.all_map, Array.all_eq_true', Function.comp_def, id, writeOkB_iff,
-    Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq, and_assoc]
+    Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq, and_assoc, Bool.not_eq_true']
 
 /-- `decide (Ok r)` from its targets `tgs = targets r.host` and their ledgers
 `Ls = ledgers r tgs`, computed once and shared with the report (`okB_eq`). -/
@@ -254,7 +269,7 @@ def intentIssues (h : Host) : Array Issue :=
 
 /-- Intended elements no plain store writes. -/
 def holeIssues (h : Host) (Ls : Array Ledger) : Array Issue :=
-  Ls.filterMap fun L =>
+  Ls.filterMap fun L => if L.unknown then none else
     let miss := L.target.elems.filter fun (o, _) => L.plain o == 0
     if miss.isEmpty then none
     else some { loc := "", context := s!"tensor {h.tensorName L.target.t}",
@@ -262,7 +277,7 @@ def holeIssues (h : Host) (Ls : Array Ledger) : Array Issue :=
 
 /-- Intended elements written more than once. -/
 def dupIssues (h : Host) (Ls : Array Ledger) : Array Issue :=
-  Ls.filterMap fun L =>
+  Ls.filterMap fun L => if L.unknown then none else
     let dups := L.target.elems.filter fun (o, _) => L.plain o ≥ 2
     match dups[0]? with
     | none => none
@@ -301,6 +316,13 @@ def outsideWrites (h : Host) (tgs : Array Target) (plain : Bool) (e : TEvent) : 
 def okIssuesWith (tgs : Array Target) (Ls : Array Ledger) (r : Run) : Array Issue :=
   intentIssues r.host ++ (if r.complete then holeIssues r.host Ls else #[]) ++ dupIssues r.host Ls ++
     r.collect (outsideWrites r.host tgs true)
+
+/-- The `not decided` lines of the targets a plain store of unknown footprint writes (KIR
+change 47, `Ev.tmaWrap`), whose holes and duplicates `holeIssues` and `dupIssues` leave out. -/
+def unknownUndecided (h : Host) (Ls : Array Ledger) : Array Issue :=
+  Ls.filterMap fun L => if !L.unknown then none else
+    some { loc := "", context := s!"tensor {h.tensorName L.target.t}",
+           msg := "not decided on this input: a plain store of this tensor has an unknown footprint (a TMA address computation wraps, KIR change 47), so which intended elements are written, and how often, is not known; the lines of this spec that are not `not decided` lines are certain counterexamples" }
 
 /-- Why `Ok r` fails (holes only if every role trace is complete). -/
 def okIssues (r : Run) : Array Issue :=

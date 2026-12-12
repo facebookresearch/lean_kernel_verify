@@ -117,6 +117,14 @@ def bool : P Bool := do
   | 1 => pure true
   | n => throw s!"LKVD: a Bool expected, got {n}"
 
+/-- An `addr` mark (`Addr`, KIR change 47): 0 none, 1 an address path, 2 a TMA address. -/
+def addr : P Addr := do
+  match ← nat with
+  | 0 => pure .no
+  | 1 => pure .yes
+  | 2 => pure .tma
+  | n => throw s!"LKVD: an addr mark expected, got {n}"
+
 def list {α : Type} (p : P α) : P (List α) := do
   let n ← nat
   let mut out : Array α := Array.emptyWithCapacity n
@@ -200,11 +208,11 @@ def exprNode (S : Array String) (E : Array Expr) : P Expr := do
   | 1 => return .var (← ref S "string") (← nat)
   | 2 => return .pid (← nat) (← nat)
   | 3 => return .nprog (← nat) (← nat)
-  | 4 => return .bin (← binOp) (← e) (← e) (← nat) (← bool)
+  | 4 => return .bin (← binOp) (← e) (← e) (← nat) (← addr)
   | 5 => return .cmp (← cmpOp) (← e) (← e) (← nat)
   | 6 => return .select (← e) (← e) (← e) (← nat)
   | 7 => return .ext (← bool) (← e) (← nat)
-  | 8 => return .trunc (← e) (← nat) (← bool)
+  | 8 => return .trunc (← e) (← nat) (← addr)
   | 9 => return .load (← ref S "string") (← list e) (← nat)
   | t => throw s!"LKVD: Expr tag {t}"
 
@@ -217,12 +225,12 @@ def texprNode (E : Array Expr) (T : Array TExpr) : P TExpr := do
   | 1 => return .splat (← ref E "Expr") (← shape) (← nat)
   | 2 => return .bcast (← t) (← nat) (← shape) (← nat)
   | 3 => return .expand (← t) (← nat) (← shape) (← nat)
-  | 4 => return .bin (← binOp) (← t) (← t) (← shape) (← nat) (← bool)
+  | 4 => return .bin (← binOp) (← t) (← t) (← shape) (← nat) (← addr)
   | 5 => return .cmp (← cmpOp) (← t) (← t) (← shape) (← nat)
   | 6 => return .select (← t) (← t) (← t) (← shape) (← nat)
   | 7 => return .full (← int) (← shape) (← nat)
   | 8 => return .ext (← bool) (← t) (← shape) (← nat)
-  | 9 => return .trunc (← t) (← shape) (← nat) (← bool)
+  | 9 => return .trunc (← t) (← shape) (← nat) (← addr)
   | k => throw s!"LKVD: TExpr tag {k}"
 
 /-- A node table: a count, then the nodes, each read by `node` from the nodes before it. -/

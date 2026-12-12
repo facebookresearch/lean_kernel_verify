@@ -578,7 +578,8 @@ it, with only events `between` admits between (P1-2: global accesses only; modul
 `tma_load` carries the block's bytes after its last message); none if it names no slot or no
 such load. -/
 def Core.landingLoad (C : Core) (role pos : Nat) (slot : Option Slot)
-    (between : Ev → Bool := fun e => match e with | .gload _ _ => true | _ => false) : Option (Nat × Nat) := Id.run do
+    (between : Ev → Bool := fun e => match e with
+      | .gload _ _ => true | .tmaWrap _ _ _ _ ev => ev == "gload" | _ => false) : Option (Nat × Nat) := Id.run do
   let some sl := slot | return none
   let some si := C.ledger.findIdx? fun l => l.slot.key == sl.key
     | return none

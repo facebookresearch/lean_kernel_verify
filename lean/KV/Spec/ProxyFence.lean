@@ -387,6 +387,7 @@ def landingLoadOf (C : Ctx) (a : Asy) : Option (Nat × Nat) :=
   else if a.multicast then
     C.toCore.landingLoad a.role a.pos a.slot fun e => match e with
       | .gload _ _ | .smemWrite .. | .tmaLoad .. | .landTx .. => true
+      | .tmaWrap _ _ _ _ ev => ev == "gload"  -- (KIR change 47: a gload of unknown footprint)
       | _ => false
   else C.toCore.landingLoad a.role a.pos a.slot
 

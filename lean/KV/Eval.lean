@@ -517,6 +517,13 @@ inductive Ev where
   /-- A `load` of metadata tensor `t` at `index`, outside its extents `shape`; the role
   stops here. -/
   | metaOob (t : Nat) (index : Array Int) (shape : Array Int)
+  /-- KIR change 47: a global access to tensor `t` (`ev`: its KIR event, `gload`, `gstore` or
+  `gatomic`) whose footprint wrapped in the TMA unit's address arithmetic (a `tma` node: `what`
+  = `r` in i`w`): LKV does not model the wrapped address, so the access's footprint is unknown
+  (P0-1: not decided; P0-3: `t`'s coverage not decided for a `gstore`; KIR change 41: a write of
+  any element of `t`). It replaces the access's event, which every other analysis reads as
+  the access of an unknown element of `t`. -/
+  | tmaWrap (what : String) (r : Int) (w : Nat) (t : Nat) (ev : String)
   /-- A TMEM access (P1-1): instruction, issuing warp, the ranks of the CTAs whose TMEM it
   accesses, rectangles `(use, write, l0, l1, c0, c1)` with half-open lanes `[l0, l1)` and
   columns `[c0, c1)`, and the informational site. -/
@@ -867,6 +874,9 @@ structure St where
   poison : Std.HashMap String String := {}
   /-- The role's `letDefs`, made at the first wrap of a shift that needs them. -/
   letDefs : Option (Std.HashMap String (List Expr)) := none
+  /-- KIR change 47: the first wrap of a `tma` node since the global access being evaluated
+  began (`tmaWrap`, `globalOrWrap`). -/
+  tmaWrapped : Option (String × Int × Nat) := none
   /-- KIR change 38: the word of each claim variable's latest claim, and the ticket
   comparisons' other operands per word (`RoleTrace.ticketBounds`). -/
   claimWordOf : Std.HashMap String Word := {}
@@ -901,6 +911,12 @@ def blockedPrefix : String := "relay (blocked putter) "
 
 def throwAt {α : Type} (loc : Loc) (msg : String) : M α :=
   throw { msg, loc, context := "" }
+
+/-- KIR change 47: a wrap of a `tma` node (`Addr`) on a used lane, the TMA unit's address
+computation: recorded for the global access being evaluated, whose footprint becomes unknown
+(`globalOrWrap`: `Ev.tmaWrap`); the role goes on. -/
+def tmaWrap (what : String) (r : Int) (w : Nat) : M Unit :=
+  modify fun s => if s.tmaWrapped.isSome then s else { s with tmaWrapped := some (what, r, w) }
 
 /-- An evaluation error of a given kind (`throwAt`: `unexpected`). -/
 def throwK {α : Type} (loc : Loc) (kind : ErrKind) (msg : String) : M α :=
@@ -1027,7 +1043,9 @@ def evalExpr (loc : Loc) : Expr → M Val
     match binBV o x y with
     | none => throwK loc .limit s!"division by zero: {o.name}({x.toInt}, 0)"
     | some r =>
-      if addr && !(← read).quiet && wraps o x y r then
+      if addr == .tma && !(← read).quiet && wraps o x y r then
+        tmaWrap s!"{o.name}({x.toInt}, {y.toInt})" r.toInt w
+      if addr == .yes && !(← read).quiet && wraps o x y r then
         let defs ← roleLetDefs
         let sure := match shiftOf o b.constOf a.constOf w with
           | some (k, left) =>
@@ -1069,7 +1087,9 @@ def evalExpr (loc : Loc) : Expr → M Val
     let x ← evalExpr loc a
     unless w < x.w do throwAt loc s!"trunc from i{x.w} to i{w}"
     let r := BV.trunc w x.bv
-    if addr && !(← read).quiet && truncLoses x.bv r then
+    if addr == .tma && !(← read).quiet && truncLoses x.bv r then
+      tmaWrap s!"trunc({x.int})" (bvInt r) w
+    if addr == .yes && !(← read).quiet && truncLoses x.bv r then
       let n := zextIn w a
       emit loc (.overflow s!"trunc({x.int})" (bvInt r) w !(0 < n && zextFits w n x.int))
     pure ⟨w, r⟩
@@ -1242,7 +1262,7 @@ def evalTExprC (loc : Loc) (care : Option (Array Bool)) : TExpr → M TVal
     let x ← dataW loc (← evalTExprC loc care a) w
     let y ← dataW loc (← evalTExprC loc care b) w
     unless x.size = numel shape && y.size = numel shape do throwAt loc s!"bin operand shapes differ from {shape}"
-    match (if (← read).ref then mapBinRef o addr x y else mapBin o addr x y) with
+    match (if (← read).ref then mapBinRef o addr.on x y else mapBin o addr.on x y) with
     | none => throwK loc .limit s!"division by zero in tensor {o.name}"
     | some (r, wrap) =>
       let used (i : Nat) : Bool := care.all (·[i]!)
@@ -1251,7 +1271,9 @@ def evalTExprC (loc : Loc) (care : Option (Array Bool)) : TExpr → M TVal
         (wrap.bind fun _ => (List.range r.size).find? fun i => used i && wraps o x[i]! y[i]! r[i]!).map
           fun i => (x[i]!, y[i]!, r[i]!)
       if let some (p, q, z) := first then
-        unless (← read).quiet do
+        if addr == .tma && !(← read).quiet then
+          tmaWrap s!"{o.name}({p.toInt}, {q.toInt})" z.toInt w
+        unless (← read).quiet || addr == .tma do
         -- a shift of an operand with shrunk constants: certain only on a lane none of whose
         -- representatives shifts without a wrap (`shrunkFits`)
         match shiftOf o b.constOf a.constOf w with
@@ -1288,9 +1310,12 @@ def evalTExprC (loc : Loc) (care : Option (Array Bool)) : TExpr → M TVal
     let x ← evalTExprC loc care a
     unless w < x.w && x.data.size = numel shape do throwAt loc s!"trunc of i{x.w} {x.shape} to i{w} {shape}"
     let r := x.data.map (BV.trunc w ·)
-    if addr && !(← read).quiet then
+    if addr.on && !(← read).quiet then
       let lossy (i : Nat) : Bool := care.all (·[i]!) && truncLoses x.data[i]! r[i]!
       if let some i := (Array.range r.size).find? lossy then
+        if addr == .tma then
+          tmaWrap s!"trunc({bvInt x.data[i]!})" (bvInt r[i]!) w
+        else
         -- certain only on a lane none of whose representatives fits (`zextFits`)
         let n := tZextIn w a
         match (Array.range r.size).find? fun j => lossy j && !(0 < n && zextFits w n (bvInt x.data[j]!)) with
@@ -1407,6 +1432,19 @@ def globalAccess (loc : Loc) (tensor : String) (offsets : TExpr) (mask : Option 
   let offs ← evalTExprC loc care offsets
   return (t, ← activeOffsets loc offs m)
 
+/-- A gload/gstore/gatomic (`mk`; `ev` its KIR event), or, where its footprint wrapped in the
+TMA unit's address arithmetic (KIR change 47, `tmaWrap`), an `Ev.tmaWrap` of its tensor in its
+place: the wrapped offsets are no address LKV models. -/
+def globalOrWrap (loc : Loc) (tensor : String) (offsets : TExpr) (mask : Option TExpr)
+    (ev : String) (mk : Nat → Offs → Ev) : M Unit := do
+  modify fun s => { s with tmaWrapped := none }
+  let (t, offs) ← globalAccess loc tensor offsets mask
+  match (← get).tmaWrapped with
+  | some (what, r, w) =>
+    modify fun s => { s with tmaWrapped := none }
+    emit loc (.tmaWrap what r w t ev)
+  | none => emit loc (mk t (Offs.ofArray offs))
+
 def tmaAccess (loc : Loc) (desc : String) (coords : List Expr) : M (Nat × TensorInfo × Array Int) := do
   let (t, info) ← tensorOf loc desc
   unless info.decl.kind = .desc do throwAt loc s!"TMA access to non-descriptor tensor {desc}"
@@ -1499,15 +1537,9 @@ def execEvent : Event → M Unit
   | .tma_reduce desc coords loc => do
     let (t, _, cs) ← tmaAccess loc desc coords
     emit loc (.tmaReduce t cs)
-  | .gload tensor offsets mask loc => do
-    let (t, offs) ← globalAccess loc tensor offsets mask
-    emit loc (.gload t (Offs.ofArray offs))
-  | .gstore tensor offsets mask loc => do
-    let (t, offs) ← globalAccess loc tensor offsets mask
-    emit loc (.gstore t (Offs.ofArray offs))
-  | .gatomic tensor offsets mask loc => do
-    let (t, offs) ← globalAccess loc tensor offsets mask
-    emit loc (.gatomic t (Offs.ofArray offs))
+  | .gload tensor offsets mask loc => globalOrWrap loc tensor offsets mask "gload" .gload
+  | .gstore tensor offsets mask loc => globalOrWrap loc tensor offsets mask "gstore" .gstore
+  | .gatomic tensor offsets mask loc => globalOrWrap loc tensor offsets mask "gatomic" .gatomic
   | .work fields loc => do
     let fs ← fields.toArray.mapM fun (k, e) => return (k, ← evalInt loc e)
     modify fun s => { s with work := fs }
@@ -2492,6 +2524,7 @@ def mayRelease (freeBar : Int → Bool) (taken : Word → Bool) (wide : Word →
   | .metaOob .. | .tmem .. | .tmemWait .. | .nbOpen .. | .nbRep .. | .bulkStore .. | .bulkCommit
   | .bulkWait .. | .smemWrite .. | .smemRead .. | .proxyFence .. | .tmapWrite .. | .warpSync
   | .handoffPut .. | .handoff .. | .syncOob .. | .gwait .. | .gtake .. | .gdirty .. => false
+  | .tmaWrap _ _ _ _ ev => ev == "gatomic"  -- (KIR change 47: as the access it replaces)
   | .namedBar id _ _ _ _ => !freeBar id
   | .gsig w _ => wide w || taken w
   | _ => true
@@ -2768,6 +2801,8 @@ def checkMetaWritten (r : Run) : Except EvalError Unit := do
           | .gstore ti offs | .gatomic ti offs =>
             (offs.toList.find? fun o => reads.contains (ti, o)).map fun o => (ti, some o)
           | .tmaStore ti _ | .tmaReduce ti _ => if tensors.contains ti then some (ti, none) else none
+          | .tmaWrap _ _ _ ti ev =>  -- (KIR change 47: a write of an unknown element)
+            if ev != "gload" && tensors.contains ti then some (ti, none) else none
           | .gsig w _ | .gwait w _ | .gclaim w _ _ | .gtake w _ | .gdirty w =>
             if reads.contains (w.t, w.e) then some (w.t, some w.e) else none
           | _ => none
@@ -2775,7 +2810,7 @@ def checkMetaWritten (r : Run) : Except EvalError Unit := do
           let name := (r.host.tensors[ti]?.map (·.decl.name)).getD "?"
           let what := match o with
             | some o => s!"element {o}, which the load at {(reads.get? (ti, o)).getD ""} read,"
-            | none => "an element a load read (a TMA write of the tensor)"
+            | none => "an element a load read (a TMA write of the tensor, or a write of unknown footprint)"
           throw { msg := s!"metadata tensor {name}: {what} is also written or synchronized on by the launch (KIR change 41)",
                   loc := e.loc, context := s!"cta {pidStr c.pid}", kind := .limit }
 

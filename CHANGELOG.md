@@ -1420,3 +1420,21 @@ First public release.
   dispatch's join). Before, any such slot was not decided (`tests/lean/inval_shared`,
   `inval_lifetime` `other_role` now PASS; `tests/ptx/test_captures.py`, `test_translate.py`
   `JoinedInval`).
+- KIR change 47, TMA address arithmetic: `addr` may also be `"tma"`, the TMA unit's own
+  address computation (a footprint's box positions times a tensor map's strides, their sum
+  and base offset); where such a node wraps on a used lane, the global access's footprint is
+  unknown (`Ev.tmaWrap`: a `not decided` P0-1 line, and its tensor's P0-3 coverage not
+  decided), a model limit, instead of a certain P0-1 FAIL; the role goes on (`Eval.lean`
+  `tmaWrap`, `globalOrWrap`; `Coverage.lean` `Ledger.unknown`; IR.lean's `addr` is `Addr`).
+  CuTe's ragged descriptors shift the base back by 2^30 rows, so a coordinate times a large
+  stride wraps modulo 2^64. `tests/ptx/test_gpu_tma_wrap.py` measured that the unit
+  addresses the wrapped byte on a GB200 (sm_100a) and a GB300 (sm_103a); there the PTX
+  translation models the wrapped address exactly (the offset modulo 2^64, then modulo
+  2^(64 - k) for 2^k-byte elements: `tma.WRAP_TARGETS`) and P0-1 checks its bounds;
+  elsewhere it marks the footprint's arithmetic `"tma"`, in bytes too, with a check of a
+  negative base offset. Every analysis reads the `Ev.tmaWrap` as the access of an unknown
+  element of its tensor: a write of any element for KIR change 41's metadata check, the
+  access's own kind for the claims' release test and the P1 landing searches
+  (`tests/lean` `tma_wrap`, `tma_wrap_exact`, `tma_wrap_forms`, `tma_wrap_meta`;
+  `kir_negative.py`; `tests/ptx/test_tma.py` `test_footprint_marks`,
+  `test_wrapped_address_targets`, `test_footprint_of_a_wrapped_address`).

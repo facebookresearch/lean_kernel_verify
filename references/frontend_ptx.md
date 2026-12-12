@@ -989,7 +989,22 @@ without a fork barrier after its last mbarrier event (the direct dispatch's work
   parameters; base: the tensor its address lies in), with synthetic params
   `<d>.shape.i`, `<d>.stride.i` valued per launch from the decoded CUtensorMap in the
   base's elements, and `<d>.off` when the address is offset from the base's data pointer
-  (a ragged TMA tensor shifted back by 2^30 rows). The box must be the same in every
+  (a ragged TMA tensor shifted back by 2^30 rows). A footprint's own arithmetic (the box
+  positions times the strides, their sum and `<d>.off`) is the TMA unit's, which may wrap
+  modulo 2^64 (a 2^30-row shift times a stride of 2^34 elements). On sm_100 and sm_103 the
+  unit was measured to address the wrapped byte (`tma.WRAP_TARGETS`,
+  `tests/ptx/test_gpu_tma_wrap.py` on a GB200 and a GB300): the footprint is that address
+  exactly, its offset computed modulo 2^64 and taken modulo 2^(64 - k) (unsigned) for the
+  base's 2^k-byte elements, which is in the tensor exactly where the byte is, so P0-1
+  checks it; its nodes carry `"addr": false`, so `mark_addr` leaves them. On other targets
+  (`wrap_of` None) the arithmetic is marked `"addr": "tma"` (KIR change 47,
+  `tma._box_footprint`), in bytes too (the unit adds byte offsets to the descriptor's
+  address: the element offset times the element bytes, marked, divided again), and a
+  negative `<d>.off` may put the descriptor's address below 0, so a check that wraps where
+  it is negative (`_below_zero`) joins them; no bound on the data pointer is assumed. Where
+  one wraps on a used lane, the access's footprint is unknown (P0-1 and its tensor's P0-3
+  not decided). The coordinates' own arithmetic is an address path as before
+  (`translate.mark_addr`). The box must be the same in every
   launch. It inherits the base's segments on the dim that walks the segmented tensor dim
   in every launch (same extent and byte stride), else none. A zero-length tensor's
   descriptor (address 0) has extent 0 and no footprint; every TMA instruction through it

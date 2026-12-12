@@ -129,6 +129,11 @@ def _b(v):
     return "1" if v else "0"
 
 
+def _a(v):
+    """An `addr` mark (KV.Load.addr): 0 none, 1 an address path, 2 "tma" (KIR change 47)."""
+    return "2" if v == "tma" else "1" if v else "0"
+
+
 class Data:
     """One data file: its string table, node tables and payload tokens."""
 
@@ -187,7 +192,7 @@ class Data:
         if k in ("pid", "nprog"):
             return ["2" if k == "pid" else "3", str(n["axis"]), w]
         if k == "bin":
-            return ["4", str(BIN[n["o"]]), *a, w, _b(n.get("addr", False))]
+            return ["4", str(BIN[n["o"]]), *a, w, _a(n.get("addr", False))]
         if k == "cmp":
             return ["5", str(CMP[n["o"]]), *a, w]
         if k == "select":
@@ -195,7 +200,7 @@ class Data:
         if k == "ext":
             return ["7", _b(n["signed"]), *a, w]
         if k == "trunc":
-            return ["8", *a, w, _b(n.get("addr", False))]
+            return ["8", *a, w, _a(n.get("addr", False))]
         if k == "load":
             return ["9", self.sid(n["tensor"]), str(len(a)), *a, w]
         raise AssertionError(k)  # unreachable after kir.validate
@@ -211,7 +216,7 @@ class Data:
         if k in ("bcast", "expand"):
             return ["2" if k == "bcast" else "3", *a, str(n["axis"]), *sh, w]
         if k == "bin":
-            return ["4", str(BIN[n["o"]]), *a, *sh, w, _b(n.get("addr", False))]
+            return ["4", str(BIN[n["o"]]), *a, *sh, w, _a(n.get("addr", False))]
         if k == "cmp":
             return ["5", str(CMP[n["o"]]), *a, *sh, w]
         if k == "select":
@@ -221,7 +226,7 @@ class Data:
         if k == "ext":
             return ["8", _b(n["signed"]), *a, *sh, w]
         if k == "trunc":
-            return ["9", *a, *sh, w, _b(n.get("addr", False))]
+            return ["9", *a, *sh, w, _a(n.get("addr", False))]
         raise AssertionError(k)
 
     def expr(self, e):

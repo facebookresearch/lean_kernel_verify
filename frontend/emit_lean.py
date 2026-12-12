@@ -82,6 +82,11 @@ def lbool(b):
     return "true" if b else "false"
 
 
+def laddr(a):
+    """KV.Addr of an `addr` mark (KIR change 47: "tma" a TMA unit's address)."""
+    return ".tma" if a == "tma" else ".yes" if a else ".no"
+
+
 def llist(xs):
     return "[" + ", ".join(xs) + "]"
 
@@ -203,7 +208,7 @@ def _expr_text(e, args):
         return ctor(k, str(e["axis"]), w)
     if k == "bin":
         return ctor(
-            "bin", "." + e["o"], args[0], args[1], w, lbool(e.get("addr", False))
+            "bin", "." + e["o"], args[0], args[1], w, laddr(e.get("addr", False))
         )
     if k == "cmp":
         return ctor("cmp", "." + e["o"], args[0], args[1], w)
@@ -212,7 +217,7 @@ def _expr_text(e, args):
     if k == "ext":
         return ctor("ext", lbool(e["signed"]), args[0], w)
     if k == "trunc":
-        return ctor("trunc", args[0], w, lbool(e.get("addr", False)))
+        return ctor("trunc", args[0], w, laddr(e.get("addr", False)))
     if k == "load":
         return ctor("load", lstr(e["tensor"]), llist(args), w)
     raise AssertionError(k)  # unreachable after kir.validate
@@ -229,7 +234,7 @@ def _texpr_text(t, args):
         return ctor(k, args[0], str(t["axis"]), shape, w)
     if k == "bin":
         return ctor(
-            "bin", "." + t["o"], args[0], args[1], shape, w, lbool(t.get("addr", False))
+            "bin", "." + t["o"], args[0], args[1], shape, w, laddr(t.get("addr", False))
         )
     if k == "cmp":
         return ctor("cmp", "." + t["o"], args[0], args[1], shape, w)
@@ -240,7 +245,7 @@ def _texpr_text(t, args):
     if k == "ext":
         return ctor("ext", lbool(t["signed"]), args[0], shape, w)
     if k == "trunc":
-        return ctor("trunc", args[0], shape, w, lbool(t.get("addr", False)))
+        return ctor("trunc", args[0], shape, w, laddr(t.get("addr", False)))
     raise AssertionError(k)
 
 

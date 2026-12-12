@@ -43,6 +43,7 @@ def dataKey (claimed : Std.HashSet Word) (e : TEvent) : Option String :=
     | .tmaStore t cs => some s!"tmaStore {t} {cs}"
     | .tmaReduce t cs => some s!"tmaReduce {t} {cs}"
     | .overflow what r w sure => some s!"overflow {what} {r} {w} {sure}"
+    | .tmaWrap what r w t ev => some s!"tmaWrap {ev} {t} {what} {r} {w}"
     | .metaOob t idx shape => some s!"metaOob {t} {idx} {shape}"
     | .syncOob t idx => some s!"syncOob {t} {idx}"
     | .gsig w v => if claimed.contains w then some s!"gsig {w.t} {w.e} {v}" else none

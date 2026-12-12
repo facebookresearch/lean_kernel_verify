@@ -171,6 +171,7 @@ EVAL_ERROR_KINDS = {
     ("handoff_ring", "wrong_element"): "limit",
     ("metadata_written", "same_cta"): "limit",
     ("metadata_written", "other_cta"): "limit",
+    ("tma_wrap_meta", "wrap"): "limit",
 }
 
 

@@ -238,6 +238,9 @@ def evaluate(facts, params, metadata=None, pid=(0, 0, 0), role=0, reach=False): 
                 return int(_CMPS["s" + e["o"][1:]](x & m, y & m))
             return int(_CMPS[e["o"]](x, y))
         r = _bin(e["o"], x, y, w)
+        if e.get("addr") == "tma" and _wrap(r, w) != r:  # KIR change 47: the role stops
+            trace.append(("assume", "tma wrap"))
+            raise _Stop()
         if e.get("addr") and _wrap(r, w) != r:
             trace.append(("overflow", e["o"]))
         return _wrap(r, w)
@@ -264,6 +267,9 @@ def evaluate(facts, params, metadata=None, pid=(0, 0, 0), role=0, reach=False): 
             return [ex({"e": "cmp", "o": t["o"], "w": 1, "a": {"e": "const", "w": t["a"]["w"], "v": x},
                         "b": {"e": "const", "w": t["a"]["w"], "v": y}}) for x, y in zip(xs, ys)]  # fmt: skip
         out = [_bin(t["o"], x, y, t["w"]) for x, y in zip(xs, ys)]
+        if t.get("addr") == "tma" and any(_wrap(r, t["w"]) != r for r in out):
+            trace.append(("assume", "tma wrap"))  # (KIR change 47; every lane: no mask)
+            raise _Stop()
         if t.get("addr") and any(_wrap(r, t["w"]) != r for r in out):
             trace.append(("overflow", t["o"]))
         return [_wrap(r, t["w"]) for r in out]

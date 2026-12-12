@@ -15,6 +15,9 @@ extracted model, whatever the data values:
   current work item; a work item that does not name the segment field owns no segment.
   TMA clips at the descriptor extents (zero fill on load, dropped on store), so a TMA box
   never leaves the descriptor and only its in-extent rows count;
+* `tmaWrap` events (KIR change 47): a global access whose footprint wrapped in the TMA
+  unit's address arithmetic, which LKV models only where measured: its footprint is unknown,
+  a `not decided` line;
 * `overflow` events: an `addr` add/sub/mul/shl wrapped or an `addr` trunc lost bits (one
   that is not `sure`, a shift whose operand adds constants LLVM may have shrunk to the bits
   the shift keeps, Eval.lean "Shrunk constants", or a trunc of a value that adds
@@ -43,7 +46,7 @@ def LanesInAlloc (t : TensorInfo) (offs : Offs) : Prop := ∀ o ∈ offs, t.inAl
 
 def EventOk (h : Host) (e : TEvent) : Prop :=
   match e.ev with
-  | .overflow .. => False
+  | .overflow .. | .tmaWrap .. => False
   | .gload t offs | .gatomic t offs => LanesInAlloc h.tensors[t]! offs
   | .gstore t offs =>
     LanesInAlloc h.tensors[t]! offs ∧ ∀ o ∈ offs, RowInSegment (h.segOf t e.work) (h.tensors[t]!.rowOf o)
@@ -82,7 +85,7 @@ theorem lanesInAllocB_iff (t : TensorInfo) (offs : Offs) :
 computed once per event instead of once per lane (`eventOkB_eq`). -/
 def eventOkB (h : Host) (e : TEvent) : Bool :=
   match e.ev with
-  | .overflow .. => false
+  | .overflow .. | .tmaWrap .. => false
   | .gload t offs | .gatomic t offs => lanesInAllocB h.tensors[t]! offs
   | .gstore t offs =>
     let ti := h.tensors[t]!
@@ -200,8 +203,10 @@ def oobIssues (h : Host) (e : TEvent) : Array String :=
 an operand that adds constants LLVM may have shrunk to the bits the shift keeps (Eval.lean,
 "Shrunk constants"), or a trunc of a value that adds zero-extended terms of its width
 ("Zero-extended terms"). -/
-def eventUndecided (_h : Host) (e : TEvent) : Array String :=
+def eventUndecided (h : Host) (e : TEvent) : Array String :=
   match e.ev with
+  | .tmaWrap what r w t ev =>
+    #[s!"not decided on this input: {ev} {h.tensorName t}: a TMA address computation wraps in i{w} ({what} = {r}), and LKV does not model how the TMA unit computes a wrapped address on this target, so the access's footprint is unknown; the lines of this spec that are not `not decided` lines are certain counterexamples"]
   | .overflow what r w false =>
     if what.startsWith "trunc(" then
       #[s!"not decided on this input: i{w} wrap in address arithmetic: {what} = {r}, but the truncated value adds a zero-extended i{w} term, as LLVM widens a term whose high bits no use demands, and with that term read as signed the value fits in i{w}; an overflow only if the source's value is the wide one; the lines of this spec that are not `not decided` lines are certain counterexamples"]

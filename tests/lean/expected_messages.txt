@@ -8,6 +8,17 @@ floor_tile_tail tensor out: 576 intended element(s) never written by a plain sto
 floor_tile_tail tensor out: 640 intended element(s) never written by a plain store: rows [0, 40)
 tma_store_spill tma_store_spill.py:27: cta (1,0,0) role epilogue: tma_store out box at [64, 0] (box [64, 16]): rows [100, 128) outside segment batch=0 is rows [0, 100)
 tma_store_spill written more than once by plain stores (rows [100, 128))
+tma_wrap tma_wrap.py:3: cta (0,0,0) role default: not decided on this input: gstore out: a TMA address computation wraps in i64 (mul(1073741824, 17179868160) = -1099511627776), and LKV does not model how the TMA unit computes a wrapped address on this target, so the access's footprint is unknown
+tma_wrap ?: tensor out: not decided on this input: a plain store of this tensor has an unknown footprint (a TMA address computation wraps, KIR change 47)
+tma_wrap_forms tma_wrap_forms.py:10: cta (0,0,0) role default: not decided on this input: gstore out: a TMA address computation wraps in i64 (mul(4294967296, 4294967296) = 0)
+tma_wrap_forms tma_wrap_forms.py:11: cta (0,0,0) role default: not decided on this input: gstore out: a TMA address computation wraps in i32 (trunc(4294967296) = 0)
+tma_wrap_forms tma_wrap_forms.py:12: cta (0,0,0) role default: not decided on this input: gstore out: a TMA address computation wraps in i32 (trunc(4294967296) = 0)
+tma_wrap_forms tma_wrap_forms.py:14: cta (0,0,0) role default: gstore out: 1 lane(s) outside allocation [0, 3]: offsets [10, 11)
+tma_wrap_forms tma_wrap_forms.py:14: cta (0,0,0) role default: gstore out: 1 element(s) outside the intended region (rows [10, 11))
+tma_wrap_forms tma_wrap_forms.py:15: cta (0,0,0) slot never[0]: role default (consumer convention, 1 waits) needs 1 completions but the slot completes 0 times (0 arrivals / count 1): the wait hangs
+tma_wrap_meta twm.py:5: cta (0,0,0): metadata tensor m: an element a load read (a TMA write of the tensor, or a write of unknown footprint) is also written or synchronized on by the launch (KIR change 41)
+tma_wrap tma_wrap.py:3: cta (0,0,0) role default: gstore out: 1 lane(s) outside allocation [0, 3]: offsets [4611686018427387904, 4611686018427387905)
+tma_wrap_exact tma_wrap_exact.py:3: cta (0,0,0) role default: gstore out: 4 lane(s) outside allocation [0, 3]: offsets [9223372028264841216, 9223372028264841220)
 desc_view written more than once by plain stores (rows [32, 64)); e.g. offset 512 (row 32) 2 times, by desc_view.py:10 (cta (0,0,0) role tma) and desc_view.py:20 (cta (0,0,0) role plain)
 desc_view desc_view.py:10: cta (0,0,0) role tma: tma_store desc_dko (a view of dkp): 1024 element(s) outside the intended region (rows [0, 64))
 desc_view written more than once by plain stores (rows [0, 64)); e.g. offset 0 (row 0) 2 times

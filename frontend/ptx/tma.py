@@ -191,6 +191,20 @@ def issue_targets(ptxas: str | None) -> frozenset:
     return ISSUE_ONLY.get(ptxas or "", ISSUE_TARGETS)
 
 
+# The targets on which a TMA address computation that wraps modulo 2^64 was measured to
+# address the wrapped byte (tests/ptx/test_gpu_tma_wrap.py: GB200, sm_100a; GB300,
+# sm_103a). A footprint there is the wrapped address (_box_footprint); elsewhere its
+# arithmetic is marked "tma" (KIR change 47): where it may wrap, the access's footprint is
+# unknown (not decided).
+WRAP_TARGETS = frozenset({"sm_100", "sm_103"})
+
+
+def wrap_of(target: str | None, eb: int) -> int | None:
+    """The `wrap` of _box_footprint for a base of `eb`-byte elements on `target`: eb where
+    the wrapped address was measured (WRAP_TARGETS) and eb is a power of two, else None."""
+    return eb if target in WRAP_TARGETS and eb & (eb - 1) == 0 else None
+
+
 # The packed sub-byte CUtensorMap formats, as measured on GB200 and GB300 (driver 13000:
 # tests/ptx/test_gpu_tma_subbyte.py) -> (the multiple of the format's elements a dim-0 TMA
 # coordinate must be, the TMA kinds through such a descriptor). Any other coordinate or
@@ -791,9 +805,12 @@ class Tma:
         operands = [E.resize(c, 64) for c in coords] + [
             E.resize(x, 64) for x in d.shape + d.strides] + [d.off]  # fmt: skip
         loc = tr.loc()
+        eb = self.mem.tensors[d.base]["elem_bytes"]
+        wrap = wrap_of(self.target, eb)
         self._issue(tr, i, operands, key, lambda v, j: {
             "op": "event", "ev": kind, "tensor": d.base, "loc": loc,
-            **_box_footprint(j, d.box, v[:r], v[r : 2 * r], v[2 * r : 3 * r], v[3 * r])})  # fmt: skip
+            **_box_footprint(j, d.box, v[:r], v[r : 2 * r], v[2 * r : 3 * r], v[3 * r],
+                             wrap, eb)})  # fmt: skip
 
     def _issue(self, tr: Translator, i, operands: list, key, build) -> None:
         """Once per issuing thread, or with a key once per distinct key (_waterfall)."""
@@ -1636,12 +1653,23 @@ def segment_dims(desc: list, tensor: list) -> list:
     return out
 
 
-def _box_footprint(j, box, coords, shape, strides, off) -> dict:
+def _box_footprint(j, box, coords, shape, strides, off, wrap=None, eb=1) -> dict:
     """offsets/mask TExprs of the elements c + i (i in the box) inside [0, shape), at
     off + sum (c + i) * stride (frontend/cute/ops_mem.py _box_footprint, which this copies:
     frontend/ptx is pure stdlib). c + i is computed along its own dim, then broadcast, as
     frontend/ttgir/to_kir.py _clipped_store does: Lean evaluates it over box[d] elements,
-    not the whole box (three times: offsets and both bounds)."""
+    not the whole box (three times: offsets and both bounds).
+    That arithmetic is the TMA unit's (module doc, WRAP_TARGETS). On a target where its wrap
+    modulo 2^64 was measured, `wrap` is the base's element bytes 2^k: the unit addresses
+    byte (base + 2^k x offset) mod 2^64, so the offset is computed modulo 2^64 (no mark: a
+    wrap is no violation) and taken modulo 2^(64 - k), unsigned, which is in the tensor
+    exactly where that byte is. Elsewhere (`wrap` None) it is marked "tma" (KIR change 47):
+    where it may wrap the access's footprint is unknown. The unit computes in bytes from the
+    descriptor's address (the base's data pointer plus `off` elements of `eb` bytes), so it
+    may wrap where the element arithmetic does not: the byte offset is computed too (the
+    offset times eb, marked "tma", divided again), and a negative `off` may put the
+    descriptor's address below 0 (no bound on the data pointer is assumed): a "tma" check
+    that wraps where `off` < 0 (_below_zero)."""
     full = [b for b in box if b > 1] or [1]
     axes = {d: k for k, d in enumerate(d for d, b in enumerate(box) if b > 1)}
 
@@ -1651,12 +1679,14 @@ def _box_footprint(j, box, coords, shape, strides, off) -> dict:
     def node(t, w, **kw):
         return {"t": t, "shape": full, "w": w, **kw}
 
+    tma = {"addr": "tma"} if wrap is None else {"addr": False}
+
     offsets, mask = None, None
     for d, (c, n, st) in enumerate(zip(coords, shape, strides)):
         pos = lift(c) if d not in axes else None
         if d in axes:
             cur = [box[d]]
-            r = {"t": "bin", "shape": [box[d]], "w": 64, "o": "add",
+            r = {"t": "bin", "shape": [box[d]], "w": 64, "o": "add", **tma,
                  "a": {"t": "splat", "shape": [box[d]], "w": 64, "a": j(c)},
                  "b": {"t": "range", "shape": [box[d]], "w": 64, "start": 0, "end": box[d]}}  # fmt: skip
             for ax in range(len(full)):
@@ -1668,13 +1698,52 @@ def _box_footprint(j, box, coords, shape, strides, off) -> dict:
                     cur[ax] = full[ax]
                     r = {"t": "bcast", "shape": list(cur), "w": 64, "a": r, "axis": ax}
             pos = r
-        term = node("bin", 64, o="mul", a=pos, b=lift(st))
+        term = node("bin", 64, o="mul", a=pos, b=lift(st), **tma)
         offsets = (
-            term if offsets is None else node("bin", 64, o="add", a=offsets, b=term)
+            term
+            if offsets is None
+            else node("bin", 64, o="add", a=offsets, b=term, **tma)
         )
         inside = node("bin", 1, o="and", a=node("cmp", 1, o="sge", a=pos, b=node("full", 64, v=0)),
                       b=node("cmp", 1, o="slt", a=pos, b=lift(n)))  # fmt: skip
         mask = inside if mask is None else node("bin", 1, o="and", a=mask, b=inside)
     if not E.is_const(off, 0):
-        offsets = node("bin", 64, o="add", a=lift(off), b=offsets)
+        offsets = node("bin", 64, o="add", a=lift(off), b=offsets, **tma)
+    if wrap is not None and wrap > 1:  # the element of the wrapped byte (docstring)
+        bits = 64 - (wrap.bit_length() - 1)
+        offsets = node(
+            "bin", 64, o="and", a=offsets, b=node("full", 64, v=(1 << bits) - 1)
+        )
+    if wrap is None and eb > 1:  # the byte offset, which the unit computes (docstring)
+        size = node("full", 64, v=eb)
+        offsets = node("bin", 64, o="sdiv", b=size,
+                       a=node("bin", 64, o="mul", a=offsets, b=size, **tma))  # fmt: skip
+    if wrap is None and not E.is_const(
+        off, 0
+    ):  # (adds 0 x the check: evaluated, no value)
+        check = {"t": "splat", "shape": full, "w": 64, "a": _below_zero(j(off))}
+        zero = node("bin", 64, o="mul", a=check, b=node("full", 64, v=0), addr=False)
+        offsets = node("bin", 64, o="add", a=offsets, b=zero, addr=False)
     return {"offsets": offsets, "mask": mask}
+
+
+def _below_zero(off: dict) -> dict:
+    """The KIR Expr of a check whose "tma" nodes wrap where `off` (a KIR Expr) is negative
+    (KIR change 47: the descriptor's address, the data pointer plus `off` elements, may lie
+    below 0, where the unit's sum wraps): (min(off, 0) - (2^63 - 1)) - 1 overflows i64
+    exactly for a negative minimum."""
+
+    def c(v):
+        return {"e": "const", "w": 64, "v": v}
+
+    neg = {"e": "select", "w": 64, "a": off, "b": c(0),
+           "c": {"e": "cmp", "w": 1, "o": "slt", "a": off, "b": c(0)}}  # fmt: skip
+    inner = {
+        "e": "bin",
+        "w": 64,
+        "o": "sub",
+        "a": neg,
+        "b": c((1 << 63) - 1),
+        "addr": "tma",
+    }
+    return {"e": "bin", "w": 64, "o": "sub", "a": inner, "b": c(1), "addr": "tma"}

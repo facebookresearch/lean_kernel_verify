@@ -1097,8 +1097,12 @@ def _cval(node):
 
 def _mark(node) -> None:
     kind = _kind(node)
-    if kind == "trunc" or kind == "bin" and node["o"] in _ADDR_OPS:
-        node["addr"] = True
+    if (
+        kind == "trunc" or kind == "bin" and node["o"] in _ADDR_OPS
+    ) and "addr" not in node:
+        node["addr"] = (
+            True  # (a mark the frontend set stays: a TMA footprint's, tma.py)
+        )
 
 
 def _var_refs(x, out: set) -> None:
