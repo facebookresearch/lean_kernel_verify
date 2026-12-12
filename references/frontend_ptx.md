@@ -1031,7 +1031,16 @@ Coordinates, footprints, transaction bytes, issuing threads, sub-byte formats:
   ISA-undefined for a response that is not canceled, is defined only where is_canceled
   holds: its value is read where the use runs only under that predicate (a uniform If
   arm or guard that implies it, a `selp` that picks it only then), and is data elsewhere
-  (`interp.Conditional`).
+  (`interp.Conditional`). A response ring (TLX `clc_create_context` with several stages,
+  claim k at stage k mod S; or stages laid out apart, as a struct of per-stage areas, each
+  stage's response slot and mbarrier at a stride of its own) holds the k-th try_cancel and
+  the k-th query of each role to stage k mod S (KIR assumes, false on an input where they
+  differ: the role stops there, undecided), and a try_cancel's response slot to its
+  mbarrier's stage (`sync.py` `_ring_site`, `_ring`). The strides come from the sites'
+  offsets (a stage index times a constant: B between response slots, at least 16, and M
+  between mbarriers, at least 8; 16 and 8 in TLX's arrays); S is the run of mbarriers
+  initialized with one count from the ring's first one on at stride M (of one source line
+  where M is 8).
 
 ## Work anchors
 

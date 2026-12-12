@@ -35,6 +35,7 @@ may skip): translated as failing, the wait under an assume naming the peek its f
 before the wait loop, quack's loop entered at two blocks); other uses refused.
 """
 
+import json
 import sys
 import unittest
 from pathlib import Path
@@ -866,6 +867,29 @@ class ClcRing(unittest.TestCase):
         self.assertEqual([t for t in trace if t[0] == "gstore"],
                          [("gstore", "x", [5]), ("gstore", "x", [7]), ("gstore", "x", [9])])  # fmt: skip
 
+    def test_offsets_scaled_in_steps(self):
+        # the stage index scaled in two steps (a mul, then a shl) at every site; or each
+        # response offset twice its mbarrier's (x << 3) * 2, at the try_cancel and the read:
+        # the strides are the products, TLX's 16 and 8
+        two = (CLC_RING.replace("shl.b32 %r51, %r50, 4;", "mul.lo.u32 %r57, %r50, 2;\n    shl.b32 %r51, %r57, 3;")
+               .replace("shl.b32 %r52, %r50, 3;", "mul.lo.u32 %r58, %r50, 2;\n    shl.b32 %r52, %r58, 2;")
+               .replace("shl.b32 %r61, %r60, 4;", "mul.lo.u32 %r59, %r60, 4;\n    shl.b32 %r61, %r59, 2;"))  # fmt: skip
+        twice = (CLC_RING.replace("shl.b32 %r51, %r50, 4;\n    shl.b32 %r52, %r50, 3;",
+                                  "shl.b32 %r52, %r50, 3;\n    mul.lo.u32 %r51, %r52, 2;")
+                 .replace("shl.b32 %r61, %r60, 4;", "shl.b32 %r68, %r60, 3;\n    mul.lo.u32 %r61, %r68, 2;"))  # fmt: skip
+        for body in (two, twice):
+            with self.subTest(two=body is two):
+                f = sync(body)
+                self.assertEqual(f.refusals, [])
+                sched = {(0, 0): 5, (0, 1): 7, (0, 2): 9, (0, 3): -1}
+                trace = evaluate(
+                    f,
+                    {"n": 1},
+                    metadata={"__clc_launched": [1], "__clc_schedule": sched},
+                )
+                self.assertEqual([t for t in trace if t[0] == "gstore"],
+                                 [("gstore", "x", [5]), ("gstore", "x", [7]), ("gstore", "x", [9])])  # fmt: skip
+
     def test_not_a_ring(self):
         # one mbarrier slot initialized: no ring, so the read keeps the one-slot address
         # check, which its own counter's address does not pass
@@ -880,6 +904,88 @@ class ClcRing(unittest.TestCase):
         self.assertIn("CLC response ring smem+16: a try_cancel's response slot is its "
                       "mbarrier's slot", [s["msg"] for r in f.roles for s in statements(r["body"])
                                           if s["op"] == "assume"])  # fmt: skip
+
+
+# CLC_RING with its two stages laid out apart (a struct of stages, as a megakernel's stage
+# areas): stage s has its mbarrier at smem+40 s and its response slot at smem+16+48 s.
+CLC_RING_APART = (
+    CLC_RING.replace("[%r10+8], 1;", "[%r10+40], 1;")
+    .replace("shl.b32 %r51, %r50, 4;", "mul.lo.u32 %r51, %r50, 48;")
+    .replace("shl.b32 %r52, %r50, 3;", "mul.lo.u32 %r52, %r50, 40;")
+    .replace("shl.b32 %r61, %r60, 4;", "mul.lo.u32 %r61, %r60, 48;")
+)
+
+
+class ClcRingApart(unittest.TestCase):
+    """A response ring whose stages lie apart (sync.py _ring_site, _ring): the strides of the
+    response slots and of the mbarriers come from the sites' scaled offsets."""
+
+    def test_ring(self):
+        f = sync(CLC_RING_APART)
+        self.assertEqual(f.refusals, [])
+        self.assertEqual(kir_errors(f), [])
+        sched = {(0, 0): 5, (0, 1): 7, (0, 2): 9, (0, 3): -1}
+        trace = evaluate(
+            f, {"n": 1}, metadata={"__clc_launched": [1], "__clc_schedule": sched}
+        )
+        self.assertEqual([t for t in trace if t[0] == "gstore"],
+                         [("gstore", "x", [5]), ("gstore", "x", [7]), ("gstore", "x", [9])])  # fmt: skip
+
+    def test_not_a_ring(self):
+        why = "from an address no try_cancel writes (response ring: "
+        # the query reads at another stride than the try_cancels write
+        f = sync(
+            CLC_RING_APART.replace(
+                "mul.lo.u32 %r61, %r60, 48;", "mul.lo.u32 %r61, %r60, 32;"
+            )
+        )
+        self.assertIn(
+            why + "the ring sites scale their offsets differently)", refusal(f)
+        )
+        # the second stage's mbarrier is not initialized
+        f = sync(
+            CLC_RING_APART.replace(
+                "    @%p12 mbarrier.init.shared::cta.b64 [%r10+40], 1;\n", ""
+            )
+        )
+        self.assertIn(why + "the ring's mbarrier array has one slot)", refusal(f))
+        # response slots 8 bytes apart overlap
+        f = sync(CLC_RING_APART.replace("48;", "8;"))
+        self.assertIn(
+            why + "the ring's response slots or mbarriers overlap)", refusal(f)
+        )
+        # a stage's response slot over another stage's mbarrier (responses 24 bytes apart:
+        # stage 1's [40, 56) holds its mbarrier [40, 48))
+        f = sync(CLC_RING_APART.replace("48;", "24;"))
+        self.assertIn(
+            why + "the ring's response slots or mbarriers overlap)", refusal(f)
+        )
+
+    def test_pairing_at_64_bits(self):
+        # the pairing assume's products (rest x M, the mbarrier's offset x B) are 64-bit: at
+        # 32 bits, e.g. B = M = 32768, 131072 x 32768 would wrap to 0 x 32768
+        f = sync(CLC_RING_APART)
+        (pair,) = {json.dumps(st["cond"]) for r in f.roles for st in statements(r["body"])
+                   if st["op"] == "assume" and st["msg"].endswith("is its mbarrier's slot")}  # fmt: skip
+        cond = json.loads(pair)
+        self.assertEqual([cond["a"]["w"], cond["b"]["w"], cond["a"]["b"]["v"], cond["b"]["b"]["v"]],
+                         [64, 64, 40, 48])  # fmt: skip
+
+    def test_stage_of_another_mbarrier(self):
+        # the response of stage s with the mbarrier of stage 1 - s: the pairing assume is
+        # false on every input (the role stops there)
+        f = sync(CLC_RING_APART.replace("mul.lo.u32 %r52, %r50, 40;",
+                                        "add.s32 %r57, %r36, 1;\n    and.b32 %r58, %r57, 1;\n"
+                                        "    mul.lo.u32 %r52, %r58, 40;"))  # fmt: skip
+        self.assertEqual(f.refusals, [])
+        pair = [s for r in f.roles for s in statements(r["body"]) if s["op"] == "assume"
+                and s["msg"].endswith("a try_cancel's response slot is its mbarrier's slot")]  # fmt: skip
+        self.assertTrue(pair)
+        sched = {(0, 0): 5, (0, 1): 7, (0, 2): 9, (0, 3): -1}
+        trace = evaluate(
+            f, {"n": 1}, metadata={"__clc_launched": [1], "__clc_schedule": sched}
+        )
+        self.assertNotIn(("gstore", "x", [5]), trace)
 
 
 # TLX's tlx.async_dot without mBarriers: per iteration a compiler barrier at smem+8 is

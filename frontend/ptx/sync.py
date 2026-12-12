@@ -499,9 +499,11 @@ _RESP = 16  # bytes of a CLC response
 @dataclass
 class RingSite:
     """A CLC response ring site (_ring_site): a try_cancel or a queried read at the
-    dynamic offset c + rest of shared symbol `sym`; `slots` is the constant node of its
-    assume that finish() sets to the ring's slot count; `bar` the try_cancel's mbarrier
-    (symbol, offset)."""
+    dynamic offset c + rest of shared symbol `sym`; `slots`, `stride` and `mstride` are the
+    constant nodes of its assumes that finish() sets to the ring's slot count, the bytes
+    between its response slots and those between its mbarriers; `scale` (and `mscale`, the
+    try_cancel's mbarrier offset's) the stride its own offset shows (_scale; None if it does
+    not); `bar` the try_cancel's mbarrier (symbol, offset)."""
 
     kind: str
     sym: str
@@ -512,19 +514,50 @@ class RingSite:
     bar: tuple | None = None
     # the statements the site emitted (dropped without a ring)
     stmts: list = field(default_factory=list)
+    stride: dict = field(default_factory=lambda: _j("const", v=_RESP))
+    mstride: dict = field(default_factory=lambda: _j("const", v=8))
+    # the same at 64 bits, for the pairing assume's products (which 32 bits may wrap)
+    stride64: dict = field(default_factory=lambda: {"e": "const", "w": 64, "v": _RESP})
+    mstride64: dict = field(default_factory=lambda: {"e": "const", "w": 64, "v": 8})
+    scale: int | None = None
+    mscale: int | None = None
+
+
+def _scale(e) -> int | None:
+    """c > 1 if the offset e is x * c, the product of the constants of nested muls by a
+    constant and shls by one around x (address arithmetic scaling a stage index, in one step
+    or several: CuTe's `s * 12144`, TLX's `(s * 2) << 3`), else None (e constant, or no such
+    product: a bare index)."""
+    if E.is_const(e):
+        return None
+    k = 1
+    while e[0] == "bin":
+        if e[2] == "mul" and E.is_const(e[4]) and e[4][2] > 0 and not E.is_const(e[3]):
+            k, e = k * e[4][2], e[3]
+        elif (
+            e[2] == "mul" and E.is_const(e[3]) and e[3][2] > 0 and not E.is_const(e[4])
+        ):
+            k, e = k * e[3][2], e[4]
+        elif e[2] == "shl" and E.is_const(e[4]) and 0 <= e[4][2] < E.width(e):
+            k, e = k << e[4][2], e[3]
+        else:
+            break
+    return k if k > 1 else None
 
 
 def _ring_site(tr: Translator, i, kind: str, address, bar=None) -> None:
     """A try_cancel or a queried response read at a dynamic offset c + rest of its shared
     symbol: a response ring (TLX clc_create_context with several stages: the k-th claim
-    uses slot k % S). The role's k-th try_cancel (counter __clc_tc; one issuing thread,
-    its response slot the one of its mbarrier: rest == 2 x the mbarrier's offset in its
-    array) and its k-th query (__clc_k, before it advances) must use slot k mod S, KIR
-    assumes (false on an input: the role stops there, undecided), so that the k-th query
-    of every role reads the response of the k-th try_cancel, as the schedule model hands
-    it out. S, the slot count of the try_cancels' mbarrier array, is set by finish(),
-    which also checks that the sites form one ring. A constant offset is the one-slot
-    model (finish's address check), no site."""
+    uses slot k % S; or stages laid out apart, each with its response and mbarrier at a
+    stride of its own). The role's k-th try_cancel (counter __clc_tc; one issuing thread,
+    its response slot the one of its mbarrier: rest x M == the mbarrier's offset in its
+    array x B, B the bytes between response slots, 16 in TLX's array, M those between the
+    mbarriers, 8) and its k-th query (__clc_k, before it advances) must use slot k mod S
+    (rest == (k mod S) x B), KIR assumes (false on an input: the role stops there,
+    undecided), so that the k-th query of every role reads the response of the k-th
+    try_cancel, as the schedule model hands it out. S, B and M are set by finish(), which
+    also checks that the sites form one ring. A constant offset is the one-slot model
+    (finish's address check), no site."""
     if address is None or address[1] is None:
         return
     sym, off = address
@@ -536,14 +569,12 @@ def _ring_site(tr: Translator, i, kind: str, address, bar=None) -> None:
     # request k + 1 at slot (k + 1) % 2. Without a ring (a one-slot context, several
     # constants) finish drops it as every site.
     slots = _j("const", v=1)
+    site = RingSite(kind, sym, c, slots, None, i, bar, [], scale=_scale(rest))
     cnt = _j("var", name=CLC_TC if kind == "try_cancel" else CLC_K)
-    want = _j(
-        "bin", o="mul", a=_j("bin", o="urem", a=cnt, b=slots), b=_j("const", v=_RESP)
-    )
+    want = _j("bin", o="mul", a=_j("bin", o="urem", a=cnt, b=slots), b=site.stride)
     cond = {"e": "cmp", "w": 1, "o": "eq", "a": tr.json(E.resize(rest, 32)), "b": want}
     what = "try_cancel" if kind == "try_cancel" else "query"
     msg = f"CLC response ring {sym}+{c}: the role's {what} number k uses slot k mod S"
-    site = RingSite(kind, sym, c, slots, None, i, bar, [])
     tr.clc_ring.append(site)
     assume = {"op": "assume", "cond": cond, "msg": msg, "loc": tr.loc(i)}
     if kind == "read":
@@ -557,8 +588,22 @@ def _ring_site(tr: Translator, i, kind: str, address, bar=None) -> None:
         site.fault = "a try_cancel not issued by one thread at a uniform mbarrier"
         return
     cb, brest = tr.k.mem.split_offset(bar[1])
-    pair = {"e": "cmp", "w": 1, "o": "eq", "a": tr.json(E.resize(rest, 32)),
-            "b": tr.json(E.resize(E.bin("mul", brest, E.const(2, E.width(brest))), 32))}  # fmt: skip
+    site.mscale = _scale(brest)
+
+    # rest x M == brest x B: the response slot and the mbarrier of one stage (at 64 bits:
+    # offsets below 2^32 times strides below 2^32 do not wrap there)
+    def times(x, k):
+        return {
+            "e": "bin",
+            "w": 64,
+            "o": "mul",
+            "a": tr.json(E.resize(x, 64, False)),
+            "b": k,
+        }
+
+    pair = {"e": "cmp", "w": 1, "o": "eq",
+            "a": times(E.resize(rest, 32, False), site.mstride64),
+            "b": times(E.resize(brest, 32, False), site.stride64)}  # fmt: skip
     tr.flush()
     n0 = len(tr.stmts)
     tr._emit_under(uni, assume)
@@ -574,8 +619,12 @@ def _ring(translators: list):
     """(fault, ring sites, the try_cancels' mbarrier (symbol, array constant), slot count):
     the sites must name one ring (symbol and constant), have one role issuing every
     try_cancel at a dynamic offset (none at a constant one), and complete on one mbarrier
-    array whose slot count S is the run of bar_inits of one source line and count from
-    its constant on, stride 8 (TLX alloc_barriers / clc_create_context)."""
+    array whose slot count S is the run of bar_inits of one count from its constant on, at
+    the stride M of the try_cancels' mbarrier offsets: 8 and of one source line (TLX
+    alloc_barriers / clc_create_context), or the stride of stages laid out apart (any lines:
+    such stages are set up apart). The stride B of the response slots is the one every site
+    with a scaled offset shows (16 if none does), at least 16; finish sets B and M into the
+    sites' assumes."""
     sites = [(tr, r) for tr in translators for r in tr.clc_ring]
     cancels = [(tr, r) for tr, r in sites if r.kind == "try_cancel"]
     bad = next((r for _tr, r in sites if r.fault), None)
@@ -594,11 +643,20 @@ def _ring(translators: list):
     if len(mbs) != 1:
         return "the try_cancels complete on several mbarrier arrays", None, None, None
     ((msym, mc),) = mbs
+    scales = {r.scale for _tr, r in sites if r.scale is not None}
+    mscales = {r.mscale for _tr, r in cancels if r.mscale is not None}
+    if len(scales) > 1 or len(mscales) > 1:
+        return "the ring sites scale their offsets differently", None, None, None
+    b = next(iter(scales), _RESP)
+    m = next(iter(mscales), 8)
+    if b < _RESP or m < 8:
+        return "the ring's response slots or mbarriers overlap", None, None, None
     inits = {}
     for tr in translators:
         for u in tr.barriers:
             if u.init is not None and u.sym == msym:
-                inits.setdefault(u.init, (u.key, json_dumps(u.event.get("count"))))
+                key = u.key if m == 8 else ()
+                inits.setdefault(u.init, (key, json_dumps(u.event.get("count"))))
     if mc not in inits:
         return (
             "the ring's mbarrier array has no bar_init at its constant",
@@ -607,10 +665,18 @@ def _ring(translators: list):
             None,
         )
     n = 1
-    while inits.get(mc + 8 * n) == inits[mc]:
+    while inits.get(mc + m * n) == inits[mc]:
         n += 1
     if n < 2:
         return "the ring's mbarrier array has one slot", None, None, None
+    # (one symbol) no stage's response slot meets a stage's mbarrier
+    ((sym, c),) = {(r.sym, r.c) for _tr, r in sites}
+    if sym == msym and any(c + s * b < mc + t * m + 8 and mc + t * m < c + s * b + _RESP
+                           for s in range(n) for t in range(n)):  # fmt: skip
+        return "the ring's response slots or mbarriers overlap", None, None, None
+    for _tr, r in sites:
+        r.stride["v"], r.stride64["v"] = b, b
+        r.mstride["v"], r.mstride64["v"] = m, m
     return None, sites, (msym, mc), n
 
 

@@ -1265,3 +1265,8 @@ First public release.
   GB300 (sm_103a) and a GB200 (sm_100a); `tma.ISSUE_ONLY` names the targets of a compiler
   measured on some targets only (none now) (`tests/ptx/test_tma.py`
   `test_unvalidated_target_refused`).
+- PTX translation: a CLC response ring whose stages lie apart (a struct of per-stage areas:
+  each stage's response slot and mbarrier at a stride of its own, not TLX's contiguous
+  arrays): the strides come from the sites' scaled offsets, the slot count from the
+  mbarriers initialized at that stride; it was refused ("the ring's mbarrier array has one
+  slot") (`tests/ptx/test_sync.py` `ClcRingApart`).
