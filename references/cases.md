@@ -24,7 +24,9 @@ embeds PTX `frontend_rawptx.md`, "Writing a case" (a TLX/Triton case with `"fron
    case names the DSL release its sources target in `dsl` (4.4.2, the default, or 4.6.1).
 2. **Inputs** (which ones: "Choose the inputs" below): only shapes, dtypes and integer
    metadata matter; data tensors are zeros. TLX/Triton arguments are `{"dtype","shape"}`,
-   `{"dtype","values"}` or `{"ref"}`, and `setup` steps call real host helpers. CuTe
+   `{"dtype","values"}` (either with `"storage_offset": k` for a tensor whose data
+   pointer is k elements past an aligned allocation: a misaligned tensor) or `{"ref"}`,
+   and `setup` steps call real host helpers. CuTe
    inputs are the fields the builder reads. Say what each input exercises (`why`, or the
    case `description`).
 3. **Annotations** are the only per-kernel input. They name values; they never model

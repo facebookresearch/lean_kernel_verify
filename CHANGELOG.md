@@ -1064,3 +1064,7 @@ First public release.
   (`CUTE_DSL_ARCH`), recorded in dump.json and the KIR's `target`; it was refused
   (`tests/cute/test_frontend.py` `test_target_selects_the_dsl_architecture`,
   `tests/e2e/test_e2e.py` `test_cute_cases_compile_for_the_target`).
+- TLX/Triton cases: a tensor argument may carry `"storage_offset": k`, a contiguous view k
+  elements into a longer storage, whose data pointer is misaligned (a caller's slice), so the
+  host's alignment checks and Triton's `tt.divisibility` specialization take that path
+  (`tests/ttgir/test_translate.py` `CaseArgsTest`).

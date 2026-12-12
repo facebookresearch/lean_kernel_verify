@@ -120,7 +120,12 @@ the patches below do not answer, an error of Triton or of the frontend.
 * Arguments: JSON scalars pass through; `{"dtype", "shape"}` is a zero-filled CPU tensor,
   `{"dtype", "values"}` a tensor with those values, each standing for a tensor on CUDA
   device 0 (its placement queries answer cuda:0, patch 3) or, with `"device": "cpu"`, for
-  a host tensor; `{"ref": name}` a value bound by a setup step. Tensor *values* only matter for integer metadata; floating-point data is
+  a host tensor; with `"storage_offset": k` (elements) either is a contiguous view k
+  elements into a storage k elements longer, so that its data pointer is misaligned by k
+  elements from the (16-byte aligned) allocation, as a caller's slice is: the host's
+  alignment checks and Triton's `tt.divisibility` specialization then take the path such
+  a tensor takes (the storage's other elements are zeros, outside the tensor);
+  `{"ref": name}` a value bound by a setup step. Tensor *values* only matter for integer metadata; floating-point data is
   never read by the analysis.
 * `setup` steps run real host helpers (e.g. tile-table precomputation) before the entry
   point; `call` is an attribute of the kernel module or a dotted path into the export.

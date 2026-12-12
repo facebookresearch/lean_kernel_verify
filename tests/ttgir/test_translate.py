@@ -1370,6 +1370,29 @@ class EvaluateTest(unittest.TestCase):
             K.evaluate(K.bin_("sdiv", c32(1), K.var("z", 32), 32), {"z": 0})
 
 
+class CaseArgsTest(unittest.TestCase):
+    def test_storage_offset_makes_a_misaligned_view(self):
+        # a tensor k elements into its storage: its data pointer is k elements past the
+        # aligned allocation (a caller's slice), its values those given
+        x = case_args.build_arg(
+            {"dtype": "bfloat16", "shape": [2, 3], "storage_offset": 1}, {}
+        )
+        self.assertEqual((x.shape, x.stride(), x.storage_offset()), ((2, 3), (3, 1), 1))
+        self.assertTrue(x.is_contiguous())
+        self.assertEqual(x.data_ptr() - x.untyped_storage().data_ptr(), 2)
+        self.assertEqual(x.untyped_storage().data_ptr() % 16, 0)
+        v = case_args.build_arg({"dtype": "int32", "values": [5, 6, 7], "storage_offset": 3,
+                                 "device": "cpu"}, {})  # fmt: skip
+        self.assertEqual(
+            (v.tolist(), v.storage_offset(), v.data_ptr() % 16), ([5, 6, 7], 3, 12)
+        )
+        for off in (-1, 1.5, True):
+            with self.subTest(off=off), self.assertRaises(ValueError):
+                case_args.build_arg(
+                    {"dtype": "int32", "shape": [2], "storage_offset": off}, {}
+                )
+
+
 class PlacementTest(unittest.TestCase):
     """Placement queries of tensors that stand for CUDA tensors (gpu_free.CudaOnCpu)."""
 
