@@ -46,7 +46,7 @@ EVENTS = {
     "bar_init": [("bar", "str"), ("idx", "expr"), ("count", "expr")],
     "inval": [("bar", "str"), ("idx", "expr")],
     "arrive": [("bar", "str"), ("idx", "expr"), ("n", "nat", 1), ("per_warp", "bool", False),
-               ("cta", "oexpr"), ("every", "bool", False)],
+               ("cta", "oexpr"), ("every", "bool", False), ("who", "who")],
     "commit_arrive": [("bar", "str"), ("idx", "expr"), ("cta_mask", "oexpr")],
     "expect_tx": [("bar", "str"), ("idx", "expr"), ("bytes", "expr"), ("cta", "oexpr")],
     "wait": [("bar", "str"), ("idx", "expr"), ("parity", "expr"), ("cta", "oexpr")],
@@ -284,6 +284,8 @@ def _compound(d: Data, kind: str, s: dict, key: str):
             (s["cta"], s["bar"], s["idx"]) if key in s else None,
             lambda x: (d.expr(x[0]), d.string(x[1]), d.expr(x[2])),
         )
+    elif kind == "who":  # Option (warp, lane): its issuing thread (KIR change 46)
+        d.opt(s.get(key), lambda w: (d.expr(w["warp"]), d.expr(w["lane"])))
     elif kind == "ctrcmp":  # KV.CtrCmp (KIR change 35)
         d.nat(CTR_CMPS[s[key]])
     elif kind == "gvar":  # Option (var, w): present with the KIR's `var`

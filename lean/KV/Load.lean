@@ -259,7 +259,7 @@ def event (t : Tables) : P Event := do
   match ← nat with
   | 0 => return .bar_init (← s) (← e) (← e) (← s)
   | 1 => return .inval (← s) (← e) (← s)
-  | 2 => return .arrive (← s) (← e) (← nat) (← bool) (← oe) (← bool) (← s)
+  | 2 => return .arrive (← s) (← e) (← nat) (← bool) (← oe) (← bool) (← opt (do return (← e, ← e))) (← s)
   | 3 => return .commit_arrive (← s) (← e) (← oe) (← s)
   | 4 => return .expect_tx (← s) (← e) (← e) (← oe) (← s)
   | 5 => return .wait (← s) (← e) (← e) (← oe) (← s)

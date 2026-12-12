@@ -34,7 +34,9 @@ a CuTe DSL store
 epilogue whose named barrier's count changes per phase in a fixed pattern
 (`epilogue`,
 `epilogue_idle`) and a handoff where every thread of the storing role arrives
-(`every_lane`, `every_lane_mixed`; `every_lane_flag`: that arrive's KIR `every`, change 39).
+(`every_lane`, `every_lane_mixed`; `every_lane_flag`: that arrive's KIR `every`, change 39);
+an arrive naming the store's issuing thread (`issuer_release`, KIR change 46), another lane
+or not exactly the issuer (`issuer_release_other_lane`, `issuer_release_elected`).
 """
 
 import sys
@@ -416,6 +418,34 @@ def every_lane(name="every_lane", tpi=32, per_warp=False, every=False):
     return kernel(
         name, roles, inputs, ("MODE", "T"), barriers=(("full", 32), ("empty", 64))
     )
+
+
+def issuer_release(name="issuer_release", who_lane=0, store_lane=0, early=False):
+    """A handoff through the store's one issuing thread (KIR change 46): role `st` (warp 0,
+    `threads_per_issue` 1) per tile waits `full`, then lane 0 alone TMA-stores the 2048-byte
+    buffer, commits, waits `.read` and arrives once on `empty` (count 1), that arrive naming
+    its issuer (`who`); role `wr` (warp 1) per tile waits `empty` (producer parity), every
+    lane writes its 64 bytes and arrives on `full` (count 32). wr's wait for phase k needs
+    st's k-th arrive: lane 0 issued it, so had passed its wait_group, and the store completed
+    before wr's next write (`StoreReuse.Hb.thr`): PASS. `issuer_release_other_lane`: the
+    arrive names lane 1, another thread than the store's issuer, which says nothing of the
+    store; `issuer_release_elected`: the store is the elected lane's, the arrive lane 0's (not
+    exactly the same thread): undecided (the lockstep reading orders them).
+    `issuer_release_early`: lane 0 arrives before it stores (store, commit and wait after the
+    arrive): the credited arrive shows that lane 0 passed what precedes it, not the store,
+    which may still read the buffer when wr rewrites it: FAIL."""
+    f = f"{name}.py"
+    i = var("i")
+    rel = arrive("empty", f"{f}:15")
+    rel["who"] = {"warp": c(0), "lane": c(who_lane)}
+    body = [wait("full", b("and", i, c(1)), f"{f}:11"), store(c(0), 2048, f"{f}:12", lane=store_lane),
+            commit(f"{f}:13"), bwait(0, True, f"{f}:14"), rel]  # fmt: skip
+    if early:
+        body = [body[0], rel] + body[1:4]
+    roles = [dict(role("st", 1, [for_("i", c(0), var("T"), body, f"{f}:10")]), threads_per_issue=1),
+             _lane_writes(f, (0,))]  # fmt: skip
+    inputs = [inp("two_tiles", T=2), inp("three_tiles", T=3)]
+    return kernel(name, roles, inputs, ("T",), barriers=(("full", 32), ("empty", 1)))
 
 
 def every_lane_mixed():
@@ -961,7 +991,10 @@ def fixtures():
     ks = (staging(), staging_wide(), epilogue(), epilogue_idle(), every_lane(),
           every_lane("every_lane_tpi1", tpi=1), every_lane("every_lane_per_warp", per_warp=True),
           every_lane("every_lane_flag", tpi=1, every=True),
-          every_lane_mixed(),
+          every_lane_mixed(), issuer_release(),
+          issuer_release("issuer_release_other_lane", who_lane=1),
+          issuer_release("issuer_release_elected", store_lane=None),
+          issuer_release("issuer_release_early", early=True),
           tmap_rebuild(), handoff(), same_thread(), warp_syncs(), landing(), lander_handoff(),
           pair_chain(),
           blocked(), blocked_cross(), cluster_remote(), assume_stop(), misses(),

@@ -226,7 +226,7 @@ STMT_OPTIONAL = {"let": {"lazy"}}
 EVENT_FIELDS = {
     "bar_init": ({"bar", "idx", "count"}, set()),
     "inval": ({"bar", "idx"}, set()),
-    "arrive": ({"bar", "idx"}, {"n", "per_warp", "cta", "every"}),
+    "arrive": ({"bar", "idx"}, {"n", "per_warp", "cta", "every", "who"}),
     "commit_arrive": ({"bar", "idx"}, {"cta_mask"}),
     "expect_tx": ({"bar", "idx", "bytes"}, {"cta"}),
     "wait": ({"bar", "idx", "parity"}, {"cta"}),
@@ -381,6 +381,7 @@ class _Checker:
         self.p1_2_events = 0  # P1-2 events seen
         self.p1_3_marks = []  # (path, what): P1-3 events and fields (change 24) seen
         self.p1_2_fields = []  # paths of arrives' `every` (changes 24, 39): P1-2 or P1-3
+        self.p1_2_who = []  # paths of arrives' `who` (change 46): P1-2 or P1-3
         self.named_bars = 0  # named_bar events seen
         self.role_warps = None  # warps of the role being checked
         self.role_tpi = None  # threads_per_issue of the role being checked
@@ -796,7 +797,7 @@ class _Checker:
                 self.expr_w(f"{path}.{f}", s[f], scope)
         self._check_cluster_fields(path, ev, s, scope)
         if ev == "arrive":
-            self._arrive_fields(path, s)
+            self._arrive_fields(path, s, scope)
         if ev in WRITE_EVENTS:
             name = s.get("desc", s.get("tensor"))
             t = self.tensors.get(name) if isinstance(name, str) else None
@@ -865,8 +866,10 @@ class _Checker:
             else:
                 self.err(f"{path}.fields", "expected a non-empty object of Exprs")
 
-    def _arrive_fields(self, path: str, s: dict) -> None:
-        """An arrive's optional `n`, `per_warp` and `every` (P1-2 and P1-3, changes 24, 39); in a role of
+    def _arrive_fields(self, path: str, s: dict, scope: dict) -> None:
+        """An arrive's optional `n`, `per_warp`, `every` (P1-2 and P1-3, changes 24, 39) and
+        `who` (P1-2 and P1-3, change 46: {warp, lane} w=32 Exprs, the one thread issuing it; not
+        with `per_warp`); in a role of
         several warps, an arrive whose arrivals per issue are fewer than the role's warps
         (few_arrivals)."""
         if "n" in s:
@@ -876,11 +879,31 @@ class _Checker:
         if "every" in s:
             self.bool_field(f"{path}.every", s["every"])
             self.p1_2_fields.append(f"{path}.every")
+        if "who" in s:
+            self._arrive_who(f"{path}.who", s, scope)
         if is_int(self.role_warps) and self.role_warps > 1:
             n, per = s.get("n", 1), s.get("per_warp", False)
             mult = self.role_warps if per is True else self.role_tpi
             if is_int(n) and is_int(mult) and n * mult < self.role_warps:
                 self.few_arrivals.append((path, n * mult, self.role_warps))
+
+    def _arrive_who(self, path: str, s: dict, scope: dict) -> None:
+        """An arrive's `who` (change 46)."""
+        w = s["who"]
+        self.p1_2_who.append(path)
+        if not isinstance(w, dict) or set(w) != {"warp", "lane"}:
+            self.err(
+                path, "expected an object with exactly 'warp' and 'lane' (w=32 Exprs)"
+            )
+            return
+        for k in ("warp", "lane"):
+            wd = self.expr(f"{path}.{k}", w[k], scope)
+            if wd is not None and wd != 32:
+                self.err(f"{path}.{k}", f"expected a w=32 Expr, got w={wd}")
+        if s.get("per_warp") is True:
+            self.err(
+                path, "an arrive with 'who' (one issuing thread) cannot be 'per_warp'"
+            )
 
     def handoff_event(self, path, ev, s, scope):
         """handoff_put / handoff_get (kir.md, change 17; `index`, a ring's element: change
@@ -1210,6 +1233,11 @@ class _Checker:
                 self.err(
                     path,
                     "an arrive's every in a KIR whose 'p1' names neither P1-2 nor P1-3",
+                )
+            for path in self.p1_2_who:
+                self.err(
+                    path,
+                    "an arrive's who in a KIR whose 'p1' names neither P1-2 nor P1-3",
                 )
         if "P1-3" not in specs:
             for path, what in self.p1_3_marks:

@@ -128,8 +128,10 @@ inductive Event where
   | inval (bar : String) (idx : Expr) (loc : Loc)
   /-- `every` (KIR change 24, P1-3 only): when its arrivals happen, every thread of the role
   passed the role's events before it (every thread issues it, or one lane of each warp right
-  after a warp sync of the role). -/
-  | arrive (bar : String) (idx : Expr) (n : Nat) (per_warp : Bool) (cta : Option Expr) (every : Bool) (loc : Loc)
+  after a warp sync of the role). `who` (KIR change 46, P1-2): the one thread, (warp, lane),
+  that issues each arrival of the event. -/
+  | arrive (bar : String) (idx : Expr) (n : Nat) (per_warp : Bool) (cta : Option Expr) (every : Bool)
+      (who : Option (Expr × Expr)) (loc : Loc)
   /-- The completion of the role's prior async MMAs arrives once on the slot of every CTA in
   `cta_mask` (tcgen05.commit, multicast with a mask). -/
   | commit_arrive (bar : String) (idx : Expr) (cta_mask : Option Expr) (loc : Loc)

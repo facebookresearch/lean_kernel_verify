@@ -41,6 +41,14 @@ every_lane_per_warp every_thread_3         UNDECIDED
 every_lane_flag every_thread_2             PASS
 every_lane_flag every_thread_3             PASS
 every_lane_flag slack_2                    UNDECIDED
+issuer_release three_tiles                 PASS
+issuer_release two_tiles                   PASS
+issuer_release_early three_tiles           FAIL
+issuer_release_early two_tiles             FAIL
+issuer_release_elected three_tiles         UNDECIDED
+issuer_release_elected two_tiles           UNDECIDED
+issuer_release_other_lane three_tiles      UNDECIDED
+issuer_release_other_lane two_tiles        UNDECIDED
 every_lane_mixed every_thread_2            UNDECIDED
 every_lane_mixed every_thread_3            UNDECIDED
 tmap_rebuild    unfixed_1                  PASS

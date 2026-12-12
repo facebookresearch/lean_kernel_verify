@@ -44,7 +44,12 @@ role that may precede the wait's return (`may`, the
 arrivals of its events before `returnCuts`' cut, from which every event surely follows the
 return: no slack): then all of those arrivals happened, each event's from every thread, so
 every thread issued the last of those events and passed what precedes it in its program order.
-Otherwise the KIR does not say which threads issued the arrivals. Landings carry order: on a
+Otherwise the KIR does not say which threads issued the arrivals, unless the arrive event
+names its one issuing thread (KIR change 46, `who`, its lane exact): then that thread issued
+it and passed what precedes it in its program order (`Hb.thr`). A store that thread issued
+and whose completing wait precedes the arrive completed before that arrive, so before the
+credited wait returned (`completesBefore`; an arrive by another lane, or by an elected one,
+says nothing of the store's issuer). Landings carry order: on a
 slot whose lander attribution is proven (`SlotLedger.landersProven`: Ledger.lean "Landers",
 "Landers across rounds"; each landing of a lander lands in the phase it is put in,
 `landingPhase`), phase k completed only after every landing put in phases 1..k landed, so a
@@ -181,11 +186,27 @@ def whoName (w : Who) : String :=
   | none => s!"the elected lane of warp {w.warp}"
 
 /-- Per role, the trace prefixes that surely happened before a point: in some thread of the
-role (`done`), in every thread (`all`). -/
+role (`done`), in every thread (`all`); and (role, thread, prefix): the prefix that one
+thread of the role surely passed (`thr`, KIR change 46: an arrive it alone issues, credited). -/
 structure Hb where
   done : Array Nat
   all : Array Nat
+  thr : List (Nat × Who × Nat) := []
   deriving Inhabited
+
+/-- `t` with thread `w` of role `r` past prefix `p`. -/
+def raiseThr (t : List (Nat × Who × Nat)) (r : Nat) (w : Who) (p : Nat) : List (Nat × Who × Nat) :=
+  if t.any fun (r', w', p') => r' == r && w' == w && p' ≥ p then t
+  else (r, w, p) :: t.filter fun (r', w', _) => !(r' == r && w' == w)
+
+/-- Thread `w` (its lane exact) of role `r` surely passed position `p` in `h`. -/
+def Hb.passed (h : Hb) (r : Nat) (w : Who) (p : Nat) : Bool :=
+  w.lane.isSome && h.thr.any fun (r', w', p') => r' == r && w' == w && p' > p
+
+/-- The one issuing thread of the arrive at position `p` of role `r` (KIR change 46), if the
+KIR names it. -/
+def whoAt (croles : Array RoleTrace) (r p : Nat) : Option Who :=
+  (croles[r]?.bind (·.events[p]?)).bind (·.who)
 
 /-- The happens-before view of a cluster that P1-2 and P1-3 (ProxyFence.lean) share: its roles,
 P1 ledger, named barriers and the closures before every point of the roles they ask for. -/
@@ -278,13 +299,15 @@ def landsCover (L : SlotLedger) (rs : RoleSlot) (k : Int) : Nat :=
 
 /-- Grow `h` to a fixpoint over the waits inside its `done` prefixes (module doc; `everyAt r p`:
 every thread of role `r` issues its arrive at trace position `p`; P1-2: `Ctx.every`, role by role;
-`proven`: per ledger slot, `SlotLedger.landersProven`). -/
+`proven`: per ledger slot, `SlotLedger.landersProven`; `whoAt r p`: the one thread that issues it, KIR change 46). -/
 def saturate (named : Array NamedSlot) (exact : Array Bool) (ledger : Array SlotLedger) (everyAt : Nat → Nat → Bool)
-    (proven : Array Bool) (waits : Array (Array PWait)) (lockstep : Bool) (h : Hb) (applied : Array Nat) :
+    (proven : Array Bool) (whoAt : Nat → Nat → Option Who) (waits : Array (Array PWait)) (lockstep : Bool) (h : Hb)
+    (applied : Array Nat) :
     Hb × Array Nat :=
   saturateWith (·.done) (fun h (_, isNamed, s, k, may) => Id.run do
     let mut done := h.done
     let mut all := h.all
+    let mut thr := h.thr
     if isNamed then
       let ns := named[s]!
       if exact[s]! then
@@ -305,6 +328,11 @@ def saturate (named : Array NamedSlot) (exact : Array Bool) (ledger : Array Slot
         let m := if lockstep then max m (l.lockNeeds j k) else m
         let (one, _) := creditArrivals rs.arrivals 1 (fun _ => 1) m
         done := done.modify rs.role (max · one)
+        -- the arrive event at `one - 1` holds a needed arrival: if one thread alone issues it,
+        -- that thread passed what precedes it (module doc)
+        if one > 0 then
+          if let some w := whoAt rs.role (one - 1) then
+            thr := raiseThr thr rs.role w one
         -- with no slack (module doc): every thread of the role issued the arrivals up to `one`
         -- (the arrive event at `one - 1` holds the last of them)
         if lockstep || (everyAt rs.role (one - 1) && may.size == l.roles.size && may[j]! ≤ m) then
@@ -324,15 +352,16 @@ def saturate (named : Array NamedSlot) (exact : Array Bool) (ledger : Array Slot
           if q > 0 then
             done := done.modify rs.role (max · q)
             all := all.modify rs.role (max · q)
-    return { done, all }) waits h applied
+    return { done, all, thr }) waits h applied
 
 /-- Per role in `wanted`, the closures before a point of the role after k of its waits,
 k = 0 .. its waits (incrementally: each starts from the one before; `closuresWith`). -/
 def closures (named : Array NamedSlot) (exact : Array Bool) (ledger : Array SlotLedger) (everyAt : Nat → Nat → Bool)
-    (proven : Array Bool) (waits : Array (Array PWait)) (lockstep : Bool) (wanted : Array Bool) : Array (Array Hb) :=
+    (proven : Array Bool) (whoAt : Nat → Nat → Option Who) (waits : Array (Array PWait)) (lockstep : Bool)
+    (wanted : Array Bool) : Array (Array Hb) :=
   closuresWith { done := Array.replicate waits.size 0, all := Array.replicate waits.size 0 }
     (fun h r p applied =>
-      saturate named exact ledger everyAt proven waits lockstep { h with done := h.done.modify r (max · p) } applied)
+      saturate named exact ledger everyAt proven whoAt waits lockstep { h with done := h.done.modify r (max · p) } applied)
     waits wanted
 
 /-- The closure before position `q` of role `r`: after the role's waits before `q`. -/
@@ -382,7 +411,7 @@ def accessesOf (croles : Array RoleTrace) (nr : Nat) : Array Store × Array Writ
 mutual
 /-- Some `arrive` of the statement (in any branch or loop body) is `per_warp`. -/
 def Stmt.perWarpArrive : Stmt → Bool
-  | .event (.arrive _ _ _ perWarp _ _ _) => perWarp
+  | .event (.arrive _ _ _ perWarp _ _ _ _) => perWarp
   | .«for» _ _ _ _ body _ => perWarpArrives body
   | .«while» _ body _ _ => perWarpArrives body
   | .«if» _ t e _ => perWarpArrives t || perWarpArrives e
@@ -464,9 +493,10 @@ def Core.build (cl : ClusterTrace) (croles : Array RoleTrace) (L : Array SlotLed
   let proven := L.map (·.landersProven)
   { pid := cl.cid, roles := croles, ledger := L, named, exact, waits, ws := WaitsBySlot.of mbar, ix := L.map (·.txIndex),
     proven, sizes, wsyncs, blocked := blockedWaits L, firstBlocked := firstBlockedOf L sizes,
-    sound := closures named' exact' L everyAt proven waits false wanted,
+    sound := closures named' exact' L everyAt proven (whoAt croles) waits false wanted,
     lock := Thunk.mk fun _ =>
-      closures named' exact' L everyAt proven (mergedWaits L sizes nwaits (waitBounds L n (·.lockPhase))) true wanted }
+      closures named' exact' L everyAt proven (whoAt croles) (mergedWaits L sizes nwaits (waitBounds L n (·.lockPhase))) true
+        wanted }
 
 /-- The P1-2 view of cluster `cl` with its P1 ledger `L` (`kroles`: the kernel's roles). -/
 def build (cl : ClusterTrace) (L : Array SlotLedger) (kroles : Array Role) (ctaThreads : Option Nat) : Ctx :=
@@ -522,11 +552,12 @@ def Core.warpSyncBetween (C : Core) (r lo hi : Nat) : Bool :=
 def Ctx.warpSyncBetween (C : Ctx) (r lo hi : Nat) : Bool := C.toCore.warpSyncBetween r lo hi
 
 /-- `s` completes before `x`: its completing wait happened in every thread executing `x`
-(`bx`: the closure before `x`; `sm`: `same s x`), or `x` runs in the issuer's warp after a warp
-sync that follows the wait (module doc, "Warp syncs"). -/
+(`bx`: the closure before `x`; `sm`: `same s x`), or in its issuer, which passed an arrive after
+it (`Hb.passed`, KIR change 46), or `x` runs in the issuer's warp after a warp sync that follows
+the wait (module doc, "Warp syncs"). -/
 def completesBefore (C : Ctx) (bx : Hb) (sm : Same) (s : Store) (x : Write) : Bool :=
-  s.done < C.sizes[s.role]! && (bx.all[s.role]! > s.done || (sm == .sure && s.done < x.pos) ||
-    (sm != .no && C.warpSyncBetween s.role s.done x.pos))
+  s.done < C.sizes[s.role]! && (bx.all[s.role]! > s.done || bx.passed s.role s.who s.done ||
+    (sm == .sure && s.done < x.pos) || (sm != .no && C.warpSyncBetween s.role s.done x.pos))
 
 /-- `x` is issued before `s` (`bs`: the closure before `s`; `sm`: `same s x`), counting the
 issuer's own program order as `Same` allows, and a warp sync of the issuer's warp between

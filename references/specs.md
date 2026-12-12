@@ -1084,7 +1084,11 @@ every event surely follows the return, the cuts also using the bytes a phase nee
 `Ledger.lean` "Bytes carry order": no slack; also on a slot the role arrives on
 alone): then all of those arrivals happened, each event's from every thread, so every
 thread issued the last of them and passed what precedes it, its own `wait_group`
-included. Otherwise the KIR does not say which threads issued the arrivals. A named
+included. Otherwise the KIR does not say which threads issued the arrivals, unless the
+arrive event names its one issuing thread (kir.md change 46, `who`): then that thread
+passed what precedes the arrive in its program order (`StoreReuse.Hb.thr`), and a bulk
+store it issued (the same lane, not the elected lane) whose completing wait precedes the
+arrive completed before the wait returned (`completesBefore`). A named
 barrier is exact if every participant uses bar.sync with one count and their threads
 sum to it, or its count is the CTA's thread count (`cta_threads`: every thread takes
 part, idle warps without a role included), or if its count changes per phase in a

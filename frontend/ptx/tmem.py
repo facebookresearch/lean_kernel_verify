@@ -628,13 +628,21 @@ class P1:
         arrive of every thread into one per warp so). The `let`s bind its fields (e.g. the
         CTA rank of a remote arrive) and are no events: nothing runs between the warp sync
         and the arrive. Else it is `every` when its issuers are every thread busy since the
-        role's last rendezvous (module doc), its lanes fixed (no elect.sync)."""
+        role's last rendezvous (module doc), its lanes fixed (no elect.sync).
+        An arrive of one thread, its lane fixed (no elect.sync), names it (`who`, kir.md
+        change 46: P1-2 then knows that thread passed what precedes it)."""
         if (
             not {"P1-2", "P1-3"} & set(self.specs)
             or stmt["ev"] != "arrive"
             or act is None
         ):
             return
+        if len(act) == 1 and not interp._has_elect(var) and not stmt.get("per_warp"):
+            w, lane = tr.threads()[act[0]]
+            stmt["who"] = {
+                "warp": tr.json(E.const(w, 32)),
+                "lane": tr.json(E.const(lane, 32)),
+            }
         if len(act) == 32 * tr.nw:
             stmt["every"] = True
             return

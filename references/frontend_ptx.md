@@ -1467,7 +1467,10 @@ or, with fixed lanes, when its issuers include every thread that issued an instr
 may be or order a P1-2 or P1-3 event since the role's last rendezvous ("Partial waits"; the
 other threads passed all their events at it). Inside a loop that counts the whole loop body,
 whose instructions after the arrive run before it in the next iteration.
-P1-3 then takes the arrive as one every thread of its role passed.
+P1-3 then takes the arrive as one every thread of its role passed. An arrive that one thread
+issues under a mask with no `elect.sync` names it (`who`, `kir.md` change 46): P1-2 then
+takes a store of that thread whose completing wait precedes the arrive as complete once a
+wait needs that arrive.
 
 Pruning. An `smem_read` that cannot meet an async-proxy landing of its symbol is dropped (a
 read conflicts only with a write; a bulk store's source read is a read); a generic write is

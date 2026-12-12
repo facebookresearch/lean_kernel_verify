@@ -499,6 +499,16 @@ follow items 1 to 3, 6 and 8.
     role the P1 KIR gives per thread (`threads_per_issue` 1, `n` 32 per warp). The PTX
     translation now also emits it in a KIR that names P1-2 but not P1-3. A KIR without it
     is decided as before.
+46. **An arrive's issuing thread.** An `arrive` may carry `who` (`{warp, lane}`, w=32
+    Exprs) in a KIR whose `p1` names P1-2 or P1-3: one thread, lane `lane` of warp `warp` of
+    its CTA, issues each arrival of the event (not with `per_warp`). P1-2 reads it
+    (`StoreReuse.Hb.thr`): when a returned wait needs an arrival of that event, that thread
+    issued it and passed what precedes it in its program order. A bulk store that thread
+    issued (its `lane` equal, not the elected lane) and whose completing wait precedes the
+    arrive completed before the wait returned. E.g. a producer loop run by lane 0 alone
+    that releases its staging buffer by an arrive after its `wait_group.read`. P1-3 ignores
+    it. The PTX translation emits it for an arrive one thread issues under a mask with no
+    `elect.sync`. A KIR without it is decided as before.
 
 32. **Handoff reads at the most recent recorded wait, shown by the barrier ledgers.** A
     `handoff_get` (change 17) reads the value recorded at the putters' k-th `arrive` on s for
@@ -780,7 +790,7 @@ Tagged by `"ev"`; all carry `loc`.
 | ------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `inval`                        | `bar`, `idx` (change 26: `mbarrier.inval` of the issuing CTA's slot, once per role: its lifetime ends; a `bar_init` of the role after it starts the next, change 33) |
 | `bar_init`                     | `bar`, `idx`, `count`                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
-| `arrive`                       | `bar`, `idx`, `n` (arrivals per issuing thread, default 1), `per_warp` (default false), `cta` (optional w=32 Expr: the slot's CTA, by rank; a remote arrive), `every` (optional bool, P1-2 and P1-3, changes 24 and 39: when its arrivals happen every thread of the role passed the role's events before it) |
+| `arrive`                       | `bar`, `idx`, `n` (arrivals per issuing thread, default 1), `per_warp` (default false), `cta` (optional w=32 Expr: the slot's CTA, by rank; a remote arrive), `every` (optional bool, P1-2 and P1-3, changes 24 and 39: when its arrivals happen every thread of the role passed the role's events before it), `who` (optional `{warp, lane}` w=32 Exprs, P1-2 and P1-3, change 46: the one thread issuing each of its arrivals) |
 | `commit_arrive`                | `bar`, `idx` (completion of the issuing role's prior async MMAs arrives once, asynchronously: some time after the event), `cta_mask` (optional w=32 Expr: arrives once on the slot of every CTA in the mask, bit r = rank r)                                                                                                                                                                                                                                                       |
 | `expect_tx`                    | `bar`, `idx`, `bytes` (raises the expected transaction bytes; a negative count is an evaluation error; not an arrival: `mbarrier.arrive.expect_tx` is `expect_tx` then `arrive`, in the role that arrives for that phase), `cta` (optional)                                                                                                                                                                                                                                       |
 | `wait`                         | `bar`, `idx`, `parity`, `cta` (optional: the frontend-made cluster barrier)                                                                                                                                                                                                                                                                                                                                                                                                       |

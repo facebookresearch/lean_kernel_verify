@@ -249,6 +249,11 @@ def opt_expr(e):
     return "none" if e is None else f"(some {expr(e)})"
 
 
+def opt_who(w):
+    """An arrive's `who` (KIR change 46): `none` or `(some (<warp>, <lane>))`."""
+    return "none" if w is None else f"(some ({expr(w['warp'])}, {expr(w['lane'])}))"
+
+
 def byte_runs(runs):
     """A bulk store's `misses` (KIR change 19) as a Lean list of KV.ByteRun."""
     return llist(
@@ -295,6 +300,7 @@ def event(s):
             lbool(s.get("per_warp", False)),
             opt_expr(s.get("cta")),
             lbool(s.get("every", False)),
+            opt_who(s.get("who")),
             loc,
         )
     if ev == "commit_arrive":

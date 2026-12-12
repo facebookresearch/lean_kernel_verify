@@ -1171,7 +1171,35 @@ P1_MUTATIONS = [
 ]
 
 
+def who_arrive(k):  # issuer_release: st's arrive naming its issuer (KIR change 46)
+    return first(k, "arrive", "who")
+
+
 P1_2_MUTATIONS = [
+    (
+        "issuer_release",
+        "an arrive's who in a KIR whose p1 names neither P1-2 nor P1-3 (KIR change 46)",
+        lambda k: k.pop("p1"),
+        "an arrive's who in a KIR whose 'p1' names neither P1-2 nor P1-3",
+    ),
+    (
+        "issuer_release",
+        "an arrive's who without its lane",
+        lambda k: who_arrive(k)["who"].pop("lane"),
+        "expected an object with exactly 'warp' and 'lane'",
+    ),
+    (
+        "issuer_release",
+        "an arrive's who of another width",
+        lambda k: who_arrive(k)["who"].update(lane=c(0, 64)),
+        "expected a w=32 Expr, got w=64",
+    ),
+    (
+        "issuer_release",
+        "a per_warp arrive with who",
+        lambda k: who_arrive(k).update(per_warp=True),
+        "an arrive with 'who' (one issuing thread) cannot be 'per_warp'",
+    ),
     (
         "same_thread",
         "P1-2 events without p1",

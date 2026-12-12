@@ -481,7 +481,7 @@ for every such election: PTX ISA elect.sync elects deterministically). -/
 structure Who where
   warp : Int
   lane : Option Int
-  deriving BEq, Inhabited
+  deriving BEq, DecidableEq, Inhabited
 
 /-- An evaluated event. Tensors are indices into `Host.tensors`; arrivals are already
 multiplied by the issuing thread count; memory offsets keep masked-in lanes only, a global
@@ -599,6 +599,8 @@ structure TEvent where
   loc : Loc
   /-- Current work item. -/
   work : Array (String × Int)
+  /-- KIR change 46: an arrive's one issuing thread (`who`, its lane exact). -/
+  who : Option Who := none
 
 /-- `l` and `e` are the same `landTx`, `arrive`, `expectTx` or `wait` event, at the same loc in
 the same work item (`sameEvent_eq`). -/
@@ -608,13 +610,13 @@ def sameEvent (l e : TEvent) : Bool :=
     | .arrive s n a v, .arrive s' n' a' v' => decide (s = s' ∧ n = n' ∧ a = a' ∧ v = v')
     | .expectTx s b, .expectTx s' b' => decide (s = s' ∧ b = b')
     | .wait s p, .wait s' p' => decide (s = s' ∧ p = p')
-    | _, _ => false) && decide (l.loc = e.loc) && decide (l.work = e.work)
+    | _, _ => false) && decide (l.loc = e.loc) && decide (l.work = e.work) && decide (l.who = e.who)
 
 theorem sameEvent_eq {l e : TEvent} (h : sameEvent l e = true) : l = e := by
-  obtain ⟨ev, loc, work⟩ := l
-  obtain ⟨ev', loc', work'⟩ := e
+  obtain ⟨ev, loc, work, who⟩ := l
+  obtain ⟨ev', loc', work', who'⟩ := e
   simp only [sameEvent, Bool.and_eq_true, decide_eq_true_eq] at h
-  obtain ⟨⟨hev, rfl⟩, rfl⟩ := h
+  obtain ⟨⟨⟨hev, rfl⟩, rfl⟩, rfl⟩ := h
   congr 1
   split at hev <;> simp_all
 
@@ -1449,10 +1451,15 @@ def execEvent : Event → M Unit
     modify fun st => { st with invalid := st.invalid.insert s.obj loc,
                                invals := if st.invals.any (·.1 == s.obj) then st.invals
                                  else st.invals.push (s.obj, loc, none) }
-  | .arrive bar idx n perWarp cta every loc => do
+  | .arrive bar idx n perWarp cta every who loc => do
     let s ← slotOf loc bar idx (← ctaOf loc "arrive" cta)
     let r := (← read).role
-    emit loc (.arrive s (n * (if perWarp then r.warps else r.threads_per_issue)) false every)
+    let ev : Ev := .arrive s (n * (if perWarp then r.warps else r.threads_per_issue)) false every
+    match who with
+    | none => emit loc ev
+    | some (w, l) =>
+      let who : Who := { warp := ← evalInt loc w, lane := some (← evalInt loc l) }
+      modify fun st => { st with trace := st.trace.push { ev, loc, work := st.work, who := some who } }
     let st ← get
     let k := st.arrived.getD s.key 0
     for (c, v) in st.chans.toList do
@@ -1735,7 +1742,7 @@ def setVar (x : String) (v : Val) : M Unit :=
 
 /-- The loc of an event (the last field of every constructor). -/
 def Event.locOf : Event → Loc
-  | .bar_init _ _ _ l | .inval _ _ l | .arrive _ _ _ _ _ _ l | .commit_arrive _ _ _ l | .expect_tx _ _ _ _ l
+  | .bar_init _ _ _ l | .inval _ _ l | .arrive _ _ _ _ _ _ _ l | .commit_arrive _ _ _ l | .expect_tx _ _ _ _ l
   | .wait _ _ _ _ l | .wait_reach _ _ _ l | .tma_load _ _ _ _ _ _ l | .complete_tx _ _ _ _ l | .tma_store _ _ l
   | .tma_reduce _ _ l | .gload _ _ _ l | .gstore _ _ _ l | .gatomic _ _ _ l
   | .work _ l | .tmem _ _ _ _ _ l | .tmem_wait _ l

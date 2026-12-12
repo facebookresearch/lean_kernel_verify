@@ -1182,8 +1182,14 @@ class IdleEvery(unittest.TestCase):
             with self.subTest(spec=spec):
                 f = run(PRE + body + WRITE + "\n    ret;\n", threads=32, p1=[spec])
                 self.assertEqual(f.refusals, [])
-                # lane 0's arrive before its region (slot 0) and the one inside it (slot 1)
+                # lane 0's arrive before its region (slot 0) and the one inside it (slot 1),
+                # each naming its one issuing thread (kir.md change 46)
                 self.assertEqual([a.get("every") for a in _arrives(f)], [True, True])
+                lane0 = {
+                    "warp": {"e": "const", "w": 32, "v": 0},
+                    "lane": {"e": "const", "w": 32, "v": 0},
+                }
+                self.assertEqual([a.get("who") for a in _arrives(f)], [lane0, lane0])
                 self.assertEqual(kir_errors(f), [])
 
     def test_busy_other_lanes(self) -> None:
@@ -1247,6 +1253,37 @@ LOOP:
                 threads=32)  # fmt: skip
         (a,) = _arrives(f)
         self.assertEqual(a.get("every"), True)
+
+    def test_who_in_a_role_from_warp_1(self) -> None:
+        # lane 0 of warp 1 alone stores, drains and arrives; warp 0 only syncs: the role
+        # split by issuing warps runs from warp 1, and the arrive's `who` and the store's
+        # issuer name one thread in one numbering (the CTA's warps)
+        body = """
+    setp.eq.s32 %p12, %r1, 32;
+    @%p12 mbarrier.init.shared::cta.b64 [%r10+4096], 1;
+    @!%p12 bra DONE;
+    cp.async.bulk.global.shared::cta.bulk_group [%rd1], [%r10], 2048;
+    cp.async.bulk.commit_group;
+    cp.async.bulk.wait_group.read 0;
+    mbarrier.arrive.shared::cta.b64 _, [%r10+4096];
+DONE:
+    bar.warp.sync -1;
+"""  # fmt: skip
+        f = p12(body, threads=64)
+        self.assertEqual(f.refusals, [])
+        (s,) = events(f, "bulk_store")
+        (a,) = _arrives(f)
+        self.assertEqual((s["warp"]["v"], s["lane"]["v"]), (1, 0))
+        self.assertEqual((a["who"]["warp"]["v"], a["who"]["lane"]["v"]), (1, 0))
+
+    def test_who_of_one_thread_only(self) -> None:
+        # every lane's arrive and the elected lane's name no one issuing thread
+        init = self.FIRST.replace("%p12", "%p11")
+        both = ("    mbarrier.arrive.shared::cta.b64 _, [%r10+4096];\n"
+                "    @%p3 mbarrier.arrive.shared::cta.b64 _, [%r10+4104];\n")  # fmt: skip
+        f = p12(init + init.replace("4096", "4104") + STEP + both, threads=32)
+        self.assertEqual(f.refusals, [])
+        self.assertEqual([x.get("who") for x in _arrives(f)], [None, None])
 
 
 # In-kernel descriptor (tests/ptx/test_tma.py's): warp 0 zeroes the staging buffer

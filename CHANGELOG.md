@@ -24,6 +24,16 @@ First public release.
   pointer into the tensor points at the region holding it, a 1-D tensor of the region's
   dtype, so P0-1 checks the accesses through it against its region and the other checks
   see one tensor per region; an earlier write of any region makes all of them stale.
+- P1-2: an arrive may name its one issuing thread (KIR change 46, `who`; the PTX translation
+  emits it for an arrive one thread issues without `elect.sync`). When a returned wait needs
+  that arrive, a bulk store that same thread issued, and completed by a wait before the
+  arrive, completed before the wait returned. Before, such a store counted as complete only
+  once every thread of its role was known to have passed its completing wait, so a buffer
+  that one lane stores and releases (a producer loop under `if lane == 0:`) was decided only
+  under the lockstep reading (`tests/lean/p1_2` `issuer_release`; an arrive by another lane,
+  or with an elected-lane store, still is: `issuer_release_other_lane`,
+  `issuer_release_elected`).
+
 - PTX translation (P1-2, P1-3): an arrive whose issuers include every thread that issued an
   event or synchronization since the role's last rendezvous (a full-mask warp sync, or a
   cluster wait after every thread's cluster arrive, on every path) is `every`: the other
