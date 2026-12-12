@@ -1340,3 +1340,9 @@ First public release.
   `while` loops start only where the thread runs the arm. Before, such a loop's values were
   per-lane tables and it was refused as a divergent loop that synchronizes
   (`tests/ptx/test_interp.py` `OneThreadArms`).
+- PTX handoffs, asynchronous puts (KIR change 36): an st.async of a word at a dynamic offset
+  with bounds (a scheduler's ring of work slots, `slot = round % 2`) is a put into the ring
+  its bounds give, at element (offset - lo) / 4, and a put under a thread-uniform condition
+  without an elect symbol (a scheduler in CTA rank 0 only) is one of the CTAs where it holds.
+  Before, only an st.async at a constant offset under a lane condition alone was a put
+  (`tests/ptx/test_handoffs.py` `AsyncPuts.test_puts_into_a_ring`).

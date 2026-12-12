@@ -646,9 +646,14 @@ decodes to every CTA of the cluster: lanes 0 .. n-1 of one warp each expect the 
 bytes on, and `st.async ... mbarrier::complete_tx::bytes` it into, the CTA of their own rank
 (`mapa` by the lane index; quack's CLC scheduler, a claim scheduler). Such an st.async of a
 32-bit word or a vector of them, at an offset the same in every thread, under a condition on
-the thread index alone, whose words are values of the model (no Data, no elect symbol), is a
-candidate as well (`Translator.async_handoff`; a vector's bytes a ring of its words, as a
-record's), each issuing thread putting its own values into its own destination CTA. A
+the thread index alone (and a thread-uniform one without an elect symbol: the put of the
+CTAs where it holds, a scheduler's `if cta_rank == 0`; its events are emitted under it),
+whose words are values of the model (no Data, no elect symbol), is a candidate as well
+(`Translator.async_handoff`; a vector's bytes a ring of its words, as a record's; a word at
+a dynamic offset with bounds the ring they bound, `_ring_bounds`, put at element
+(offset - lo) / 4, under a KIR assume that it is one of the ring's where the bounds rest on
+a signed remainder's dividend being >= 0: a scheduler's ring of work slots), each issuing
+thread putting its own values into its own destination CTA. A
 remote arrive or expect_tx whose CTA varies across the issuing threads is one per thread
 in a thread loop, each thread's own CTA (`cluster._remote_arrive`); so is the st.async's
 landing (`complete_tx`, `cluster.async_store`), and in the translation with channels each

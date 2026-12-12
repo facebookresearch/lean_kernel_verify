@@ -82,7 +82,11 @@ from ...frontend.ptx import (  # noqa: E402
     parse,
     translate as T,
 )
-from .fixtures.kernels import kernel as kernel_text, run as run_family  # noqa: E402
+from .fixtures.kernels import (  # noqa: E402
+    kernel as kernel_text,
+    run as run_family,
+    statements,
+)
 
 SRC = "/src"
 BODY = """
@@ -1470,7 +1474,168 @@ def run_relay(store: str = RELAY_STORE) -> "T.Facts":
                       cluster=(2, 1, 1), extra=".extern .shared .align 1024 .b8 smem2[];")  # fmt: skip
 
 
+# CUTE_RELAY with a ring of 2 words at smem2+16, each on its own `full` barrier (smem2 and
+# smem2+32): the scheduler's lane k puts round r's tile into element r % 2 of CTA k's ring
+# (4 bytes on full[r % 2]), each CTA's warp 0 waits on full[j % 2] (parity j / 2 % 2) and
+# reads element j % 2, and stops at -1
+RING_RELAY = (
+    CUTE_RELAY.replace("    mov.b32 %r48, 16;\n", "    mov.b32 %r48, 4;\n")
+    .replace(
+        "    @%p12 mbarrier.init.shared::cta.b64 [%r10], 1;\n",
+        "    @%p12 mbarrier.init.shared::cta.b64 [%r10], 1;\n"
+        "    @%p12 mbarrier.init.shared::cta.b64 [%r10+32], 1;\n",
+    )
+    .replace(
+        "$CLOOP:\n{\n    .reg .pred P1;\n$CW:\n"
+        "    mbarrier.try_wait.parity.shared::cta.b64 P1, [%r10], %r30;\n",
+        "$CLOOP:\n    and.b32 %r80, %r30, 1;\n    shr.u32 %r81, %r30, 1;\n"
+        "    and.b32 %r82, %r81, 1;\n    shl.b32 %r83, %r80, 5;\n    add.s32 %r84, %r10, %r83;\n"
+        "{\n    .reg .pred P1;\n$CW:\n"
+        "    mbarrier.try_wait.parity.shared::cta.b64 P1, [%r84], %r82;\n",
+    )
+    .replace(
+        "    ld.shared.v4.u32 {%r31, %r32, %r33, %r34}, [smem2+16];\n",
+        "    shl.b32 %r35, %r80, 2;\n    add.s32 %r36, %r10, %r35;\n"
+        "    ld.shared.u32 %r31, [%r36+16];\n    mov.u32 %r32, %r31;\n"
+        "    shr.u32 %r37, %r31, 31;\n    xor.b32 %r34, %r37, 1;\n",
+    )
+    .replace("    xor.b32 %r30, %r30, 1;\n", "    add.s32 %r30, %r30, 1;\n")
+    .replace(
+        "    mapa.shared::cluster.u32 %r45, %r10, %r4;\n",
+        "    and.b32 %r60, %r40, 1;\n    shl.b32 %r65, %r60, 5;\n    add.s32 %r66, %r10, %r65;\n"
+        "    mapa.shared::cluster.u32 %r45, %r66, %r4;\n",
+    )
+    .replace(
+        "    STORE\n",
+        "    shl.b32 %r61, %r60, 2;\n    add.s32 %r62, %r46, %r61;\n"
+        "    mapa.shared::cluster.u32 %r63, %r62, %r4;\n    selp.b32 %r64, %r49, -1, %p4;\n"
+        "    st.async.shared::cluster.mbarrier::complete_tx::bytes.b32 [%r63], %r64, [%r45];\n",
+    )
+)
+assert RING_RELAY.count("[%r84], %r82") == 1 and "STORE" not in RING_RELAY
+
+
 class AsyncPuts(unittest.TestCase):
+    def test_puts_into_a_ring(self) -> None:
+        # each lane's put of a word at a dynamic offset with bounds is element (offset - 16) / 4
+        # of the 2-word ring channel in its own CTA, as the reader's get
+        f = run_family(RING_RELAY, family="cute", threads=64, cluster=(2, 1, 1),
+                       extra=".extern .shared .align 1024 .b8 smem2[];")  # fmt: skip
+        self.assertEqual(f.refusals, [])
+        puts, gets = (
+            events(f, "handoff_put")["warps1_1"],
+            events(f, "handoff_get")["warps0_0"],
+        )
+        self.assertEqual({e["chan"] for e in puts + gets}, {"%extern+16"})
+        self.assertTrue(all({"cta", "bar", "idx", "index"} <= e.keys() for e in puts))
+        self.assertNotEqual(puts[0]["index"]["e"], "const")  # the round's element
+        self.assertNotEqual(gets[0]["index"]["e"], "const")
+        k = kir_of(f)
+        k["cluster"], k["grid"][0] = [2, 1, 1], {"e": "const", "w": 32, "v": 2}
+        k["case"]["inputs"][0]["params"] = dict.fromkeys(f.params, 1)
+        self.assertEqual(kir.validate(k), [])
+        # the put also under a thread-uniform condition (the CTA's rank): a put of the
+        # CTAs where it holds, its events under it
+        gated = RING_RELAY.replace(
+            "    st.async.shared::cluster.mbarrier::complete_tx::bytes.b32 [%r63]",
+            "    setp.eq.s32 %p29, %r5, 0;\n"
+            "    @%p29 st.async.shared::cluster.mbarrier::complete_tx::bytes.b32 [%r63]",
+        )
+        g = run_family(gated, family="cute", threads=64, cluster=(2, 1, 1),
+                       extra=".extern .shared .align 1024 .b8 smem2[];")  # fmt: skip
+        self.assertEqual(g.refusals, [])
+        self.assertEqual({e["chan"] for e in events(g, "handoff_put")["warps1_1"]},
+                         {"%extern+16"})  # fmt: skip
+
+    # review (G1-B child C): the put's index, the uniform gate, the ring assume
+    def _ring_run(self, body):
+        return run_family(body, family="cute", threads=64, cluster=(2, 1, 1),
+                          extra=".extern .shared .align 1024 .b8 smem2[];")  # fmt: skip
+
+    def _lets(self, f):
+        return {
+            s["var"]: s["expr"]
+            for r in f.roles
+            for s in statements(r["body"])
+            if s["op"] == "let"
+        }
+
+    def test_put_index_is_the_round_mod_2(self):
+        f = self._ring_run(RING_RELAY)
+        lets = self._lets(f)
+        idx = events(f, "handoff_put")["warps1_1"][0]["index"]
+        while idx["e"] == "var" and idx["name"] in lets:
+            idx = lets[idx["name"]]
+        self.assertEqual(
+            (idx["e"], idx.get("o"), idx["b"]),
+            ("bin", "and", {"e": "const", "w": 32, "v": 1}),
+        )
+
+    def test_uniform_condition_gates_the_puts(self):
+        body = RING_RELAY.replace(
+            "    setp.ne.s32 %p6, %r5, 0;\n    @%p6 bra $DONE;\n", ""
+        )
+        body = body.replace(
+            "    st.async.shared::cluster.mbarrier::complete_tx::bytes.b32 [%r63]",
+            "    setp.eq.s32 %p29, %r5, 0;\n"
+            "    @%p29 st.async.shared::cluster.mbarrier::complete_tx::bytes.b32 [%r63]",
+        )
+        f = self._ring_run(body)
+        self.assertEqual(f.refusals, [])
+        lets = self._lets(f)
+
+        def under(stmts, conds):
+            for s in stmts:
+                if s["op"] == "event" and s["ev"] == "handoff_put":
+                    return conds
+                for k in ("then", "else", "body"):
+                    got = under(
+                        s.get(k, []),
+                        conds
+                        + ([s["cond"]] if s["op"] == "if" and k == "then" else []),
+                    )
+                    if got is not None:
+                        return got
+            return None
+
+        def expand(e, d=0):
+            if isinstance(e, dict):
+                if e.get("e") == "var" and e.get("name") in lets and d < 8:
+                    return expand(lets[e["name"]], d + 1)
+                return {k: expand(v, d) for k, v in e.items()}
+            return e
+
+        conds = under(
+            [s for r in f.roles if r["name"] == "warps1_1" for s in r["body"]], []
+        )
+        self.assertTrue(any('"pid"' in json.dumps(expand(c)) for c in conds), conds)
+
+    def test_put_assumes_its_element_where_bounds_are_not_exact(self):
+        body = RING_RELAY.replace(
+            "    mov.u32 %r41, 0;\n", "    mov.u32 %r41, 0;\n    mov.u32 %r50, %r2;\n"
+        )
+        body = body.replace(
+            "    and.b32 %r60, %r40, 1;\n",
+            "    shr.u32 %r65, %r50, 31;\n    add.s32 %r66, %r50, %r65;\n"
+            "    shr.s32 %r67, %r66, 1;\n    shl.b32 %r68, %r67, 1;\n"
+            "    sub.s32 %r60, %r50, %r68;\n",
+        )
+        body = body.replace(
+            "    add.s32 %r40, %r40, 1;\n",
+            "    add.s32 %r40, %r40, 1;\n    add.s32 %r50, %r50, 1;\n",
+        )
+        f = self._ring_run(body)
+        self.assertEqual(f.refusals, [])
+        msgs = [
+            s["msg"]
+            for r in f.roles
+            for s in statements(r["body"])
+            if s["op"] == "assume"
+        ]
+        self.assertIn(
+            "a put of the handoff ring %extern+16 is one of its 2 elements", msgs
+        )
+
     def test_relay_to_each_cta_of_the_cluster(self) -> None:
         f = run_relay()
         self.assertEqual(f.refusals, [])

@@ -4095,22 +4095,28 @@ class Translator:
             runs.add((region, lo, lo + 16 * len(rows)))
         return runs.pop() if len(runs) == 1 else None
 
-    def _put_mask(self) -> bool:
+    def _put_mask(self, uniform: bool = False) -> bool:
         """The mask of a handoff put allows it: none, or a condition on the thread index
         alone (no elect symbol, no data or parameter) that holds for some thread of the role
         (a one-lane store, CuTe's `if lane == 0`): some thread stores the value, which
         _handoff_value / _word_values require to be one for every thread of the role. An
         asynchronous put (async_handoff) carries each issuing thread's own values into its
-        own destination CTA instead, which no other issuing thread names (_distinct_ctas)."""
-        if E.is_const(self.mask, 1):
+        own destination CTA instead, which no other issuing thread names (_distinct_ctas);
+        `uniform`: its mask may also have a thread-uniform part without an elect symbol (the
+        put of the CTAs where it holds, a CuTe scheduler's `if cta_rank == 0`: its events
+        are emitted under that part, Translator.barrier_event)."""
+        mask = self.mask
+        if uniform:
+            uni, mask = self.split_mask()
+            if _has_elect(uni) or E.thread_varying(uni):
+                return False
+        if E.is_const(mask, 1):
             return True
-        if _has_elect(self.mask) or not all(
-            map(E.is_thread_var, E.free_vars(self.mask))
-        ):
+        if _has_elect(mask) or not all(map(E.is_thread_var, E.free_vars(mask))):
             return False
         some = False
         for w in range(self.w0, self.w0 + self.nw):
-            for m in self._warp_instances(self.mask, w):
+            for m in self._warp_instances(mask, w):
                 if not E.is_const(m):
                     return False
                 some = some or E.is_const(m, 1)
@@ -4147,8 +4153,11 @@ class Translator:
         """An st.async (cluster.async_store) of a 32-bit word or a vector of them at shared
         address `a` of the CTA of rank `cta` (frontend_ptx.md, "Handoffs", KIR change
         36). Every translation records its bytes as a channel
-        candidate of this role (Kernel.handoff_cands; a vector's as a ring of its words,
-        Kernel.handoff_rings) if each issuing thread puts one value of the model per word,
+        candidate of this role (Kernel.handoff_cands; a vector's as a ring of its words, a
+        word's at a dynamic offset with bounds as the ring they bound (_ring_bounds; its
+        element (offset - lo) / 4, under a KIR assume where the bounds rest on a signed
+        remainder's dividend being >= 0), Kernel.handoff_rings) if each issuing thread
+        puts one value of the model per word,
         at an offset the same in every thread, under a mask on the thread index alone
         (_put_mask): each thread puts its words into its own destination CTA, a constant no
         other issuing thread names (_distinct_ctas). In the
@@ -4166,25 +4175,50 @@ class Translator:
         elems = (src[1] if src[0] == "vec" else [src]) if src is not None else []
         p = None if isinstance(a, Data) else peel(a)
         rows = None  # (a red.async reduces: no put)
+        ring = None  # (offset, exact) of a word put at a dynamic offset with bounds
         if p is not None and p[0][2][:3] in ("%s:", "%S:"):
             u = self.uniform(E.resize(p[1], 32, False))
             if i.opcode.startswith("st.") and re.fullmatch(r"[bsu]32", t) and elems \
                     and u is not None and E.is_const(u):  # fmt: skip
                 rows = (self._region(p[0][2][3:]), u[2], u[2] + 4 * len(elems))
+            elif i.opcode.startswith("st.") and re.fullmatch(r"[bsu]32", t) \
+                    and len(elems) == 1 and u is not None and not _has_elect(u):  # fmt: skip
+                b = self._ring_bounds(u, 4)  # a ring's word (_ring_rows)
+                if b is not None:
+                    rows, ring = (self._region(p[0][2][3:]), b[0], b[1]), (u, b[2])
         vals = None
-        if rows is not None and self._put_mask() and self._distinct_ctas(cta):
+        if (
+            rows is not None
+            and self._put_mask(uniform=True)
+            and self._distinct_ctas(cta)
+        ):
             vals = [self.operand_value(op, 32) for op in elems]
             if any(v is None or isinstance(v, Data) or _has_elect(v) for v in vals):
                 vals = None
         if vals is not None:
             self.k.handoff_cands.setdefault(rows, set()).add(self.hname)
-            if len(vals) > 1:
+            if len(vals) > 1 or ring is not None:
                 self.k.handoff_rings.add(rows)
         if not self.k.handoffs:
             return []
         for name, (region, lo, hi, putter, n) in self.k.handoffs.items():
             if vals is not None and rows == (region, lo, hi) and putter == self.hname \
-                    and bool(n) == (len(vals) > 1):  # fmt: skip
+                    and bool(n) == (len(vals) > 1 or ring is not None):  # fmt: skip
+                if ring is not None:  # its element: (offset - lo) / 4
+                    q = E.div_exact(
+                        E.bin("sub", ring[0], E.const(lo, 32)), 4, self.slot_facts
+                    )
+                    if q is None:
+                        self.fail(i, f"a put of the handoff ring {name} at an offset that "
+                                     "is no element of it")  # fmt: skip
+                    if not ring[1]:
+                        self._ring_assume(ring[0], lo, hi, 4,
+                                          f"a put of the handoff ring {name} is one of its {n} elements")  # fmt: skip
+                    return [
+                        self._async_put_item(
+                            name, E.resize(q, 32), cta, vals[0], self.loc()
+                        )
+                    ]
                 return [self._async_put_item(name, w if n else None, cta, v, self.loc())
                         for w, v in enumerate(vals)]  # fmt: skip
         self._handoff_clobber(i, self._handoff_footprint(a, write_bytes(i.opcode)))
@@ -4214,14 +4248,19 @@ class Translator:
         def build(vals, j):
             stmt = {"op": "event", "ev": "handoff_put", "chan": name, "value": j(vals[1]),
                     "cta": j(vals[0]), "bar": None, "idx": None}  # fmt: skip
-            if index is not None:
+            if isinstance(index, int):
                 stmt["index"] = _c32(index)
+            elif index is not None:  # (a ring's element at a dynamic offset)
+                stmt["index"] = j(vals[2])
             stmt["loc"] = loc
             self.async_puts.append((None, stmt))
             return stmt
 
         v = E.resize(value, 32, False) if E.width(value) != 32 else value
-        return [E.resize(cta, 32, False) if E.width(cta) != 32 else cta, v], build
+        ops_ = [E.resize(cta, 32, False) if E.width(cta) != 32 else cta, v]
+        return (
+            ops_ + [index] if index is not None and not isinstance(index, int) else ops_
+        ), build
 
     def _handoff_store(self, i, maybe: bool) -> None:
         """A st.shared or stmatrix (frontend_ptx.md, "Handoffs"). Every translation records
