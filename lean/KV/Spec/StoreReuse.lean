@@ -493,7 +493,7 @@ def Core.build (cl : ClusterTrace) (croles : Array RoleTrace) (L : Array SlotLed
   -- release of round k + 1 follows the landing of round k + 1's bytes, issued only after the
   -- wait for round k returned), as the P1 ledger kept them (`keptMay`); on the slots only
   -- `keep` adds, by arrivals alone
-  let waits := mergedWaits L sizes nwaits mbar keep (known := some (keptMay L))
+  let waits := mergedWaits L sizes nwaits mbar keep (known := some (keptMay L).get)
   let proven := L.map (·.landersProven)
   { pid := cl.cid, roles := croles, ledger := L, named, exact, waits, ws := WaitsBySlot.of mbar, ix := L.map (·.txIndex),
     proven, sizes, wsyncs, blocked := blockedWaits L, firstBlocked := firstBlockedOf L sizes,
