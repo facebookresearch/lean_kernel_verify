@@ -16,10 +16,15 @@ proved equal to the core one (`add_eq`, ...): the evaluator keeps exact `BitVec`
 
 namespace KV.BV
 
+/-- `2 ^ 32`, a constant computed once: the compiled code makes a literal of at least `2 ^ 32` that
+fits in a word from its decimal digits (`lean_cstr_to_nat`) wherever it is used, so `pow2` written
+with the literal parsed a string at every 32-bit operation. -/
+@[noinline] def two32 : Nat := 4294967296
+
 /-- `2 ^ w`, a constant for the KIR widths 1, 8, 16, 32 and 64. -/
 @[inline] def pow2 (w : Nat) : Nat :=
   if w = 64 then 18446744073709551616
-  else if w = 32 then 4294967296
+  else if w = 32 then two32
   else if w = 16 then 65536
   else if w = 8 then 256
   else if w = 1 then 2
