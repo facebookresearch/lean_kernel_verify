@@ -771,6 +771,23 @@ it: `mem._nominal`), and Lean resolves its index by the places as above (an addr
 holds, e.g. a data buffer's, is a kernel error there); a symbol without an array refuses the
 use.
 
+Per role and array its waits name, `wait_reach` events (`kir.md` change 37) at the start of
+the role's body bound the indices those waits take in each CTA, for P0-2's static waiters
+(`sync.wait_reaches`). A wait's bound is its index's top-level sum, with the lets its
+variables are assigned once by inlined: the terms that read only constants, `pid`,
+`nprog` and kernel parameters (and divide only by nonzero constants) stay expressions,
+which each CTA evaluates at the role's start, and every other term contributes its bounds
+over the role's variable ranges (the ranges of stage slots above, flow-insensitive). The
+ranges also hold an expression's value at every combination of its variables' values in
+their ranges (at most 4096; 64 within the fixed point, the lets read inlined so that
+`umin(c, c - 3)`, LLVM's `c >= 3 ? c - 3 : c`, keeps its correlation), or of the low k bits
+of its variables where the expression reads only those under a mask `& (2^k - 1)` (TLX's
+`(c & 255) % 3` of an 8-bit counter, LLVM's `c - ((c & 255) * 171 >> 9) * 3`); `urem` by a
+positive constant and `and` with a nonnegative operand bound whatever the other operand is.
+An array gets the events only if every wait of the role on it has a bound, and each
+wait's bound over every CTA lies in the array (an index LLVM took into another array, as
+above, keeps the role a static waiter of every slot).
+
 Counts must be host values. A private synchronous cycle that `mbarrier.inval` ends (TLX's `tlx.async_dot`
 without mBarriers) is removed from the P0 KIR (the P1 pass keeps it: its commit and wait
 order the role's tcgen05 ops); any other inval of a constant slot with no runtime condition,

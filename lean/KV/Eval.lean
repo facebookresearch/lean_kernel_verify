@@ -488,6 +488,9 @@ inductive Ev where
   | arrive (s : Slot) (arrivals : Int) (async : Bool) (every : Bool)
   | expectTx (s : Slot) (bytes : Int)
   | wait (s : Slot) (parity : Int)
+  /-- KIR change 37: the role's waits on barrier array `bar` take indices in `[lo, hi]` in its
+  CTA (`wait_reach`). -/
+  | reach (bar : Nat) (lo hi : Int)
   | tmaLoad (t : Nat) (coords : Array Int) (s : Slot) (bytes : Int)
   /-- Transaction bytes completing on a slot with no global access of their own: the copies
   of a multicast TMA load beyond the first destination, `complete_tx`. -/
@@ -1391,6 +1394,10 @@ def execEvent : Event → M Unit
     modify fun st => { st with waited := st.waited.insert s.key (st.waited.getD s.key 0 + 1),
                                lastWait := some s,
                                waitOrder := s :: st.waitOrder.filter (·.key != s.key) }
+  | .wait_reach bar lo hi loc => do
+    match (← read).host.barIdx[bar]? with
+    | none => throwAt loc s!"unknown barrier {bar}"
+    | some b => emit loc (.reach b (← evalInt loc lo) (← evalInt loc hi))
   | .tma_load desc coords bar idx mask leader loc => do
     let (t, info, cs) ← tmaAccess loc desc coords
     let bytes := numel info.decl.box * info.decl.elem_bytes
@@ -1651,7 +1658,7 @@ def setVar (x : String) (v : Val) : M Unit :=
 /-- The loc of an event (the last field of every constructor). -/
 def Event.locOf : Event → Loc
   | .bar_init _ _ _ l | .inval _ _ l | .arrive _ _ _ _ _ _ l | .commit_arrive _ _ _ l | .expect_tx _ _ _ _ l
-  | .wait _ _ _ _ l | .tma_load _ _ _ _ _ _ l | .complete_tx _ _ _ _ l | .tma_store _ _ l
+  | .wait _ _ _ _ l | .wait_reach _ _ _ l | .tma_load _ _ _ _ _ _ l | .complete_tx _ _ _ _ l | .tma_store _ _ l
   | .tma_reduce _ _ l | .gload _ _ _ l | .gstore _ _ _ l | .gatomic _ _ _ l
   | .work _ l | .tmem _ _ _ _ _ l | .tmem_wait _ l
   | .named_bar _ _ _ _ l | .nb_open _ _ l | .nb_rep _ _ l

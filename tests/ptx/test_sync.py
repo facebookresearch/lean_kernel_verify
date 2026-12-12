@@ -47,6 +47,7 @@ if __package__ in (None, ""):
     sys.modules["lkv_root"] = _root
     __package__ = "lkv_root.tests.ptx"  # noqa: A001
 
+from ...frontend.ptx import sync as S  # noqa: E402
 from .fixtures.kernels import (  # noqa: E402
     evaluate,
     events,
@@ -1455,6 +1456,108 @@ class PerThreadInits(unittest.TestCase):
                 self.assertNotEqual(body, self.BODY)
                 f = sync(body)
                 self.assertIn("mbarrier address varies across the threads", refusal(f))
+
+
+def _c(v):
+    return {"e": "const", "v": v, "w": 32}
+
+
+def _v(n):
+    return {"e": "var", "name": n, "w": 32}
+
+
+def _b(o, a, b):
+    return {"e": "bin", "o": o, "a": a, "b": b, "w": 32}
+
+
+def _let(n, e):
+    return {"op": "let", "var": n, "expr": e}
+
+
+PID = {"e": "pid", "axis": 0, "w": 32}
+
+
+class Ranges(unittest.TestCase):
+    """The variable ranges of mbarrier offsets (use_ranges) and wait reaches (KIR change
+    37): S._range, _boxed, _var_ranges, _reach."""
+
+    def test_bounds_whatever_the_other_operand(self):
+        self.assertEqual(S._range(_b("urem", PID, _c(6)), {}, {}), (0, 5))
+        self.assertEqual(S._range(_b("and", _v("x"), _c(3)), {}, {}), (0, 3))
+        self.assertEqual(
+            S._range(_b("umin", _v("x"), _v("y")), {"x": (0, 7)}, {}), (0, 7)
+        )
+        self.assertIsNone(S._range(_b("umax", _v("x"), _v("y")), {"x": (0, 7)}, {}))
+        self.assertEqual(
+            S._range(_b("smin", _v("x"), _c(2)), {"x": (-4, 9)}, {}), (-4, 2)
+        )
+
+    def test_boxed_keeps_what_reuses_share(self):
+        # LLVM's x % 3: x - (x * 171 >> 9) * 3, intervals give [-3, 5]
+        x = _v("x")
+        mod3 = _b("sub", x, _b("mul", _b("lshr", _b("mul", x, _c(171)), _c(9)), _c(3)))
+        self.assertEqual(S._range(mod3, {"x": (0, 5)}, {}), (-3, 5))
+        self.assertEqual(S._boxed(mod3, {"x": (0, 5)}), (0, 2))
+        self.assertIsNone(S._boxed(mod3, {"x": (0, 1 << 20)}))
+        # an 8-bit counter's stage, masked by 255: only the low 8 bits of x count
+        low = _b(
+            "and",
+            _b(
+                "sub",
+                x,
+                _b(
+                    "mul",
+                    _b("lshr", _b("mul", _b("and", x, _c(255)), _c(171)), _c(9)),
+                    _c(3),
+                ),
+            ),
+            _c(255),
+        )
+        self.assertEqual(S._boxed(low, {"x": None}), (0, 2))
+        # lshr of the unmasked x reads its high bits: not enumerated by its low bits
+        high = _b("and", _b("lshr", x, _c(9)), _c(255))
+        self.assertIsNone(S._boxed(high, {"x": None}))
+
+    def test_fixed_point_through_a_stage_wrap(self):
+        # c = 1; loop { v = umin(c, c - 3); c = v + 1 }: v in [0, 2] (LLVM's c >= 3 ? c - 3 : c)
+        stmts = [_let("c", _c(1)), {"op": "while", "cond": _c(1), "max_iters": 9, "body": [
+            _let("d", _b("add", _v("c"), _c(-3))), _let("v", _b("umin", _v("c"), _v("d"))),
+            _let("c", _b("add", _v("v"), _c(1)))]}]  # fmt: skip
+        env, _defs = S._var_ranges(stmts)
+        self.assertEqual((env["c"], env["v"]), ((1, 3), (0, 2)))
+        # a counter that only grows: unknown, and so is what reads it
+        stmts[1]["body"][2] = _let("c", _b("add", _v("c"), _c(1)))
+        env, _defs = S._var_ranges(stmts)
+        self.assertEqual((env["c"], env["v"]), (None, None))
+
+    def test_reach_keeps_the_ctas_terms(self):
+        # index 2 * (pid % 2) + (i & 1): per CTA [2 * (pid % 2), 2 * (pid % 2) + 1]
+        stmts = [_let("g", _b("urem", PID, _c(2))), _let("i", _c(0)),
+                 {"op": "while", "cond": _c(1), "max_iters": 9, "body": [
+                     _let("s", _b("and", _v("i"), _c(1))), _let("i", _b("add", _v("i"), _c(1)))]}]  # fmt: skip
+        env, defs = S._var_ranges(stmts)
+        idx = _b("add", _b("mul", _v("g"), _c(2)), _v("s"))
+        lo, hi = S._reach(idx, env, defs, set(), 4)
+        for pid, want in ((0, (0, 1)), (1, (2, 3)), (2, (0, 1))):
+            k = {"e": "const", "v": pid, "w": 32}
+            self.assertEqual(
+                tuple(S._value(_subst_pid(x, k), {}) for x in (lo, hi)), want, pid
+            )
+        self.assertIsNone(S._reach(idx, env, defs, set(), 3))  # may leave its 3 slots
+        # a kernel parameter's term stays an expression, evaluated per input
+        par = _b("add", _b("mul", _b("and", _v("n"), _c(1)), _c(2)), _v("s"))
+        lo, hi = S._reach(par, env, defs, {"n"}, 4)
+        self.assertEqual([S._value(x, {"n": 5}) for x in (lo, hi)], [2, 3])
+        # a counter that only grows bounds no slot
+        self.assertIsNone(S._reach(_b("add", _v("i"), _c(0)), env, defs, set(), 4))
+
+
+def _subst_pid(e, k):
+    if not isinstance(e, dict):
+        return e
+    if e.get("e") == "pid":
+        return k
+    return {f: _subst_pid(v, k) for f, v in e.items()}
 
 
 if __name__ == "__main__":

@@ -211,9 +211,9 @@ class TtgirProbe(unittest.TestCase):
                 {"n", "x_ptr.shape.0", "x_ptr.stride.0"},
             )
             evs = [e for r in k["roles"] for e in events(r["body"])]
-            self.assertEqual(
+            self.assertEqual(  # partition0's wait_reach (KIR change 37) starts its body
                 [e["ev"] for e in evs],
-                ["bar_init", "gload", "gstore", "arrive", "wait"],
+                ["bar_init", "gload", "gstore", "arrive", "wait_reach", "wait"],
             )
             self.assertTrue(
                 all(e["loc"].startswith("fbcode/lkv_e2e_probe_tlx.py:") for e in evs)

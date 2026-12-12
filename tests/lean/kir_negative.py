@@ -502,6 +502,30 @@ MUTATIONS = [
         "unknown barrier 'nope'",
     ),
     (
+        "wait_reach",
+        "a wait_reach without its upper bound (KIR change 37)",
+        lambda k: next(
+            e for e in k["roles"][1]["body"] if e.get("ev") == "wait_reach"
+        ).pop("hi"),
+        "missing field 'hi'",
+    ),
+    (
+        "wait_reach",
+        "a wait_reach of an unknown barrier",
+        lambda k: next(
+            e for e in k["roles"][1]["body"] if e.get("ev") == "wait_reach"
+        ).update(bar="nope"),
+        "unknown barrier 'nope'",
+    ),
+    (
+        "wait_reach",
+        "a wait_reach bound of 1 bit",
+        lambda k: next(
+            e for e in k["roles"][1]["body"] if e.get("ev") == "wait_reach"
+        ).update(lo={"e": "const", "v": 0, "w": 1}),
+        "must have w=32",
+    ),
+    (
         "barrier_place",
         "a barrier place that is no object (KIR change 25)",
         lambda k: k["barriers"][0].update(place="smem"),

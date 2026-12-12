@@ -318,6 +318,8 @@ def event(s):
             opt_expr(s.get("cta")),
             loc,
         )
+    if ev == "wait_reach":  # KIR change 37
+        return ctor(ev, lstr(s["bar"]), expr(s["lo"]), expr(s["hi"]), loc)
     if ev == "tma_load":
         return ctor(
             ev,

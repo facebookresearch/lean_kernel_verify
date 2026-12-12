@@ -297,9 +297,10 @@ def event (t : Tables) : P Event := do
   | 34 => return .gtake (← s) (← e) (← e) (← s) (← nat) (← s)
   | 35 => return .gdirty (← s) (← e) (← s)
   | 36 => return .unknown (← s) (← nat) (← s) (← s)
-  | 37 => return .ctr_init (← s) (← s)
-  | 38 => return .ctr_add (← s) (← e) (← oe) (← s)
-  | 39 =>
+  | 37 => return .wait_reach (← s) (← e) (← e) (← s)
+  | 38 => return .ctr_init (← s) (← s)
+  | 39 => return .ctr_add (← s) (← e) (← oe) (← s)
+  | 40 =>
     let ctr ← s
     let cmp ← match ← nat with
       | 0 => pure CtrCmp.sle | 1 => pure .slt | 2 => pure .ule | 3 => pure .ult

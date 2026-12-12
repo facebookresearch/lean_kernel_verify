@@ -457,7 +457,9 @@ structure SlotLedger where
   /-- One entry per role that touched the slot, in role order. -/
   roles : Array RoleSlot
   /-- Roles whose code waits on this barrier array, or that waited on one of its slots in
-  their CTA in this run (an index that leaves its array: KIR change 25). -/
+  their CTA in this run (an index that leaves its array: KIR change 25); a role with
+  `wait_reach` events on the array (KIR change 37) only where one of them in the slot's CTA
+  holds the slot's index, unless a wait of the role in the run left them (`reachOk`). -/
   staticWaiters : Array Nat
   /-- Some role's code initializes this barrier array: the slot needs exactly one
   `bar_init` in its CTA (an array no `bar_init` names, as in hand-written fixtures, is taken
@@ -1598,10 +1600,19 @@ def ledger (h : Host) (c : ClusterTrace) (precise : Bool := false) (ref : Bool :
   -- this cluster: a static waiter too (an index that leaves its array waits on another array's
   -- slot, KIR change 25; otherwise the role's code names the array anyway)
   let mut waited : Array (Array Nat) := Array.replicate nb #[]
+  -- KIR change 37: per (role, array) the index ranges of the role's waits in its CTA, and
+  -- the pairs where a wait of the run left them or a range's evaluated `lo` exceeds its `hi`
+  -- (those ranges are then not used)
+  let mut reaches : Std.HashMap (Nat × Nat) (Array (Int × Int)) := {}
+  let mut leftReach : Std.HashSet (Nat × Nat) := {}
   for rt in roles do
     let r := rt.role
     for (e, pos) in rt.events.zipIdx do
       match e.ev with
+      | .reach b lo hi =>
+        -- an evaluated range that holds no index: the role's bounds on `b` are not used
+        if hi < lo then leftReach := leftReach.insert (r, b)
+        else reaches := reaches.insert (r, b) ((reaches.getD (r, b) #[]).push (lo, hi))
       | .barInit s n => L := bump L (slot s) e.loc r id fun l => { l with inits := l.inits.push (n, e.loc) }
       | .inval s => L := bump L (slot s) e.loc r id fun l => { l with invals := l.invals.push (r, pos, e.loc) }
       | .arrive s n async _ =>
@@ -1618,6 +1629,10 @@ def ledger (h : Host) (c : ClusterTrace) (precise : Bool := false) (ref : Bool :
         L := bump L (slot s) e.loc r (fun rs => { rs with waits := rs.waits.push w }) id
         if s.cta == r / nr && !waited[s.bar]!.contains (r % nr) then
           waited := waited.modify s.bar (·.push (r % nr))
+        if s.cta == r / nr then
+          if let some rs := reaches[(r, s.bar)]? then
+            if !rs.any (fun (lo, hi) => lo ≤ s.idx ∧ (s.idx : Int) ≤ hi) then
+              leftReach := leftReach.insert (r, s.bar)
       | .tmaLoad _ _ s n | .landTx s n =>
         L := bump L (slot s) e.loc r (tx true n e.loc pos) fun l => { l with tmaBytes := l.tmaBytes + n }
       | _ => pure ()
@@ -1660,6 +1675,12 @@ def ledger (h : Host) (c : ClusterTrace) (precise : Bool := false) (ref : Bool :
   let blocked := deadlocks cur (waitBounds cur n (·.assumedPhase)) sizes
   let sw := (staticWaiters h).zipIdx.map fun (rs, b) =>
     rs ++ (waited[b]?.getD #[]).filter (!rs.contains ·)
+  -- KIR change 37: role `g` of the cluster is a static waiter of slot `i` of array `b` in its
+  -- CTA only where one of its `wait_reach` ranges on `b` holds `i` (none: every slot)
+  let reachOk (g b i : Nat) : Bool := leftReach.contains (g, b) ||
+    match reaches[(g, b)]? with
+    | none => true
+    | some rs => rs.any fun (lo, hi) => lo ≤ i ∧ (i : Int) ≤ hi
   let inited := initDeclared h
   let mark (rs : RoleSlot) : RoleSlot := { rs with waits := rs.waits.map fun w =>
     { w with blocked := (blocked.find? fun (r, p, _) => r == rs.role && p == w.pos).map (·.2.2) } }
@@ -1690,7 +1711,8 @@ def ledger (h : Host) (c : ClusterTrace) (precise : Bool := false) (ref : Bool :
   let used := (fin.zipIdx.filter (·.1.used)).map (·.2)
   let attributed (i : Nat) (fl : Nat → Nat → Int) : SlotLedger :=
     let l := fin[i]!
-    SlotLedger.attribute { l with staticWaiters := sw[l.slot.bar]!.map (· + l.slot.cta * nr),
+    SlotLedger.attribute { l with staticWaiters := ((sw[l.slot.bar]!).map (· + l.slot.cta * nr)).filter
+                                    (reachOk · l.slot.bar l.slot.idx),
                                   initDeclared := inited[l.slot.bar]!, converged,
                                   roles := l.roles.map fun rs => if !rs.lander then rs else
                                     { rs with tx := rs.tx.map fun x => { x with floor := fl rs.role x.pos } } }

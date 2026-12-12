@@ -718,6 +718,7 @@ def _translate(
                        {**pol, "xchg_protect": p.runs}, handoffs, module)  # fmt: skip
             facts.__dict__.update(again.__dict__)
             return
+    sync.wait_reaches(translators, facts.barriers, mem.used_params)  # KIR change 37
     facts.clc = sync.finish(translators)
     facts.protocols = [
         (r, k.protocol_records[r.k]) for r in regions if r.k in k.protocol_records

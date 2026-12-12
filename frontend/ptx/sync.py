@@ -14,6 +14,9 @@ barrier forms.
                                       (Facts.clc)
     use_ranges(translators)           the byte ranges of dynamic mbarrier offsets over
                                       slots (BarrierUse.rng), for the CuTe array split
+    wait_reaches(translators, arrays, params)
+                                      per role and array, `wait_reach` events bounding
+                                      its waits' indices per CTA (KIR change 37)
     top_const(offset) -> int          the constant that picks an mbarrier offset's array
 
 The plain mbarrier rows (init, arrive, expect_tx, the wait pseudo-instruction) and the
@@ -69,6 +72,10 @@ CLC (both families; the schedules with_clc, the tables clc_tensors):
   __clc_response, __clc_schedule and __clc_launched and makes the per-schedule inputs
   (Facts.clc, frontend/ttgir/to_kir.py).
 
+Wait reach (KIR change 37, wait_reaches): per role and barrier array its waits name, the
+`wait_reach` events at the start of its body bound the indices those waits take in each CTA
+(frontend_ptx.md, "Memory"), from the same variable ranges.
+
 Pipeline stages (CuTe policy): a run of barriers that one guard block and one .loc
 initialize (DSL 4.4.2 gives every pipeline's inits the same .loc, and LLVM merges guard
 blocks) is split by the slots each dynamic use may take (mem._split, the CuTe frontend's
@@ -114,7 +121,9 @@ arrive) and mbarrier.complete_tx go to cluster.py.
 """
 
 import collections
+import itertools
 import json
+import math
 import re
 from dataclasses import dataclass, field
 
@@ -839,19 +848,32 @@ def top_const(e) -> int:
 
 _BOTTOM = "bottom"  # a variable no let has given a range yet
 _ROUNDS = 16  # fixed-point rounds before a growing range becomes unknown
+_BOX = 4096  # most combinations of its variables' values an offset is evaluated at
+_BOX_LET = 64  # the same for a let's expression in the fixed point (_var_ranges)
+_LOW_BITS = (
+    12  # widest low-bit mask an expression's variables are enumerated under (_low)
+)
+_INLINE = 4096  # most nodes a wait index grows to with its variables' lets inlined
 
 
 def use_ranges(translators: list) -> None:
     """Set the byte range of each dynamic mbarrier offset the interval of its expression
     alone left unknown, from the ranges of the role's variables, where it spans several
-    slots (module docstring)."""
+    slots (module docstring); narrow every dynamic offset's range to the values of its
+    expression over its variables' ranges (_boxed)."""
     for tr in translators:
-        todo = [u for u in tr.barriers if u.rest is not None and u.rng is None]
+        todo = [u for u in tr.barriers if u.rest is not None]
         if not todo:
             continue
         env, defs = _var_ranges(tr.stmts)
         for u in todo:
-            r = _range(u.rest, env, defs)
+            box = _boxed(u.rest, env)
+            if u.rng is not None:
+                if box is not None:
+                    lo, hi = u.const + 8 * box[0], u.const + 8 * box[1]
+                    u.rng = (max(u.rng[0], lo), min(u.rng[1], hi))
+                continue
+            r = _meet(_range(u.rest, env, defs), box)
             if r not in (None, _BOTTOM) and r[0] < r[1]:
                 u.rng = (u.const + 8 * r[0], u.const + 8 * r[1])
 
@@ -876,19 +898,319 @@ def _var_ranges(stmts: list) -> tuple:
     env.update((v, _BOTTOM) for v, _e in lets)
     once = collections.Counter(v for v, _e in lets)
     defs = {v: e for v, e in lets if once[v] == 1}
+    # each let's expression with the lets it reads inlined, for _boxed (a value it reads
+    # twice through two variables, `umin(c, c - 3)`, keeps its correlation)
+    whole = [_inlined(e, defs, (), set(), [_INLINE - _BOX_LET]) or e for _v, e in lets]
     for k in range(_ROUNDS + len(lets)):
         changed = False
-        for v, e in lets:
+        for (v, e), x in zip(lets, whole):
             if env[v] is None:
                 continue
-            r = _hull(env[v], _range(e, env, defs))
+            r = _hull(env[v], _meet(_range(e, env, defs), _boxed(x, env, _BOX_LET)))
             if k >= _ROUNDS and r != env[v]:
-                r = None  # still growing: unknown (only None spreads from here on)
+                # still growing: what holds whatever its operands are, else unknown (from
+                # here on only these and None spread)
+                r = _operand_free(e, {}, {}) if e.get("e") == "bin" else None
             if r != env[v]:
                 env[v], changed = r, True
         if not changed:
             break
     return env, defs
+
+
+def wait_reaches(translators: list, arrays: list, params) -> None:
+    """KIR change 37: per role and barrier array its `wait` events name, `wait_reach`
+    events at the start of the role's body that bound the indices those waits take in each
+    CTA (_reach): one per distinct bound, for an array every such wait of the role has one
+    for; none for the array otherwise (P0-2 then counts the role as a static waiter of
+    every slot of it, as without them)."""
+    nums = {a["name"]: a["num"]["v"] for a in arrays if a["num"]["e"] == "const"}
+    for tr in translators:
+        waits = [x for x in _events(tr.stmts) if x["ev"] == "wait"]
+        if not waits:
+            continue
+        env, defs = _var_ranges(tr.stmts)
+        by: dict = {}
+        for x in waits:
+            by.setdefault(x["bar"], []).append(x)
+        out, seen = [], set()
+        for bar, evs in by.items():
+            num = nums.get(bar)
+            got = [None if num is None or x.get("cta") is not None
+                   else _reach(x["idx"], env, defs, params, num) for x in evs]  # fmt: skip
+            bounds = [g for g in got if g is not None]
+            if len(bounds) < len(got):
+                continue
+            for (lo, hi), x in zip(bounds, evs):
+                key = json.dumps([bar, lo, hi], sort_keys=True)
+                if key not in seen:
+                    seen.add(key)
+                    out.append({"op": "event", "ev": "wait_reach", "bar": bar,
+                                "lo": lo, "hi": hi, "loc": x["loc"]})  # fmt: skip
+        tr.stmts[:0] = out
+
+
+def _events(stmts: list):
+    for x in stmts:
+        if x.get("op") == "event":
+            yield x
+        for k in ("then", "else", "body"):
+            yield from _events(x.get(k) or [])
+
+
+def _reach(idx: dict, env: dict, defs: dict, params, num: int) -> tuple | None:
+    """(lo, hi) KIR Exprs bounding a wait's index in each CTA, or None: its terms (the
+    top-level sum, its variables' lets inlined) that read only the CTA's position, kernel
+    parameters and constants, which a CTA evaluates, plus the sum of the bounds of its
+    other terms over the role's variables' ranges. None unless the index lies in its array
+    in every CTA (its own bounds, the array's `num` slots)."""
+    full = _meet(_range(idx, env, defs), _boxed(idx, env))
+    if full in (None, _BOTTOM) or full[0] < 0 or full[1] >= num:
+        return None
+    e = _inlined(idx, defs, params, set(), [0])
+    if e is None:
+        return None
+    uni, lo, hi = [], 0, 0
+    for sign, t in _terms(e, 1):
+        if t.get("e") == "const":
+            lo, hi = lo + sign * t["v"], hi + sign * t["v"]
+            continue
+        if _closed(t, params):
+            uni.append((sign, t))
+            continue
+        r = _meet(_range(t, env, defs), _boxed(t, env))
+        if r in (None, _BOTTOM):
+            return None
+        lo, hi = (lo + r[0], hi + r[1]) if sign > 0 else (lo - r[1], hi - r[0])
+    if not uni:
+        return _c(max(lo, full[0])), _c(min(hi, full[1]))
+    base = None
+    for sign, t in uni:
+        if base is None:
+            base = t if sign > 0 else _j("bin", o="sub", a=_c(0), b=t)
+        else:
+            base = _j("bin", o="add" if sign > 0 else "sub", a=base, b=t)
+    return (_j("bin", o="add", a=base, b=_c(lo)), _j("bin", o="add", a=base, b=_c(hi)))
+
+
+def _c(v: int) -> dict:
+    return _j("const", v=v)
+
+
+def _inlined(e: dict, defs: dict, params, open_: set, count: list):
+    """e with each variable assigned by one let replaced by its expression (not a kernel
+    parameter, nor a variable inside its own expression), no `addr`; None past _INLINE
+    nodes."""
+    count[0] += 1
+    if count[0] > _INLINE:
+        return None
+    if e.get("e") == "var":
+        n = e["name"]
+        d = None if n in params or n in open_ else defs.get(n)
+        if d is None:
+            return e
+        open_.add(n)
+        try:
+            return _inlined(d, defs, params, open_, count)
+        finally:
+            open_.discard(n)
+    out = {k: v for k, v in e.items() if k != "addr"}
+    for k in ("a", "b", "c"):
+        if isinstance(e.get(k), dict):
+            x = _inlined(e[k], defs, params, open_, count)
+            if x is None:
+                return None
+            out[k] = x
+    return out
+
+
+def _terms(e: dict, sign: int) -> list:
+    """[(sign, term)] of e's top-level sum of 32-bit adds and subtracts."""
+    if e.get("e") == "bin" and e["o"] in ("add", "sub") and e["w"] == 32:
+        return _terms(e["a"], sign) + _terms(e["b"], sign if e["o"] == "add" else -sign)
+    return [(sign, e)]
+
+
+def _closed(e: dict, params) -> bool:
+    """e reads only constants, the CTA's position (pid, nprog) and kernel parameters, and
+    divides only by nonzero constants: every CTA can evaluate it at the role's start."""
+    k = e.get("e")
+    if k in ("const", "pid", "nprog"):
+        return True
+    if k == "var":
+        return e["name"] in params
+    if k not in ("bin", "cmp", "select", "ext", "trunc"):
+        return False
+    if k == "bin" and e["o"] in ("udiv", "sdiv", "urem", "srem"):
+        d = e["b"]
+        if d.get("e") != "const" or d["v"] == 0 or (d["v"] == -1 and e["o"][0] == "s"):
+            return False
+    return all(
+        _closed(e[x], params) for x in ("a", "b", "c") if isinstance(e.get(x), dict)
+    )
+
+
+def _meet(a, b):
+    """The intersection of two bounds of one value (None: unknown)."""
+    if a in (None, _BOTTOM):
+        return b if b is not None else a
+    if b is None:
+        return a
+    return max(a[0], b[0]), min(a[1], b[1])
+
+
+def _boxed(e: dict, env: dict, limit: int = _BOX):
+    """Exact bounds of e over every combination of the values in its variables' ranges
+    (at most `limit` of them), or of their low bits where e only reads those (_low), or
+    None: unlike _range, it keeps what the variables' reuses share (`x - (x * 171 >> 9) *
+    3`, LLVM's x % 3, is in [0, 2] for x in [0, 5], where intervals give [-3, 5])."""
+    names = sorted(_names(e))
+    if not names:
+        return None
+    rs = [r for n in names if isinstance(r := env.get(n), tuple)]
+    if len(rs) < len(names) or math.prod(r[1] - r[0] + 1 for r in rs) > limit:
+        k = _low(e, limit, len(names))
+        if k is None:
+            return None
+        rs = [(0, (1 << k) - 1)] * len(names)
+    vs = []
+    for vals in itertools.product(*(range(r[0], r[1] + 1) for r in rs)):
+        v = _value(e, dict(zip(names, vals)))
+        if v is None:
+            return None
+        vs.append(v)
+    return (min(vs), max(vs)) if vs else None
+
+
+def _low(e: dict, limit: int, n: int) -> int | None:
+    """k if e's value is a function of the low k bits of its variables (each enumerated
+    over [0, 2^k) then, at most `limit` combinations for its n variables), for the
+    smallest such k of the masks `x & (2^k - 1)` in e, else None: TLX's stage index
+    `(c & 255) % 3` of an 8-bit counter, LLVM's `c - ((c & 255) * 171 >> 9) * 3` masked
+    by 255, reads only the low 8 bits of c."""
+    masks = sorted({x["b"]["v"].bit_length() for x in _nodes(e)
+                    if x.get("e") == "bin" and x["o"] == "and" and x["b"].get("e") == "const"
+                    and x["b"]["v"] > 0 and x["b"]["v"] & (x["b"]["v"] + 1) == 0})  # fmt: skip
+    for k in masks:
+        if k > _LOW_BITS or (1 << k) ** n > limit:
+            break
+        if _bits(e, k)[0]:
+            return k
+    return None
+
+
+def _nodes(e):
+    if isinstance(e, dict):
+        yield e
+        for x in ("a", "b", "c"):
+            yield from _nodes(e.get(x))
+
+
+def _bits(e: dict, k: int) -> tuple:
+    """(F, L): e's value (F), its low k bits (L), are functions of the low k bits of its
+    variables (32-bit and wider nodes; any other width: neither)."""
+    t, w = e.get("e"), e.get("w", 0)
+    if t == "const":
+        return True, True
+    if t in ("cmp", "select", "ext"):
+        f = all(
+            _bits(e[x], k)[0] for x in ("a", "b", "c") if isinstance(e.get(x), dict)
+        )
+        return f, f
+    if w < k or t not in ("var", "trunc", "bin"):
+        return False, False
+    if t == "var":
+        return False, True
+    if t == "trunc":
+        return _bits(e["a"], k)
+    (fa, la), (fb, lb), o = _bits(e["a"], k), _bits(e["b"], k), e["o"]
+    if o == "and":
+        small = [
+            x
+            for x in (e["a"], e["b"])
+            if x.get("e") == "const" and 0 <= x["v"] < (1 << k)
+        ]
+        f = fa and fb or bool(small) and (la if e["b"] in small else lb)
+        return f, f or (la and lb)
+    if (
+        o in ("add", "sub", "mul", "or", "xor")
+        or o == "shl"
+        and e["b"].get("e") == "const"
+    ):
+        return fa and fb, la and lb
+    f = fa and fb
+    return f, f
+
+
+def _names(e) -> set:
+    if not isinstance(e, dict):
+        return set()
+    if e.get("e") == "var":
+        return {e["name"]}
+    return set().union(*(_names(v) for k, v in e.items() if k in ("a", "b", "c")))
+
+
+def _signed(v: int, w: int) -> int:
+    if w == 1:
+        return v & 1
+    v &= (1 << w) - 1
+    return v - (1 << w) if v >> (w - 1) else v
+
+
+def _value(e: dict, vals: dict):  # noqa: C901 (one case per KIR node)
+    """The value of a KIR Expr (signed, a 1-bit value 0 or 1) given its variables', with
+    the KIR's wrapping semantics; None where it is not defined here (a division by zero,
+    a shift by its width or more, a node other than arithmetic)."""
+    k, w = e["e"], e["w"]
+    if k == "const":
+        return _signed(e["v"], w)
+    if k == "var":
+        return _signed(vals[e["name"]], w)
+    if k == "select":
+        c = _value(e["c"], vals)
+        return None if c is None else _value(e["a"] if c else e["b"], vals)
+    if k not in ("bin", "cmp", "ext", "trunc"):
+        return None
+    a = _value(e["a"], vals)
+    if a is None:
+        return None
+    wa = e["a"]["w"]
+    ua = a & ((1 << wa) - 1)
+    if k == "ext":
+        return _signed(-a if wa == 1 and e["signed"] else (a if e["signed"] else ua), w)
+    if k == "trunc":
+        return _signed(a, w)
+    b = _value(e["b"], vals)
+    if b is None:
+        return None
+    ub = b & ((1 << wa) - 1)
+    o = e["o"]
+    if k == "cmp":
+        signed = {"slt": a < b, "sle": a <= b, "sgt": a > b, "sge": a >= b}
+        unsigned = {"ult": ua < ub, "ule": ua <= ub, "ugt": ua > ub, "uge": ua >= ub}
+        r = {"eq": a == b, "ne": a != b, **signed, **unsigned}.get(o)
+        return None if r is None else int(r)
+    if o in ("shl", "lshr", "ashr") and not 0 <= ub < w:
+        return None
+    if o in ("udiv", "urem", "sdiv", "srem") and b == 0:
+        return None
+    if o in ("sdiv", "srem") and w > 1 and a == -(1 << (w - 1)) and b == -1:
+        return None
+    q = (
+        abs(a) // abs(b) * (1 if (a < 0) == (b < 0) else -1)
+        if o in ("sdiv", "srem")
+        else 0
+    )
+    r = {
+        "add": lambda: a + b, "sub": lambda: a - b, "mul": lambda: a * b,
+        "and": lambda: a & b, "or": lambda: a | b, "xor": lambda: a ^ b,
+        "shl": lambda: ua << ub, "lshr": lambda: ua >> ub, "ashr": lambda: a >> ub,
+        "udiv": lambda: ua // ub, "urem": lambda: ua % ub,
+        "sdiv": lambda: q, "srem": lambda: a - q * b,
+        "smin": lambda: min(a, b), "smax": lambda: max(a, b),
+        "umin": lambda: min(ua, ub), "umax": lambda: max(ua, ub),
+    }.get(o)  # fmt: skip
+    return None if r is None else _signed(r(), w)
 
 
 def _hull(a, b):
@@ -916,6 +1238,10 @@ def _range(e: dict, env: dict, defs: dict):  # noqa: C901 (one case per KIR node
         return _hull(*_arms(e, env, defs))
     if k in ("load", "pid", "nprog"):
         return None
+    if k == "bin":
+        r = _operand_free(e, env, defs)
+        if r is not None:
+            return r
     a = _range(e["a"], env, defs)
     if a in (None, _BOTTOM):
         return a
@@ -933,6 +1259,9 @@ def _range(e: dict, env: dict, defs: dict):  # noqa: C901 (one case per KIR node
     o, c = e["o"], (b[0] if b[0] == b[1] else None)
     if o == "shl" and c is not None and 0 <= c < w:
         o, b = "mul", (1 << c, 1 << c)
+    if o in ("smin", "smax"):
+        f = min if o == "smin" else max
+        return _fit((f(a[0], b[0]), f(a[1], b[1])), w)
     if o == "add":
         r = a[0] + b[0], a[1] + b[1]
     elif o == "sub":
@@ -952,12 +1281,30 @@ def _range(e: dict, env: dict, defs: dict):  # noqa: C901 (one case per KIR node
         r = a[0] // b[1], a[1] // b[0]
     elif o in ("lshr", "ashr") and c is not None:
         r = a[0] >> c, a[1] >> c
-    elif o in ("smin", "umin", "smax", "umax"):
-        f = min if o.endswith("min") else max
+    elif o in ("umin", "umax"):
+        f = min if o == "umin" else max
         r = f(a[0], b[0]), f(a[1], b[1])
     else:
         return None
     return _fit(r, w)
+
+
+def _operand_free(e: dict, env: dict, defs: dict):
+    """Bounds of a `bin` node that hold whatever one operand is, or None: `urem` by a
+    positive constant c is in [0, c - 1] (an unsigned remainder), `and` with an operand
+    in [0, h] is in [0, h] (its sign bit clear, no bit outside it)."""
+    o, w = e["o"], e["w"]
+    if w == 1:
+        return None
+    if o == "urem" and e["b"]["e"] == "const" and 0 < e["b"]["v"] < (1 << (w - 1)):
+        return 0, e["b"]["v"] - 1
+    if o not in ("and", "umin"):
+        return None
+    rs = (_range(e["a"], env, defs), _range(e["b"], env, defs))
+    nonneg = [r for r in rs if isinstance(r, tuple) and r[0] >= 0]
+    if o == "umin" and len(nonneg) == 2:
+        return None  # both in [0, 2^(w-1)): the interval rule's tighter bounds
+    return (0, min(r[1] for r in nonneg)) if nonneg else None
 
 
 def _arms(e: dict, env: dict, defs: dict) -> tuple:

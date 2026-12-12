@@ -37,7 +37,8 @@ extracted model:
   early (inside an arrive event or before some role's share arrived): the count does not
   match the arrivals per phase, the arriving roles disagree on their per-phase share, or a
   role's arrivals may land in a waited phase it has no share of;
-* a missing wait on a data-ready slot: a role whose code waits on the barrier array has
+* a missing wait on a data-ready slot: a role whose code waits on the barrier array (with
+  `wait_reach` events on it, KIR change 37: on the slot, by their ranges in its CTA) has
   no wait, arrival or transaction event on a slot that completes and receives TMA bytes
   (a `bar_init` does not count), and no role waits on the slot (so the bytes land
   unobserved, which P0-4 reports too). A role with an arrival or transaction bytes on the slot

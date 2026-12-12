@@ -91,6 +91,7 @@ EVENTS = {
     "gdirty": [("tensor", "str"), ("index", "expr")],
     "unknown": [("var", "str"), ("w", "nat"), ("why", "str")],
     # (later KIR changes: tags after the ones above, whatever their place in KV.Event)
+    "wait_reach": [("bar", "str"), ("lo", "expr"), ("hi", "expr")],
     "ctr_init": [("ctr", "str")],
     "ctr_add": [("ctr", "str"), ("n", "expr"), ("cta", "oexpr")],
     "ctr_wait": [("ctr", "str"), ("cmp", "ctrcmp"), ("bound", "expr")],

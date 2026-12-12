@@ -135,6 +135,9 @@ inductive Event where
   | commit_arrive (bar : String) (idx : Expr) (cta_mask : Option Expr) (loc : Loc)
   | expect_tx (bar : String) (idx bytes : Expr) (cta : Option Expr) (loc : Loc)
   | wait (bar : String) (idx parity : Expr) (cta : Option Expr) (loc : Loc)
+  /-- KIR change 37 (P0-2): the role's `wait` events on `bar` take indices in `[lo, hi]` in this
+  CTA (w=32; the translation puts these at the start of the role, one per range). -/
+  | wait_reach (bar : String) (lo hi : Expr) (loc : Loc)
   /-- A TMA load whose box lands in every CTA of `cta_mask` (multicast). Each destination
   CTA's bytes complete on its slot, or with `leader` (cta_group::2) on the slot of the even
   CTA of its pair (rank with bit 0 cleared). -/

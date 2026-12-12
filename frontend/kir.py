@@ -218,6 +218,7 @@ EVENT_FIELDS = {
     "commit_arrive": ({"bar", "idx"}, {"cta_mask"}),
     "expect_tx": ({"bar", "idx", "bytes"}, {"cta"}),
     "wait": ({"bar", "idx", "parity"}, {"cta"}),
+    "wait_reach": ({"bar", "lo", "hi"}, set()),  # KIR change 37
     "tma_load": ({"desc", "coords", "bar", "idx"}, {"cta_mask", "leader"}),
     "complete_tx": ({"bar", "idx", "bytes", "cta"}, set()),
     "tma_store": ({"desc", "coords"}, set()),
@@ -773,6 +774,9 @@ class _Checker:
         for f in ("idx", "count", "bytes", "parity"):
             if f in s:
                 self.expr(f"{path}.{f}", s[f], scope)
+        if ev == "wait_reach":
+            for f in ("lo", "hi"):
+                self.expr_w(f"{path}.{f}", s[f], scope)
         self._check_cluster_fields(path, ev, s, scope)
         if ev == "arrive":
             self._arrive_fields(path, s)

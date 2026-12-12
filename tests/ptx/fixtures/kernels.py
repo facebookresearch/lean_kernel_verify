@@ -74,8 +74,11 @@ def statements(stmts):
 
 
 def events(facts, ev=None, role=None):
+    """The events of the roles (of `role`), of kind `ev`; without `ev`, all but the
+    wait_reach events (KIR change 37) the translation puts at each role's start."""
     return [s for r in facts.roles if role in (None, r["name"])
-            for s in statements(r["body"]) if s["op"] == "event" and ev in (None, s["ev"])]  # fmt: skip
+            for s in statements(r["body"]) if s["op"] == "event"
+            and (s["ev"] == ev if ev is not None else s["ev"] != "wait_reach")]  # fmt: skip
 
 
 def kir_errors(facts) -> list:
@@ -165,13 +168,14 @@ _CMPS = {
 }  # fmt: skip
 
 
-def evaluate(facts, params, metadata=None, pid=(0, 0, 0), role=0):  # noqa: C901 (one case per KIR node and statement)
+def evaluate(facts, params, metadata=None, pid=(0, 0, 0), role=0, reach=False):  # noqa: C901 (one case per KIR node and statement)
     """Trace of role `role` on one CTA: [("gload"|"gstore"|"gatomic", tensor, [offset]),
     ("work", {field: value}), ("overflow", node op), ("meta_oob", tensor, index),
     ("assert", msg), ("assume", msg) (the role stops there), ("bulk_store", lo, hi,
     [(lo, hi) of the runs of its `misses` that [lo, hi) meets]) (the bytes a P1-2 store
     reads, its source read signed: Eval.lean's bulkStore, StoreReuse.lean's metRuns),
-    (event, bar, idx[, parity]) for barrier events]. A metadata tensor
+    (event, bar, idx[, parity]) for barrier events, with `reach` ("wait_reach", bar, lo,
+    hi)]. A metadata tensor
     read with several indices has contents {(i0, i1, ...): value}."""
     env, trace, metadata = dict(params), [], metadata or {}
 
@@ -256,6 +260,8 @@ def evaluate(facts, params, metadata=None, pid=(0, 0, 0), role=0):  # noqa: C901
             met = [(m["lo"], m["hi"]) for m in s.get("misses", ())
                    if max(lo, m["lo"]) < min(hi, m["hi"])]  # fmt: skip
             return ("bulk_store", lo, hi, met)
+        if s["ev"] == "wait_reach":  # KIR change 37 (in the trace with `reach`)
+            return ("wait_reach", s["bar"], ex(s["lo"]), ex(s["hi"])) if reach else None
         par = (ex(s["parity"]),) if "parity" in s else ()
         return (s["ev"], s.get("bar"), ex(s["idx"]) if s.get("idx") else None) + par
 
@@ -285,7 +291,9 @@ def evaluate(facts, params, metadata=None, pid=(0, 0, 0), role=0):  # noqa: C901
                     trace.append(("assume", s["msg"]))
                     raise _Stop
             else:
-                trace.append(event(s))
+                t = event(s)
+                if t is not None:
+                    trace.append(t)
 
     try:
         run_(facts.roles[role]["body"])

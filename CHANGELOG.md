@@ -26,6 +26,11 @@ First public release.
 - Tests: the Lean layer's KIR fixtures (`tests/lean`), the frontends' tests, the PTX
   translation's tests (`tests/ptx`) and the end-to-end tests of `lkv.py`.
 - KIR `ir` accepts `"ptx"` (KIR translated from PTX; references/kir.md change 12).
+- KIR change 37 (event `wait_reach`): the PTX translation bounds, per role and CTA, the
+  indices of a barrier array the role's waits take, and P0-2 counts a role as a static
+  waiter only of the slots those bounds hold, so one array's slots split between roles
+  by design (each role's own constant slots, a group the CTA's rank selects) is decided
+  instead of not decided.
 - KIR changes 14 (the P0-6 KIR: top-level `nbar`, events `named_bar`, `nb_open`,
   `nb_rep`), 15 (P1-2: top-level `p1` and `cta_threads`, events `bulk_store`,
   `bulk_commit`, `bulk_wait`, `smem_write`, `tmap_write`), 16 (the statement

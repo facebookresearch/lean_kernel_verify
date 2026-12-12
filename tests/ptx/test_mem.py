@@ -877,6 +877,56 @@ WAIT:
         cute = bars("    @%p12 mbarrier.init.shared::cta.b64 [%r10], 1;", family="cute")
         self.assertEqual(cute.barriers[0]["name"], "mbar_0")
 
+    WAIT_PAIR = """
+    @%p12 mbarrier.init.shared::cta.b64 [%r10], 1;
+    @%p12 mbarrier.init.shared::cta.b64 [%r10+8], 1;
+    @%p12 mbarrier.init.shared::cta.b64 [%r10+16], 1;
+    @%p12 mbarrier.init.shared::cta.b64 [%r10+24], 1;
+    mov.u32 %r30, %ctaid.x;
+    and.b32 %r31, %r30, 1;
+    shl.b32 %r32, %r31, 4;
+    add.s32 %r33, %r10, %r32;
+    mov.b32 %r21, 0;
+LOOP:
+    and.b32 %r22, %r21, 1;
+    shl.b32 %r23, %r22, 3;
+    add.s32 %r24, %r33, %r23;
+    shr.u32 %r25, %r21, 1;
+    and.b32 %r26, %r25, 1;
+{
+    .reg .pred P1;
+WAIT:
+    mbarrier.try_wait.parity.shared::cta.b64 P1, [%r24], %r26;
+    @!P1 bra.uni WAIT;
+}
+    add.s32 %r21, %r21, 1;
+    setp.lt.s32 %p14, %r21, %r2;
+    @%p14 bra LOOP;
+"""
+
+    def test_wait_reach_bounds_a_ctas_slots(self):
+        # KIR change 37: the loop waits on slot 2 * (ctaid % 2) + (i % 2), the pair of its
+        # CTA: one wait_reach at the role's start, [2 * (ctaid % 2), 2 * (ctaid % 2) + 1]
+        for family in ("ttgir", "cute"):
+            f = bars(self.WAIT_PAIR, family=family)
+            self.assertEqual((f.refusals, kir_errors(f)), ([], []), family)
+            (reach,) = events(f, "wait_reach")
+            self.assertIs(f.roles[0]["body"][0], reach)
+            self.assertEqual(reach["bar"], events(f, "wait")[0]["bar"])
+            got = [[t for t in evaluate(f, {"n": 3}, pid=(c, 0, 0), reach=True)
+                    if t[0] == "wait_reach"] for c in range(3)]  # fmt: skip
+            bar = reach["bar"]
+            self.assertEqual(got, [[("wait_reach", bar, 0, 1)], [("wait_reach", bar, 2, 3)],
+                                   [("wait_reach", bar, 0, 1)]], family)  # fmt: skip
+
+    def test_no_wait_reach_for_an_unbounded_index(self):
+        # a slot from a kernel parameter: no bound, so no wait_reach for the array
+        body = self.WAIT_PAIR.replace("and.b32 %r31, %r30, 1;", "and.b32 %r31, %r2, 1;").replace(
+            "and.b32 %r22, %r21, 1;", "mov.b32 %r22, %r2;")  # fmt: skip
+        f = bars(body)
+        self.assertEqual((f.refusals, kir_errors(f)), ([], []))
+        self.assertEqual(events(f, "wait_reach"), [])
+
     def test_split_by_uses_under_the_cute_policy(self):
         body = """
     @%p12 mbarrier.init.shared::cta.b64 [%r10], 1;

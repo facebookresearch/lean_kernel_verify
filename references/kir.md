@@ -443,6 +443,17 @@ follow items 1 to 3, 6 and 8.
     the others views of the one the input's intended_writes names, else of the first; an
     output whose group's root is a workspace is no view and keeps needing its own entry), and so does the CuTe PTX
     translation for its jit tensors (`frontend_cute.md`).
+37. **Wait reach (P0-2).** A new event `wait_reach` {`bar`, `lo`, `hi`} (w=32 Exprs): the
+    role's `wait` events on barrier array `bar` take indices in `[lo, hi]` in this CTA
+    (several events: the union of their ranges). P0-2 counts a role with `wait_reach`
+    events on an array as a static waiter of a slot of it only where one of them, in the
+    slot's CTA, holds the slot's index (`Ledger.lean`, `reachOk`); a role without them on
+    the array counts for every slot, as before, and so does one whose wait in the run
+    takes an index outside them, or whose evaluated `lo` exceeds `hi` (the bounds are then
+    not used for that role and array). No other spec reads them. The PTX translation emits
+    them at the start of the role's body, before any other statement, for an array every
+    `wait` of the role on which has an index it bounds in each CTA (`sync.wait_reaches`,
+    `frontend_ptx.md`, "Memory"); `frontend/kir.py` checks the fields.
 
 32. **Handoff reads at the most recent recorded wait, shown by the barrier ledgers.** A
     `handoff_get` (change 17) reads the value recorded at the putters' k-th `arrive` on s for

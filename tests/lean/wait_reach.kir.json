@@ -1,0 +1,1052 @@
+{
+ "kir_version": 1,
+ "kernel": "wait_reach",
+ "source": "tests/lean/wait_reach.kir.json",
+ "ir": "ptx",
+ "grid": [
+  {
+   "e": "const",
+   "v": 2,
+   "w": 32
+  },
+  {
+   "e": "const",
+   "v": 1,
+   "w": 32
+  },
+  {
+   "e": "const",
+   "v": 1,
+   "w": 32
+  }
+ ],
+ "params": [
+  {
+   "name": "T",
+   "type": "i32"
+  },
+  {
+   "name": "OFF",
+   "type": "i32"
+  },
+  {
+   "name": "WIDE",
+   "type": "i32"
+  },
+  {
+   "name": "SKIP",
+   "type": "i32"
+  },
+  {
+   "name": "INV",
+   "type": "i32"
+  },
+  {
+   "name": "THIRD",
+   "type": "i32"
+  }
+ ],
+ "tensors": [
+  {
+   "name": "a",
+   "kind": "desc",
+   "elem_bytes": 2,
+   "shape": [
+    {
+     "e": "const",
+     "v": 128,
+     "w": 32
+    },
+    {
+     "e": "const",
+     "v": 4096,
+     "w": 32
+    }
+   ],
+   "strides": [
+    {
+     "e": "const",
+     "v": 4096,
+     "w": 32
+    },
+    {
+     "e": "const",
+     "v": 1,
+     "w": 32
+    }
+   ],
+   "segments": null,
+   "role": "input",
+   "metadata": false,
+   "box": [
+    64,
+    32
+   ]
+  },
+  {
+   "name": "out",
+   "kind": "desc",
+   "elem_bytes": 2,
+   "shape": [
+    {
+     "e": "const",
+     "v": 64,
+     "w": 32
+    },
+    {
+     "e": "const",
+     "v": 32,
+     "w": 32
+    }
+   ],
+   "strides": [
+    {
+     "e": "const",
+     "v": 32,
+     "w": 32
+    },
+    {
+     "e": "const",
+     "v": 1,
+     "w": 32
+    }
+   ],
+   "segments": null,
+   "role": "output",
+   "metadata": false,
+   "box": [
+    64,
+    16
+   ]
+  }
+ ],
+ "barriers": [
+  {
+   "name": "full",
+   "count": {
+    "e": "const",
+    "v": 1,
+    "w": 32
+   },
+   "num": {
+    "e": "const",
+    "v": 3,
+    "w": 32
+   }
+  },
+  {
+   "name": "empty",
+   "count": {
+    "e": "const",
+    "v": 1,
+    "w": 32
+   },
+   "num": {
+    "e": "const",
+    "v": 3,
+    "w": 32
+   }
+  }
+ ],
+ "roles": [
+  {
+   "name": "prod",
+   "warps": 1,
+   "threads_per_issue": 1,
+   "body": [
+    {
+     "op": "for",
+     "var": "i",
+     "lb": {
+      "e": "const",
+      "v": 0,
+      "w": 32
+     },
+     "ub": {
+      "e": "var",
+      "name": "T",
+      "w": 32
+     },
+     "step": {
+      "e": "const",
+      "v": 1,
+      "w": 32
+     },
+     "body": [
+      {
+       "op": "event",
+       "ev": "wait",
+       "bar": "empty",
+       "idx": {
+        "e": "const",
+        "v": 0,
+        "w": 32
+       },
+       "parity": {
+        "e": "bin",
+        "o": "xor",
+        "a": {
+         "e": "bin",
+         "o": "and",
+         "a": {
+          "e": "var",
+          "name": "i",
+          "w": 32
+         },
+         "b": {
+          "e": "const",
+          "v": 1,
+          "w": 32
+         },
+         "w": 32
+        },
+        "b": {
+         "e": "const",
+         "v": 1,
+         "w": 32
+        },
+        "w": 32
+       },
+       "loc": "wait_reach.py:1"
+      },
+      {
+       "op": "event",
+       "ev": "expect_tx",
+       "bar": "full",
+       "idx": {
+        "e": "const",
+        "v": 0,
+        "w": 32
+       },
+       "bytes": {
+        "e": "const",
+        "v": 4096,
+        "w": 32
+       },
+       "loc": "wait_reach.py:2"
+      },
+      {
+       "op": "event",
+       "ev": "arrive",
+       "bar": "full",
+       "idx": {
+        "e": "const",
+        "v": 0,
+        "w": 32
+       },
+       "loc": "wait_reach.py:3"
+      },
+      {
+       "op": "event",
+       "ev": "tma_load",
+       "desc": "a",
+       "coords": [
+        {
+         "e": "const",
+         "v": 0,
+         "w": 32
+        },
+        {
+         "e": "bin",
+         "o": "mul",
+         "a": {
+          "e": "var",
+          "name": "i",
+          "w": 32
+         },
+         "b": {
+          "e": "const",
+          "v": 32,
+          "w": 32
+         },
+         "w": 32
+        }
+       ],
+       "bar": "full",
+       "idx": {
+        "e": "const",
+        "v": 0,
+        "w": 32
+       },
+       "loc": "wait_reach.py:4"
+      },
+      {
+       "op": "event",
+       "ev": "wait",
+       "bar": "empty",
+       "idx": {
+        "e": "const",
+        "v": 1,
+        "w": 32
+       },
+       "parity": {
+        "e": "bin",
+        "o": "xor",
+        "a": {
+         "e": "bin",
+         "o": "and",
+         "a": {
+          "e": "var",
+          "name": "i",
+          "w": 32
+         },
+         "b": {
+          "e": "const",
+          "v": 1,
+          "w": 32
+         },
+         "w": 32
+        },
+        "b": {
+         "e": "const",
+         "v": 1,
+         "w": 32
+        },
+        "w": 32
+       },
+       "loc": "wait_reach.py:5"
+      },
+      {
+       "op": "event",
+       "ev": "expect_tx",
+       "bar": "full",
+       "idx": {
+        "e": "const",
+        "v": 1,
+        "w": 32
+       },
+       "bytes": {
+        "e": "const",
+        "v": 4096,
+        "w": 32
+       },
+       "loc": "wait_reach.py:6"
+      },
+      {
+       "op": "event",
+       "ev": "arrive",
+       "bar": "full",
+       "idx": {
+        "e": "const",
+        "v": 1,
+        "w": 32
+       },
+       "loc": "wait_reach.py:7"
+      },
+      {
+       "op": "event",
+       "ev": "tma_load",
+       "desc": "a",
+       "coords": [
+        {
+         "e": "const",
+         "v": 64,
+         "w": 32
+        },
+        {
+         "e": "bin",
+         "o": "mul",
+         "a": {
+          "e": "var",
+          "name": "i",
+          "w": 32
+         },
+         "b": {
+          "e": "const",
+          "v": 32,
+          "w": 32
+         },
+         "w": 32
+        }
+       ],
+       "bar": "full",
+       "idx": {
+        "e": "const",
+        "v": 1,
+        "w": 32
+       },
+       "loc": "wait_reach.py:8"
+      },
+      {
+       "op": "if",
+       "cond": {
+        "e": "cmp",
+        "o": "ne",
+        "a": {
+         "e": "var",
+         "name": "THIRD",
+         "w": 32
+        },
+        "b": {
+         "e": "const",
+         "v": 0,
+         "w": 32
+        },
+        "w": 1
+       },
+       "then": [
+        {
+         "op": "event",
+         "ev": "wait",
+         "bar": "empty",
+         "idx": {
+          "e": "const",
+          "v": 2,
+          "w": 32
+         },
+         "parity": {
+          "e": "bin",
+          "o": "xor",
+          "a": {
+           "e": "bin",
+           "o": "and",
+           "a": {
+            "e": "var",
+            "name": "i",
+            "w": 32
+           },
+           "b": {
+            "e": "const",
+            "v": 1,
+            "w": 32
+           },
+           "w": 32
+          },
+          "b": {
+           "e": "const",
+           "v": 1,
+           "w": 32
+          },
+          "w": 32
+         },
+         "loc": "wait_reach.py:9"
+        },
+        {
+         "op": "event",
+         "ev": "expect_tx",
+         "bar": "full",
+         "idx": {
+          "e": "const",
+          "v": 2,
+          "w": 32
+         },
+         "bytes": {
+          "e": "const",
+          "v": 4096,
+          "w": 32
+         },
+         "loc": "wait_reach.py:10"
+        },
+        {
+         "op": "event",
+         "ev": "arrive",
+         "bar": "full",
+         "idx": {
+          "e": "const",
+          "v": 2,
+          "w": 32
+         },
+         "loc": "wait_reach.py:11"
+        },
+        {
+         "op": "event",
+         "ev": "tma_load",
+         "desc": "a",
+         "coords": [
+          {
+           "e": "const",
+           "v": 128,
+           "w": 32
+          },
+          {
+           "e": "bin",
+           "o": "mul",
+           "a": {
+            "e": "var",
+            "name": "i",
+            "w": 32
+           },
+           "b": {
+            "e": "const",
+            "v": 32,
+            "w": 32
+           },
+           "w": 32
+          }
+         ],
+         "bar": "full",
+         "idx": {
+          "e": "const",
+          "v": 2,
+          "w": 32
+         },
+         "loc": "wait_reach.py:12"
+        }
+       ],
+       "else": [],
+       "loc": "wait_reach.py:13"
+      }
+     ],
+     "loc": "wait_reach.py:14"
+    }
+   ]
+  },
+  {
+   "name": "cons",
+   "warps": 1,
+   "threads_per_issue": 1,
+   "body": [
+    {
+     "op": "event",
+     "ev": "wait_reach",
+     "bar": "full",
+     "lo": {
+      "e": "select",
+      "c": {
+       "e": "cmp",
+       "o": "ne",
+       "a": {
+        "e": "var",
+        "name": "INV",
+        "w": 32
+       },
+       "b": {
+        "e": "const",
+        "v": 0,
+        "w": 32
+       },
+       "w": 1
+      },
+      "a": {
+       "e": "bin",
+       "o": "add",
+       "a": {
+        "e": "select",
+        "c": {
+         "e": "cmp",
+         "o": "ne",
+         "a": {
+          "e": "var",
+          "name": "WIDE",
+          "w": 32
+         },
+         "b": {
+          "e": "const",
+          "v": 0,
+          "w": 32
+         },
+         "w": 1
+        },
+        "a": {
+         "e": "const",
+         "v": 1,
+         "w": 32
+        },
+        "b": {
+         "e": "bin",
+         "o": "urem",
+         "a": {
+          "e": "bin",
+          "o": "add",
+          "a": {
+           "e": "pid",
+           "axis": 0,
+           "w": 32
+          },
+          "b": {
+           "e": "var",
+           "name": "OFF",
+           "w": 32
+          },
+          "w": 32
+         },
+         "b": {
+          "e": "const",
+          "v": 2,
+          "w": 32
+         },
+         "w": 32
+        },
+        "w": 32
+       },
+       "b": {
+        "e": "const",
+        "v": 1,
+        "w": 32
+       },
+       "w": 32
+      },
+      "b": {
+       "e": "select",
+       "c": {
+        "e": "cmp",
+        "o": "ne",
+        "a": {
+         "e": "var",
+         "name": "WIDE",
+         "w": 32
+        },
+        "b": {
+         "e": "const",
+         "v": 0,
+         "w": 32
+        },
+        "w": 1
+       },
+       "a": {
+        "e": "const",
+        "v": 0,
+        "w": 32
+       },
+       "b": {
+        "e": "bin",
+        "o": "urem",
+        "a": {
+         "e": "bin",
+         "o": "add",
+         "a": {
+          "e": "pid",
+          "axis": 0,
+          "w": 32
+         },
+         "b": {
+          "e": "var",
+          "name": "OFF",
+          "w": 32
+         },
+         "w": 32
+        },
+        "b": {
+         "e": "const",
+         "v": 2,
+         "w": 32
+        },
+        "w": 32
+       },
+       "w": 32
+      },
+      "w": 32
+     },
+     "hi": {
+      "e": "select",
+      "c": {
+       "e": "cmp",
+       "o": "ne",
+       "a": {
+        "e": "var",
+        "name": "WIDE",
+        "w": 32
+       },
+       "b": {
+        "e": "const",
+        "v": 0,
+        "w": 32
+       },
+       "w": 1
+      },
+      "a": {
+       "e": "const",
+       "v": 1,
+       "w": 32
+      },
+      "b": {
+       "e": "bin",
+       "o": "urem",
+       "a": {
+        "e": "bin",
+        "o": "add",
+        "a": {
+         "e": "pid",
+         "axis": 0,
+         "w": 32
+        },
+        "b": {
+         "e": "var",
+         "name": "OFF",
+         "w": 32
+        },
+        "w": 32
+       },
+       "b": {
+        "e": "const",
+        "v": 2,
+        "w": 32
+       },
+       "w": 32
+      },
+      "w": 32
+     },
+     "loc": "wait_reach.py:15"
+    },
+    {
+     "op": "for",
+     "var": "i",
+     "lb": {
+      "e": "const",
+      "v": 0,
+      "w": 32
+     },
+     "ub": {
+      "e": "bin",
+      "o": "sub",
+      "a": {
+       "e": "var",
+       "name": "T",
+       "w": 32
+      },
+      "b": {
+       "e": "var",
+       "name": "SKIP",
+       "w": 32
+      },
+      "w": 32
+     },
+     "step": {
+      "e": "const",
+      "v": 1,
+      "w": 32
+     },
+     "body": [
+      {
+       "op": "event",
+       "ev": "wait",
+       "bar": "full",
+       "idx": {
+        "e": "bin",
+        "o": "urem",
+        "a": {
+         "e": "pid",
+         "axis": 0,
+         "w": 32
+        },
+        "b": {
+         "e": "const",
+         "v": 2,
+         "w": 32
+        },
+        "w": 32
+       },
+       "parity": {
+        "e": "bin",
+        "o": "and",
+        "a": {
+         "e": "var",
+         "name": "i",
+         "w": 32
+        },
+        "b": {
+         "e": "const",
+         "v": 1,
+         "w": 32
+        },
+        "w": 32
+       },
+       "loc": "wait_reach.py:16"
+      },
+      {
+       "op": "event",
+       "ev": "arrive",
+       "bar": "empty",
+       "idx": {
+        "e": "bin",
+        "o": "urem",
+        "a": {
+         "e": "pid",
+         "axis": 0,
+         "w": 32
+        },
+        "b": {
+         "e": "const",
+         "v": 2,
+         "w": 32
+        },
+        "w": 32
+       },
+       "loc": "wait_reach.py:17"
+      }
+     ],
+     "loc": "wait_reach.py:18"
+    },
+    {
+     "op": "event",
+     "ev": "tma_store",
+     "desc": "out",
+     "coords": [
+      {
+       "e": "const",
+       "v": 0,
+       "w": 32
+      },
+      {
+       "e": "bin",
+       "o": "mul",
+       "a": {
+        "e": "pid",
+        "axis": 0,
+        "w": 32
+       },
+       "b": {
+        "e": "const",
+        "v": 16,
+        "w": 32
+       },
+       "w": 32
+      }
+     ],
+     "loc": "wait_reach.py:19"
+    }
+   ]
+  },
+  {
+   "name": "cons_b",
+   "warps": 1,
+   "threads_per_issue": 1,
+   "body": [
+    {
+     "op": "event",
+     "ev": "wait_reach",
+     "bar": "full",
+     "lo": {
+      "e": "bin",
+      "o": "urem",
+      "a": {
+       "e": "bin",
+       "o": "add",
+       "a": {
+        "e": "pid",
+        "axis": 0,
+        "w": 32
+       },
+       "b": {
+        "e": "const",
+        "v": 1,
+        "w": 32
+       },
+       "w": 32
+      },
+      "b": {
+       "e": "const",
+       "v": 2,
+       "w": 32
+      },
+      "w": 32
+     },
+     "hi": {
+      "e": "bin",
+      "o": "urem",
+      "a": {
+       "e": "bin",
+       "o": "add",
+       "a": {
+        "e": "pid",
+        "axis": 0,
+        "w": 32
+       },
+       "b": {
+        "e": "const",
+        "v": 1,
+        "w": 32
+       },
+       "w": 32
+      },
+      "b": {
+       "e": "const",
+       "v": 2,
+       "w": 32
+      },
+      "w": 32
+     },
+     "loc": "wait_reach.py:20"
+    },
+    {
+     "op": "for",
+     "var": "i",
+     "lb": {
+      "e": "const",
+      "v": 0,
+      "w": 32
+     },
+     "ub": {
+      "e": "var",
+      "name": "T",
+      "w": 32
+     },
+     "step": {
+      "e": "const",
+      "v": 1,
+      "w": 32
+     },
+     "body": [
+      {
+       "op": "event",
+       "ev": "wait",
+       "bar": "full",
+       "idx": {
+        "e": "bin",
+        "o": "urem",
+        "a": {
+         "e": "bin",
+         "o": "add",
+         "a": {
+          "e": "pid",
+          "axis": 0,
+          "w": 32
+         },
+         "b": {
+          "e": "const",
+          "v": 1,
+          "w": 32
+         },
+         "w": 32
+        },
+        "b": {
+         "e": "const",
+         "v": 2,
+         "w": 32
+        },
+        "w": 32
+       },
+       "parity": {
+        "e": "bin",
+        "o": "and",
+        "a": {
+         "e": "var",
+         "name": "i",
+         "w": 32
+        },
+        "b": {
+         "e": "const",
+         "v": 1,
+         "w": 32
+        },
+        "w": 32
+       },
+       "loc": "wait_reach.py:21"
+      },
+      {
+       "op": "event",
+       "ev": "arrive",
+       "bar": "empty",
+       "idx": {
+        "e": "bin",
+        "o": "urem",
+        "a": {
+         "e": "bin",
+         "o": "add",
+         "a": {
+          "e": "pid",
+          "axis": 0,
+          "w": 32
+         },
+         "b": {
+          "e": "const",
+          "v": 1,
+          "w": 32
+         },
+         "w": 32
+        },
+        "b": {
+         "e": "const",
+         "v": 2,
+         "w": 32
+        },
+        "w": 32
+       },
+       "loc": "wait_reach.py:22"
+      }
+     ],
+     "loc": "wait_reach.py:23"
+    }
+   ]
+  }
+ ],
+ "case": {
+  "name": "wait_reach",
+  "inputs": [
+   {
+    "name": "split",
+    "params": {
+     "T": 2,
+     "OFF": 0,
+     "WIDE": 0,
+     "SKIP": 0,
+     "INV": 0,
+     "THIRD": 0
+    },
+    "intended_writes": {
+     "out": "all"
+    }
+   },
+   {
+    "name": "wide",
+    "params": {
+     "T": 2,
+     "OFF": 0,
+     "WIDE": 1,
+     "SKIP": 0,
+     "INV": 0,
+     "THIRD": 0
+    },
+    "intended_writes": {
+     "out": "all"
+    }
+   },
+   {
+    "name": "skip",
+    "params": {
+     "T": 1,
+     "OFF": 0,
+     "WIDE": 0,
+     "SKIP": 1,
+     "INV": 0,
+     "THIRD": 0
+    },
+    "intended_writes": {
+     "out": "all"
+    }
+   },
+   {
+    "name": "inverted",
+    "params": {
+     "T": 1,
+     "OFF": 0,
+     "WIDE": 0,
+     "SKIP": 1,
+     "INV": 1,
+     "THIRD": 0
+    },
+    "intended_writes": {
+     "out": "all"
+    }
+   },
+   {
+    "name": "left",
+    "params": {
+     "T": 1,
+     "OFF": 1,
+     "WIDE": 0,
+     "SKIP": 0,
+     "INV": 0,
+     "THIRD": 1
+    },
+    "intended_writes": {
+     "out": "all"
+    }
+   },
+   {
+    "name": "third",
+    "params": {
+     "T": 1,
+     "OFF": 0,
+     "WIDE": 0,
+     "SKIP": 0,
+     "INV": 0,
+     "THIRD": 1
+    },
+    "intended_writes": {
+     "out": "all"
+    }
+   }
+  ]
+ }
+}
