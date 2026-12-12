@@ -356,30 +356,16 @@ follow items 1 to 3, 6 and 8.
     condition, that ends no private synchronous cycle (`ir_ops_ptx.md`, "mbarriers"; those
     are still elided); the P1 pass still refuses it. Amended (change 33): a `bar_init` of the
     role after the inval starts the slot's next lifetime, and the P1 pass emits `inval` too.
-33. **mbarrier lifetimes.** A `bar_init` of a slot by a role that invalidated it (change 26)
-    starts the slot's next lifetime: a barrier of its own, with fresh phases (its first wait
-    takes parity 0 or 1 as on a fresh barrier), arrivals and transaction bytes, and an
-    `inval` of its own; an event of the role on the slot between the inval and that
-    `bar_init` stays a kernel error. Lean counts a slot's lifetimes in each role's own order
-    (Eval.lean `Slot.life`) and gives every later lifetime a ledger of its own, after the
-    first lifetimes' slots: P0-2, P0-4 and the P1 specs decide each lifetime as a slot (P0-2:
-    exactly one `bar_init` per lifetime, of the declared count; P0-4: change 26's rule per
-    lifetime, so a commit, or TMA bytes, pending in a phase its lifetime's waits do not observe
-    at the inval FAIL), and the reports name a later lifetime `mbar[i] (lifetime n)`. Where
-    another role's events on the slot cannot be placed, the evaluation stops at a model limit
-    (no spec is decided on the input; Eval.lean `sharedLifetime`): a slot some role
-    invalidates that another role of its cluster also names (any barrier event, `bar_init`
-    included), if the slot is initialized more than once (its inits may be lifetimes apart:
-    which lifetime each of the other role's events falls in is not known) or in a P1 KIR
-    (which side of the inval they fall on is not known, and the P1 specs' happens-before
-    rests on every slot). A P0 KIR's slot with one `bar_init` keeps change 26's rule there
-    (P0-4 not decided on the slot). The PTX translation's P1 pass emits `inval` instead of
-    refusing it, and keeps the private synchronous cycles the P0 pass removes (TLX's
-    `tlx.async_dot` without mBarriers: `init; commit; wait; inval` per iteration), so their
-    commits and waits order the role's tcgen05 ops (P1-1: a landed commit completes the
-    earlier cp/mma). IR.lean's `Kernel` gained the flag `p1`, which `emit_lean.py` sets for
-    a P1 KIR; no JSON change: old KIR stays valid and is decided as before, but a second
-    lifetime no longer stops the evaluation.
+27. **Frontend notes (informational).** An optional top-level `notes`: a list of {`loc`,
+    `msg`} (two strings), findings of the frontend that are not violations of a spec and
+    block no verdict. The PTX translation notes a `.aligned` instruction that emits no
+    event and that the lanes of a warp reach on several paths whose conditions differ
+    between them, each lane on one (`tcgen05.alloc` after LLVM's jump threading:
+    `ir_ops_ptx.md`, "tcgen05"): PTX leaves it undefined unless the warp executes it
+    convergently, and the model takes one execution per warp. `frontend/kir.py` rejects
+    `notes` that are no such list; Layer 2 ignores them (`emit_lean.py` emits nothing for
+    them); `scripts/lkv.py` copies them into the KIR's report entry (`frontend_notes`) and
+    lists them in report.md ("Frontend notes").
 28. **Chained and own handoffs.** A role may read handoff channels (change 17) that it
     puts itself or that another role puts, also when it puts channels: a get of its own
     channel reads the value of its own k-th `arrive` on s, shown handed off when the get
@@ -403,36 +389,6 @@ follow items 1 to 3, 6 and 8.
     it in a P0-6 or P1 KIR, a value that is no non-empty list, and an entry that is no
     object of exactly those fields with `role` a role of the KIR, `loc` a string and `line`
     a positive int. Old KIR stays valid and is decided as before.
-34. **P0-6 capture fields (informational).** A P0-6 KIR's `nbar` may carry `captured` (an
-    integer: the warp-specialize capture bytes the barrier pass forwarded to a worker as
-    known values, frontend_ptx.md "The P0-6 barrier pass"; absent: none) and
-    `captures_why` (a string: why the pass translated the variant again without
-    captures). Audit only: Layer 2 ignores both and `emit_lean.py` emits nothing for them.
-35. **Counters.** A P0 KIR may declare `counters`, a non-empty list of distinct names of
-    counter words: a 32-bit shared-memory word per CTA that threads zero, add to and spin
-    on (frontend_ptx.md "Control flow": CuTe's pair counter, `while ld.acquire(counter) <=
-    done`, bumped from the other CTA with `red.release.cluster.shared::cluster.add`). Three
-    events name one: `ctr_init` {`ctr`}: the issuing CTA's word is set to 0; `ctr_add`
-    {`ctr`, `n` (w=32), `cta` (optional w=32 Expr, a rank of the cluster; absent: the issuing
-    CTA)}: an atomic add of `n` modulo 2^32 to that CTA's word; `ctr_wait` {`ctr`, `cmp` (one
-    of `sle`, `slt`, `ule`, `ult`), `bound` (w=32)}: a spin that reads the issuing CTA's word
-    until `word cmp bound` no longer holds. P0-2 decides them (specs.md "P0-2", counters: a
-    hang, a word never zeroed, an add or wait not ordered after its one zeroing), and P0-7's
-    progress blocks at a counter wait as at an mbarrier wait. `frontend/kir.py` rejects
-    `counters` in a P0-6 or P1 KIR, a value that is no non-empty list of distinct names, a
-    counter event in a KIR without `counters` or of a counter it does not declare, a `cmp`
-    outside the four and an `n` or `bound` of another width. IR.lean's `Event` gained the
-    three events (`CtrCmp`); old KIR stays valid and is decided as before.
-27. **Frontend notes (informational).** An optional top-level `notes`: a list of {`loc`,
-    `msg`} (two strings), findings of the frontend that are not violations of a spec and
-    block no verdict. The PTX translation notes a `.aligned` instruction that emits no
-    event and that the lanes of a warp reach on several paths whose conditions differ
-    between them, each lane on one (`tcgen05.alloc` after LLVM's jump threading:
-    `ir_ops_ptx.md`, "tcgen05"): PTX leaves it undefined unless the warp executes it
-    convergently, and the model takes one execution per warp. `frontend/kir.py` rejects
-    `notes` that are no such list; Layer 2 ignores them (`emit_lean.py` emits nothing for
-    them); `scripts/lkv.py` copies them into the KIR's report entry (`frontend_notes`) and
-    lists them in report.md ("Frontend notes").
 30. **M = 64 MMAs and the 16-lane ld/st shapes (P1).** A `tmem` mma event may carry four
     `d` rects (and four `a` rects when A is in TMEM) of 16 lanes each instead of one of 128:
     a `tcgen05.mma.cta_group::1` with M = 64 accesses lanes [L + 32q, L + 32q + 16) of each
@@ -457,67 +413,6 @@ follow items 1 to 3, 6 and 8.
     still count in Y's coverage where they land in Y's intended region (so a row both
     write is written twice), and X's plain stores elsewhere, part stores included, are no
     violation (Lean `Input.uncheckedViews`).
-37. **Wait reach (P0-2).** A new event `wait_reach` {`bar`, `lo`, `hi`} (w=32 Exprs): the
-    role's `wait` events on barrier array `bar` take indices in `[lo, hi]` in this CTA
-    (several events: the union of their ranges), and a role runs one on every path to
-    each of its waits on `bar`, before the wait. P0-2 counts a role whose code has
-    `wait_reach` events on an array as a static waiter of a slot of it only where one of
-    them it ran in the slot's CTA holds the slot's index, and of no slot where it ran none
-    there (it ran none of its waits on the array there) (`Ledger.lean`, `reachOk`), but a
-    slot that completes, receives TMA bytes and no role waits on is then not decided where
-    such a role misses it (a missing wait, or waits skipped there by design:
-    `TripCount.MissedSkipped`); a role
-    without them in its code counts for every slot, as before, and so does one whose wait
-    in the run takes an index outside the ones it ran before it, or comes before any of
-    them, or whose evaluated `lo` exceeds `hi` (the bounds are then not used for that role
-    and array). No other spec reads them. The PTX translation emits them, for an array
-    every `wait` of the role on which has an index it bounds in each CTA, before the
-    outermost loop around each wait, in the block that holds that loop (an `if` arm or
-    the role's body), or before the wait outside loops (`sync.wait_reaches`,
-    `frontend_ptx.md`, "Memory"), with an `assume` right before the wait where a bound
-    takes a counter without bounds as nonnegative (also one that a byte offset stepping
-    beside it stands for); `frontend/kir.py` checks the fields.
-41. **Metadata the launch writes.** A metadata tensor may carry `"metadata_written": true`
-    (only on a metadata tensor): the launch may also write it (`gstore`, `gatomic`) or
-    synchronize on it (it may be a sync tensor, change 18, whose words its sync events name,
-    and whose words it then also reads with `gload` events, P0-1's, beside its `load`s),
-    and its `load`s read the contents the input gives, as for any metadata tensor. Without
-    the flag a write event naming a metadata tensor is invalid (`frontend/kir.py`), and a
-    sync tensor is not metadata. Lean records the elements the `load`s of such a tensor read,
-    in every role of every CTA, and on an input where a write event (`gstore`, `gatomic`) or
-    a sync event (`gsig`, `gwait`, `gclaim`, `gtake`, `gdirty`) of any CTA names one of them,
-    no spec is decided (a model limit, Eval.lean `checkMetaWritten`: the contents need not
-    be what the kernel read there); elements nothing writes keep their contents, so the
-    verdicts stand. TMA writes name descriptor tensors, never a metadata tensor: a frontend
-    keeps any other tensor over a metadata tensor's storage from being written (TTGIR
-    `_metadata_problem`). The PTX translation marks a metadata tensor the kernel writes
-    (before, the TTGIR and raw-PTX assembly refused the input, and under the gsync policy
-    such a tensor became a sync tensor, whose loads it refused outside a spin wait).
-    IR.lean's `Tensor` gained `metadataWritten`, which `emit_lean.py` emits only where true:
-    old KIR stays valid and is decided as before.
-39. **`every` for P1-2.** An arrive's `every` (change 24) may appear in a KIR whose `p1`
-    names P1-2 or P1-3 (before: P1-3 only), with the same meaning: once its arrivals
-    happened, every thread of the role passed the role's events before it (every thread
-    issues it, or one lane of each warp right after a `warp_sync`). P1-2 reads it as P1-3
-    does (`StoreReuse.everyAt`): the arrive event holding a returned wait's last needed
-    arrival raises its role's `all` if it carries `every` and the phase needs every arrival
-    of the role that may precede the return (no slack), as for a role whose
-    `threads_per_issue` says every thread issues each arrive. E.g. a CuTe epilogue whose
-    every thread arrives once on the buffer's empty barrier after writing its part, in a
-    role the P1 KIR gives per thread (`threads_per_issue` 1, `n` 32 per warp). The PTX
-    translation now also emits it in a KIR that names P1-2 but not P1-3. A KIR without it
-    is decided as before.
-46. **An arrive's issuing thread.** An `arrive` may carry `who` (`{warp, lane}`, w=32
-    Exprs) in a KIR whose `p1` names P1-2 or P1-3: one thread, lane `lane` of warp `warp` of
-    its CTA, issues each arrival of the event (not with `per_warp`). P1-2 reads it
-    (`StoreReuse.Hb.thr`): when a returned wait needs an arrival of that event, that thread
-    issued it and passed what precedes it in its program order. A bulk store that thread
-    issued (its `lane` equal, not the elected lane) and whose completing wait precedes the
-    arrive completed before the wait returned. E.g. a producer loop run by lane 0 alone
-    that releases its staging buffer by an arrive after its `wait_group.read`. P1-3 ignores
-    it. The PTX translation emits it for an arrive one thread issues under a mask with no
-    `elect.sync`. A KIR without it is decided as before.
-
 32. **Handoff reads at the most recent recorded wait, shown by the barrier ledgers.** A
     `handoff_get` (change 17) reads the value recorded at the putters' k-th `arrive` on s for
     the getter's most recent wait (its k-th on s) whose slot s holds a record of the element,
@@ -532,78 +427,51 @@ follow items 1 to 3, 6 and 8.
     A read neither shows is a limit of the model (no spec holds: `Run.handoffsShown` in
     `Check.lean`), as is one whose cluster has a stopped role trace or whose ledger did not
     converge; a read of the getter's own value (change 28) is ordered in its trace only.
-42. **Lazy lets.** A `let` may carry `"lazy": true`: nothing happens at the `let`; the first
-    read of `var` evaluates `expr` with the values its variables had at the `let`, and its
-    events (an `addr` wrap) and failures (a metadata load out of bounds, a division by zero, a
-    poisoned value) happen at that read, with the `let`'s loc; later reads see its value. So
-    do the elements of `metadata_written` tensors its loads read (change 41): they count from
-    every read, one where no lane of the access runs included, as an inline expression's. A
-    lazy `let` never read has no effect, so a read behaves as the expression inlined there.
-    A memory access is an event of its own and does not move: the PTX translation's `gload`
-    of a metadata load stays at the instruction, whether or not its value is read. The PTX
-    translation binds a value evaluated only inside select arms (a predicated instruction's
-    result, a `selp` operand) that an instruction computed, or that its roots use twice, by
-    such a `let`, instead of copying it into every expression that reads it
-    (`frontend_ptx.md`, "Values and slicing"). IR.lean's `Stmt.let` gained `lazy` (no
-    default: a decoder that drops it does not compile), which `emit_lean.py` emits as
-    `false` where absent: old KIR stays valid and is decided as before.
-44. **Invalidation of a shared slot.** `inval` gains an optional `joined` (bool, default
-    false): every mbarrier event of the other roles of the issuing CTA happens before the
-    inval. The PTX translation sets it on an inval of a TLX/Triton warp-specialize default
-    whose fork-barrier count at the inval is at least each worker's count at its last
-    mbarrier event plus one, where the worker reaches that further fork barrier (barrier 1
-    over the whole CTA: its phase k completes only after every thread's k-th arrival), so the
-    worker's events precede the default's crossing of that phase, and that crossing precedes
-    the inval (`frontend_ptx.md`, "Invalidation"); e.g. Triton's invalidation of its barriers
-    after the dispatch's join. P0-4 now decides an inval of a slot other roles use too
-    (`specs.md` P0-4, `Ledger.lean` "Invalidation"): each of their events on the slot must
-    happen before the inval by sound happens-before (from the mbarrier waits and arrivals,
-    and with `joined` from every event of the CTA's other roles), and the slot's asynchronous
-    arrivals and landed bytes must complete in phases that surely completed before it; an
-    event of another role that surely follows the inval is a FAIL; the rest is not decided,
-    as before. IR.lean's `inval` gained the field, which `emit_lean.py` emits false where
-    absent: old KIR stays valid (an inval of a slot other roles use is decided from its
-    mbarrier order alone).
-
-48. **Part stores.** A `gstore` may carry `part` (an integer, 1 <= `part` < the tensor's
-    `elem_bytes`, dividing it): each lane writes `part` bytes of one element, and `offsets`
-    count `part`-byte units from the tensor's start instead of elements. Lane unit u writes
-    bytes [u * part mod elem_bytes, + part) of element floor(u * part / elem_bytes)
-    (`KV.Ev.gpart`, `partElem`, `partLo`). P0-1 checks that element as any store's. P0-3
-    counts each byte of the elements part stores write (`Coverage.Ledger.parts`): such an
-    intended element is written exactly once when no plain store writes it and each of its
-    bytes is written by exactly one part store (`Coverage.Ledger.once`). One a plain store
-    writes too, a byte written twice, or a byte no store writes is a violation. Change 41
-    counts a part store as a write of its element. The PTX translation emits it for a
-    plain `st` of fewer bytes than an element at a byte offset provably a multiple of its
-    size (a byte-wise copy into an int32 buffer). A KIR without it is decided as before.
-
-38. **Ticket certificate.** No new KIR field: for a KIR whose `representative` is
-    `["claims"]`, `emit_lean` runs frontend/tickets.py and emits `Kernel.tickets` (the claim
-    variables' aliases and the role-private named barriers) when every claim is a ticket
-    (its variable is assigned by one `gclaim`, each alias by one `let` copy or `ext`, and they
-    are read only by such `let`s and as an operand of a scalar `eq`/`ne` comparison whose
-    other operand reads no claim; each outcome variable, a `let` holding such a comparison or
-    reading an outcome variable, is read only by later outcome `let`s and `if` conditions of
-    its block, a ticket comparison sits only there and compares a claim variable or alias
-    claimed or copied earlier in that block, and each such `if` follows its claim in that
-    block, holds no claim, ticket comparison or value put (`handoff_put`, `rput`) and defines
-    no variable read outside it), else
-    `Kernel.ticketsWhy`, and one `#lkv_schedules` per input. Lean (`KV/Tickets.lean`)
-    evaluates the run again per other claimer of each claimed word, that claimer pinned to the
-    compared value, and prints `SCHEDULES <input> certified (<n> runs)` once it has proved
-    `KV.TicketsCertified` (every run matches the representative run: specs.md "P0-7"), else
-    `SCHEDULES <input> not certified: <why>`; `scripts/lkv.py` then keeps the input's
-    verdicts instead of reporting its PASSes UNDECIDED. In a P1 KIR an outcome may cross to
-    another part of a split role (change 17 `group`) through a relay channel only those parts
-    get (an `rput` of it; the getter's `rget` binds an outcome variable, its branch after the
-    `rget` in that block); `Kernel.tickets.localOutcomes` says whether no outcome branch holds
-    an mbarrier event, an event on another CTA (`cta`, `cta_mask`) or a take (`gwait`,
-    `gtake`: it may read a store another CTA's branch makes), which the per-CTA
-    certificate of a P1 KIR needs (specs.md "P0-7"), and `syncFreeOutcomes` whether none
-    holds a named-barrier event, which it needs too in a cluster; named barriers private to
-    the parts of a split role count as private. Old KIR stays valid and is decided as before.
     No KIR field changes.
+33. **mbarrier lifetimes.** A `bar_init` of a slot by a role that invalidated it (change 26)
+    starts the slot's next lifetime: a barrier of its own, with fresh phases (its first wait
+    takes parity 0 or 1 as on a fresh barrier), arrivals and transaction bytes, and an
+    `inval` of its own; an event of the role on the slot between the inval and that
+    `bar_init` stays a kernel error. Lean counts a slot's lifetimes in each role's own order
+    (Eval.lean `Slot.life`) and gives every later lifetime a ledger of its own, after the
+    first lifetimes' slots: P0-2, P0-4 and the P1 specs decide each lifetime as a slot (P0-2:
+    exactly one `bar_init` per lifetime, of the declared count; P0-4: change 26's rule per
+    lifetime, so a commit, or TMA bytes, pending in a phase its lifetime's waits do not observe
+    at the inval FAIL), and the reports name a later lifetime `mbar[i] (lifetime n)`. Where
+    another role's events on the slot cannot be placed, the evaluation stops at a model limit
+    (no spec is decided on the input; Eval.lean `sharedLifetime`): a slot some role
+    invalidates that another role of its cluster also names (any barrier event, `bar_init`
+    included), if the slot is initialized more than once (its inits may be lifetimes apart:
+    which lifetime each of the other role's events falls in is not known) or in a P1 KIR
+    (which side of the inval they fall on is not known, and the P1 specs' happens-before
+    rests on every slot). A P0 KIR's slot with one `bar_init` keeps change 26's rule there
+    (P0-4 not decided on the slot). The PTX translation's P1 pass emits `inval` instead of
+    refusing it, and keeps the private synchronous cycles the P0 pass removes (TLX's
+    `tlx.async_dot` without mBarriers: `init; commit; wait; inval` per iteration), so their
+    commits and waits order the role's tcgen05 ops (P1-1: a landed commit completes the
+    earlier cp/mma). IR.lean's `Kernel` gained the flag `p1`, which `emit_lean.py` sets for
+    a P1 KIR; no JSON change: old KIR stays valid and is decided as before, but a second
+    lifetime no longer stops the evaluation.
+34. **P0-6 capture fields (informational).** A P0-6 KIR's `nbar` may carry `captured` (an
+    integer: the warp-specialize capture bytes the barrier pass forwarded to a worker as
+    known values, frontend_ptx.md "The P0-6 barrier pass"; absent: none) and
+    `captures_why` (a string: why the pass translated the variant again without
+    captures). Audit only: Layer 2 ignores both and `emit_lean.py` emits nothing for them.
+35. **Counters.** A P0 KIR may declare `counters`, a non-empty list of distinct names of
+    counter words: a 32-bit shared-memory word per CTA that threads zero, add to and spin
+    on (frontend_ptx.md "Control flow": CuTe's pair counter, `while ld.acquire(counter) <=
+    done`, bumped from the other CTA with `red.release.cluster.shared::cluster.add`). Three
+    events name one: `ctr_init` {`ctr`}: the issuing CTA's word is set to 0; `ctr_add`
+    {`ctr`, `n` (w=32), `cta` (optional w=32 Expr, a rank of the cluster; absent: the issuing
+    CTA)}: an atomic add of `n` modulo 2^32 to that CTA's word; `ctr_wait` {`ctr`, `cmp` (one
+    of `sle`, `slt`, `ule`, `ult`), `bound` (w=32)}: a spin that reads the issuing CTA's word
+    until `word cmp bound` no longer holds. P0-2 decides them (specs.md "P0-2", counters: a
+    hang, a word never zeroed, an add or wait not ordered after its one zeroing), and P0-7's
+    progress blocks at a counter wait as at an mbarrier wait. `frontend/kir.py` rejects
+    `counters` in a P0-6 or P1 KIR, a value that is no non-empty list of distinct names, a
+    counter event in a KIR without `counters` or of a counter it does not declare, a `cmp`
+    outside the four and an `n` or `bound` of another width. IR.lean's `Event` gained the
+    three events (`CtrCmp`); old KIR stays valid and is decided as before.
 36. **Asynchronous handoff puts.** A `handoff_put` may carry `cta` (w=32 Expr), `bar` and
     `idx` (all three or none): an asynchronous put (`st.async` with
     `mbarrier::complete_tx`) of `value` into element `index` of channel `chan` in the CTA
@@ -632,6 +500,116 @@ follow items 1 to 3, 6 and 8.
     model (no spec holds); so is a putter that reads what another CTA's putter puts
     asynchronously (the putters run before any record of the other's exists). IR.lean's
     `handoff_put` gained the field `async`.
+37. **Wait reach (P0-2).** A new event `wait_reach` {`bar`, `lo`, `hi`} (w=32 Exprs): the
+    role's `wait` events on barrier array `bar` take indices in `[lo, hi]` in this CTA
+    (several events: the union of their ranges), and a role runs one on every path to
+    each of its waits on `bar`, before the wait. P0-2 counts a role whose code has
+    `wait_reach` events on an array as a static waiter of a slot of it only where one of
+    them it ran in the slot's CTA holds the slot's index, and of no slot where it ran none
+    there (it ran none of its waits on the array there) (`Ledger.lean`, `reachOk`), but a
+    slot that completes, receives TMA bytes and no role waits on is then not decided where
+    such a role misses it (a missing wait, or waits skipped there by design:
+    `TripCount.MissedSkipped`); a role
+    without them in its code counts for every slot, as before, and so does one whose wait
+    in the run takes an index outside the ones it ran before it, or comes before any of
+    them, or whose evaluated `lo` exceeds `hi` (the bounds are then not used for that role
+    and array). No other spec reads them. The PTX translation emits them, for an array
+    every `wait` of the role on which has an index it bounds in each CTA, before the
+    outermost loop around each wait, in the block that holds that loop (an `if` arm or
+    the role's body), or before the wait outside loops (`sync.wait_reaches`,
+    `frontend_ptx.md`, "Memory"), with an `assume` right before the wait where a bound
+    takes a counter without bounds as nonnegative (also one that a byte offset stepping
+    beside it stands for); `frontend/kir.py` checks the fields.
+38. **Ticket certificate.** No new KIR field: for a KIR whose `representative` is
+    `["claims"]`, `emit_lean` runs frontend/tickets.py and emits `Kernel.tickets` (the claim
+    variables' aliases and the role-private named barriers) when every claim is a ticket
+    (its variable is assigned by one `gclaim`, each alias by one `let` copy or `ext`, and they
+    are read only by such `let`s and as an operand of a scalar `eq`/`ne` comparison whose
+    other operand reads no claim; each outcome variable, a `let` holding such a comparison or
+    reading an outcome variable, is read only by later outcome `let`s and `if` conditions of
+    its block, a ticket comparison sits only there and compares a claim variable or alias
+    claimed or copied earlier in that block, and each such `if` follows its claim in that
+    block, holds no claim, ticket comparison or value put (`handoff_put`, `rput`) and defines
+    no variable read outside it), else
+    `Kernel.ticketsWhy`, and one `#lkv_schedules` per input. Lean (`KV/Tickets.lean`)
+    evaluates the run again per other claimer of each claimed word, that claimer pinned to the
+    compared value, and prints `SCHEDULES <input> certified (<n> runs)` once it has proved
+    `KV.TicketsCertified` (every run matches the representative run: specs.md "P0-7"), else
+    `SCHEDULES <input> not certified: <why>`; `scripts/lkv.py` then keeps the input's
+    verdicts instead of reporting its PASSes UNDECIDED. In a P1 KIR an outcome may cross to
+    another part of a split role (change 17 `group`) through a relay channel only those parts
+    get (an `rput` of it; the getter's `rget` binds an outcome variable, its branch after the
+    `rget` in that block); `Kernel.tickets.localOutcomes` says whether no outcome branch holds
+    an mbarrier event, an event on another CTA (`cta`, `cta_mask`) or a take (`gwait`,
+    `gtake`: it may read a store another CTA's branch makes), which the per-CTA
+    certificate of a P1 KIR needs (specs.md "P0-7"), and `syncFreeOutcomes` whether none
+    holds a named-barrier event, which it needs too in a cluster; named barriers private to
+    the parts of a split role count as private. Old KIR stays valid and is decided as before.
+    No KIR field changes.
+39. **`every` for P1-2.** An arrive's `every` (change 24) may appear in a KIR whose `p1`
+    names P1-2 or P1-3 (before: P1-3 only), with the same meaning: once its arrivals
+    happened, every thread of the role passed the role's events before it (every thread
+    issues it, or one lane of each warp right after a `warp_sync`). P1-2 reads it as P1-3
+    does (`StoreReuse.everyAt`): the arrive event holding a returned wait's last needed
+    arrival raises its role's `all` if it carries `every` and the phase needs every arrival
+    of the role that may precede the return (no slack), as for a role whose
+    `threads_per_issue` says every thread issues each arrive. E.g. a CuTe epilogue whose
+    every thread arrives once on the buffer's empty barrier after writing its part, in a
+    role the P1 KIR gives per thread (`threads_per_issue` 1, `n` 32 per warp). The PTX
+    translation now also emits it in a KIR that names P1-2 but not P1-3. A KIR without it
+    is decided as before.
+40. **Unused.** No KIR change has this number.
+41. **Metadata the launch writes.** A metadata tensor may carry `"metadata_written": true`
+    (only on a metadata tensor): the launch may also write it (`gstore`, `gatomic`) or
+    synchronize on it (it may be a sync tensor, change 18, whose words its sync events name,
+    and whose words it then also reads with `gload` events, P0-1's, beside its `load`s),
+    and its `load`s read the contents the input gives, as for any metadata tensor. Without
+    the flag a write event naming a metadata tensor is invalid (`frontend/kir.py`), and a
+    sync tensor is not metadata. Lean records the elements the `load`s of such a tensor read,
+    in every role of every CTA, and on an input where a write event (`gstore`, `gatomic`) or
+    a sync event (`gsig`, `gwait`, `gclaim`, `gtake`, `gdirty`) of any CTA names one of them,
+    no spec is decided (a model limit, Eval.lean `checkMetaWritten`: the contents need not
+    be what the kernel read there); elements nothing writes keep their contents, so the
+    verdicts stand. TMA writes name descriptor tensors, never a metadata tensor: a frontend
+    keeps any other tensor over a metadata tensor's storage from being written (TTGIR
+    `_metadata_problem`). The PTX translation marks a metadata tensor the kernel writes
+    (before, the TTGIR and raw-PTX assembly refused the input, and under the gsync policy
+    such a tensor became a sync tensor, whose loads it refused outside a spin wait).
+    IR.lean's `Tensor` gained `metadataWritten`, which `emit_lean.py` emits only where true:
+    old KIR stays valid and is decided as before.
+42. **Lazy lets.** A `let` may carry `"lazy": true`: nothing happens at the `let`; the first
+    read of `var` evaluates `expr` with the values its variables had at the `let`, and its
+    events (an `addr` wrap) and failures (a metadata load out of bounds, a division by zero, a
+    poisoned value) happen at that read, with the `let`'s loc; later reads see its value. So
+    do the elements of `metadata_written` tensors its loads read (change 41): they count from
+    every read, one where no lane of the access runs included, as an inline expression's. A
+    lazy `let` never read has no effect, so a read behaves as the expression inlined there.
+    A memory access is an event of its own and does not move: the PTX translation's `gload`
+    of a metadata load stays at the instruction, whether or not its value is read. The PTX
+    translation binds a value evaluated only inside select arms (a predicated instruction's
+    result, a `selp` operand) that an instruction computed, or that its roots use twice, by
+    such a `let`, instead of copying it into every expression that reads it
+    (`frontend_ptx.md`, "Values and slicing"). IR.lean's `Stmt.let` gained `lazy` (no
+    default: a decoder that drops it does not compile), which `emit_lean.py` emits as
+    `false` where absent: old KIR stays valid and is decided as before.
+43. **Unused.** No KIR change has this number.
+44. **Invalidation of a shared slot.** `inval` gains an optional `joined` (bool, default
+    false): every mbarrier event of the other roles of the issuing CTA happens before the
+    inval. The PTX translation sets it on an inval of a TLX/Triton warp-specialize default
+    whose fork-barrier count at the inval is at least each worker's count at its last
+    mbarrier event plus one, where the worker reaches that further fork barrier (barrier 1
+    over the whole CTA: its phase k completes only after every thread's k-th arrival), so the
+    worker's events precede the default's crossing of that phase, and that crossing precedes
+    the inval (`frontend_ptx.md`, "Invalidation"); e.g. Triton's invalidation of its barriers
+    after the dispatch's join. P0-4 now decides an inval of a slot other roles use too
+    (`specs.md` P0-4, `Ledger.lean` "Invalidation"): each of their events on the slot must
+    happen before the inval by sound happens-before (from the mbarrier waits and arrivals,
+    and with `joined` from every event of the CTA's other roles), and the slot's asynchronous
+    arrivals and landed bytes must complete in phases that surely completed before it; an
+    event of another role that surely follows the inval is a FAIL; the rest is not decided,
+    as before. IR.lean's `inval` gained the field, which `emit_lean.py` emits false where
+    absent: old KIR stays valid (an inval of a slot other roles use is decided from its
+    mbarrier order alone).
 45. **TMEM accesses in an arm of a branch on data.** A `tmem` ld/st event may carry
     `"maybe"`: true, or `"arm"`; a `tmem_wait` `"maybe": true`. The frontend runs an arm of
     a branch on data whose only events are tcgen05.ld/st/wait as if taken (a lazy
@@ -642,7 +620,16 @@ follow items 1 to 3, 6 and 8.
     U3 and an out-of-range maybe access undecided, never FAIL; the theorem counts the maybe
     accesses. IR.lean's `tmem` carries `maybe : Nat` (0 absent, 1 true, 2 `"arm"`) and
     `tmem_wait` `maybe : Bool`.
-
+46. **An arrive's issuing thread.** An `arrive` may carry `who` (`{warp, lane}`, w=32
+    Exprs) in a KIR whose `p1` names P1-2 or P1-3: one thread, lane `lane` of warp `warp` of
+    its CTA, issues each arrival of the event (not with `per_warp`). P1-2 reads it
+    (`StoreReuse.Hb.thr`): when a returned wait needs an arrival of that event, that thread
+    issued it and passed what precedes it in its program order. A bulk store that thread
+    issued (its `lane` equal, not the elected lane) and whose completing wait precedes the
+    arrive completed before the wait returned. E.g. a producer loop run by lane 0 alone
+    that releases its staging buffer by an arrive after its `wait_group.read`. P1-3 ignores
+    it. The PTX translation emits it for an arrive one thread issues under a mask with no
+    `elect.sync`. A KIR without it is decided as before.
 47. **TMA address arithmetic.** `addr` on `bin` and `trunc` (scalar and tensor) may also be
     `"tma"`: the node is part of the address computation the TMA unit performs from a
     tensor map (a footprint's box positions times its strides, their sum and the base
@@ -666,6 +653,18 @@ follow items 1 to 3, 6 and 8.
     coordinate times a large stride wraps), without a mark; elsewhere it marks a TMA
     footprint's own arithmetic `"tma"`, in bytes too, with a check of a negative base offset
     (`frontend_ptx.md`, "TMA").
+48. **Part stores.** A `gstore` may carry `part` (an integer, 1 <= `part` < the tensor's
+    `elem_bytes`, dividing it): each lane writes `part` bytes of one element, and `offsets`
+    count `part`-byte units from the tensor's start instead of elements. Lane unit u writes
+    bytes [u * part mod elem_bytes, + part) of element floor(u * part / elem_bytes)
+    (`KV.Ev.gpart`, `partElem`, `partLo`). P0-1 checks that element as any store's. P0-3
+    counts each byte of the elements part stores write (`Coverage.Ledger.parts`): such an
+    intended element is written exactly once when no plain store writes it and each of its
+    bytes is written by exactly one part store (`Coverage.Ledger.once`). One a plain store
+    writes too, a byte written twice, or a byte no store writes is a violation. Change 41
+    counts a part store as a write of its element. The PTX translation emits it for a
+    plain `st` of fewer bytes than an element at a byte offset provably a multiple of its
+    size (a byte-wise copy into an int32 buffer). A KIR without it is decided as before.
 49. **Per-CTA barrier counts.** A barrier's `count` may read `pid` and `nprog` besides the
     params and constants (no `load`, no role's variable): its value in each CTA is that
     CTA's count, for the slots of the CTA (CuTe's 2-CTA GEMM initializes its pipeline
@@ -680,7 +679,6 @@ follow items 1 to 3, 6 and 8.
     gives a barrier the count of its `mbarrier.init` inline (no role's `let`) where that
     reads only params, constants and the CTA's ids, and still refuses one that reads a
     tensor or a value the kernel computes (`mem.Memory.barriers`).
-
 50. **Storage spans (P0-1).** A global data tensor may carry `alloc` [lo, hi] (w=64 Exprs):
     the elements [lo, hi) of its recorded storage around its base, lo <= 0 < hi (frontend/
     kir.py; Lean: a span that does not hold the base is an evaluation error). P0-1 takes a
