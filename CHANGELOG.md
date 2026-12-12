@@ -1465,3 +1465,11 @@ First public release.
   variant where the next trip reads its bytes with a value. After a join that loses the place
   of a committed group, `cp.async.wait_group 0` lands its copies (`State.merged`). Tests:
   `tests/ptx/test_exchange.py` `CpAsync`.
+- P0-6 pass: a symbol an exact loop carries is one value over the role before warp splitting
+  too where its entry value is and each back edge leaves it so (else the loop is translated
+  again with it not so), as a class loop's symbols are. Before, it never was, so a decision
+  computed from it counted as a part's own, the parts of a split role signed the keys of
+  the repeated regions it reached apart (`#n`), and Lean could not pair a barrier they
+  share there: P0-6 undecided where it was decided before the carried symbols
+  (`tests/ptx/test_nbar.py`
+  `CarriedSymbolTest.test_symbol_one_value_over_the_role_before_splitting`).
