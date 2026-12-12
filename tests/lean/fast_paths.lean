@@ -164,7 +164,12 @@ def cutsAgree (nr size count seed : Nat) : Bool :=
   let (Ls, waits) := slotsOf nr size count seed
   let sizes : Array Nat := Array.replicate nr size
   let keep : SlotLedger → Bool := fun _ => true
-  mayBeforeReturn Ls waits sizes true keep == mayBeforeReturnRef Ls waits sizes true keep
+  -- the cuts from above and from below, and with the arrivals of the slots with several
+  -- arriving roles given (`known`, where only the slots `keep` names are computed)
+  let known : Option (Nat → Nat → Array Int) := some fun r p => #[(r : Int), (p : Int)]
+  [(false, none), (true, none), (false, known), (true, known)].all fun (below, known) =>
+    mayBeforeReturn Ls waits sizes true keep false below known
+      == mayBeforeReturnRef Ls waits sizes true keep below known
 
 #guard (List.range 40).all fun seed => cutsAgree 3 10 2 seed
 #guard (List.range 40).all fun seed => cutsAgree 4 12 1 (seed + 100)

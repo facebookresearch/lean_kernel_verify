@@ -386,7 +386,8 @@ def accessesOf (croles : Array RoleTrace) (nr : Nat) : Array Store × Array Writ
     -- this role's stores not completed yet: (index in `stores`, commits before them)
     let mut pending : Array (Nat × Nat) := #[]
     let mut commits : Nat := 0
-    for (e, pos) in rt.events.zipIdx do
+    for pos in [0:rt.events.size] do
+      let some e := rt.events[pos]? | continue
       match e.ev with
       | .bulkStore kind who sym lo hi tmap misses =>
         pending := pending.push (stores.size, commits)
@@ -476,8 +477,11 @@ def Core.build (cl : ClusterTrace) (croles : Array RoleTrace) (L : Array SlotLed
   let (named, nwaits) := namedOf croles nr
   let exact := named.map (·.exact ctaThreads)
   let sizes := croles.map (·.events.size)
-  let wsyncs := croles.map fun rt =>
-    (rt.events.zipIdx.filter fun (e, _) => match e.ev with | .warpSync => true | _ => false).map (·.2)
+  let wsyncs := croles.map fun rt => Id.run do
+    let mut out : Array Nat := #[]
+    for p in [0:rt.events.size] do
+      if (rt.events[p]?.map (·.ev)).any (· matches .warpSync) then out := out.push p
+    return out
   -- the closures see the warp syncs of one-warp roles as named slots of their own
   let (wslots, wwaits) := warpSlots wsyncs ((Array.range n).map fun g => (kroles[g % nr]?.map (·.warps)).getD 0)
     named.size
@@ -505,7 +509,11 @@ def build (cl : ClusterTrace) (L : Array SlotLedger) (kroles : Array Role) (ctaT
   let n := croles.size
   let every := (Array.range n).map fun g => (kroles[g % nr]?.map everyThread).getD false
   let (stores, writes) := accessesOf croles nr
-  let wanted := (Array.range n).map fun r => stores.any (·.role == r) || writes.any (·.role == r)
+  let wanted := Id.run do
+    let mut out := Array.replicate n false
+    for x in stores do out := out.set! x.role true
+    for x in writes do out := out.set! x.role true
+    return out
   let anyEvery := anyEveryOf croles every
   -- the arrivals that may precede a return also where a role with `every` arrives arrives
   -- alone (`saturate`)
