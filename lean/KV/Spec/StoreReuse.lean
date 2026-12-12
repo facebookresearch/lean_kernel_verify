@@ -775,7 +775,7 @@ per group and `same` value, reset at each role; a
 group none of whose stores can conflict with `x` (its CTA, symbols and byte ranges, or its
 tensormaps) is skipped. A landing tries every store after the prefix, its `landed` test
 sharing the cuts of each wait it tries (`landingWait`) over all pairs. -/
-def pairs (C : Ctx) : Array (Nat × Nat × PairKind) := Id.run do
+def pairs (C : Ctx) (m : ArrayMap := .seq) : Array (Nat × Nat × PairKind) := Id.run do
   let H := C.sound
   let mut keys : Array (Nat × Who) := #[]
   let mut groups : Array (Array Nat) := #[]
@@ -806,58 +806,79 @@ def pairs (C : Ctx) : Array (Nat × Nat × PairKind) := Id.run do
   let anyMay (x : Write) : Bool :=
     if x.tmap then allTm.any fun (b, lo, hi) => b == x.sym && overlaps lo hi x.ranges
     else allSrc.any fun (c, sym, lo, hi) => c == x.cta && sym == x.sym && overlaps lo hi x.ranges
+  -- the writes `anyMay` lets through, then those in at most 64 chunks of consecutive ones, each
+  -- from fresh cursors (a cursor only grows within a role, from where the search before it stopped
+  -- or from the role's start alike); both mapped by `m` (in parallel in a large cluster,
+  -- `ArrayMap.forCluster`). The pairs' kinds after the chunks: `pairKind` reads the lockstep
+  -- closures (`C.lock`), a thunk that the chunks would wait on together, every one but the one
+  -- computing it spinning.
   let fresh : Array (Nat × Nat) := Array.replicate (5 * groups.size) (0, 0)
-  let mut cur := fresh
-  let mut role := C.roles.size
-  let mut wk := 0
-  let mut memo : Std.HashMap (Nat × Nat) (Array Nat × Bool) := {}
-  let mut out : Array (Nat × Nat × PairKind) := #[]
-  for x in C.writes, j in [0:C.writes.size] do
-    if x.role != role then
-      role := x.role
-      cur := fresh
-      wk := 0
-    -- the closure before x (`before`): after the role's waits before it
-    let ws := C.waits[x.role]!
-    while wk < ws.size && ws[wk]!.1 < x.pos do
-      wk := wk + 1
-    if !anyMay x then continue
-    let bx := H[x.role]![wk]!
-    let load := if x.async then landingLoad C x else none
-    for gi in [0:groups.size] do
-      if !may gi x then continue
-      let g := groups[gi]!
-      let sm := same C.stores[g[0]!]! x
-      let ci := 5 * gi + sm.index
-      let (lo0, hi0) := cur[ci]!
-      let mut lo := lo0
-      while lo < g.size && completesBefore C bx sm C.stores[g[lo]!]! x do
-        lo := lo + 1
-      let mut hi := hi0
-      while hi < g.size && !issuedBeforeWith C bs[g[hi]!]! sm C.stores[g[hi]!]! x do
-        hi := hi + 1
-      cur := cur.set! ci (lo, hi)
-      let last := if x.async then g.size else hi
-      for k in [lo:last] do
-        let i := g[k]!
-        let s := C.stores[i]!
-        if !conflicts s x then continue
-        -- `ordered C H s x`: the prefix and suffix are out of [lo, last); a landing's test
-        let mut ord := false
-        if let some (si, t) := load then
-          for (r, p, kb) in landingWaits C si bs[i]! do
-            let w ← match memo.get? (r, p) with
-              | some w => pure w
-              | none =>
-                let w := landingWait C si r p kb
-                memo := memo.insert (r, p) w
-                pure w
-            if t < w.1[x.role]! && w.2 then
-              ord := true
-              break
-        if !ord then
-          out := out.push (i, j, pairKind C s x)
+  let nw := C.writes.size
+  let parts := min 64 nw
+  let cands : Array Nat := (m.run (fun t => ((Array.range ((t + 1) * nw / parts - t * nw / parts)).map
+    (t * nw / parts + ·)).filter fun j => anyMay C.writes[j]!) (Array.range parts)).flatten
+  let nc := cands.size
+  let nch := min 64 nc
+  let chunk (t : Nat) : Array (Nat × Nat) := Id.run do
+    let mut cur := fresh
+    let mut role := C.roles.size
+    let mut wk := 0
+    let mut memo : Std.HashMap (Nat × Nat) (Array Nat × Bool) := {}
+    let mut out : Array (Nat × Nat) := #[]
+    for q in [t * nc / nch:(t + 1) * nc / nch] do
+      let j := cands[q]!
+      let x := C.writes[j]!
+      if x.role != role then
+        role := x.role
+        cur := fresh
+        wk := 0
+      -- the closure before x (`before`): after the role's waits before it
+      let ws := C.waits[x.role]!
+      while wk < ws.size && ws[wk]!.1 < x.pos do
+        wk := wk + 1
+      let bx := H[x.role]![wk]!
+      let load := if x.async then landingLoad C x else none
+      for gi in [0:groups.size] do
+        if !may gi x then continue
+        let g := groups[gi]!
+        let sm := same C.stores[g[0]!]! x
+        let ci := 5 * gi + sm.index
+        let (lo0, hi0) := cur[ci]!
+        let mut lo := lo0
+        while lo < g.size && completesBefore C bx sm C.stores[g[lo]!]! x do
+          lo := lo + 1
+        let mut hi := hi0
+        while hi < g.size && !issuedBeforeWith C bs[g[hi]!]! sm C.stores[g[hi]!]! x do
+          hi := hi + 1
+        cur := cur.set! ci (lo, hi)
+        let last := if x.async then g.size else hi
+        for k in [lo:last] do
+          let i := g[k]!
+          let s := C.stores[i]!
+          if !conflicts s x then continue
+          -- `ordered C H s x`: the prefix and suffix are out of [lo, last); a landing's test
+          let mut ord := false
+          if let some (si, t) := load then
+            for (r, p, kb) in landingWaits C si bs[i]! do
+              let w ← match memo.get? (r, p) with
+                | some w => pure w
+                | none =>
+                  let w := landingWait C si r p kb
+                  memo := memo.insert (r, p) w
+                  pure w
+              if t < w.1[x.role]! && w.2 then
+                ord := true
+                break
+          if !ord then
+            out := out.push (i, j)
+    return out
+  let out := (m.run chunk (Array.range nch)).flatten.map fun (i, j) =>
+    (i, j, pairKind C C.stores[i]! C.writes[j]!)
   return out.qsort fun a b => a.1 < b.1 || (a.1 == b.1 && a.2.1 < b.2.1)
+
+/-- `pairs` gives the same with every `ArrayMap`. -/
+theorem pairs_arrayMap (C : Ctx) (m : ArrayMap) : pairs C m = pairs C := by
+  rw [Subsingleton.elim m ArrayMap.seq]
 
 /-- What the tensormap pairs of two clusters read of a cluster (`crossPairs`): its coordinates,
 its roles' first blocked waits, its stores that read a tensormap and its tensormap writes (few),
@@ -1037,27 +1058,36 @@ def summarize (h : Host) (C : Ctx) (ps : Array (Nat × Nat × PairKind)) : Out :
 /-- Cluster `c`'s decision and part of the report (`summarize`) from its view (`build`, as `ctxs`
 builds it) with its P1 ledger `L` and its pairs (`pairs`); the decision's fields given here as
 well, so that `holdsOnB_eq` reads them without `summarize`. -/
-def outOf (h : Host) (kroles : Array Role) (cta : Option Nat) (c : ClusterTrace) (L : Array SlotLedger) : Out :=
+def outOf (h : Host) (kroles : Array Role) (cta : Option Nat) (c : ClusterTrace) (L : Array SlotLedger)
+    (m : ArrayMap := .seq) : Out :=
   let C := build c L kroles cta
-  let ps := pairs C
+  let ps := pairs C m
   let o := summarize h C ps
   -- (`ctxOk C`, from the pairs searched once)
   { o with ok := ps.isEmpty && C.stores.all (·.meets.isEmpty), tm := TmInfo.of C }
 
-theorem outOf_ok (h : Host) (kroles : Array Role) (cta : Option Nat) (c : ClusterTrace) (L : Array SlotLedger) :
-    (outOf h kroles cta c L).ok = ctxOk (build c L kroles cta) := by
-  simp only [outOf, ctxOk]
+theorem outOf_ok (h : Host) (kroles : Array Role) (cta : Option Nat) (c : ClusterTrace) (L : Array SlotLedger)
+    (m : ArrayMap) : (outOf h kroles cta c L m).ok = ctxOk (build c L kroles cta) := by
+  simp only [outOf, ctxOk, pairs_arrayMap]
 
-theorem outOf_tm (h : Host) (kroles : Array Role) (cta : Option Nat) (c : ClusterTrace) (L : Array SlotLedger) :
-    (outOf h kroles cta c L).tm = TmInfo.of (build c L kroles cta) := by
+theorem outOf_tm (h : Host) (kroles : Array Role) (cta : Option Nat) (c : ClusterTrace) (L : Array SlotLedger)
+    (m : ArrayMap) : (outOf h kroles cta c L m).tm = TmInfo.of (build c L kroles cta) := by
   simp only [outOf]
+
+/-- How `withPairs` maps the chunks of a cluster's pair search (`pairs`): in parallel only where the
+cluster holds at least half of the run's events. With several clusters of comparable size their
+own tasks keep the threads busy, and chunk tasks only add the cost of sharing the cluster's view
+between threads. -/
+def pairsMap (total : Nat) (c : ClusterTrace) : ArrayMap :=
+  if 2 * c.events ≥ total then .par else .seq
 
 /-- Every complete cluster's decision and part of the report (`outOf`), the clusters in parallel,
 each letting go of its view once summarized; the decision and the report (`analyze.analyzeWith`)
 share them (`holdsOnB_eq`). -/
 def withPairs (r : Run) (Ls : Ledgers) : Array Out :=
   let kroles := r.host.kernel.roles.toArray
-  parMap (fun x => outOf r.host kroles r.host.kernel.cta_threads x.1 x.2.2) (r.clusters.zip Ls)
+  let total := r.clusters.foldl (· + ·.events) 0
+  parMap (fun x => outOf r.host kroles r.host.kernel.cta_threads x.1 x.2.2 (pairsMap total x.1)) (r.clusters.zip Ls)
 
 /-- `decide (HoldsOn (ctxs r Ls))` from `withPairs r Ls` (`holdsOnB_eq`). -/
 def holdsOnB (os : Array Out) : Bool := os.all (·.ok) && (crossPairs (os.map (·.tm))).isEmpty

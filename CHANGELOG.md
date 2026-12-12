@@ -1723,3 +1723,8 @@ First public release.
   `eventIssues_of_ok`: an event `eventOkB` accepts has none), so a passing run's lanes are checked
   once. The self-check compares the report with the lines computed as before (`eventIssuesRef`,
   `eventNotesRef`, CTA after CTA).
+- P1-3 and P1-2: a large cluster's pair search runs in chunks, in parallel tasks where the
+  cluster is large (`ProxyFence.pairAgg`: the async accesses; `StoreReuse.pairs`: the writes),
+  merged in the order of one pass; a kernel whose one large cluster held most of the P1 time ran
+  that search on one thread. The results are the same (`pairAgg_arrayMap`, `pairs_arrayMap`;
+  the self-check compares both with their references).
