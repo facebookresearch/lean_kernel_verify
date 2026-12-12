@@ -910,6 +910,14 @@ def certificate_text(k, text, failure=None):
     return "".join(ln + "\n" for ln in lines)
 
 
+def with_certs(text, certs):
+    """A Lean file's output `text` with the certificate lines `certs` (`certificate_text`) after
+    it, each on a line of its own even when `text` does not end in a newline."""
+    if certs and text and not text.endswith("\n"):
+        text += "\n"
+    return text + certs
+
+
 def run_certs(k, src, lean_dir, stem, timeout, threads, slots):
     """Write and check the certificate file of KIR `k` (`<stem>.cert.lean`: the certificate
     commands of all its inputs, `emit_lean.emit` with `certs="only"`; the data files are
@@ -979,7 +987,9 @@ def run_lean(k, src, lean_dir, stem, group, split, timeout, threads, slots, cert
         res["cert"] = cert.result()
         certs = res["cert"]["text"]
     try:
-        res["inputs"] = parse_lean(r.stdout + r.stderr + certs, sub, r.returncode)
+        res["inputs"] = parse_lean(
+            with_certs(r.stdout + r.stderr, certs), sub, r.returncode
+        )
     except RuntimeError as e:
         res["error"] = f"{e}; see {out}"
     return res

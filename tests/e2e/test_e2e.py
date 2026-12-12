@@ -528,6 +528,18 @@ class Unit(unittest.TestCase):
         (inp,) = lkv_py.parse_lean(LEAN_OUT + kept, k, 1)
         self.assertEqual(inp["specs"]["P0-1"]["outcome"], "PASS")
 
+    def test_certificate_lines_follow_an_unterminated_output(self):
+        # lkv.py appends the certificate file's lines to the checks' output (`run_lean`,
+        # `with_certs`): an output that does not end in a newline must not swallow the first
+        # of them.
+        k = {**ONE_INPUT, "representative": ["claims"]}
+        cert = "CURSORS a certified (4 runs, 11 node evaluations)\n"
+        text = lkv_py.with_certs(LEAN_OUT.rstrip("\n"), cert)
+        self.assertIn("\n" + cert, text)
+        (inp,) = lkv_py.parse_lean(text, k, 1)
+        self.assertEqual(inp["specs"]["P0-1"]["outcome"], "PASS")
+        self.assertEqual(lkv_py.with_certs(LEAN_OUT, ""), LEAN_OUT)
+
     def test_spins_leave_hangs_undecided(self):
         # kir.md change 29: on a P0 KIR with `spins` (spins on shared memory translated as
         # nothing, assumed to end) a P0-2 PASS is undecided and a P0-2 FAIL stays, noted;
