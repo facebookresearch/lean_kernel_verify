@@ -420,6 +420,26 @@ class Unit(unittest.TestCase):
             "witnessed by a feasible schedule", inp["specs"]["P0-3"]["notes"][-1]["msg"]
         )
 
+    def test_ticket_certificate_keeps_the_verdicts(self):
+        # kir.md change 38: an input whose ticket certificate Lean proved keeps its verdicts,
+        # noted; one it could not certify is undecided as before, with the reason.
+        k = {**ONE_INPUT, "representative": ["claims"]}
+        (inp,) = lkv_py.parse_lean(LEAN_OUT + "SCHEDULES a certified (4 runs)\n", k, 1)
+        outcomes = {label: s["outcome"] for label, s in inp["specs"].items()}
+        self.assertEqual(outcomes, {"P0-1": "PASS", "P0-2": "PASS", "P0-3": "FAIL",
+                                    "P0-4": "PASS", "P0-5": "PASS"})  # fmt: skip
+        self.assertIn("ticket certificate evaluated 4 run(s)",
+                      inp["specs"]["P0-1"]["notes"][-1]["msg"])  # fmt: skip
+        (inp,) = lkv_py.parse_lean(
+            LEAN_OUT + "SCHEDULES a not certified: the data accesses differ\n", k, 1
+        )
+        self.assertEqual(inp["specs"]["P0-1"]["outcome"], "UNDECIDED")
+        self.assertIn("ticket certificate: the data accesses differ",
+                      inp["specs"]["P0-1"]["counterexamples"][-1]["msg"])  # fmt: skip
+        # another input's certificate leaves this one undecided
+        (inp,) = lkv_py.parse_lean(LEAN_OUT + "SCHEDULES b certified (4 runs)\n", k, 1)
+        self.assertEqual(inp["specs"]["P0-1"]["outcome"], "UNDECIDED")
+
     def test_spins_leave_hangs_undecided(self):
         # kir.md change 29: on a P0 KIR with `spins` (spins on shared memory translated as
         # nothing, assumed to end) a P0-2 PASS is undecided and a P0-2 FAIL stays, noted;

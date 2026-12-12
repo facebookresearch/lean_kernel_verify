@@ -75,3 +75,23 @@ cluster_tickets_counter   counter_after    UNDECIDED UNDECIDED UNDECIDED UNDECID
 # to it meets the loaded element: no spec is decided (signalled).
 meta_sync                 loaded           PASS PASS PASS PASS PASS PASS
 meta_sync                 signalled        UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED UNDECIDED
+# The ticket certificate (KIR change 38; its SCHEDULES lines in expected_messages.txt): the
+# representative verdicts; a second claim per claimer leaves out[1] unwritten (claims_twice:
+# P0-3 FAIL); the KIRs whose static conditions fail decide as before.
+ticket_cert               pure             PASS PASS PASS PASS PASS PASS
+ticket_cert               pid_store        PASS PASS PASS PASS PASS PASS
+ticket_cert               tag_store        PASS PASS PASS PASS PASS PASS
+ticket_cert               private_bar      PASS PASS PASS PASS PASS PASS
+ticket_cert               shared_bar       PASS PASS PASS PASS PASS PASS
+ticket_cert               claims_twice     PASS PASS FAIL PASS PASS PASS
+ticket_cert_stored        only             PASS PASS PASS PASS PASS PASS
+ticket_cert_feeds         only             PASS PASS PASS PASS PASS PASS
+ticket_cert_escapes       only             PASS PASS PASS PASS PASS PASS
+# Pins of the certificate's run comparison (an assumption failing in one run only, a store in
+# another work item, two compared values) and the two counterexamples to its first static part:
+# the representative verdicts (SCHEDULES lines in expected_messages.txt).
+ticket_cert_stop          only             PASS PASS PASS PASS PASS PASS
+ticket_cert_work          only             PASS PASS PASS PASS PASS PASS
+ticket_cert_bounds        only             PASS PASS PASS PASS PASS PASS
+ticket_relay_cx           only             PASS PASS PASS PASS PASS PASS
+ticket_alias_cx           only             PASS PASS PASS PASS PASS PASS

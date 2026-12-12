@@ -437,6 +437,11 @@ structure Host where
   stores : Std.HashMap Word (Array Int) := {}
   dirty : Std.HashSet Word := {}
   excluded : Std.HashSet Word := {}
+  /-- KIR change 38: the ticket aliases (alias -> claim variable, `Kernel.tickets`), whose
+  eq/ne comparisons the roles record (`RoleTrace.ticketBounds`), and per word the turns a run
+  of the ticket certificate pins (CTA linear index -> turn; `pinTurns`). -/
+  ticketAlias : Std.HashMap String String := {}
+  turnPins : Std.HashMap Word (Std.HashMap Nat Nat) := {}
 
 /-- The kernel has sync tensors (global synchronization events, KIR change 18). -/
 def Host.hasSync (h : Host) : Bool := h.tensors.any (·.decl.sync.isSome)
@@ -675,6 +680,9 @@ structure RoleTrace where
   invals : Array ((Nat × Nat × Nat) × Loc × Option Loc) := #[]
   /-- KIR change 41: the elements of `metadata_written` tensors its `load`s read (St). -/
   metaReads : Std.HashMap (Nat × Int) Loc := {}
+  /-- KIR change 38: the other operand of each ticket comparison the role evaluated, with the
+  word of the compared claim (St). -/
+  ticketBounds : Array (Word × Int) := #[]
 
 /-- Where a stopped trace stopped: the `assume`'s or the blocked take's loc, else its last
 event's (the `metaOob` event). -/
@@ -844,6 +852,10 @@ structure St where
   poison : Std.HashMap String String := {}
   /-- The role's `letDefs`, made at the first wrap of a shift that needs them. -/
   letDefs : Option (Std.HashMap String (List Expr)) := none
+  /-- KIR change 38: the word of each claim variable's latest claim, and the ticket
+  comparisons' other operands per word (`RoleTrace.ticketBounds`). -/
+  claimWordOf : Std.HashMap String Word := {}
+  ticketBounds : Array (Word × Int) := #[]
   /-- Under `Ctx.prof`: expression nodes evaluated, and per statement loc (executions, nodes). -/
   evals : Nat := 0
   profLoc : Std.HashMap String (Nat × Nat) := {}
@@ -931,6 +943,13 @@ def wordOf (loc : Loc) (name : String) (off : Int) : M Word := do
 
 /-! ## Expressions -/
 
+/-- KIR change 38: the claim variable a ticket comparison's operand copies (a variable or an
+`ext` of one, frontend/tickets.py), given the aliases. -/
+def ticketVar (al : Std.HashMap String String) : Expr → Option String
+  | .var x _ => al[x]?
+  | .ext _ a _ => ticketVar al a
+  | _ => none
+
 mutual
 def evalExpr (loc : Loc) : Expr → M Val
   | .const v w => do tick; pure ⟨w, BV.ofInt w v⟩
@@ -981,6 +1000,17 @@ def evalExpr (loc : Loc) : Expr → M Val
     unless w = 1 do throwAt loc "cmp result must be i1"
     let x ← evalExpr loc a
     let y ← asW loc (← evalExpr loc b) x.w
+    let al := (← read).host.ticketAlias
+    if !al.isEmpty && (match o with | .eq | .ne => true | _ => false) then
+      -- KIR change 38: a ticket comparison records its other operand with the claim's word
+      let st ← get
+      let note (c : String) (v : Int) : M Unit := match st.claimWordOf[c]? with
+        | some wd => set { st with ticketBounds := st.ticketBounds.push (wd, v) }
+        | none => pure ()
+      match ticketVar al a, ticketVar al b with
+      | some c, none => note c (BitVec.toNat y)
+      | none, some c => note c (BitVec.toNat x.bv)
+      | _, _ => pure ()
     pure ⟨1, ofBool (cmpBV o x.bv y)⟩
   | .select c a b w => do
     tick
@@ -1583,7 +1613,8 @@ def execEvent : Event → M Unit
     let old := ((BitVec.ofInt wd (((k : Int) * g + i) * add)).toNat : Int)
     set { st with claims := st.claims.insert w (k + 1), claimed := st.claimed.push (w, old, add),
                   claimWords := if st.claimWords.contains w then st.claimWords else st.claimWords.push w,
-                  env := st.env.insert var ⟨wd, BitVec.ofInt wd old⟩, poison := st.poison.erase var }
+                  env := st.env.insert var ⟨wd, BitVec.ofInt wd old⟩, poison := st.poison.erase var,
+                  claimWordOf := st.claimWordOf.insert var w }
     emit loc (.gclaim w add (some old))
   | .rput chan ord field v loc => do
     let o ← evalInt loc ord
@@ -1765,7 +1796,7 @@ def runRoleRun (h : Host) (pid : Nat × Nat × Nat) (ri : Nat) (role : Role) (ra
   let trace (s : St) (stopped : Bool) (why : StopWhy) (blocked : Bool) : RoleTrace :=
     { role := ri, events := s.trace, stopped, why, claimed := s.claimed, puts := s.puts,
       claimWords := s.claimWords, blocked, stores := s.stores, dirty := s.dirty, placed := s.placed,
-      invals := s.invals, metaReads := s.metaReads }
+      invals := s.invals, metaReads := s.metaReads, ticketBounds := s.ticketBounds }
   match runM h pid role true (execBlock role.body) rank records cta relay prof ref with
   | .ok () s => { trace := .ok (trace s false .metaOob false), records := s.records, relay := s.relay,
                   evals := s.evals, profLoc := s.profLoc }
@@ -2245,6 +2276,16 @@ def claimOrderOf (ctas : Array CtaTrace) : Std.HashMap Word (Std.HashMap Nat Nat
     out := out.insert w (xs.zipIdx.foldl (init := {}) (fun m (ci, k) => m.insert ci k), xs.size)
   return out
 
+/-- KIR change 38: the claim order with the turns `pins` fixes for a word put in place of the
+pass's, where the pin names exactly the word's claimers (else the pass's turns stay, which the
+ticket certificate sees in the run's order). -/
+def pinTurns (claims : Std.HashMap Word (Std.HashMap Nat Nat × Nat))
+    (pins : Std.HashMap Word (Std.HashMap Nat Nat)) : Std.HashMap Word (Std.HashMap Nat Nat × Nat) :=
+  pins.fold (init := claims) fun acc w m => match acc[w]? with
+    | some (old, n) =>
+      if old.size == m.size && m.toList.all (fun (c, _) => old.contains c) then acc.insert w (m, n) else acc
+    | none => acc
+
 def samePuts (a b : Std.HashMap (Word × Int) (Option Int)) : Bool :=
   a.size == b.size && a.toList.all fun (k, v) => b[k]? == some v
 
@@ -2282,7 +2323,7 @@ def evalSyncPassesWith (all : Host → Except EvalError (Array CtaTrace)) (h : H
   for p in [0:maxPasses] do
     let ctas ← all h
     let puts ← putsOf h ctas
-    let claims := claimOrderOf ctas
+    let claims := pinTurns (claimOrderOf ctas) h.turnPins
     -- (only a witness KIR's roles record stores and dirty words: KIR change 23)
     let (stores, dirty) := storesOf ctas
     if samePuts puts h.puts && sameOrder claims h.claimOrder &&
@@ -2663,9 +2704,14 @@ def evalWitness (all : Host → List Nat → Except EvalError (Array CtaTrace)) 
 /-- `eval` with the CTAs of the run (of each pass) evaluated by `all` (host, role order):
 `evalAll` for `eval`, the sequential reference loop for KV/SelfCheck.lean's `evalRef`. A witness
 KIR (KIR change 23) is evaluated by `evalWitness`. -/
-def evalWith (all : Host → List Nat → Except EvalError (Array CtaTrace)) (k : Kernel) (inp : Input) :
-    Except EvalError Run := do
+def evalWith (all : Host → List Nat → Except EvalError (Array CtaTrace)) (k : Kernel) (inp : Input)
+    (pins : Std.HashMap Word (Std.HashMap Nat Nat) := {}) : Except EvalError Run := do
   let h ← setupHost k inp
+  -- KIR change 38: ticket comparisons are recorded only for a KIR the certificate covers
+  let ticketAlias := match k.tickets with
+    | some t => t.aliases.foldl (fun m (a, c) => m.insert a c) {}
+    | none => {}
+  let h := { h with ticketAlias, turnPins := pins }
   let (putters, order) ← handoffPlan k
   let order ← roleOrder k putters order
   if k.witness then

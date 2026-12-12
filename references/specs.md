@@ -1449,7 +1449,19 @@ claim, the one reading the highest value, in the role that makes it, so that no 
 it; else the input is a limit of the model. Every spec of a KIR with
 claims may depend on which work a CTA claims, so `scripts/lkv.py` (`SCHEDULE_SPECS`) reports
 each PASS on it UNDECIDED (`PASS on one feasible schedule only`) and keeps a FAIL, which that
-schedule witnesses. Trusted: a tagged word's store of a tag is the one store of that tag, read by
+schedule witnesses, unless the input has the ticket certificate (kir.md change 38,
+`lean/KV/Tickets.lean`): every claim of the KIR is a ticket (frontend/tickets.py: its value
+is only compared, eq/ne, with a value no claim reaches, and each such outcome reaches only
+the branches it guards, in the iteration of its claim), every claimer of a word claims it once
+adding 1, and the run evaluated once more per other claimer of each word, with that claimer
+holding the compared value (`Host.turnPins`; its turns must pass the checks above), matches
+the representative run: per role instance the same protocol events (all but the global data
+accesses, the claims' values, the stores to claimed words and the named barriers private to
+the role: every event on the id is a `bar.sync` of that role with a count of its threads),
+over the grid the same multiset of data accesses, and every spec that holds on the
+representative run holds on it. An event depends on one claim's outcome at most, so every
+choice of last claimers gives the representative run's protocol traces and data accesses, and
+the verdicts stand (`#lkv_schedules` proves `KV.TicketsCertified`). Trusted: a tagged word's store of a tag is the one store of that tag, read by
 every take of the tag (two stores of one tag with different values are a limit); a take
 of tag 0 reads the start value.
 

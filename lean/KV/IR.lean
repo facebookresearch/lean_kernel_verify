@@ -375,6 +375,14 @@ inductive Ir where
   | ttgir | «cute-mlir» | ptx
   deriving Repr
 
+/-- KIR change 38: every claim variable's aliases (alias, claim variable; a claim variable is
+its own alias) and the role-private named barriers (role index, id: every event on the id is a
+`bar.sync` of that role with a count of its threads). -/
+structure TicketInfo where
+  aliases : List (String × String)
+  privateBars : List (Nat × Int)
+  deriving Repr
+
 /-- The KIR top level without `case` (inputs are passed to the checker separately). -/
 structure Kernel where
   kir_version : Nat
@@ -406,6 +414,11 @@ structure Kernel where
   present: synchronization the role traces do not show, so Eval.lean's `claimQuiet` counts
   no claim as quiet. -/
   spins : Bool := false
+  /-- KIR change 38: the static part of the ticket certificate (frontend/tickets.py), present
+  when every claim of a KIR with representative claims is a ticket whose outcome reaches only
+  its own branches; else `ticketsWhy` says why not. -/
+  tickets : Option TicketInfo := none
+  ticketsWhy : String := ""
   deriving Repr
 
 /-- P0-3 target region of one output tensor: rows of its segment dim (dim 0 without

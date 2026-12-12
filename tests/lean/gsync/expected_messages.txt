@@ -15,3 +15,20 @@ stale st.py:23: cta (1,0,0) role w: tagged word mail[0]: the store of tag 2 carr
 cluster_tickets the representative claim order: CTA 1 reaches CTA 0 (tagged words, cluster or protocol region), but claims on cnt[0] 1 time(s) in turn 1 against turn 0
 cluster_tickets_spins the representative claim order: CTA 1 reaches CTA 0 (tagged words, cluster or protocol region), but claims on cnt[0] 1 time(s) in turn 1 against turn 0
 meta_sync ms.py:14: cta (1,0,0): metadata tensor sched: element 1, which the load at ms.py:8 read, is also written or synchronized on by the launch (KIR change 41)
+ticket_cert SCHEDULES pure certified (7 runs)
+ticket_cert SCHEDULES pid_store not certified: with claimer 0 of cnt[0] last: the global data accesses differ
+ticket_cert SCHEDULES tag_store not certified: with claimer 0 of cnt[0] last: cta (0,0,0) role 0: 2 protocol events, 3 in the other run
+ticket_cert SCHEDULES private_bar certified (7 runs)
+ticket_cert SCHEDULES shared_bar not certified: with claimer 0 of cnt[0] last: cta (0,0,0) role 0: 2 protocol events, 3 in the other run
+ticket_cert SCHEDULES claims_twice not certified: a claimer of cnt2[0] claims it more than once
+ticket_cert_stored SCHEDULES only not certified: w: a claim value is used at ts.py:11 other than in an eq/ne comparison
+ticket_cert_feeds SCHEDULES only not certified: w: outcome variable w2 read other than by a later let or if of its block at tf.py:13
+ticket_cert_escapes SCHEDULES only not certified: w: a variable an outcome branch defines is read outside it at te.py:12
+cluster_tickets SCHEDULES quiet certified (4 runs)
+cluster_tickets SCHEDULES barrier_after not certified: the representative run fails
+claims SCHEDULES n4 not certified: w: a claim value is used at
+ticket_cert_stop SCHEDULES only not certified: with claimer 0 of cnt[0] last: cta (0,0,0) role 0: it stops in one run only
+ticket_cert_work SCHEDULES only not certified: with claimer 0 of cnt[0] last: the global data accesses differ
+ticket_cert_bounds SCHEDULES only not certified: the ticket comparisons of cnt[0] read different values [3, 0]
+ticket_relay_cx SCHEDULES only not certified: r1: a value put inside an outcome branch at rx.py:11
+ticket_alias_cx SCHEDULES only not certified: w: claim variable or alias k is assigned twice, again at ax.py:12

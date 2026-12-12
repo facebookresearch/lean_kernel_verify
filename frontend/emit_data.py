@@ -379,7 +379,7 @@ def _role(d: Data, r):
     d.string(r.get("group", ""))
 
 
-def kernel_data(k) -> str:
+def kernel_data(k, tix=None) -> str:
     """The data file of KIR `k`'s kernel (KV.Kernel: `KV.Load.kernelP`)."""
     d = Data()
     d.nat(k["kir_version"])
@@ -398,6 +398,14 @@ def kernel_data(k) -> str:
     d.put(_b(k.get("nbar", {}).get("witness") is True))  # change 23
     d.put(_b("tmem" in k or "p1" in k))  # a P1 KIR (change 33's `p1`)
     d.put(_b(bool(k.get("spins"))))  # change 29
+    # change 38: the ticket certificate's static part (`tix`: emit_lean's tickets.analyze, a
+    # KIR with representative claims), else why not
+    info, why = tix if tix is not None else (None, "")
+    d.opt(info, lambda t: (
+        d.seq(t["aliases"], lambda a: (d.string(a[0]), d.string(a[1]))),
+        d.seq(t["private_bars"], lambda b: (d.nat(b[0]), d.put(str(b[1])))),
+    ))  # fmt: skip
+    d.string(why if info is None else "")
     return d.text("K")
 
 

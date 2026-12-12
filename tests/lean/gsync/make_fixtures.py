@@ -398,6 +398,204 @@ FIX["meta_sync"] = kernel(
          intended_writes={"out": [[0, 4]]}, capacity={"ctas": 2})],
 )  # fmt: skip
 FIX["meta_sync"]["representative"] = ["claims"]
+# The ticket certificate (KIR change 38): 4 CTAs each take one ticket of cnt and one of cnt2;
+# the last of cnt (ticket 3) stores out[0] and resets the word, the last of cnt2 stores out[1].
+# MODE 0 (pure): whichever CTA is last does the same: certified, 1 + 3 + 3 runs; in the last
+# arriver's branch, MODE 1 stores out2 at the CTA's pid (the data accesses differ with another
+# last claimer), MODE 2 stores a tag (a protocol event), MODE 3 syncs on a named barrier only
+# its role uses (left out of the comparison: certified), MODE 4 on one role o also uses (not
+# role-private: a protocol event), MODE 5 claims cnt2 a second time (a claimer claims twice).
+CNT_RESET = ev("gsig", "tc.py:13", tensor="cnt", index=c(0), value=c(0))
+NB5 = ev("named_bar", "tc.py:16", id=c(5), count=c(32), sync=True)
+NB6 = ev("named_bar", "tc.py:17", id=c(6), count=c(32), sync=True)
+FIX["ticket_cert"] = kernel(
+    "ticket_cert", 4, ["MODE"],
+    [tensor("cnt", 1, sync=32), tensor("cnt2", 1, sync=32), tensor("mail", 1, sync=64),
+     tensor("out", 2, role="output"), tensor("out2", 4, role="output")],
+    [role("w", 1, [claim("cnt", "k", "tc.py:10"),
+                   iff(cmp("eq", var("k"), c(3)),
+                       [gstore("out", c(0), "tc.py:11"), CNT_RESET,
+                        iff(mode_is(1), [gstore("out2", pid(), "tc.py:14")]),
+                        iff(mode_is(2), [store("mail", c(0), 1 << 32, "tc.py:15")]),
+                        iff(mode_is(3), [NB5]),
+                        iff(mode_is(4), [NB6])]),
+                   iff(mode_is(5), [claim("cnt2", "j5", "tc.py:18")]),
+                   claim("cnt2", "j", "tc.py:20"),
+                   {"op": "let", "var": "last2", "expr": cmp("eq", var("j"), c(3)), "loc": "tc.py:21"},
+                   iff(var("last2", 1), [gstore("out", c(1), "tc.py:22")])]),
+     role("o", 1, [iff(mode_is(4), [dict(NB6, loc="tc.py:30")])])],
+    [inp(name, {"MODE": m}, intended_writes={"out": "all", "out2": "unchecked"},
+         capacity={"ctas": 4})
+     for name, m in (("pure", 0), ("pid_store", 1), ("tag_store", 2), ("private_bar", 3),
+                     ("shared_bar", 4), ("claims_twice", 5))],
+)  # fmt: skip
+FIX["ticket_cert"]["representative"] = ["claims"]
+
+
+# The static conditions (frontend/tickets.py) failing, each in its own KIR (no certificate for
+# any input): a ticket value stored (S1), an outcome feeding the index of a later claim (S2), a
+# variable the last arriver's branch defines read after it (S2).
+def _ticket_kir(name, body):
+    k = kernel(
+        name,
+        4,
+        [],
+        [tensor("cnt", 2, sync=32), tensor("out", 4, role="output")],
+        [role("w", 1, body)],
+        [inp("only", intended_writes={"out": "unchecked"}, capacity={"ctas": 4})],
+    )
+    k["representative"] = ["claims"]
+    return k
+
+
+FIX["ticket_cert_stored"] = _ticket_kir(
+    "ticket_cert_stored",
+    [
+        claim("cnt", "k", "ts.py:10"),
+        gstore("out", var("k"), "ts.py:11"),
+        iff(cmp("eq", var("k"), c(3)), [gstore("out", c(0), "ts.py:12")]),
+    ],
+)
+FIX["ticket_cert_feeds"] = _ticket_kir(
+    "ticket_cert_feeds",
+    [
+        claim("cnt", "k", "tf.py:10"),
+        {
+            "op": "let",
+            "var": "last",
+            "expr": cmp("eq", var("k"), c(3)),
+            "loc": "tf.py:11",
+        },
+        {
+            "op": "let",
+            "var": "w2",
+            "expr": {"e": "ext", "signed": False, "a": var("last", 1), "w": 32},
+            "loc": "tf.py:12",
+        },
+        ev(
+            "gclaim",
+            "tf.py:13",
+            tensor="cnt",
+            index=var("w2"),
+            value=c(1),
+            var="k2",
+            w=32,
+        ),
+        iff(cmp("eq", var("k2"), c(3)), [gstore("out", c(1), "tf.py:14")]),
+    ],
+)
+FIX["ticket_cert_escapes"] = _ticket_kir(
+    "ticket_cert_escapes",
+    [
+        {"op": "let", "var": "x", "expr": c(0), "loc": "te.py:9"},
+        claim("cnt", "k", "te.py:10"),
+        iff(
+            cmp("eq", var("k"), c(3)),
+            [{"op": "let", "var": "x", "expr": c(2), "loc": "te.py:11"}],
+        ),
+        gstore("out", var("x"), "te.py:12"),
+    ],
+)
+
+
+# Pins of the run comparison of the ticket certificate (kir.md change 38), each fixture one
+# condition a variation must meet (expected_messages.txt: SCHEDULES lines):
+# - ticket_cert_stop: an assumption in the last claimer's branch holds only in CTA 3, the
+#   representative last claimer; with another claimer last its role stops there, with the same
+#   protocol events and data accesses: a stop in one run only, not certified (that schedule is
+#   undecided).
+# - ticket_cert_work: out is segmented by the work field seg (each CTA's own row); the last
+#   claimer stores out[3], inside CTA 3's segment only: with another claimer last the store is
+#   the same access in another work item (P0-1 FAIL on that schedule), not certified.
+# - ticket_cert_bounds: the claim is compared with 3 and with 0, and the first claimer stores
+#   out[pid] (intended out[0]): two compared values, not certified (another first claimer
+#   writes outside the intended region).
+FIX["ticket_cert_stop"] = _ticket_kir(
+    "ticket_cert_stop",
+    [
+        claim("cnt", "k", "tp.py:10"),
+        iff(
+            cmp("eq", var("k"), c(3)),
+            [
+                gstore("out", c(0), "tp.py:11"),
+                {
+                    "op": "assume",
+                    "cond": pid_is(3),
+                    "msg": "only CTA 3 gets here",
+                    "loc": "tp.py:12",
+                },
+            ],
+        ),
+    ],
+)
+FIX["ticket_cert_work"] = kernel(
+    "ticket_cert_work", 4, [],
+    [tensor("cnt", 1, sync=32),
+     {"name": "segoff", "kind": "global", "elem_bytes": 4, "shape": [c(5)], "strides": [c(1)],
+      "segments": None, "role": "input", "metadata": True},
+     {**tensor("out", 4, role="output"),
+      "segments": {"dim": 0, "offsets": "segoff", "per": "seg"}}],
+    [role("w", 1, [ev("work", "tw.py:9", fields={"seg": pid()}), claim("cnt", "k", "tw.py:10"),
+                   iff(cmp("eq", var("k"), c(3)), [gstore("out", c(3), "tw.py:11")])])],
+    [inp("only", intended_writes={"out": "unchecked"}, capacity={"ctas": 4},
+         metadata={"segoff": [0, 1, 2, 3, 4]})],
+)  # fmt: skip
+FIX["ticket_cert_work"]["representative"] = ["claims"]
+FIX["ticket_cert_bounds"] = kernel(
+    "ticket_cert_bounds", 4, [],
+    [tensor("cnt", 1, sync=32), tensor("out", 4, role="output")],
+    [role("w", 1, [claim("cnt", "k", "tb.py:10"),
+                   iff(cmp("eq", var("k"), c(3)), [ev("gsig", "tb.py:11", tensor="cnt", index=c(0), value=c(0))]),
+                   iff(cmp("eq", var("k"), c(0)), [gstore("out", pid(), "tb.py:12")])])],
+    [inp("only", intended_writes={"out": [[0, 1]]}, capacity={"ctas": 4})],
+)  # fmt: skip
+FIX["ticket_cert_bounds"]["representative"] = ["claims"]
+
+
+# Counterexamples to the first form of the ticket certificate's static part (both were certified
+# there while a feasible schedule fails P0-3; now not certified, with the reason):
+# - ticket_relay_cx: 5 CTAs; role r1 of CTAs 0, 2, 3 claims cnt1 and of CTAs 1, 2, 4 claims cnt2,
+#   and relays whether it is last on each through relay slots put inside the outcome branches;
+#   role r2 stores out[0] when both relayed values are 1, and CTA 0 stores it too. No CTA is
+#   last on both in the representative schedule, but CTA 2 is when it claims both words last:
+#   out[0] written twice. A value put inside an outcome branch carries the outcome out of it.
+# - ticket_alias_cx: a copy of the claim of cnt[0], compared after the claim variable claimed
+#   cnt[1]: the comparison is of cnt[0]'s value, and another CTA claiming cnt[0] last writes
+#   out[pid] outside the intended out[3]. A claim variable assigned twice.
+def _relayed_word(t, kv, chan, claimers, line):
+    loc = lambda k: f"rx.py:{line + k}"  # noqa: E731
+    who = cmp("eq", pid(), c(claimers[0]))
+    for p in claimers[1:]:
+        who = b("or", who, cmp("eq", pid(), c(p)), 1)
+    put = lambda v, k: ev("rput", loc(k), chan=chan, ord=c(0), field=0, value=c(v))  # noqa: E731
+    return iff(who, [claim(t, kv, loc(0)),
+                     iff(cmp("eq", var(kv), c(2)), [put(1, 1)], [put(0, 2)], loc=loc(3))],
+               [put(0, 4)], loc=loc(5))  # fmt: skip
+
+
+FIX["ticket_relay_cx"] = kernel(
+    "ticket_relay_cx", 5, [],
+    [tensor("cnt1", 1, sync=32), tensor("cnt2", 1, sync=32), tensor("out", 1, role="output")],
+    [role("r1", 1, [_relayed_word("cnt1", "k1", "x1", (0, 2, 3), 10),
+                    _relayed_word("cnt2", "k2", "x2", (1, 2, 4), 20)]),
+     role("r2", 1, [ev("rget", "rx.py:30", chan="x1", ord=c(0), field=0, var="v1", w=32),
+                    ev("rget", "rx.py:31", chan="x2", ord=c(0), field=0, var="v2", w=32),
+                    iff(cmp("eq", b("and", var("v1"), var("v2")), c(1)), [gstore("out", c(0), "rx.py:32")]),
+                    iff(pid_is(0), [gstore("out", c(0), "rx.py:33")])])],
+    [inp("only", intended_writes={"out": "all"}, capacity={"ctas": 5})],
+)  # fmt: skip
+FIX["ticket_relay_cx"]["representative"] = ["claims"]
+FIX["ticket_alias_cx"] = kernel(
+    "ticket_alias_cx", 4, [],
+    [tensor("cnt", 2, sync=32), tensor("out", 4, role="output")],
+    [role("w", 1, [claim("cnt", "k", "ax.py:10"),
+                   {"op": "let", "var": "a", "expr": var("k"), "loc": "ax.py:11"},
+                   ev("gclaim", "ax.py:12", tensor="cnt", index=c(1), value=c(1), var="k", w=32),
+                   {"op": "let", "var": "o", "expr": cmp("eq", var("a"), c(3)), "loc": "ax.py:13"},
+                   iff(var("o", 1), [gstore("out", pid(), "ax.py:14")])])],
+    [inp("only", intended_writes={"out": [[3, 4]]}, capacity={"ctas": 4})],
+)  # fmt: skip
+FIX["ticket_alias_cx"]["representative"] = ["claims"]
 
 
 def fixtures():

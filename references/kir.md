@@ -513,6 +513,25 @@ follow items 1 to 3, 6 and 8.
     A read neither shows is a limit of the model (no spec holds: `Run.handoffsShown` in
     `Check.lean`), as is one whose cluster has a stopped role trace or whose ledger did not
     converge; a read of the getter's own value (change 28) is ordered in its trace only.
+
+38. **Ticket certificate.** No new KIR field: for a KIR whose `representative` is
+    `["claims"]`, `emit_lean` runs frontend/tickets.py and emits `Kernel.tickets` (the claim
+    variables' aliases and the role-private named barriers) when every claim is a ticket
+    (its variable is assigned by one `gclaim`, each alias by one `let` copy or `ext`, and they
+    are read only by such `let`s and as an operand of a scalar `eq`/`ne` comparison whose
+    other operand reads no claim; each outcome variable, a `let` holding such a comparison or
+    reading an outcome variable, is read only by later outcome `let`s and `if` conditions of
+    its block, a ticket comparison sits only there and compares a claim variable or alias
+    claimed or copied earlier in that block, and each such `if` follows its claim in that
+    block, holds no claim, ticket comparison or value put (`handoff_put`, `rput`) and defines
+    no variable read outside it), else
+    `Kernel.ticketsWhy`, and one `#lkv_schedules` per input. Lean (`KV/Tickets.lean`)
+    evaluates the run again per other claimer of each claimed word, that claimer pinned to the
+    compared value, and prints `SCHEDULES <input> certified (<n> runs)` once it has proved
+    `KV.TicketsCertified` (every run matches the representative run: specs.md "P0-7"), else
+    `SCHEDULES <input> not certified: <why>`; `scripts/lkv.py` then keeps the input's
+    verdicts instead of reporting its PASSes UNDECIDED. Old KIR stays valid and is decided as
+    before.
     No KIR field changes.
 36. **Asynchronous handoff puts.** A `handoff_put` may carry `cta` (w=32 Expr), `bar` and
     `idx` (all three or none): an asynchronous put (`st.async` with
@@ -573,7 +592,8 @@ follow items 1 to 3, 6 and 8.
   `case.inputs`.
 - `representative` (optional, change 18): `["claims"]` when the KIR's claims take the
   representative schedule (the claiming CTAs claim in turn, specs.md "P0-7"); required
-  with `gclaim` events. `scripts/lkv.py` reports every PASS of such a KIR UNDECIDED.
+  with `gclaim` events. `scripts/lkv.py` reports every PASS of such a KIR UNDECIDED, except
+  on an input with the ticket certificate (change 38).
 - `counters` (optional, change 35, a P0 KIR only): the names of its counter words, which its
   `ctr_init`, `ctr_add` and `ctr_wait` events name.
 - `spins` (optional, change 29, a P0 KIR only): the spins on shared memory the translation

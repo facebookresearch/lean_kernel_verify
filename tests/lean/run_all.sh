@@ -8,7 +8,8 @@
 #
 # Usage: tests/lean/run_all.sh     exit 0 iff every check below passes
 #
-# 1. kir_negative.py: invalid KIR variants are rejected by frontend/kir.py.
+# 1. kir_negative.py: invalid KIR variants are rejected by frontend/kir.py; ticket_rules.py:
+#    the ticket certificate's static conditions (frontend/tickets.py, kir.md change 38).
 # 2. For every tests/lean/*.kir.json fixture: emit_lean.py validates it (frontend/kir.py) and
 #    turns it into Lean, scripts/run_lean_check.sh checks that file, and
 #    * the VERDICT lines printed by KV.runCase equal expected.txt (every input, every spec;
@@ -137,6 +138,7 @@ check_self() {
 NO_SELFCHECK=(p1/s2t_drain_scale)
 
 python3 -I "$T/kir_negative.py" || bad "kir_negative.py"
+python3 -I "$T/ticket_rules.py" || bad "ticket_rules.py"
 python3 -I "$T/emit_shared.py" || bad "emit_shared.py"
 "$S/scripts/build_lean.sh" >/dev/null || { bad "scripts/build_lean.sh"; exit 1; }
 

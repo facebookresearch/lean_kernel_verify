@@ -1270,3 +1270,9 @@ First public release.
   arrays): the strides come from the sites' scaled offsets, the slot count from the
   mbarriers initialized at that stride; it was refused ("the ring's mbarrier array has one
   slot") (`tests/ptx/test_sync.py` `ClcRingApart`).
+- KIR change 38, the ticket certificate: on a KIR whose claims are all last-arriver tickets
+  (frontend/tickets.py), Lean evaluates the run once more per possible last claimer of each
+  claimed word and, when every run matches the representative one (protocol traces, data
+  accesses, verdicts), proves that the verdicts hold on every claim schedule
+  (`#lkv_schedules`, `KV.TicketsCertified`); scripts/lkv.py then keeps those verdicts instead
+  of reporting PASS as UNDECIDED. Fixtures: tests/lean/gsync `ticket_cert*`.

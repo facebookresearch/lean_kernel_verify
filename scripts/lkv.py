@@ -649,6 +649,11 @@ MORE = re.compile(r"\.\.\. (\d+) more$")
 # The theorem `#lkv_check` proved for a spec (lean/KV/Command.lean): `KV.Holds` (PASS) or its
 # negation (FAIL), from the input's one evaluation.
 THEOREM_LINE = re.compile(r"^THEOREM (\S+) (P[01]-\d) (PASS|FAIL)$", re.M)
+# kir.md change 38: the ticket certificate `#lkv_schedules` proved (`KV.TicketsCertified`, its
+# runs) or could not prove (why) for an input of a KIR with representative claims.
+SCHEDULES_LINE = re.compile(
+    r"^SCHEDULES (\S+) (?:certified \((\d+) runs\)|not certified: (.*))$", re.M
+)
 # A refuted per-spec native_decide theorem (the --legacy-theorems form of emit_lean.py).
 REFUTED = re.compile(
     r"error: Tactic `native_decide` evaluated that the proposition\s+"
@@ -757,6 +762,9 @@ def parse_lean(text, k, status):
     inputs = parse_report(text, names)
     labels = kir.labels(k)
     theorems = theorem_verdicts(text, names, labels, status)
+    sched = {
+        n: (bool(runs), runs or why) for n, runs, why in SCHEDULES_LINE.findall(text)
+    }
     for n, inp in inputs.items():
         for label in labels:
             s = inp["specs"].setdefault(label, new_spec())
@@ -779,7 +787,7 @@ def parse_lean(text, k, status):
                     f"input {n} {label}: NOTES gives {s['note_count']} notes, the "
                     f"report lists {len(s['notes']) + s['notes_more']}"
                 )
-            _representative(k, label, s)
+            _representative(k, label, s, sched.get(n))
             _spins(k, label, s)
     return [inputs[n] for n in names]
 
@@ -807,15 +815,25 @@ def _spins(k, label, s):
         s["note_count"] += 1
 
 
-def _representative(k, label, s):
+def _representative(k, label, s, cert=None):
     """SCHEDULE_SPECS: a PASS of a schedule-dependent spec on a representative schedule is
-    UNDECIDED; a FAIL stays, noted as witnessed by that schedule."""
+    UNDECIDED; a FAIL stays, noted as witnessed by that schedule. `cert`: the input's ticket
+    certificate (kir.md change 38), (True, runs) when Lean proved that every schedule decides
+    as the representative one (the verdict stands, noted), (False, why) when it could not."""
     rep = [
         r for r in k.get("representative") or () if label in SCHEDULE_SPECS.get(r, ())
     ]
     if not rep:
         return
+    if cert is not None and cert[0] and rep == ["claims"]:
+        s["notes"].append({"loc": "", "context": "all schedules",
+                           "msg": f"decided on every claim schedule: the ticket certificate evaluated {cert[1]} run(s), "
+                                  "one per possible last claimer of each claimed word, each matching the representative run"})  # fmt: skip
+        s["note_count"] += 1
+        return
     sched = "; ".join(SCHEDULE_WHY[r] for r in rep)
+    if cert is not None and not cert[0]:
+        sched += f"; ticket certificate: {cert[1]}"
     if s["outcome"] == "PASS":
         s["outcome"] = "UNDECIDED"
         s["counterexamples"].append({"loc": "", "context": "representative schedule",

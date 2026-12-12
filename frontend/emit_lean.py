@@ -49,6 +49,7 @@ sys.dont_write_bytecode = True  # keep the source tree free of __pycache__
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import emit_data  # noqa: E402
 import kir  # noqa: E402
+import tickets  # noqa: E402
 
 # Lean elaborates long list literals recursively (a few hundred elements exhaust the
 # default limits), so longer lists are split into chunk definitions joined by List.flatten.
@@ -589,7 +590,12 @@ def data_files(stem, k):
     """The data files of KIR `k` (lean/KV/Load.lean) for a Lean file named `<stem>.lean`: file
     name -> text, the kernel's `<stem>.kernel.lkvd` first, then `<stem>.input<i>.lkvd` per case
     input."""
-    files = {f"{stem}.kernel.lkvd": emit_data.kernel_data(k)}
+    claims = "claims" in (k.get("representative") or ())  # change 38
+    files = {
+        f"{stem}.kernel.lkvd": emit_data.kernel_data(
+            k, tickets.analyze(k) if claims else None
+        )
+    }
     for i, inp in enumerate(k["case"]["inputs"]):
         files[f"{stem}.input{i}.lkvd"] = emit_data.input_data(k, inp)
     return files
@@ -670,6 +676,10 @@ def emit(
         cmd = "#lkv_check_p1" if p1 else "#lkv_check_nb" if nb else "#lkv_check"
         names = " ".join(spec for spec, _ in specs)
         out += [f"{cmd} kernel {name} {names}" for name in inputs]
+        if "claims" in (
+            k.get("representative") or ()
+        ):  # change 38: the ticket certificate
+            out += [f"#lkv_schedules kernel {name} {names}" for name in inputs]
         if with_selfcheck:
             out += debug_evals(inputs, kind, spec_list, None, True)
     out += ["", f"end KIR.«{ident(k['kernel'])}»", ""]
@@ -727,6 +737,17 @@ def text_defs(k):
         k.get("nbar", {}).get("witness") is True
     )  # change 23
     out += ["  spins := true"] * bool(k.get("spins"))  # change 29
+    claims = "claims" in (k.get("representative") or ())
+    if claims:  # change 38
+        info, why = tickets.analyze(k)
+        if info is None:
+            out.append(f"  ticketsWhy := {lstr(why)}")
+        else:
+            aliases = llist(f"({lstr(a)}, {lstr(c)})" for a, c in info["aliases"])
+            bars = llist(f"({ri}, {i})" for ri, i in info["private_bars"])
+            out.append(
+                f"  tickets := some {{ aliases := {aliases}, privateBars := {bars} }}"
+            )
     out.append("")
     elision = llist(map(lstr, k["case"].get("elision_flags", [])))
     for inp, name in zip(k["case"]["inputs"], input_names(k)):
