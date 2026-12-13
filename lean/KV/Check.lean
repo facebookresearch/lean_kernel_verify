@@ -48,6 +48,9 @@ Entry points.
   (`Run.certainPart`); the `not decided` line and the summary name the assumption.
 * On an input that sets an elision flag of the case (`Input.elisions`), the P0-1 and P0-3
   checks are P0-5's (MaskElision.lean); the summary line says so.
+* A P0 KIR with `determinism` (KIR change 51) also lists the P2 specs (Determinism.lean) per
+  input: P2-1, P2-2 on a CLC schedule input (its run against its reference schedule's, which
+  the input names: one more evaluation, shared by the report and the decision) and P2-3.
 -/
 import KV.Spec.Bounds
 import KV.Spec.TripCount
@@ -61,6 +64,7 @@ import KV.Spec.ProxyFence
 import KV.Spec.Global
 import KV.Spec.Handoff
 import KV.Spec.Counters
+import KV.Spec.Determinism
 
 namespace KV
 
@@ -75,6 +79,9 @@ def SpecId.Holds : SpecId → Run → Prop
   | .storeReuse, r => r.complete ∧ StoreReuse.Holds r
   | .proxyFence, r => r.complete ∧ ProxyFence.Holds r
   | .gwait, r => Global.Holds r = true
+  | .reduceOrder, r => r.complete ∧ Determinism.Holds r
+  | .schedInvariant, r => r.complete ∧ Determinism.SchedHolds r
+  | .nondetStore, r => r.complete ∧ Determinism.NondetHolds r
 
 /-- The decision of `s.Holds r`, by an `if` chain: only the asked spec runs (a `match` on the
 enum compiles to code that evaluates every arm before the switch, so each spec's theorem ran
@@ -89,10 +96,14 @@ def SpecId.holdsB (s : SpecId) (r : Run) : Bool :=
   else if s matches .tmemReuse then r.complete && decide (TmemReuse.Holds r)
   else if s matches .storeReuse then r.complete && decide (StoreReuse.Holds r)
   else if s matches .proxyFence then r.complete && decide (ProxyFence.Holds r)
+  else if s matches .reduceOrder then r.complete && Determinism.noConflict (Determinism.cells r)
+  else if s matches .schedInvariant then r.complete && Determinism.schedOk r (Determinism.refRun r)
+  else if s matches .nondetStore then r.complete && decide (Determinism.NondetHolds r)
   else Global.Holds r
 
 instance (s : SpecId) (r : Run) : Decidable (s.Holds r) :=
-  decidable_of_iff (s.holdsB r = true) (by cases s <;> simp [SpecId.holdsB, SpecId.Holds, and_assoc])
+  decidable_of_iff (s.holdsB r = true)
+    (by cases s <;> simp [SpecId.holdsB, SpecId.Holds, and_assoc, Determinism.Holds, Determinism.SchedHolds])
 
 /-- Spec `s` holds on the evaluation `x`: a run whose open handoff reads its barrier ledgers
 show (`Run.handoffsShown`, KIR change 32; a read they do not show is a limit of the model, as
@@ -140,6 +151,9 @@ structure Shared where
   global : Thunk Global.Outcome
   /-- P0-2's counter rules (`Counters.analyze` with the barrier ledgers, KIR change 35). -/
   counters : Thunk Counters.Outcome
+  /-- P2-1's writes per element, and P2-2's run of the reference schedule (KIR change 51). -/
+  cells : Thunk Determinism.Cells
+  sched : Thunk (Option (Except EvalError Run))
 
 /-- The shared analyses of `r` with its barrier ledgers `Ls` (`r.ledgers`) and P1 ledgers `L1`
 (`r.ledgersP1`). -/
@@ -158,7 +172,9 @@ def Shared.ofLedgers (r : Run) (Ls : Thunk Ledgers) (L1 : Thunk Ledgers := Thunk
     store := Thunk.mk fun _ => StoreReuse.withPairs r L1.get,
     proxy := Thunk.mk fun _ => ProxyFence.withPairs r L1.get,
     global := Thunk.mk fun _ => Global.analyze r Ls.get,
-    counters := Thunk.mk fun _ => Counters.analyze r Ls.get }
+    counters := Thunk.mk fun _ => Counters.analyze r Ls.get,
+    cells := Thunk.mk fun _ => Determinism.cells r,
+    sched := Thunk.mk fun _ => Determinism.refRun r }
 
 def Shared.of (r : Run) : Shared := Shared.ofLedgers r (Thunk.mk fun _ => r.ledgersPar)
 
@@ -182,6 +198,9 @@ def SpecId.holdsWith (s : SpecId) (r : Run) (sh : Shared) : Bool :=
   else if s matches .tmemReuse then r.complete && TmemReuse.holdsB (TmemReuse.cols r) sh.tmem.get
   else if s matches .storeReuse then r.complete && StoreReuse.holdsOnB sh.store.get
   else if s matches .proxyFence then r.complete && ProxyFence.holdsOnB sh.proxy.get
+  else if s matches .reduceOrder then r.complete && Determinism.noConflict sh.cells.get
+  else if s matches .schedInvariant then r.complete && Determinism.schedOk r sh.sched.get
+  else if s matches .nondetStore then r.complete && decide (Determinism.NondetHolds r)
   else r.complete && sh.global.get.ok
 
 theorem NamedBarriers.decide_holds (r : Run) :
@@ -213,12 +232,15 @@ theorem holdsWith_of (s : SpecId) (r : Run) : s.holdsWith r (Shared.of r) = s.ho
   have hk : (Shared.of r).counters.get = Counters.analyze r r.ledgers := by
     show Counters.analyze r r.ledgersPar = _
     rw [Run.ledgersPar_eq]
+  have hd : (Shared.of r).cells.get = Determinism.cells r := rfl
+  have hr : (Shared.of r).sched.get = Determinism.refRun r := rfl
   cases s <;> cases h : r.complete <;>
-    simp [SpecId.holdsWith, SpecId.holdsB, h, hb, hc, hm, ht, hs, hp, hl, hn, hg, hk, TripCount.Holds,
+    simp [SpecId.holdsWith, SpecId.holdsB, h, hb, hc, hm, ht, hs, hp, hl, hn, hg, hk, hd, hr, TripCount.Holds,
       Barrier.Holds, NamedBarriers.decide_holds, Global.Holds, Counters.Holds]
 
 theorem decide_holds (s : SpecId) (r : Run) : decide (s.Holds r) = s.holdsB r := by
-  have e : s.Holds r ↔ s.holdsB r = true := by cases s <;> simp [SpecId.holdsB, SpecId.Holds, and_assoc]
+  have e : s.Holds r ↔ s.holdsB r = true := by
+    cases s <;> simp [SpecId.holdsB, SpecId.Holds, and_assoc, Determinism.Holds, Determinism.SchedHolds]
   rw [Bool.eq_iff_iff, decide_eq_true_iff]
   exact e
 
@@ -348,6 +370,16 @@ def SpecId.resultWith (s : SpecId) (r : Run) (sh : Shared) : SpecResult :=
   | .gwait =>
     let o := sh.global.get
     { spec := s, holds, issues := o.issues, notes := #[], certain := o.certain }
+  | .reduceOrder =>
+    -- certain conflicts of `r.certainPart`'s cells: the shared ones unless a trace stopped at
+    -- an `assume` (`Run.certainPart_eq_self`)
+    let cs := if r.assumeStopped then Determinism.cells r.certainPart else sh.cells.get
+    p0 (Determinism.issuesOf r.host cs) #[] (Determinism.undecidedOf r.host sh.cells.get)
+  | .schedInvariant =>
+    let (own, undec, nts) := Determinism.schedLines r sh.sched.get
+    p0 own nts undec
+  | .nondetStore => p0 (Determinism.nondetLines r.certainPart true) #[] (Determinism.nondetLines r false)
+
 
 structure Report where
   kernel : String

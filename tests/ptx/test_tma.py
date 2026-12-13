@@ -158,10 +158,11 @@ def events(facts, ev=None):
             if s["op"] == "event" and ev in (None, s["ev"])]  # fmt: skip
 
 
-def kir_errors(facts, tensors, metadata=None) -> list:
+def kir_errors(facts, tensors, metadata=None, **top) -> list:
     """frontend/kir.py's errors for a KIR around the Facts: 1-D tensors of 1 << 20
     elements, the descriptors (a bulk one over its base), every param 1 unless the Facts'
-    values give it; `metadata`: the contents of the metadata tensors."""
+    values give it; `metadata`: the contents of the metadata tensors; `top`: more top-level
+    fields."""
     one = {"e": "const", "w": 64, "v": 1}
     ts = [{"name": n, "kind": "global", "elem_bytes": t["elem_bytes"],
            "shape": [{"e": "const", "w": 64, "v": 1 << 20}], "strides": [one], "segments": None,
@@ -182,7 +183,7 @@ def kir_errors(facts, tensors, metadata=None) -> list:
            "tensors": ts, "barriers": facts.barriers,
            "roles": [{k: r[k] for k in ("name", "warps", "threads_per_issue", "body")} for r in facts.roles],
            "case": {"name": "t", "inputs": [{"name": "i", "params": values, "metadata": metadata or {},
-                                              "intended_writes": dict.fromkeys(facts.written, "unchecked")}]}}  # fmt: skip
+                                              "intended_writes": dict.fromkeys(facts.written, "unchecked")}]}, **top}  # fmt: skip
     return kir.validate(obj)
 
 
@@ -275,7 +276,7 @@ def footprints(facts, params, role=0, tables=None, every=False):  # noqa: C901 (
 
 # ---------------------------------------------------------------- fixtures
 
-META = {"address": 0x10000, "host_dtype": 10, "elem_size": 2, "shape": [256, 128],
+META = {"address": 0x10000, "host_dtype": 9, "elem_size": 2, "shape": [256, 128],
         "strides": [128, 1], "box": [64, 32], "swizzle": 3, "padding": 0}  # fmt: skip
 TTGIR_PARAMS = [("tmap", "desc_x", META), ("b32", "desc_x.shape.0", 256),
                 ("b32", "desc_x.shape.1", 128), ("b64", "desc_x.stride.0", 128),
@@ -375,10 +376,39 @@ class HostTtgir(unittest.TestCase):
         )
         self.assertEqual(f.written, ["desc_x"])
         self.assertEqual(f.descs["desc_x"]["uses"], ["tma_reduce", "tma_store"])
+        self.assertNotIn("red", events(f, "tma_reduce")[0])  # policy `det` only
+        # KIR `red` (kir.md change 51): the opcode's op, the descriptor's type (host_dtype 9,
+        # BFLOAT16)
+        f = run(PRE.format(n=5) + TMAP32 + STORE + REDUCE, TTGIR_PARAMS, det=True)
+        self.assertEqual(events(f, "tma_reduce")[0]["red"], "add.bf16")
+        self.assertNotIn("red", events(f, "tma_store")[0])
         self.assertEqual(kir_errors(f, {}), [])
         self.assertEqual(
             writes(PRE.format(n=5) + TMAP32 + STORE, TTGIR_PARAMS), ["desc_x"]
         )
+
+    def test_bulk_writes_name_their_issuer_under_det(self):
+        # policy `det` (kir.md change 51, P2-1): a bulk write names its issuing thread (64 x
+        # warp + lane, 32: the elected lane) and the role's commit/wait_group are events
+        groups = "    cp.async.bulk.commit_group;\n    cp.async.bulk.wait_group 0;\n"
+        body = PRE.format(n=5) + TMAP32 + REDUCE + groups + REDUCE
+        off = run(body, TTGIR_PARAMS)
+        self.assertEqual(
+            [e["ev"] for e in events(off)], ["bar_init", "tma_reduce", "tma_reduce"]
+        )
+        self.assertNotIn("issuer", events(off, "tma_reduce")[0])
+        on = run(body, TTGIR_PARAMS, det=True)
+        self.assertEqual([(e["ev"], e.get("issuer", {}).get("v"), e.get("read")) for e in events(on)],
+                         [("bar_init", None, None), ("tma_reduce", 32, None), ("bulk_commit", None, None),
+                          ("bulk_wait", None, False), ("tma_reduce", 32, None)])  # fmt: skip
+        self.assertEqual(kir_errors(on, {}, determinism=True), [])
+        # a wait only some threads of the role run: no issuers, no group events
+        part = run(body.replace("    cp.async.bulk.wait_group 0;", "    @%p2 cp.async.bulk.wait_group 0;"),
+                   TTGIR_PARAMS, det=True)  # fmt: skip
+        self.assertEqual(
+            [e["ev"] for e in events(part)], ["bar_init", "tma_reduce", "tma_reduce"]
+        )
+        self.assertNotIn("issuer", events(part, "tma_reduce")[0])
 
     def test_block_landings_before_its_event_in_a_p1_pass(self):
         # In a P1 pass (P1-2, P1-3) each message of the block lands naming the block's slot

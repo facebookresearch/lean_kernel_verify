@@ -143,7 +143,9 @@ and a CTA with no work included; `cases.md` says which inputs a case checks.
 Host-kernel contract and autotune preconditions, PDL ordering (E13), NaN/Inf propagation
 (E14), floating-point range invariants (exp argument <= 0, FP8 saturation, FP16
 accumulation), uninitialized reads (E14), warp convergence, index-frame confusion, host
-orchestration (autotune hooks, relaunch idempotence), float-atomic determinism, RNG offset
+orchestration (autotune hooks, relaunch idempotence), float-atomic determinism (partly:
+the opt-in P2 specs, specs.md "P2", check the order of writes and the sources of stored
+values), RNG offset
 injectivity, `setmaxnreg`.
 
 ### Out of scope

@@ -331,12 +331,14 @@ _INT_COND = """      %9 = "arith.constant"() <{value = 100 : i32}> : () -> i32 l
       %4 = "arith.cmpi"(%0, %9) <{predicate = 2 : i64}> : (i32, i32) -> i1 loc(#loc2)"""
 
 
-def translate(text: str, nwarps: int = 4, p1: bool = False, cluster: tuple = (1, 1, 1)):
+def translate(text: str, nwarps: int = 4, p1: bool = False, cluster: tuple = (1, 1, 1),
+              det: bool = False):  # fmt: skip
     """Translate every role of the kernel in `text`; returns (kernel state, roles). With
-    `p1`, the P1 pass (ops_tmem: TMEM events, tcgen05.wait, named barriers)."""
+    `p1`, the P1 pass (ops_tmem: TMEM events, tcgen05.wait, named barriers); with `det`, a
+    case with `determinism` (reductions' `red`)."""
     m = mlir_text.parse(text)
     kop = next(o for o in mlir_text.walk(m.top) if o.name == "cuda.kernel")
-    k = Kernel(m, "/src/", block=(32 * nwarps, 1, 1), cluster=cluster)
+    k = Kernel(m, "/src/", block=(32 * nwarps, 1, 1), cluster=cluster, det=det)
     args = []
     for name, ty in kop.regions[0][0].args:
         bits = ops.memref_info(ty)[0]
@@ -692,6 +694,14 @@ class ClassificationTest(unittest.TestCase):
         self.assertEqual(
             [(e["ev"], e["offsets"]["shape"]) for e in evs], [("gatomic", [128])]
         )
+        self.assertNotIn("red", evs[0])  # only for a case with `determinism`
+        _k, roles = translate(_kernel_stage(body, elem="f16"), nwarps=1, det=True)
+        self.assertEqual(
+            _events(roles[0].stmts)[0]["red"], "add.f16"
+        )  # kir.md change 51
+        # a TMA reduce's: its descriptor's format
+        self.assertEqual([ops_mem._ptx_type(f) for f in ("FP32", "BF16_RN", "F16_RN", "S32", "TF32", "<x>")],
+                         ["f32", "bf16", "f16", "s32", "tf32", None])  # fmt: skip
 
     def test_st_global_through_an_integer_address_is_rejected(self):
         body = (

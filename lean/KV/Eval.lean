@@ -623,7 +623,7 @@ inductive Ev where
   /-- cp.async.bulk.commit_group of every thread of the role. -/
   | bulkCommit
   /-- cp.async.bulk.wait_group{.read} `n` of every thread of the role. -/
-  | bulkWait (n : Int)
+  | bulkWait (n : Int) (read : Bool)
   /-- A shared-memory write (P1-2, P1-3) by `who` (with `sync`: every lane of `who.warp`, one
   warp-synchronizing instruction) of the byte ranges `[lo, hi)` of symbol `sym` in the
   CTA of rank `cta` of the cluster; `async`: an asynchronous copy's landing, `slot` the
@@ -683,6 +683,12 @@ structure TEvent where
   work : Array (String × Int)
   /-- KIR change 46: an arrive's one issuing thread (`who`, its lane exact). -/
   who : Option Who := none
+  /-- A reduction's `red` (gatomic, tma_reduce; KIR change 51). -/
+  red : Option String := none
+  /-- A store's `nondet` (gstore, gatomic; KIR change 51): origin, on every path. -/
+  nondet : Option (String × Bool) := none
+  /-- An asynchronous bulk write's issuing thread (KIR change 51, P2-1). -/
+  issuer : Option Int := none
 
 /-- `l` and `e` are the same `landTx`, `arrive`, `expectTx` or `wait` event, at the same loc in
 the same work item (`sameEvent_eq`). -/
@@ -692,13 +698,14 @@ def sameEvent (l e : TEvent) : Bool :=
     | .arrive s n a v, .arrive s' n' a' v' => decide (s = s' ∧ n = n' ∧ a = a' ∧ v = v')
     | .expectTx s b, .expectTx s' b' => decide (s = s' ∧ b = b')
     | .wait s p, .wait s' p' => decide (s = s' ∧ p = p')
-    | _, _ => false) && decide (l.loc = e.loc) && decide (l.work = e.work) && decide (l.who = e.who)
+    | _, _ => false) && decide (l.loc = e.loc) && decide (l.work = e.work) && decide (l.who = e.who) &&
+    decide (l.red = e.red) && decide (l.nondet = e.nondet) && decide (l.issuer = e.issuer)
 
 theorem sameEvent_eq {l e : TEvent} (h : sameEvent l e = true) : l = e := by
-  obtain ⟨ev, loc, work, who⟩ := l
-  obtain ⟨ev', loc', work', who'⟩ := e
+  obtain ⟨ev, loc, work, who, red, nondet, issuer⟩ := l
+  obtain ⟨ev', loc', work', who', red', nondet', issuer'⟩ := e
   simp only [sameEvent, Bool.and_eq_true, decide_eq_true_eq] at h
-  obtain ⟨⟨⟨hev, rfl⟩, rfl⟩, rfl⟩ := h
+  obtain ⟨⟨⟨⟨⟨⟨hev, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩ := h
   congr 1
   split at hev <;> simp_all
 
@@ -1022,9 +1029,10 @@ def throwK {α : Type} (loc : Loc) (kind : ErrKind) (msg : String) : M α :=
   throw { msg, loc, context := "", kind }
 
 /-- Appends the event to the trace (`pushShared`: a repeat of the last event shares its
-object). -/
-def emit (loc : Loc) (ev : Ev) : M Unit :=
-  modify fun s => { s with trace := pushShared s.trace { ev, loc, work := s.work } }
+object), with the P2 fields of a write event (KIR change 51). -/
+def emit (loc : Loc) (ev : Ev) (red : Option String := none) (nondet : Option (String × Bool) := none)
+    (issuer : Option Int := none) : M Unit :=
+  modify fun s => { s with trace := pushShared s.trace { ev, loc, work := s.work, red, nondet, issuer } }
 
 def asW (loc : Loc) (v : Val) (w : Nat) : M (BitVec w) :=
   if h : v.w = w then pure (h ▸ v.bv) else throwAt loc s!"width mismatch: i{v.w} used as i{w}"
@@ -1909,14 +1917,15 @@ def globalAccess (loc : Loc) (tensor : String) (offsets : TExpr) (mask : Option 
 TMA unit's address arithmetic (KIR change 47, `tmaWrap`), an `Ev.tmaWrap` of its tensor in its
 place: the wrapped offsets are no address LKV models. -/
 def globalOrWrap (loc : Loc) (tensor : String) (offsets : TExpr) (mask : Option TExpr)
-    (ev : String) (mk : Nat → Offs → Ev) : M Unit := do
+    (ev : String) (mk : Nat → Offs → Ev) (red : Option String := none)
+    (nondet : Option (String × Bool) := none) (issuer : Option Int := none) : M Unit := do
   modify fun s => { s with tmaWrapped := none }
   let (t, offs) ← globalAccess loc tensor offsets mask
   match (← get).tmaWrapped with
   | some (what, r, w) =>
     modify fun s => { s with tmaWrapped := none }
     emit loc (.tmaWrap what r w t ev)
-  | none => emit loc (mk t (Offs.ofArray offs))
+  | none => emit loc (mk t (Offs.ofArray offs)) red nondet issuer
 
 def tmaAccess (loc : Loc) (desc : String) (coords : List Expr) : M (Nat × TensorInfo × Array Int) := do
   let (t, info) ← tensorOf loc desc
@@ -2006,21 +2015,23 @@ def execEvent : Event → M Unit
     let s ← slotOf loc bar idx (← ctaOf loc "complete_tx" cta)
     modify fun st => { st with asyncLand := st.asyncLand.insert s.key (st.asyncLand.getD s.key 0 + 1) }
     emit loc (.landTx s (← txBytes loc "complete_tx" bytes))
-  | .tma_store desc coords loc => do
+  | .tma_store desc coords issuer loc => do
     let (t, _, cs) ← tmaAccess loc desc coords
-    emit loc (.tmaStore t cs)
-  | .tma_reduce desc coords loc => do
+    emit loc (.tmaStore t cs) (issuer := ← issuer.mapM (evalInt loc))
+  | .tma_reduce desc coords red issuer loc => do
     let (t, _, cs) ← tmaAccess loc desc coords
-    emit loc (.tmaReduce t cs)
+    emit loc (.tmaReduce t cs) red (issuer := ← issuer.mapM (evalInt loc))
   | .gload tensor offsets mask loc => globalOrWrap loc tensor offsets mask "gload" .gload
-  | .gstore tensor offsets mask loc => globalOrWrap loc tensor offsets mask "gstore" .gstore
-  | .gstore_part tensor offsets mask part loc => do
+  | .gstore tensor offsets mask nondet issuer loc => do
+    globalOrWrap loc tensor offsets mask "gstore" .gstore (nondet := nondet) (issuer := ← issuer.mapM (evalInt loc))
+  | .gstore_part tensor offsets mask part nondet loc => do
     let (t, units) ← globalAccess loc tensor offsets mask
     let eb := (← read).host.tensors[t]!.decl.elem_bytes
     unless 0 < part && part < eb && eb % part == 0 do
       throwAt loc s!"gstore {tensor}: part {part} does not divide its {eb}-byte elements"
-    emit loc (.gpart t (Offs.ofArray units) part)
-  | .gatomic tensor offsets mask loc => globalOrWrap loc tensor offsets mask "gatomic" .gatomic
+    emit loc (.gpart t (Offs.ofArray units) part) (nondet := nondet)
+  | .gatomic tensor offsets mask red nondet issuer loc => do
+    globalOrWrap loc tensor offsets mask "gatomic" .gatomic red nondet (← issuer.mapM (evalInt loc))
   | .work fields loc => do
     let fs ← fields.toArray.mapM fun (k, e) => return (k, ← evalInt loc e)
     modify fun s => { s with work := fs }
@@ -2046,7 +2057,7 @@ def execEvent : Event → M Unit
     let tm ← tmap.mapM fun (base, a) => return (base, ← evalInt loc a)
     emit loc (.bulkStore kind who sym lo (lo + bytes) tm misses)
   | .bulk_commit loc => emit loc .bulkCommit
-  | .bulk_wait n loc => emit loc (.bulkWait n)
+  | .bulk_wait n read loc => emit loc (.bulkWait n read)
   | .smem_write sym offsets bytes warp lane sync async cta slot aproxy misses loc => do
     let who : Who := { warp := ← evalInt loc warp, lane := ← lane.mapM (evalInt loc) }
     let offs ← evalTExpr loc offsets
@@ -2291,11 +2302,11 @@ def setVar (x : String) (v : Val) : M Unit :=
 /-- The loc of an event (the last field of every constructor). -/
 def Event.locOf : Event → Loc
   | .bar_init _ _ _ l | .inval _ _ _ l | .arrive _ _ _ _ _ _ _ l | .commit_arrive _ _ _ l | .expect_tx _ _ _ _ l
-  | .wait _ _ _ _ l | .wait_reach _ _ _ l | .tma_load _ _ _ _ _ _ l | .complete_tx _ _ _ _ l | .tma_store _ _ l
-  | .tma_reduce _ _ l | .gload _ _ _ l | .gstore _ _ _ l | .gstore_part _ _ _ _ l | .gatomic _ _ _ l
+  | .wait _ _ _ _ l | .wait_reach _ _ _ l | .tma_load _ _ _ _ _ _ l | .complete_tx _ _ _ _ l | .tma_store _ _ _ l
+  | .tma_reduce _ _ _ _ l | .gload _ _ _ l | .gstore _ _ _ _ _ l | .gstore_part _ _ _ _ _ l | .gatomic _ _ _ _ _ _ l
   | .work _ l | .tmem _ _ _ _ _ _ l | .tmem_wait _ _ l
   | .named_bar _ _ _ _ l | .nb_open _ _ l | .nb_rep _ _ l
-  | .bulk_store _ _ _ _ _ _ _ _ l | .bulk_commit l | .bulk_wait _ l
+  | .bulk_store _ _ _ _ _ _ _ _ l | .bulk_commit l | .bulk_wait _ _ l
   | .smem_write _ _ _ _ _ _ _ _ _ _ _ l | .smem_read _ _ _ _ _ _ _ l | .proxy_fence _ _ _ l
   | .tmap_write _ _ _ l | .warp_sync l
   | .handoff_put _ _ _ _ l | .handoff_get _ _ _ l | .gsig _ _ _ _ l | .gwait _ _ _ _ l

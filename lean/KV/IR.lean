@@ -164,11 +164,18 @@ inductive Event where
   without a global source (a shared::cluster bulk copy or reduce, st.async or red.async into
   another CTA). -/
   | complete_tx (bar : String) (idx bytes : Expr) (cta : Option Expr) (loc : Loc)
-  | tma_store (desc : String) (coords : List Expr) (loc : Loc)
-  | tma_reduce (desc : String) (coords : List Expr) (loc : Loc)
+  /-- `issuer` (KIR change 51, P2-1): the issuing thread of an asynchronous bulk write, 64 x
+  warp + lane (lane 32: the elected lane of elect.sync); `none`: not named. -/
+  | tma_store (desc : String) (coords : List Expr) (issuer : Option Expr) (loc : Loc)
+  /-- `red`: the reduction, `<op>.<type>` (KIR change 51; `none`: not recorded). -/
+  | tma_reduce (desc : String) (coords : List Expr) (red : Option String) (issuer : Option Expr) (loc : Loc)
   | gload (tensor : String) (offsets : TExpr) (mask : Option TExpr) (loc : Loc)
-  | gstore (tensor : String) (offsets : TExpr) (mask : Option TExpr) (loc : Loc)
-  | gatomic (tensor : String) (offsets : TExpr) (mask : Option TExpr) (loc : Loc)
+  /-- `nondet`: the stored value derives from a nondeterministic source, with the origin and
+  whether on every path (`true`) or on some (KIR change 51, P2-3). -/
+  | gstore (tensor : String) (offsets : TExpr) (mask : Option TExpr) (nondet : Option (String × Bool))
+      (issuer : Option Expr) (loc : Loc)
+  | gatomic (tensor : String) (offsets : TExpr) (mask : Option TExpr) (red : Option String)
+      (nondet : Option (String × Bool)) (issuer : Option Expr) (loc : Loc)
   | work (fields : List (String × Expr)) (loc : Loc)
   /-- A tcgen05.ld/st/cp/mma (P1 KIR): `warp` is the issuing warp (its lane quarter); the
   rectangles are in the TMEM of every CTA in `cta_mask` (a cta_group::2 cp/mma: both CTAs of
@@ -206,9 +213,9 @@ inductive Event where
       (bytes : Nat) (tmap : Option (String × Expr)) (misses : List ByteRun) (loc : Loc)
   /-- cp.async.bulk.commit_group of every thread of the role (P1-2). -/
   | bulk_commit (loc : Loc)
-  /-- cp.async.bulk.wait_group{.read} `n` of every thread of the role (P1-2, which takes a
-  `.read` wait and a plain one alike: the KIR's `read` is not here). -/
-  | bulk_wait (n : Nat) (loc : Loc)
+  /-- cp.async.bulk.wait_group{.read} `n` of every thread of the role (P1-2 takes a `.read` wait
+  and a plain one alike; P2-1 only a plain one completes the writes, KIR change 51). -/
+  | bulk_wait (n : Nat) (read : Bool) (loc : Loc)
   /-- A write of shared memory (P1-2, P1-3) by one thread (lane `lane` of warp `warp`, `none`: the
   elected lane), or with `sync` by every lane of warp `warp` in one warp-synchronizing
   instruction (`.sync.aligned`): `bytes` bytes at each byte offset of `offsets` (the KIR's
@@ -313,7 +320,8 @@ inductive Event where
   (`part` below and dividing the tensor's `elem_bytes`); `offsets` count `part`-byte units
   from the tensor's start, so unit u is bytes [u * part mod elem_bytes, + part) of element
   ⌊u * part / elem_bytes⌋. -/
-  | gstore_part (tensor : String) (offsets : TExpr) (mask : Option TExpr) (part : Nat) (loc : Loc)
+  | gstore_part (tensor : String) (offsets : TExpr) (mask : Option TExpr) (part : Nat)
+      (nondet : Option (String × Bool)) (loc : Loc)
   deriving Repr, Inhabited
 
 inductive Stmt where
@@ -460,6 +468,8 @@ structure Kernel where
   its own branches; else `ticketsWhy` says why not. -/
   tickets : Option TicketInfo := none
   ticketsWhy : String := ""
+  /-- A P0 KIR whose case asks for the P2 determinism specs (KIR change 51). -/
+  determinism : Bool := false
   deriving Repr
 
 /-- P0-3 target region of one output tensor: rows of its segment dim (dim 0 without
@@ -496,6 +506,9 @@ structure Input where
   count where they land in their tensor's intended region, their other writes are not
   checked. -/
   uncheckedViews : List String := []
+  /-- P2-2 (KIR change 51): the reference schedule input of a CLC schedule input other than
+  its group's first (frontend/kir.py `sched_refs`). -/
+  schedRef : Option Input := none
   deriving Repr
 
 /-- The elision flags this input sets, e.g. `["FULL_TILES"]`: if any, the compiled variant

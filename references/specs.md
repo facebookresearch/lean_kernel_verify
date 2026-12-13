@@ -9,8 +9,10 @@ P1 specs it names: P1-1 "TMEM reuse ordered" (section "P1-1" below), P1-2
 shared-memory accesses ordered" (section "P1-3" below), each for both families in
 the PTX translation (the default; the legacy translations: P1-1 of CuTe kernels only).
 On a P0 KIR with sync tensors (kir.md change 18) it also decides
-P0-7 "global waits reached, co-residency" (section "P0-7" below). This file is the
-reference for what each verdict means. The Lean definitions are the authority; each section names them.
+P0-7 "global waits reached, co-residency" (section "P0-7" below). On a P0 KIR with `determinism` (the case asks for it; kir.md change 51) it
+also decides the P2 determinism specs P2-1, P2-2 and P2-3 (section "P2" below). This file is
+the reference for what each verdict means. The Lean definitions are the authority; each
+section names them.
 
 ## What a verdict covers
 
@@ -1607,6 +1609,100 @@ is the launch on one reachable outcome vector v of the protocol's teams; the fro
 every interleaving of the teams' accesses of the protocol word, so the inputs over all vectors
 cover every execution of the launch (a verdict of the launch is the worst over its inputs), and
 a FAIL on one of them is a certain violation for the executions with that outcome.
+## P2 determinism (`KV.Determinism`; a P0 KIR with `determinism`)
+
+Opt-in per case (`"determinism": true`, cases.md): many kernels add floating-point values
+atomically on purpose. The P2 specs say that a kernel's output does not depend on timing
+in the ways the extracted model can see: the writes to each element land in a fixed order
+or in an order that does not matter, which elements are written, how often and how does not
+change with the CLC schedule, and no stored value derives from a nondeterministic source. They do not say
+the output is bitwise reproducible: the KIR has no data, so races on data the kernel reads
+(shared memory, TMEM, global memory another CTA writes) and the order of floating-point
+work inside a role are not checked (Limits). P2 verdicts are part of the outcome and the
+exit status like the P0 ones, and change no P0 verdict.
+
+**P2-1 reductions in a fixed order** (`KV.Determinism.Holds`, per input). The writes to an
+element of any tensor: plain stores (gstore lanes, in-extent tma_store elements) and
+reductions (gatomic lanes, in-extent tma_reduce elements), each reduction of the class of
+its KIR `red`: order-free (and, or, xor; add, min, max of an integer type), order-sensitive
+(add of a floating-point type: rounding depends on the order; cas, inc, dec, exch) or
+unknown (any other `red`, e.g. a floating-point min or max, where signed zeros may depend
+on the order, and a reduction without `red`). Order-free reductions commute only with the
+same operation (`freeKey`: add of one width, either signedness; and, or, xor of one width;
+min or max of one type): an order-free write whose operation differs from the element's
+first order-free write counts as order-sensitive (x = 0, `red.or 1` and `red.and 0` give 0
+or 1 by their order). An element has a conflict if it gets two or more writes and they are
+not all order-free reductions of one operation.
+
+- FAIL: a conflict with two writes of known class, at least one not order-free, from CTAs
+  of different clusters (different CTAs without clusters) that nothing the extracted model
+  admits orders: outside global synchronization (kir.md change 18) the frontends refuse a
+  branch or an address that depends on a value loaded from memory, so no global flag or
+  semaphore can, and CTAs of different clusters share no barrier. In a KIR with sync
+  tensors the tagged words may order writes x before y of different clusters only if a
+  release (`gsig`, `gclaim`, `gdirty`) may follow x in its cluster and an acquire (`gwait`,
+  `gtake`, `gclaim`) may precede y in its cluster (an event of another role trace of the
+  cluster may, one of x's own trace if it comes after x, resp. before y); a pair that
+  neither order allows is certain. E.g. split-K partial sums added with
+  `red.global.add.f32`, an atomic scatter epilogue, a TMA reduce-add into one tile from
+  several CTAs, a store racing an add, an integer add and max into one element, also
+  beside an unrelated global synchronization.
+- UNDECIDED: the other conflicts: writes inside one cluster (CTA), which the kernel's
+  barriers may order, writes of different clusters that a release and an acquire may
+  order (P2-1 models neither), or with a write of unknown class.
+- One thread's asynchronous bulk writes (KIR `issuer`, kir.md change 51) are performed when
+  a `cp.async.bulk.wait_group` (not `.read`) of that thread completes their bulk async-group
+  (`bulkDone`): an element whose writes are all one issuer's bulk writes, each issued after
+  the previous one's group completed, has no conflict (PASS); two consecutive bulk writes of
+  one issuer, the later issued before the earlier completed, of known class and one not
+  order-free, are certain (FAIL), even in one CTA (e.g. a persistent kernel's TMA
+  reduce-adds of several K tiles into one dQ tile with no completing wait between them).
+- Order-free reductions of one operation from many CTAs (an integer histogram, a counter)
+  PASS.
+
+**P2-2 CLC schedule invariant writes** (`KV.Determinism.SchedHolds`, per input; frontend_ttgir.md
+"Cluster Launch Control"). The CLC schedule inputs `<name>@clc:<s>` of one case input, at
+least two, form a group; the group's first input is its reference schedule (`Input.schedRef`
+of the others). The write signature of a run is the multiset of (tensor, element, kind) of
+its writes, kind `store` or the reduction's `red`; which CTA writes and at which source line
+are not part of it (a tile may move between CTAs, a peeled first tile or a drain epilogue
+may write it at another line). P2-2 holds on an input if its run is complete and, unless it
+is the reference, the reference's run is complete with the same signature.
+
+- FAIL: both runs complete with different signatures: with the schedule, the elements
+  written, how often or how change (e.g. a stolen tile written twice or not at all, or
+  added instead of stored).
+- UNDECIDED: the input's run or the reference's fails to evaluate or a role trace stops
+  early.
+- Note: the same signature, but writes at other source lines (the first difference).
+- The three schedules (`none`, `round_robin`, `greedy`) are samples of the hardware's, not
+  all of them. A value that depends on the schedule (e.g. stored from %ctaid instead of the
+  tile) is P2-3's.
+
+**P2-3 no nondeterministic stored values** (`KV.Determinism.NondetHolds`, per input; KIRs
+of the PTX translation only, else "not checked": the legacy translations record no nondet
+facts). The PTX frontend's nondet pass (frontend/ptx/nondet.py) tags a global store or
+reduction whose value derives from a nondeterministic source: an `atom`'s result, a timer
+(%clock, %clock_hi, %clock64, %globaltimer, %globaltimer_lo, %globaltimer_hi), %smid,
+%gridid, a performance counter (%pm0..%pm7, %pm0_64..%pm7_64), and in a kernel with
+Cluster Launch Control %ctaid (on every path only: a tile id is %ctaid on the first tile
+only). It follows registers through every instruction (a forward dataflow over the CFG; at a
+join and through `selp` or a guarded instruction it tells "on every path" from "on some
+path"; a value an instruction guarded by g computes is on every path for later
+instructions guarded by g) and shared memory at the cells (symbol, constant offset) of
+`st.shared` / `ld.shared` whose address it resolves, e.g. Triton's broadcast of a scalar
+atomic's result (`@p atom`, `@p st.shared`, `bar.sync`, `ld.shared`).
+
+- FAIL: an executed store (at least one masked-in lane) whose value derives from a source
+  on every path (e.g. `out[i] = atomic_add(counter, 1)`, a timestamp).
+- UNDECIDED: one whose value derives from a source on some path only (`nondet_maybe`).
+- Not checked: a value passed through local or global memory, through shared memory at an
+  address the pass does not resolve or between roles, and strong loads of data another
+  thread writes (race freedom is not checked).
+
+Trust base, beyond the P0 items: the classes of the `red` operations (above), the nondet
+pass's sources and flow rules (a guarded shared store is taken to set its cell), the
+release and acquire events of P2-1, and for P2-2 the three CLC schedules.
 
 ## Undecided specs: out-of-bounds metadata loads
 
@@ -1937,6 +2033,12 @@ with at least one note, whatever their outcome (a PASS can have notes).
   is not seen. CuTe supports sm_100 with DSL 4.4.2 and 4.6.1.
 
 ### Spec model
+
+- P2 (determinism) checks the order of writes and the sources of stored values on the
+  case's inputs, not bitwise reproducibility: races on data the kernel reads, the order of
+  floating-point work inside a role, grid or batch invariance (the same result for
+  another grid or SM count) and schedules other than the three CLC samples are not
+  checked; writes inside one cluster are undecided, not ordered (section "P2").
 
 - Concrete inputs only: a verdict says nothing about a shape no input has. The
   case file picks the shapes and conditions the kernel's callers produce

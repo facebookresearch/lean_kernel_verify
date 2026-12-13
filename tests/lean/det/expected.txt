@@ -1,0 +1,49 @@
+# P2 determinism fixtures (kir.md change 51; written by make_fixtures.py): fixture, input, then
+# the verdicts of P0-1 P0-2 P0-3 P0-4 P0-5 P0-7 P2-1 P2-2 P2-3 (run_all.sh, section 6). "-": the
+# spec is not decided on the input (P0-7 without sync tensors, P2-2 on an input of no group of
+# CLC schedule inputs). UNDECIDED: a refuted theorem without a certain counterexample.
+#
+# reduce: what CTAs (roles) write to one element. Float adds from two CTAs FAIL, from one PASS;
+# integer adds PASS; an integer add and an integer max do not commute (FAIL); adds of both
+# signs do (PASS); a store and an add FAIL; an add without `red` is undecided; TMA reduces f32
+# FAIL, s32 PASS; two roles of one CTA: its barriers may order them (undecided). One thread's
+# two TMA reduces of one box: a cp.async.bulk.wait_group 0 between them orders them (PASS), a
+# .read wait or none does not (FAIL); two issuing threads of one CTA: undecided.
+reduce     float_two_ctas       PASS PASS PASS PASS PASS - FAIL - PASS
+reduce     float_one_cta        PASS PASS PASS PASS PASS - PASS - PASS
+reduce     int_add              PASS PASS PASS PASS PASS - PASS - PASS
+reduce     add_max              PASS PASS PASS PASS PASS - FAIL - PASS
+reduce     add_signs            PASS PASS PASS PASS PASS - PASS - PASS
+reduce     store_add            PASS PASS PASS PASS PASS - FAIL - PASS
+reduce     unknown_red          PASS PASS PASS PASS PASS - UNDECIDED - PASS
+reduce     tma_f32              PASS PASS PASS PASS PASS - FAIL - PASS
+reduce     tma_s32              PASS PASS PASS PASS PASS - PASS - PASS
+reduce     two_roles            PASS PASS PASS PASS PASS - UNDECIDED - PASS
+reduce     bulk_waited          PASS PASS PASS PASS PASS - PASS - PASS
+reduce     bulk_read_wait       PASS PASS PASS PASS PASS - FAIL - PASS
+reduce     bulk_same_thread     PASS PASS PASS PASS PASS - FAIL - PASS
+reduce     bulk_two_issuers     PASS PASS PASS PASS PASS - UNDECIDED - PASS
+# sync (clusters of 2, a sync tensor): float adds in one cluster are undecided, in two FAIL (no
+# release or acquire); a write a release follows and one an acquire precedes may be ordered
+# (undecided); two writes a release follows may not (FAIL).
+sync       one_cluster          PASS PASS PASS PASS PASS PASS UNDECIDED - PASS
+sync       two_clusters         PASS PASS PASS PASS PASS PASS FAIL - PASS
+sync       acquired             PASS PASS PASS PASS PASS PASS UNDECIDED - PASS
+sync       released             PASS PASS PASS PASS PASS PASS FAIL - PASS
+# sched: P2-2 compares each CLC schedule input with its group's first. The same writes (same)
+# PASS, also at another line (moved: a note); a tile written twice (twice) FAILs P2-2 and P2-1
+# against its reference; a reference that stops (stop@clc:bad, a metadata load out of bounds)
+# leaves its own and the other's P2-2 undecided. P2-3: a store of an atomic's result FAILs,
+# masked out PASSes, on some paths is undecided.
+sched      same@clc:none        PASS PASS PASS PASS PASS - PASS PASS PASS
+sched      same@clc:greedy      PASS PASS PASS PASS PASS - PASS PASS PASS
+sched      moved@clc:none       PASS PASS PASS PASS PASS - PASS PASS PASS
+sched      moved@clc:greedy     PASS PASS PASS PASS PASS - PASS PASS PASS
+sched      twice@clc:none       PASS PASS PASS PASS PASS - PASS PASS PASS
+sched      twice@clc:greedy     PASS PASS PASS PASS PASS - FAIL FAIL PASS
+sched      stop@clc:bad         FAIL UNDECIDED UNDECIDED UNDECIDED UNDECIDED - UNDECIDED UNDECIDED UNDECIDED
+sched      stop@clc:none        PASS PASS PASS PASS PASS - PASS UNDECIDED PASS
+sched      plain                PASS PASS PASS PASS PASS - PASS - PASS
+sched      nondet               PASS PASS PASS PASS PASS - PASS - FAIL
+sched      nondet_masked        PASS PASS PASS PASS PASS - PASS - PASS
+sched      nondet_maybe         PASS PASS PASS PASS PASS - PASS - UNDECIDED

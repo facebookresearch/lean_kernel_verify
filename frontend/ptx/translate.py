@@ -175,6 +175,7 @@ from . import (  # noqa: E402
     gsync,
     interp,
     mem as M,
+    nondet,
     ops,
     p1specs,
     parse,
@@ -208,6 +209,20 @@ _ASYNC_PROXY = re.compile(
     r"cp(\.reduce)?\.async\.bulk\.(tensor\.\dd\.)?(shared|global\.shared)"
     r"|clusterlaunchcontrol\.try_cancel"
 )
+
+
+def _strip_issuers(stmts: list, partial: bool = True) -> None:
+    """With `partial`, drop the `issuer` of the bulk writes and the bulk_commit / bulk_wait
+    events of a role some of whose threads skip a bulk async-group instruction (P2-1 cannot
+    apply its groups to every issuer; kir.md change 51)."""
+    if not partial:
+        return
+    stmts[:] = [s for s in stmts if s.get("ev") not in ("bulk_commit", "bulk_wait")]
+    for s in stmts:
+        s.pop("issuer", None)
+        for k in ("then", "else", "body"):
+            if isinstance(s.get(k), list):
+                _strip_issuers(s[k])
 
 
 def policy(family: str, **overrides) -> dict:
@@ -756,6 +771,10 @@ def _translate(
     k.protocols = {r.k: r for r in regions}
     k.data_pred_ok = frozenset(pol.get("data_pred_ok") or ())
     k.counters = dict(pol.get("_counters") or {})
+    k.det = bool(
+        pol.get("det")
+    )  # kir.md change 51: the P2 facts (a case with `determinism`)
+    k.nondet = nondet.analyze(cfg, locs, shared) if k.det else {}
     spins = None
     k.gring_grids = [tuple(r["grid"]) for r in records if r.get("grid")]
     if pol.get("gsync") is True:
@@ -855,6 +874,7 @@ def _translate(
             if pol["roles"] == "partition"
             else f"warps{tr.w0}_{tr.w0 + tr.nw - 1}"
         )
+        _strip_issuers(tr.stmts, tr.bulk_partial)
         r = {"name": name, "w0": tr.w0, "warps": tr.nw, "threads_per_issue": tr.tpi,
              "body": tr.stmts}  # fmt: skip
         if k.handoffs and name != tr.name and pol["roles"] == "partition":

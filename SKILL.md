@@ -287,6 +287,19 @@ cross-task proxy fences itself unless `disable_all_nv_fence_insertion` is set (i
 where a copy's destination comes out of an `if`, a loop carrying different allocations, or
 another CTA's buffer).
 
+### P2 determinism (opt-in: case `"determinism": true`; `references/specs.md`, "P2")
+
+| P2  | Spec | FAIL | undecided |
+| --- | ---- | ---- | --------- |
+| 1   | Reductions in a fixed order: the writes to each element (plain stores, reductions with their KIR `red`) are all order-free reductions of one operation (and, or, xor; integer add, min, max), or ordered | an order-sensitive write (floating-point add, cas, inc, dec, exch, a store, an order-free one of another operation) and another write of known class to one element from CTAs of different clusters that no release after the one and acquire before the other (sync tensors) may order | such writes inside one cluster (the kernel's barriers may order them), or that a release and an acquire may order, or a reduction whose operation is unknown |
+| 2   | CLC schedule invariant writes: per CLC schedule input `<name>@clc:<s>`, the multiset of (tensor, element, kind) of the writes is its group's first input's (a note for writes at other lines) | both runs complete and differ | either run fails or stops early |
+| 3   | No nondeterministic stored values: no executed global store or reduction writes a value derived from an atomic's result, a timer, %smid, %gridid, a performance counter or, with CLC, %ctaid (`frontend/ptx/nondet.py`; PTX translation only, else not checked) | on every path | on some path only |
+
+Decided on the P0 KIR (top-level `determinism`, `kir.md` change 51) and reported with
+the P0 specs; part of the outcome and exit status. Only for kernels meant to be
+deterministic: a kernel that adds floating-point values atomically on purpose fails
+P2-1.
+
 **How a verdict is decided.** Each host flag set compiles to its own KIR
 variant, paired with the inputs that select it. For each (variant, input, spec),
 lkv proves `KV.Holds .<spec> kernel input` or its negation from one native evaluation
@@ -464,6 +477,10 @@ A verdict depends on exactly these items (`design.md`, "Trust base"):
     issues it, or one lane per warp right after a role-wide warp sync) meaning that every
     thread passed what precedes it. Not covered: `tcgen05.mma`/`tcgen05.cp`/`wgmma`
     shared-memory operands.
+12. **P2 only:** the order classes of the `red` operations, the nondet pass's sources and
+    flow rules (registers and resolved shared-memory cells), the three CLC schedules
+    (P2-2), and that CTAs of different clusters share no ordering but through the tagged
+    words' releases and acquires (P2-1).
 
 The case file decides what is checked: its inputs, and annotations that name
 segments, work items, intended regions and elision flags. Review them like code.
@@ -500,8 +517,10 @@ When you report:
   bulk or CLC access of the same shared bytes with no `fence.proxy.async` between them
   in the model: confirm the missing fence (and whether the compiler would insert one) in
   the PTX and the source; a P1-3 PASS covers the proxy order of the case's accesses
-  only, not MMA operands (trust item 11). Without a GPU run, say "not reproduced
-  on hardware".
+  only, not MMA operands (trust item 11). A P2 PASS covers the order of writes and
+  the sources of stored values on the case inputs, not bitwise reproducibility (races
+  on data the kernel reads are not checked; trust item 12). Without a GPU run, say "not
+  reproduced on hardware".
 
 ## Limits
 

@@ -274,6 +274,12 @@ class Kernel:
     # expression -> (loc, line) of its instruction, for the expressions that read no
     # variable of a role (Translator.origins)
     origin: dict = field(default_factory=dict)
+    # Policy `det` (a P0 KIR of a case with `determinism`, kir.md change 51): the write events
+    # carry `red` and `nondet` (mem.py, tma.py); `nondet`: id(store instr) -> (origin, certain),
+    # its stored value derives from a nondeterministic source on every path (certain) or on
+    # some (nondet.py, P2-3)
+    det: bool = False
+    nondet: dict = field(default_factory=dict)
     srclocs: dict = field(default_factory=dict)  # id(instr) -> (source path, line)
     elects: dict = field(default_factory=dict)  # id(elect.sync) -> its elect symbol
     p1: "P1 | None" = None  # the P1 pass's events (translate.py, tmem.py), else None
@@ -652,6 +658,14 @@ class Translator:
         # the counters of this part's arrivals at the barriers its relays are keyed by
         # ((id, count) -> a register of the translation, xchg.py "Relays")
         self.xc: dict = {}
+        # KIR fields of the write events being emitted (kir.md change 51, policy `det`): `red`
+        # of a reduction, `nondet` / `nondet_maybe` of a store (mem.py, tma.py set them)
+        self.tags: dict = {}
+        # policy `det`: the memory events being emitted are a bulk copy's (tma.py), which
+        # name their issuing thread; some bulk commit/wait of the role is not run by all its
+        # threads (translate.py then drops the role's issuers and group events)
+        self.bulk_issuer = False
+        self.bulk_partial = False
         if k.exchanges:
             from . import xchg  # (it imports this module)
 
@@ -2879,6 +2893,12 @@ class Translator:
             w, ln = self.threads()[act[0]]
             m = self.thread_subst(w, ln, E.free_vars(off) | E.free_vars(var))
             toff, tvar, threads = E.subst(off, m), E.TRUE, 1
+            if self.bulk_issuer and self.k.det:
+                lane = 32 if any(map(E.is_elect, _conjuncts(var))) else ln
+                self.tags = {
+                    **self.tags,
+                    "issuer": {"e": "const", "v": 64 * w + lane, "w": 32},
+                }
         else:
             tv = E.var("%t", 32)
             lane = E.bin("urem", tv, E.const(32, 32))
@@ -2903,7 +2923,10 @@ class Translator:
         elif threads > 1 and kind == "gload":
             toff, tvar, threads = self._read_once(toff, tvar, threads)
         self._bind_deps([toff, tvar])  # in program order, as in thread_event
-        key = (kind, tensor, n, uni, self.loc(), threads, self.w0, part)
+        key = (
+            kind, tensor, n, uni, self.loc(), threads, self.w0, part,
+            tuple(sorted(self.tags.items())),
+        )  # fmt: skip
         p = self.pending
         if p is not None and not p.get("loop") and p["key"] == key \
                 and _antiunify(p["offs"] + [toff]) is not None \
@@ -2953,14 +2976,49 @@ class Translator:
         m = {"%t": rep}
         return E.subst(toff, m), E.subst(tvar, m), k
 
+    def issuer_expr(self):
+        """A bulk write's issuing thread (P2-1, kir.md change 51): 64 x %warp + %lane, lane 32
+        for the elected lane of elect.sync (the same lane at every election)."""
+        _uni, var = self.split_mask()
+        elect = any(map(E.is_elect, _conjuncts(var)))
+        return E.bin("add", E.bin("mul", E.WARP, E.const(64, 32)),
+                     E.const(32, 32) if elect else E.LANE)  # fmt: skip
+
+    def _bulk_group(self, i, mn: str) -> None:
+        """cp.async.bulk.commit_group / wait_group{.read} N under policy `det` (P2-1): a
+        bulk_commit / bulk_wait event of the role when every thread of the role executes it,
+        else `bulk_partial` (the role's bulk writes lose their `issuer`, translate.py).
+        Nothing for another instruction or without the policy."""
+        if not (mn.startswith(_BULK_GROUP) and self.k.det):
+            return
+        uni, var = self.split_mask()
+        act = self.active(var)
+        n = i.operands[0] if i.operands else None
+        commit = mn == _BULK_GROUP[0]
+        if (
+            act is None
+            or len(act) != 32 * self.nw
+            or (not commit and (n is None or n[0] != "imm"))
+        ):
+            self.bulk_partial = True
+            return
+        stmt = {"op": "event", "ev": "bulk_commit", "loc": self.loc()}
+        if not commit:
+            assert n is not None  # checked above
+            stmt = {"op": "event", "ev": "bulk_wait", "n": n[1], "read": mn.endswith(".read"),
+                    "loc": self.loc()}  # fmt: skip
+        self._emit_under(uni, stmt)
+
     def _per_thread_access(
         self, kind: str, tensor: str, off, n: int, part=None
     ) -> None:
-        loc = self.loc()
+        loc, tags = self.loc(), dict(self.tags)
         extra = {} if part is None else {"part": part}
-        self.thread_event([off], lambda v, j: {
+        ops_ = [off] + [self.issuer_expr()] * (self.bulk_issuer and self.k.det)
+        self.thread_event(ops_, lambda v, j: {
             "op": "event", "ev": kind, "tensor": tensor, "mask": None,
-            "offsets": _scalar_offsets(j(v[0]), n), **extra, "loc": loc})  # fmt: skip
+            "offsets": _scalar_offsets(j(v[0]), n), **extra, "loc": loc, **tags,
+            **({"issuer": j(v[1])} if len(v) > 1 else {})})  # fmt: skip
 
     def flush(self) -> None:
         """Emit what is pending: memory events (mem_event) as one event, or consecutive
@@ -2971,7 +3029,7 @@ class Translator:
         if p.get("loop"):
             self.stmts_under(p["key"][0], self._thread_loop(p["items"]))
             return
-        kind, tensor, n, uni, loc, threads, _w0, part = p["key"]
+        kind, tensor, n, uni, loc, threads, _w0, part, tags = p["key"]
         sizes = {"k": len(p["offs"]), "t": threads, "j": n}
         want = tuple(a for a in _AXES if sizes[a] > 1)
         off = _vectorize(self, _antiunify(p["offs"]), sizes, want)
@@ -2983,7 +3041,7 @@ class Translator:
         mask = None if cond is E.TRUE else _vectorize(self, cond, sizes, want)
         self.pending = None
         stmt = {"op": "event", "ev": kind, "tensor": tensor, "mask": mask, "offsets": off,
-                "loc": loc}  # fmt: skip
+                "loc": loc, **dict(tags)}  # fmt: skip
         if part is not None:
             stmt["part"] = part
         if not E.is_const(uni, 1):
@@ -3530,6 +3588,9 @@ class Translator:
             if gsev.hook(self, i, mn, cls):
                 return
         if cls == "drop":
+            self._bulk_group(
+                i, mn
+            )  # P2-1 (kir.md change 51; no result: the rest is a no-op)
             if self.xs is not None and mn in _CP_ASYNC_SYNC:
                 from . import xchg  # (it imports this module)
 
@@ -6852,6 +6913,8 @@ def _head(x):
 
 
 _AXES = ("k", "t", "j")
+# bulk async-group instructions (P2-1, policy `det`): commit first
+_BULK_GROUP = ("cp.async.bulk.commit_group", "cp.async.bulk.wait_group")
 
 
 def _lift(te: dict, have: tuple, want: tuple, sizes: dict) -> dict:

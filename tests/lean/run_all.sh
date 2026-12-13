@@ -43,7 +43,10 @@
 #    written by gsync/make_fixtures.py into $LKV_TEST_OUT/gen/gsync) against gsync/expected.txt
 #    (P0-1..P0-5 and P0-7) and gsync/expected_messages.txt, and for every tests/lean/counters
 #    fixture (cluster counters, kir.md change 35; counters/make_fixtures.py) against
-#    counters/expected.txt (P0-1..P0-5) and counters/expected_messages.txt.
+#    counters/expected.txt (P0-1..P0-5) and counters/expected_messages.txt, and for every
+#    tests/lean/det fixture (P0 KIR with `determinism`, the P2 specs, kir.md change 51; written
+#    by det/make_fixtures.py) against det/expected.txt (the P0 specs, P0-7, P2-1..P2-3; a "-"
+#    cell: not decided on that input) and its message files.
 # 6. The same for every tests/lean/handoff fixture (handoffs through shared memory, kir.md
 #    changes 17, 22, 28, 32, 36; written by handoff/make_fixtures.py into $LKV_TEST_OUT/gen/handoff)
 #    against handoff/expected.txt (P0-1..P0-5) and handoff/expected_messages.txt.
@@ -215,7 +218,7 @@ check_fixtures() {
     fi
 
     want="$(awk -v f="$n" -v labels="$labels" 'BEGIN { k = split(labels, L, " ") }
-      $1 == f { for (i = 1; i <= k; i++) printf "VERDICT %s %s %s\n", $2, L[i], $(i + 2) }' \
+      $1 == f { for (i = 1; i <= k; i++) if ($(i + 2) != "-") printf "VERDICT %s %s %s\n", $2, L[i], $(i + 2) }' \
       "$dir/expected.txt" | sort)"
     # The VERDICT lines of the specs LABEL..., UNDECIDED where Lean printed an UNDECIDED line.
     got="$(awk -v re="^$re\$" '$1 == "UNDECIDED" { u[$2 " " $3] = 1 }
@@ -246,7 +249,7 @@ check_fixtures() {
   done
 }
 
-for sub in p0_2 p1 p1_2 p1_3 nb gsync handoff counters lazy cursors; do
+for sub in p0_2 p1 p1_2 p1_3 nb gsync handoff counters lazy cursors det; do
   python3 -I "$T/$sub/make_fixtures.py" "$OUT/gen/$sub" || bad "$sub/make_fixtures.py"
 done
 check_fixtures "" "$T" P0-1 P0-2 P0-3 P0-4 P0-5
@@ -299,6 +302,11 @@ python3 -I "$S/frontend/emit_lean.py" "$OUT/profile_async.kir.json" --profile "$
 grep -q '^PHASE ctas .* (2 of 2) rss=' "$OUT/profile_async.log" && grep -q '^PHASE decide.P0-5 ' "$OUT/profile_async.log" &&
   ! grep -q '^ERROR' "$OUT/profile_async.log" ||
   bad "profile of async_relay: not every CTA and phase (log in $OUT/profile_async.log)"
+
+# P2 fixtures (kir.md change 51; written by det/make_fixtures.py): P0 KIRs with `determinism`, the
+# P0 verdicts, P0-7 with sync tensors, P2-1, P2-2 on CLC schedule inputs and P2-3 per input
+# against det/expected.txt ("-": not decided on the input).
+check_fixtures det "$OUT/gen/det" P0-1 P0-2 P0-3 P0-4 P0-5 P0-7 P2-1 P2-2 P2-3
 
 # 8. self-checks
 "$S/scripts/run_lean_check.sh" "$T/fast_paths.lean" >"$OUT/fast_paths.out" 2>&1 || bad "fast_paths.lean (output in $OUT/fast_paths.out)"

@@ -121,6 +121,11 @@ one to one as the constructors of `lean/KV/IR.lean`. In short:
   P1-1 only.
 - A P0-6 KIR (`.nb.json`, from every variant's PTX whatever the translation) has the
   events `named_bar`, `nb_open` and `nb_rep` and the top-level `nbar` (change 14).
+- Determinism (`kir.md` change 51): for a case with `determinism` (the P0 KIR's top-level
+  `determinism`), write events carry `red` (a reduction's operation and type) and, in the
+  PTX translation, `nondet` (the stored value derives from a nondeterministic source:
+  `frontend/ptx/nondet.py`), and Layer 2 also decides the P2 specs; other KIRs are as
+  before.
 - Host-selected flags (constexprs such as FULL_TILES) are resolved at compile
   time: each flag set is its own KIR, paired with the inputs that select it. The
   case names the flags that select a mask-elided fast path
@@ -376,6 +381,15 @@ SMs with a small SM count, every host-selected flag combination the callers reac
 leaves out very unlikely ones such as empty segments (`cases.md`, "Choose the inputs");
 it names in `elision_flags` the flags that select a mask-elided fast path.
 
+**P2 determinism** (`lean/KV/Spec/Determinism.lean`, a P0 KIR with `determinism` only;
+`specs.md`, "P2"): P2-1 reductions in a fixed order (FAIL on order-sensitive writes to one
+element from different clusters that no release and acquire may order; undecided inside
+one cluster or for an unknown reduction), P2-2 CLC schedule invariant writes (the multiset
+of (tensor, element, kind) of an input's writes is its reference schedule's, the first CLC
+schedule input of its case input; per input) and P2-3 no nondeterministic stored values
+(an executed store tagged `nondet`; the PTX translation only). They check the order of writes and the sources of stored values, not
+bitwise reproducibility. Part of the outcome and exit status; no P0 verdict changes.
+
 ## Trust base
 
 1. The compiler output for the analyzed config (lowering below it is not checked):
@@ -561,6 +575,14 @@ it names in `elision_flags` the flags that select a mask-elided fast path.
     role passed what precedes the arrive (the P1 pass: every thread issues it, or one lane
     per warp right after a role-wide warp sync). Not covered: the shared-memory operands of
     `tcgen05.mma`, `tcgen05.cp` and `wgmma` (no event).
+12. For P2 only (`specs.md`, "P2"): the order classes of the `red` operations, the nondet
+    pass's sources and flow rules (registers and resolved shared-memory cells; a guarded
+    shared store taken to set its cell), the three CLC schedules (P2-2), and that CTAs of
+    different clusters share no ordering but through the tagged words' releases and
+    acquires (P2-1: outside global synchronization the frontends refuse a branch or an
+    address on a value loaded from memory); for one thread's bulk writes, that only its
+    non-`.read` `cp.async.bulk.wait_group` completes them (PTX ISA), and the frontend's
+    issuers and group events (emitted only when every thread of the role runs the groups).
 
 A verdict covers the inputs in the case file, not all shapes. The report says
 so.

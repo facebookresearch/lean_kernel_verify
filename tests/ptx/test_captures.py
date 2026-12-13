@@ -71,7 +71,7 @@ from ...frontend.ptx import (  # noqa: E402
 )
 
 SRC = "/src"
-META = {"address": 0x10000, "host_dtype": 10, "elem_size": 2, "shape": [256, 128],
+META = {"address": 0x10000, "host_dtype": 9, "elem_size": 2, "shape": [256, 128],
         "strides": [128, 1], "box": [64, 32], "swizzle": 3, "padding": 0}  # fmt: skip
 # (kind, name, value): a host TMA descriptor (box 64 x 32 bf16: 4096 bytes), x, n
 PARAMS = [("tmap", "desc_x", META), ("b32", "desc_x.shape.0", 256),

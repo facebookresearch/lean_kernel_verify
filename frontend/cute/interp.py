@@ -153,6 +153,9 @@ class Kernel:
         default_factory=list
     )  # fast divmod divisors whose aux values are read
     slice: slicer.Slice | None = None  # set before any role is translated
+    det: bool = (
+        False  # a P0 KIR of a case with `determinism`: reductions' `red` (change 51)
+    )
     _defs: dict = field(default_factory=dict, repr=False)  # SSA value -> its op (lazy)
     _parents: dict = field(default_factory=dict, repr=False)  # id(op) -> op holding it
 

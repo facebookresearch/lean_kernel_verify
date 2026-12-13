@@ -214,6 +214,15 @@ def wrap_of(target: str | None, eb: int) -> int | None:
 # Trust item: a plain format traps too off that 16-byte grid (measured for UINT8 at
 # dim-0 coordinates 1, 3 and 17 on GB200), which is not asserted (nor by either legacy
 # frontend): such a copy is modeled as performed, its footprint and bytes counted.
+# Descriptor element types as PTX types (KIR `red`, references/kir.md change 51): Triton's
+# LaunchRecord `host_dtype` (the host CUtensorMapDataType its launcher passes,
+# TMA_DTYPE_DEVICE_TO_HOST; 13-15 are the packed formats) and launch.decode's device dtype
+# names (CuTe). Only integer against floating point matters to P2-1.
+_HOST_DTYPES = {0: "u8", 1: "u16", 2: "u32", 3: "s32", 4: "u64", 5: "s64", 6: "f16",
+                7: "f32", 8: "f64", 9: "bf16", 10: "f32", 11: "tf32", 12: "tf32"}  # fmt: skip
+_DEVICE_DTYPES = {"UINT8": "u8", "UINT16": "u16", "UINT32": "u32", "INT32": "s32",
+                  "UINT64": "u64", "INT64": "s64", "FLOAT16": "f16", "FLOAT32": "f32",
+                  "FLOAT32_FTZ": "f32", "FLOAT64": "f64", "BFLOAT16": "bf16"}  # fmt: skip
 _PACKED = {
     "16U4_ALIGN8B": (32, ("load", "store")),
     "16U4_ALIGN16B": (128, ("load",)),
@@ -253,6 +262,7 @@ class Desc:
     # A host-encoded tensormap in global memory (_make_global): {param, encode}, its KIR
     # desc's `origin`.
     origin: dict | None = None
+    dtype: str | None = None  # its element type as a PTX type (KIR `red`), if known
 
 
 @dataclass
@@ -594,6 +604,8 @@ class Tma:
                 tr.flush()
                 stmt = {"op": "event", "ev": ev, "desc": d.name, "loc": tr.loc(),
                         "coords": [tr.json(c) for c in origin]}  # fmt: skip
+                if reduce and tr.k.det:
+                    stmt["red"] = ops.red_op(i.opcode, d.dtype)
                 tr.stmts_under(uni, stmt)
                 return
             if tr.k.p1 is not None and self._split_messages(i, d):
@@ -607,14 +619,22 @@ class Tma:
         key = None  # a store several lanes of a warp may execute: the waterfall key
         if self._lanes(tr, i, "TMA reduce" if reduce else "TMA store") and not reduce:
             key = [a, *coords, self.mem.address(tr, ops_[1])]
+        red = {"red": ops.red_op(i.opcode, d.dtype)} if reduce and tr.k.det else {}
         if d.kind == "kernel" or self.footprint:
-            self._footprint(tr, i, "gatomic" if reduce else "gstore", d, coords, key)
+            saved, tr.tags = tr.tags, red
+            try:
+                self._footprint(
+                    tr, i, "gatomic" if reduce else "gstore", d, coords, key, True
+                )
+            finally:
+                tr.tags = saved
             return
         ev = "tma_reduce" if reduce else "tma_store"
         d.uses.add(ev)
         loc = tr.loc()
         self._issue(tr, i, coords, key, lambda v, j: {
-            "op": "event", "ev": ev, "desc": d.name, "coords": [j(c) for c in v], "loc": loc})  # fmt: skip
+            "op": "event", "ev": ev, "desc": d.name, "coords": [j(c) for c in v], "loc": loc,
+            **red}, True)  # fmt: skip
 
     def _desc_leaves(self, tr: Translator, op) -> list | None:
         """[(condition, descriptor parameter)] if the descriptor operand of op is a select,
@@ -793,7 +813,7 @@ class Tma:
         return out
 
     def _footprint(
-        self, tr: Translator, i, kind: str, d: Desc, coords: list, key
+        self, tr: Translator, i, kind: str, d: Desc, coords: list, key, issuer=False
     ) -> None:
         """A gload/gstore/gatomic of the box elements inside the extents, on the base."""
         if d.empty:
@@ -804,16 +824,27 @@ class Tma:
         r = len(coords)
         operands = [E.resize(c, 64) for c in coords] + [
             E.resize(x, 64) for x in d.shape + d.strides] + [d.off]  # fmt: skip
-        loc = tr.loc()
+        loc, tags = tr.loc(), dict(tr.tags)
         eb = self.mem.tensors[d.base]["elem_bytes"]
         wrap = wrap_of(self.target, eb)
         self._issue(tr, i, operands, key, lambda v, j: {
-            "op": "event", "ev": kind, "tensor": d.base, "loc": loc,
+            "op": "event", "ev": kind, "tensor": d.base, "loc": loc, **tags,
             **_box_footprint(j, d.box, v[:r], v[r : 2 * r], v[2 * r : 3 * r], v[3 * r],
-                             wrap, eb)})  # fmt: skip
+                             wrap, eb)}, issuer)  # fmt: skip
 
-    def _issue(self, tr: Translator, i, operands: list, key, build) -> None:
-        """Once per issuing thread, or with a key once per distinct key (_waterfall)."""
+    def _issue(
+        self, tr: Translator, i, operands: list, key, build, issuer=False
+    ) -> None:
+        """Once per issuing thread, or with a key once per distinct key (_waterfall). With
+        `issuer` (a bulk write under policy `det`, kir.md change 51) and no key, the event names
+        its issuing thread (Translator.issuer_expr)."""
+        if issuer and key is None and tr.k.det:
+            n, base = len(operands), build
+            operands = [*operands, tr.issuer_expr()]
+
+            def build(v, j):
+                return {**base(v[:n], j), "issuer": j(v[n])}
+
         if key is None:
             tr.thread_event(operands, build)
         else:
@@ -1084,7 +1115,8 @@ class Tma:
                     )
                 box, msg = list(block), box
             return Desc(p["name"], "host", p["name"], vals[0]["elem_size"], box,
-                        dims[:rank], dims[rank:], msg=msg)  # fmt: skip
+                        dims[:rank], dims[rank:], msg=msg,
+                        dtype=_HOST_DTYPES.get(vals[0].get("host_dtype")))  # fmt: skip
         decs = [_zero_length(r["tensormap"]) for r in recs]
         if self.bases is None:
             self.bases = self._assign()
@@ -1117,7 +1149,8 @@ class Tma:
         off = E.const(0, 64) if not any(offs) else self._synthetic(f"{name}.off", offs)
         return Desc(name, "host", base, eb, kds[0]["box"], shape, strides, off,
                     tuple(kds[0]["dim0_ratio"]), empty,
-                    decs[0]["dtype"] if decs[0]["dtype"] in _PACKED else None)  # fmt: skip
+                    decs[0]["dtype"] if decs[0]["dtype"] in _PACKED else None,
+                    dtype=_DEVICE_DTYPES.get(decs[0]["dtype"]))  # fmt: skip
 
     def _assign(self) -> dict:
         """The base of each descriptor whose address aliases several jit names: one
@@ -1478,7 +1511,16 @@ class Tma:
             ]
             self._waterfall(tr, i, key, lambda: self.mem._event(tr, kind, name, off, n))
             return
-        self.mem._event(tr, kind, name, off, n)
+        tr.bulk_issuer = True  # policy `det`: the events name their issuing thread
+        try:
+            self.mem._tagged(
+                tr,
+                i,
+                lambda: self.mem._event(tr, kind, name, off, n),
+                kind == "gatomic",
+            )
+        finally:
+            tr.bulk_issuer = False
 
     # ---------------------------------------------------------------- facts
     def _check_cross(self) -> None:

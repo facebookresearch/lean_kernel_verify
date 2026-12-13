@@ -182,7 +182,6 @@ _RED = ("bar.red.", "barrier.red.")
 # Instruction bases that are or may be barriers or control flow: one without an op table
 # row is an error here too (any other only computes its results, data in this pass).
 _CONTROL = ("bar", "barrier", "bra", "brx", "call", "ret", "exit", "trap")
-_TIMERS = ("%clock", "%clock64", "%globaltimer", "%globaltimer_lo", "%globaltimer_hi")
 _NONE = frozenset()
 _U = ("u", False, _NONE)
 _UO = ("u", False, _NONE, True, True)  # uniform over the role before warp splitting too
@@ -716,7 +715,7 @@ class _Nb(interp.Translator):
         return E.select(c, x, y)
 
     def sreg(self, name):
-        if name in _TIMERS:
+        if name in ops.TIMERS:
             return NbData(f"special register {name}", "t", True)
         return super().sreg(name)
 

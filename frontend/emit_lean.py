@@ -91,6 +91,17 @@ def llist(xs):
     return "[" + ", ".join(xs) + "]"
 
 
+def opt_str(x):
+    return "none" if x is None else f"(some {lstr(x)})"
+
+
+def nondet(s):
+    """A store's `nondet` (kir.md change 51): origin and whether on every path."""
+    if "nondet" not in s:
+        return "none"
+    return f"(some ({lstr(s['nondet'])}, {lbool(not s.get('nondet_maybe', False))}))"
+
+
 def ctor(name, *args):
     name = f"«{name}»" if name in KEYWORD_CTORS else name
     return "(." + " ".join([name, *args]) + ")"
@@ -346,13 +357,18 @@ def event(s):
             loc,
         )
     if ev in ("tma_store", "tma_reduce"):
-        return ctor(ev, lstr(s["desc"]), llist(map(expr, s["coords"])), loc)
+        red = [opt_str(s.get("red"))] if ev == "tma_reduce" else []
+        return ctor(ev, lstr(s["desc"]), llist(map(expr, s["coords"])), *red,
+                    opt_expr(s.get("issuer")), loc)  # fmt: skip
     if ev in ("gload", "gstore", "gatomic"):
         mask = "none" if s["mask"] is None else f"(some {texpr(s['mask'])})"
         if ev == "gstore" and s.get("part") is not None:  # KIR change 48
             return ctor("gstore_part", lstr(s["tensor"]), texpr(s["offsets"]), mask,
-                        str(s["part"]), loc)  # fmt: skip
-        return ctor(ev, lstr(s["tensor"]), texpr(s["offsets"]), mask, loc)
+                        str(s["part"]), nondet(s), loc)  # fmt: skip
+        who = opt_expr(s.get("issuer"))
+        extra = {"gload": [], "gstore": [nondet(s), who],
+                 "gatomic": [opt_str(s.get("red")), nondet(s), who]}[ev]  # fmt: skip
+        return ctor(ev, lstr(s["tensor"]), texpr(s["offsets"]), mask, *extra, loc)
     if ev == "work":
         return ctor(
             ev, llist(f"({lstr(k)}, {expr(v)})" for k, v in s["fields"].items()), loc
@@ -390,8 +406,8 @@ def event(s):
                     byte_runs(s.get("misses", [])), loc)  # fmt: skip
     if ev in ("bulk_commit", "warp_sync"):
         return ctor(ev, loc)
-    if ev == "bulk_wait":  # P1-2 takes `read` and plain waits alike (IR.lean)
-        return ctor(ev, str(s["n"]), loc)
+    if ev == "bulk_wait":
+        return ctor(ev, str(s["n"]), lbool(s["read"]), loc)
     if ev in ("smem_write", "smem_read", "proxy_fence"):
         return smem_event(ev, s, loc)
     if ev == "tmap_write":
@@ -587,25 +603,37 @@ def roles(k, chunks):
     return out, names
 
 
+def input_specs(k, picked=None):
+    """Per input (the indices `picked`, default all), (Lean name, label) of its specs
+    (kir.labels), in report order."""
+    inps = k["case"]["inputs"]
+    return [[(spec, label) for label, (spec, _) in kir.SPECS.items() if label in labels]
+            for labels in (kir.labels(k, inps[i]["name"])
+                           for i in (range(len(inps)) if picked is None else picked))]  # fmt: skip
+
+
 def debug_evals(inputs, kind, specs, profile, selfcheck):
     """The per-input `#eval`s that replace the verdicts under --profile (lean/KV/Profile.lean;
     `profile` = (log path, CTA limit), a negative limit: every issue and note of every spec,
     `dumpIssues`) or --selfcheck (lean/KV/SelfCheck.lean); None for neither. `kind` is
     checkAll's report kind (lean/KV/Command.lean: 0 P0, 1 P1, 2 P0-6), `specs` the Lean list
-    of the KIR's specs."""
+    of each input's specs."""
     if profile is not None:
         log, limit = profile
         if limit < 0:
             return [
-                f"#eval KV.Profile.dumpIssues kernel {name} {lstr(log)} {specs}"
-                for name in inputs
+                f"#eval KV.Profile.dumpIssues kernel {name} {lstr(log)} {ss}"
+                for name, ss in zip(inputs, specs)
             ]
         return [
-            f"#eval KV.Profile.run kernel {name} {lstr(log)} {limit} {kind} {specs}"
-            for name in inputs
+            f"#eval KV.Profile.run kernel {name} {lstr(log)} {limit} {kind} {ss}"
+            for name, ss in zip(inputs, specs)
         ]
     if selfcheck:
-        return [f"#eval KV.SelfCheck.run kernel {name} {specs}" for name in inputs]
+        return [
+            f"#eval KV.SelfCheck.run kernel {name} {ss}"
+            for name, ss in zip(inputs, specs)
+        ]
     return None
 
 
@@ -688,38 +716,36 @@ def emit(
     inputs = [names[i] for i in picked]
     nb = "nbar" in k
     p1 = "tmem" in k or "p1" in k
-    # (Lean name, label) of the KIR's specs (kir.labels), in report order
-    specs = [
-        (spec, label)
-        for label, (spec, _) in kir.SPECS.items()
-        if label in kir.labels(k)
-    ]
+    specs = input_specs(k, picked)
     kind = 1 if p1 else 2 if nb else 0
-    spec_list = llist(f".{spec}" for spec, _ in specs)
-    debug = debug_evals(inputs, kind, spec_list, profile, selfcheck)
+    spec_lists = [llist(f".{spec}" for spec, _ in ss) for ss in specs]
+    debug = debug_evals(inputs, kind, spec_lists, profile, selfcheck)
     if debug is not None:
         out += debug
     elif legacy:
         run = "KV.runP1" if p1 else "KV.runNb" if nb else "KV.runCase"
-        extra = "" if nb else f" {spec_list}"
-        out += [f"#eval {run} kernel {name}{extra}" for name in inputs]
+        out += [f"#eval {run} kernel {name}{'' if nb else ' ' + sl}"
+                for name, sl in zip(inputs, spec_lists)]  # fmt: skip
         out.append("")
-        for name in inputs:
-            for spec, label in specs:
+        for name, ss in zip(inputs, specs):
+            for spec, label in ss:
                 out.append(
                     f"theorem {label.replace('-', '_')}_{spec}__{name} : KV.Holds .{spec} kernel {name} := by native_decide"
                 )
     else:
         cmd = "#lkv_check_p1" if p1 else "#lkv_check_nb" if nb else "#lkv_check"
-        names = " ".join(spec for spec, _ in specs)
+        names = [" ".join(spec for spec, _ in ss) for ss in specs]
         if certs != "only":
-            out += [f"{cmd} kernel {name} {names}" for name in inputs]
+            out += [f"{cmd} kernel {name} {ns}" for name, ns in zip(inputs, names)]
         if certs != "none":
             cert = {"SCHEDULES": "#lkv_schedules", "CURSORS": "#lkv_cursors"}
             for kind_ in certificate_kinds(k):
-                out += [f"{cert[kind_]} kernel {name} {names}" for name in inputs]
+                out += [
+                    f"{cert[kind_]} kernel {name} {ns}"
+                    for name, ns in zip(inputs, names)
+                ]
         if with_selfcheck and certs != "only":
-            out += debug_evals(inputs, kind, spec_list, None, True)
+            out += debug_evals(inputs, kind, spec_lists, None, True)
     out += ["", f"end KIR.«{ident(k['kernel'])}»", ""]
     return "\n".join(out)
 
@@ -788,8 +814,11 @@ def text_defs(k):
                 f"localOutcomes := {lbool(info['local'])}, "
                 f"syncFreeOutcomes := {lbool(info['sync_free'])} }}"
             )
+    out += ["  determinism := true"] * (k.get("determinism") is True)  # change 51
     out.append("")
     elision = llist(map(lstr, k["case"].get("elision_flags", [])))
+    refs = kir.sched_refs(k)  # P2-2 (change 51): an input's reference schedule
+    defs = {inp["name"]: n for inp, n in zip(k["case"]["inputs"], input_names(k))}
     for inp, name in zip(k["case"]["inputs"], input_names(k)):
         grid = f"(some {llist(map(str, inp['grid']))})" if "grid" in inp else "none"
         meta = llist(
@@ -841,6 +870,9 @@ def text_defs(k):
                     "  uncheckedViews := "
                     + llist(lstr(x) for x, v in sorted(inp["views"].items()) if v.get("unchecked"))
                 )  # fmt: skip
+        out += [f"  schedRef := some {defs.get(refs.get(inp['name']))}"] * bool(
+            refs.get(inp["name"])
+        )
         out.append("")
     return out
 

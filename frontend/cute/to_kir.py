@@ -144,6 +144,7 @@ class Variant:
         self.host_args: list = []  # (name, kind, info) per host-function argument
         self.k = Kernel(self.stage, self.src_root, max_iters=int(case.get("max_iters", 4096)),
                         dsl=self.dsl_version, work=self.notes.get("work", {}))  # fmt: skip
+        self.k.det = case.get("determinism") is True and not p1
 
     # ----------------------------------------------------------------- host side
     def host(self, first_args: list) -> dict:
@@ -585,6 +586,7 @@ class Variant:
                 "inputs": inputs,
                 **({"elision_flags": elision} if elision else {}),
             },
+            **({"determinism": True} if self.case.get("determinism") else {}),
         }
 
 
@@ -1120,6 +1122,7 @@ def translate_ptx(case: dict, dump: dict, recs: list, launches: list, las: list)
         case, dump, recs, launches, las
     )
     T = _ptx("translate")
+    pol["det"] = case.get("determinism") is True  # kir.md change 51: the P2 facts
     facts = T.translate(text, fn.name, records, pol, module)
     if facts.refusals:
         where = Path(recs[0]["ptx"]["file"]).name
@@ -1207,7 +1210,9 @@ def translate_p1_ptx(
                for s, (k, t) in results.items()}  # fmt: skip
     if facts is None:
         return None, results
-    return v.assemble(facts, table, launches, records) | T.p1_top(facts), results
+    obj = v.assemble(facts, table, launches, records) | T.p1_top(facts)
+    obj.pop("determinism", None)  # (a P0 KIR only, kir.md change 51)
+    return obj, results
 
 
 def translate_nb(case: dict, dump: dict, recs: list, launches: list, las: list,
@@ -2031,6 +2036,7 @@ def translate_p1(case: dict, dump: dict, rec: dict, launches: list) -> dict | No
     if not any(tr.tmem_allocs or tr.tmem_bases for tr in roles):
         return None  # no TMEM in this kernel: nothing for P1-1 to check
     obj["tmem"] = ops_tmem.tmem_top(roles)
+    obj.pop("determinism", None)  # (a P0 KIR only, kir.md change 51)
     return obj
 
 

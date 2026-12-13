@@ -40,6 +40,9 @@ numerics, performance, or race and deadlock freedom in general ([Limits](#limits
 | P0-6 named barriers convergent     | a named-barrier instance (`bar.sync`, `bar.arrive`) that the warps its count names do not all reach with one count, or a wait on one that never ends                      |
 | P0-7 global waits reached (opt-in) | a take of a tagged global word that waits forever, or a take of another CTA's store on a grid over the co-resident capacity (CTAs that synchronize through global memory) |
 | P1-1 TMEM reuse ordered            | two tcgen05 ld/st/cp/mma accesses of different roles to a common TMEM cell, one of them a write, that the kernel's barriers and waits do not order                        |
+| P2-1 reductions in a fixed order (opt-in) | floating-point atomic or TMA reduce-adds (or a store and a reduction) to one element from CTAs of different clusters, whose order nothing fixes |
+| P2-2 CLC schedule invariant writes (opt-in) | an element written a different number of times, or by another kind of write, under another of the CLC schedules |
+| P2-3 no nondeterministic stored values (opt-in, PTX translation) | a global store of a value derived on every path from an atomic's result, a timer, %smid or a performance counter |
 | P1-2 async store sources reuse ordered | a write to the shared memory or the tensormap a TMA or bulk store may still read (before a `cp.async.bulk.wait_group{.read}` of its issuing thread completed its group: `.read` covers both) that the kernel's barriers and waits do not order after that read |
 
 Each (compiled variant, input, spec) gets one of four verdicts: **PASS** (the theorem
@@ -48,7 +51,8 @@ is proved), **FAIL** (a certain counterexample, reported at the kernel's source 
 (a known limit, such as a construct the translator refuses by design). Findings that can
 be harmless are notes and never change a verdict. A run exits with 1 if a verdict
 FAILs, else 2 on any ERROR, else 0 (the FAILs of P1-1 and P1-2 count only with
-`--p1-strict`). The exact definitions are in [references/specs.md](references/specs.md).
+`--p1-strict`). The P2 specs run only for a case with `"determinism": true` and count like
+the P0 ones. The exact definitions are in [references/specs.md](references/specs.md).
 
 ## How it works
 
@@ -213,6 +217,9 @@ tests/         lean/ (Lean layer), ptx/ (PTX translator), ttgir/ and cute/ (host
 - Refused, with a message naming the PTX instruction and its source line: constructs the
   translator cannot translate exactly, among them im2col TMA
   ([references/frontend_ptx.md](references/frontend_ptx.md), "Refusals").
+- P2 (opt-in) checks the order of writes and the sources of stored values, not bitwise
+  reproducibility: races on data the kernel reads, floating-point order inside a role and
+  grid invariance are not checked, and writes inside one cluster are undecided.
 - Not checked: anything below the PTX (`ptxas`, SASS), numerics, tcgen05 fences, TMEM
   lifetime. A P0-2 or P0-4 PASS means the phase ledger found no violation, not that the
   kernel is free of deadlocks or races.

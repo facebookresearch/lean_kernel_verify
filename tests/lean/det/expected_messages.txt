@@ -1,0 +1,16 @@
+# Counterexample and note text each P2 fixture's report must contain: <fixture> <substring>.
+reduce tensor acc: 4 element(s) get writes from different CTAs whose order the kernel does not fix and whose result may depend on it (rows [0, 4)); e.g. offset 0 (row 0) gets 2 writes, by add.f32 at rd.py:10 (cta (0,0,0) role r) and add.f32 at rd.py:10 (cta (1,0,0) role r)
+reduce by add.u32 at rd.py:12 (cta (0,0,0) role r) and max.u32 at rd.py:13 (cta (1,0,0) role r)
+reduce by store at rd.py:16 (cta (0,0,0) role r) and add.u32 at rd.py:17 (cta (1,0,0) role r)
+reduce by reduction (operation not recorded) at rd.py:18
+reduce tensor d: 4 element(s) get writes from different CTAs
+reduce by add.f32 at rd.py:21 (cta (0,0,0) role r) and add.f32 at rd.py:31 (cta (0,0,0) role b)
+reduce tensor d: 4 element(s) get asynchronous bulk writes of one thread whose order the kernel does not fix and whose result may depend on it: the later is issued before a cp.async.bulk.wait_group (not .read) completes the earlier
+sync get writes from different clusters whose order the kernel does not fix
+sync by add.f32 at sy.py:10 (cta (0,0,0) role r) and add.f32 at sy.py:21 (cta (2,0,0) role r)
+sync global synchronization (a release after one write, an acquire before the other) may
+sched note: ?: input moved@clc:greedy: the same writes as its reference CLC schedule moved@clc:none, some at other source lines
+sched input twice@clc:greedy: the writes differ from its reference CLC schedule's: tensor out offset 0: store 0 time(s) under twice@clc:greedy, 1 under twice@clc:none
+sched input stop@clc:none: not decided on this input: a role trace of its reference schedule stop@clc:bad stops early
+sched sc.py:31: cta (0,0,0) role r: gstore out2: stores a value derived from the result of atom.global.add.u32 at sc.py:30, which may differ between runs
+sched not decided on this input: gstore out2: stores a value derived from the result of atom.global.add.u32 at sc.py:30 on some paths

@@ -48,7 +48,10 @@ embeds PTX `frontend_rawptx.md`, "Writing a case" (a TLX/Triton case with `"fron
    Optional: `clc_schedules` (default all three); for P0-7 (TLX/Triton
    kernels whose CTAs synchronize through global memory) `gsync` with `sync_tensors`,
    `claims`, `relay_channels` and `protocols` (`frontend_ttgir.md`, "Global
-   synchronization").
+   synchronization"); `determinism: true` (top level, both families) to also check the
+   P2 determinism specs (specs.md "P2"): only for a kernel meant to give the same output
+   run to run, since a kernel that adds floating-point values atomically on purpose
+   fails P2-1.
 
 ## Choose the inputs
 

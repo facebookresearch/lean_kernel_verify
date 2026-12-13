@@ -264,6 +264,8 @@ def event (t : Tables) : P Event := do
   let e := t.expr
   let x := t.texpr
   let oe := opt t.expr
+  -- a store's `nondet` (KIR change 51): origin, on every path
+  let nd : P (String × Bool) := do return (← s, ← bool)
   match ← nat with
   | 0 => return .bar_init (← s) (← e) (← e) (← s)
   | 1 => return .inval (← s) (← e) (← bool) (← s)
@@ -273,11 +275,11 @@ def event (t : Tables) : P Event := do
   | 5 => return .wait (← s) (← e) (← e) (← oe) (← s)
   | 6 => return .tma_load (← s) (← list e) (← s) (← e) (← oe) (← bool) (← s)
   | 7 => return .complete_tx (← s) (← e) (← e) (← oe) (← s)
-  | 8 => return .tma_store (← s) (← list e) (← s)
-  | 9 => return .tma_reduce (← s) (← list e) (← s)
+  | 8 => return .tma_store (← s) (← list e) (← oe) (← s)
+  | 9 => return .tma_reduce (← s) (← list e) (← opt s) (← oe) (← s)
   | 10 => return .gload (← s) (← x) (← opt x) (← s)
-  | 11 => return .gstore (← s) (← x) (← opt x) (← s)
-  | 12 => return .gatomic (← s) (← x) (← opt x) (← s)
+  | 11 => return .gstore (← s) (← x) (← opt x) (← opt nd) (← oe) (← s)
+  | 12 => return .gatomic (← s) (← x) (← opt x) (← opt s) (← opt nd) (← oe) (← s)
   | 13 => return .work (← list (do return (← s, ← e))) (← s)
   | 14 =>
     let inst ← match ← nat with
@@ -295,7 +297,7 @@ def event (t : Tables) : P Event := do
     return (.bulk_store kind (← e) (← oe) (← s) (← e) (← nat) (← opt (do return (← s, ← e)))
       (← list (byteRun t)) (← s))
   | 20 => return .bulk_commit (← s)
-  | 21 => return .bulk_wait (← nat) (← s)
+  | 21 => return .bulk_wait (← nat) (← bool) (← s)
   | 22 => return (.smem_write (← s) (← x) (← nat) (← e) (← oe) (← bool) (← bool) (← oe)
       (← opt (do return (← s, ← e, ← bool))) (← bool) (← list (byteRun t)) (← s))
   | 23 => return .smem_read (← s) (← x) (← nat) (← opt x) (← oe) (← oe) (← oe) (← s)
@@ -321,7 +323,7 @@ def event (t : Tables) : P Event := do
       | 0 => pure CtrCmp.sle | 1 => pure .slt | 2 => pure .ule | 3 => pure .ult
       | k => throw s!"LKVD: CtrCmp tag {k}"
     return .ctr_wait ctr cmp (← e) (← s)
-  | 41 => return .gstore_part (← s) (← x) (← opt x) (← nat) (← s)
+  | 41 => return .gstore_part (← s) (← x) (← opt x) (← nat) (← opt nd) (← s)
   | k => throw s!"LKVD: Event tag {k}"
 
 /-- A block of statements, nested at most `fuel` deep (`kernelP` passes the data's size, which
@@ -401,9 +403,10 @@ def kernelP (fuel : Nat) : P Kernel := do
   let tickets : Option TicketInfo ← opt (do
     return ⟨← list (do return (← t.str, ← t.str)), ← list (do return (← nat, ← int)), ← bool, ← bool⟩)
   let ticketsWhy ← t.str
+  let determinism ← bool
   finish
   return ⟨kir_version, kernel, source, ir, grid, params, tensors, barriers, roles, tmem, cluster,
-          cta_threads, witness, p1, spins, tickets, ticketsWhy⟩
+          cta_threads, witness, p1, spins, tickets, ticketsWhy, determinism⟩
 
 def intended : P Intended := do
   match ← nat with
@@ -413,25 +416,34 @@ def intended : P Intended := do
   | 3 => pure .unchecked
   | k => throw s!"LKVD: Intended tag {k}"
 
+/-- An input's fields; its `schedRef` (KIR change 51) an input inline, nested at most `fuel`
+deep (`inputP` passes 2: a reference input names none). -/
+def inputFields (t : Tables) : Nat → P Input
+  | 0 => throw "LKVD: a reference schedule input nested in another"
+  | f + 1 => do
+    let name ← t.str
+    let params ← list (do return (← t.str, ← int))
+    let grid ← opt (list nat)
+    let metadata ← list (do return (← t.str, ← intArray))
+    let flags ← list (do return (← t.str, ← bool))
+    let shapes ← list (do return (← t.str, ← list nat))
+    let intended_writes ← list (do return (← t.str, ← intended))
+    let elision_flags ← list t.str
+    let capacity ← opt (do return (← nat, ← opt nat))
+    let syncGroups ← list (list nat)
+    let views ← list (do return (← t.str, ← t.str, ← int))
+    let uncheckedViews ← list t.str
+    let schedRef ← opt (inputFields t f)
+    return ⟨name, params, grid, metadata, flags, shapes, intended_writes, elision_flags, capacity,
+            syncGroups, views, uncheckedViews, schedRef⟩
+
 def inputP : P Input := do
   expect "LKVD1"
   expect "I"
   let t : Tables := { S := ← strTable, E := #[], T := #[] }
-  let name ← t.str
-  let params ← list (do return (← t.str, ← int))
-  let grid ← opt (list nat)
-  let metadata ← list (do return (← t.str, ← intArray))
-  let flags ← list (do return (← t.str, ← bool))
-  let shapes ← list (do return (← t.str, ← list nat))
-  let intended_writes ← list (do return (← t.str, ← intended))
-  let elision_flags ← list t.str
-  let capacity ← opt (do return (← nat, ← opt nat))
-  let syncGroups ← list (list nat)
-  let views ← list (do return (← t.str, ← t.str, ← int))
-  let uncheckedViews ← list t.str
+  let i ← inputFields t 2
   finish
-  return ⟨name, params, grid, metadata, flags, shapes, intended_writes, elision_flags, capacity,
-          syncGroups, views, uncheckedViews⟩
+  return i
 
 /-- The kernel the data `s` holds, or why it does not decode. -/
 def kernelE (s : String) : Except String Kernel :=

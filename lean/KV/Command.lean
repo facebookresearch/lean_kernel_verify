@@ -121,10 +121,11 @@ def SpecId.ctorName : SpecId → String
   | .bounds => "bounds" | .tripCount => "tripCount" | .coverage => "coverage"
   | .barrier => "barrier" | .maskElision => "maskElision" | .namedBarriers => "namedBarriers"
   | .tmemReuse => "tmemReuse" | .storeReuse => "storeReuse" | .proxyFence => "proxyFence" | .gwait => "gwait"
+  | .reduceOrder => "reduceOrder" | .schedInvariant => "schedInvariant" | .nondetStore => "nondetStore"
 
 def SpecId.every : List SpecId :=
   [.bounds, .tripCount, .coverage, .barrier, .maskElision, .namedBarriers, .tmemReuse, .storeReuse,
-   .proxyFence, .gwait]
+   .proxyFence, .gwait, .reduceOrder, .schedInvariant, .nondetStore]
 
 open Lean Elab Command Meta
 

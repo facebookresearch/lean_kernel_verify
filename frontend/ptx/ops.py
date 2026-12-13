@@ -171,6 +171,30 @@ def strong(opcode: str) -> bool:
     return base == "ld" and not _STRONG.isdisjoint(mods)
 
 
+# Timer special registers (PTX ISA: they differ between runs): data to the barrier pass
+# (nbar.py), nondeterministic sources to the nondet pass (nondet.py, P2-3).
+TIMERS = (
+    "%clock",
+    "%clock_hi",
+    "%clock64",
+    "%globaltimer",
+    "%globaltimer_lo",
+    "%globaltimer_hi",
+)
+_RED_NAMES = ("add", "min", "max", "inc", "dec", "and", "or", "xor", "cas", "exch")
+_RED_TYPE = re.compile(r"[usb]\d+|f\d+|bf16|f16x2|bf16x2|tf32")
+
+
+def red_op(opcode: str, dtype: str | None = None) -> str:
+    """KIR `red` of an atom, red or cp.reduce (references/kir.md change 51): "<op>.<type>"
+    from the opcode as written, the type from the opcode, else `dtype` (a TMA reduce's
+    descriptor), else the op alone ("add": Lean takes its order dependence as unknown)."""
+    parts = opcode.split(".")
+    op = next((p for p in parts if p in _RED_NAMES), "?")
+    ty = next((p for p in parts if _RED_TYPE.fullmatch(p)), dtype)
+    return f"{op}.{ty}" if ty else op
+
+
 def _memory_op(out: list) -> list:
     """ld/st/atom/red: _NO_EFFECT qualifiers dropped, the state space first (after
     .async), as LLVM and inline asm order them differently: `red.relaxed.gpu.global.add`,

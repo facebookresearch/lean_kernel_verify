@@ -694,6 +694,33 @@ follow items 1 to 3, 6 and 8.
     FlashAttention-style code reads scale codes behind a payload). A KIR without it is
     decided as before. IR.lean's `Tensor` gained `alloc`; the data files carry it.
 
+51. **Determinism facts and the P2 specs.** Optional fields of write events: `red` on
+    `gatomic` and `tma_reduce` (string `<op>` or `<op>.<type>`, e.g. `add.f32`: the
+    reduction, from the PTX opcode and, for a TMA reduce, the descriptor's element type; the
+    legacy CuTe translation: `add.<type>` of its TMA and bulk reduces; absent where a
+    translation does not record it), and `nondet` (non-empty string, the origin) with
+    optional `nondet_maybe` (bool, default false) on `gstore` and `gatomic`: the stored
+    value derives from a nondeterministic source (frontend_ptx.md, "Determinism facts") on
+    every path, or with `nondet_maybe` on some; and `issuer` (w=32 Expr: 64 x warp + lane,
+    lane 32 the elected lane of `elect.sync`) on `tma_store`, `tma_reduce`, `gstore` and
+    `gatomic`: the issuing thread of an asynchronous bulk write, with the role's
+    `bulk_commit` / `bulk_wait` events (change 15, now also in a P0 KIR with `determinism`;
+    the PTX translation emits both only when every thread of the role runs the role's
+    commit/wait_group instructions) for P2-1's one-thread order (specs.md "P2-1"). An
+    optional top-level `determinism` (bool, a
+    P0 KIR only; from the case's `determinism`) asks for the P2 specs (specs.md "P2"),
+    decided per input after the P0 specs (frontend/kir.py `labels`): P2-1; P2-2 on the
+    inputs `<name>@clc:<schedule>` of one name (at least two: a group, `sched_refs`), each
+    compared with the group's first, its reference schedule (IR.lean `Input.schedRef`, which
+    `emit_lean.py` sets on the group's other inputs); P2-3 on a KIR with `ir` `"ptx"` only
+    (the legacy translations record no `nondet`). The frontends record the fields only for
+    a case with `determinism`, so other KIRs stay as before. The fields change no P0
+    verdict; IR.lean's `gstore`, `gatomic`, `tma_store` and `tma_reduce` gained them
+    (`gstore_part`, change 48, its `nondet`), `bulk_wait` its `read` (P1-2 still takes both
+    waits alike), `Kernel` the field `determinism` and `Input` the field `schedRef`; the data
+    files (`lkv_kernel%` / `lkv_input%`: frontend/emit_data.py, lean/KV/Load.lean)
+    carry them, a reference schedule input inline in its group's other inputs' files.
+
 ## Top level
 
 ```json
@@ -710,7 +737,8 @@ follow items 1 to 3, 6 and 8.
   "tensors": [Tensor],
   "barriers": [Barrier],
   "roles": [Role],
-  "case": {"name": "...", "inputs": [Input], "elision_flags": ["FULL_TILES"]}
+  "case": {"name": "...", "inputs": [Input], "elision_flags": ["FULL_TILES"]},
+  "determinism": true
 }
 ```
 
@@ -735,6 +763,8 @@ follow items 1 to 3, 6 and 8.
 - `spins` (optional, change 29, a P0 KIR only): the spins on shared memory the translation
   dropped, `[{"role", "loc", "line"}]`, assumed to end. `scripts/lkv.py` reports a PASS of
   P0-2 and of P0-7 on such a KIR UNDECIDED.
+  with `gclaim` events. `scripts/lkv.py` reports every PASS of such a KIR UNDECIDED.
+- `determinism` (optional, change 51; a P0 KIR only): decide the P2 specs too.
 - `cluster` (optional, change 11): the thread-block cluster dims, three
   positive ints (default `[1, 1, 1]`, no clusters). Consecutive CTAs form a
   cluster: CTA `(x, y, z)` is in cluster `(x / cx, y / cy, z / cz)` with rank
@@ -918,8 +948,8 @@ Tagged by `"ev"`; all carry `loc`.
 | `wait`                         | `bar`, `idx`, `parity`, `cta` (optional: the frontend-made cluster barrier)                                                                                                                                                                                                                                                                                                                                                                                                       |
 | `tma_load`                     | `desc`, `coords` [Expr], `bar`, `idx` (bytes = box product x elem_bytes), `cta_mask` (optional: a multicast load, its box lands in every CTA in the mask, each destination's bytes completing on its slot), `leader` (optional bool, default false: cta_group::2, each destination's bytes complete on the slot of the even CTA of its pair, rank with bit 0 cleared)                                                                                                                |
 | `complete_tx`                  | `bar`, `idx`, `bytes`, `cta` (transaction bytes completing on the slot of CTA `cta`, asynchronously: a shared::cluster bulk copy or reduce, st.async or red.async into another CTA; reads and writes no global memory; a negative count is an evaluation error)                                                                                                                                                                                                                  |
-| `tma_store` / `tma_reduce`     | `desc`, `coords` [Expr]                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
-| `gload` / `gstore` / `gatomic` | `tensor`, `offsets` TExpr (element offsets), `mask` TExpr or null, `part` (`gstore` only, change 48: offsets in `part`-byte units of elements, a part store)                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| `tma_store` / `tma_reduce`     | `desc`, `coords` [Expr]; optional `issuer`; `tma_reduce`: optional `red` (change 51)
+| `gload` / `gstore` / `gatomic` | `tensor`, `offsets` TExpr (element offsets), `mask` TExpr or null, `part` (`gstore` only, change 48: offsets in `part`-byte units of elements, a part store); `gatomic`: optional `red`; `gstore`, `gatomic`: optional `nondet`, `nondet_maybe`, `issuer` (change 51)
 | `work`                         | `fields`: {name: Expr} (the work item the role is processing, e.g. batch, head, n-block; used for ownership in P0-1/P0-3)                                                                                                                                                                                                                                                                                                                                                         |
 | `tmem` (P1)                    | `inst` (`ld`, `st`, `cp`, `mma`), `warp` (w=32 Expr: the issuing warp, whose lane quarter an ld/st must stay in), `rects` [{`use` (`data`, `d`, `a`, `sf`), `write` bool, `lane` w=32 Expr, `nlanes` (16, 32, 64 or 128), `col` w=32 Expr, `ncols` (1..512)}], optional `site` (the kernel line that reached a DSL helper), optional `cta_mask` (the CTAs whose TMEM it accesses; a cta_group::2 cp or mma). ld: data reads only; st, cp: data writes only; mma: one `d` write, at most one `a` read, zero or two `sf` reads, or (M = 64, change 30) four `d` writes and zero or four `a` reads, the lanes of each lane quarter it accesses. A role with a cp or mma has one warp; optional `maybe` (change 45, an ld or st only): true, or `"arm"` when its completing wait follows it in its arm: the access lies in an arm of a branch on data and may not run |
 | `tmem_wait` (P1)               | `ld` bool: `tcgen05.wait::ld` (true) or `::st` of the whole role; completes the role's earlier ld (st); optional `maybe` true (change 45: in an arm of a branch on data; it completes only that arm's `"arm"` accesses) |

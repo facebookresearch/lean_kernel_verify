@@ -6,7 +6,8 @@
 """KIR validator: enforces references/kir.md on a parsed JSON object.
 
     validate(obj) -> list[str]       # empty iff obj is valid KIR; dependency-free
-    labels(obj) -> list[str]         # the specs a valid KIR is decided for (SPECS: all)
+    labels(obj[, input]) -> list[str]  # the specs a valid KIR (one input) is decided for
+    sched_refs(obj) -> dict          # P2-2: CLC schedule input -> its reference schedule input
 
 CLI: python3 -I kir.py FILE.json...  (prints errors, exit status 1 if any file is invalid)
 
@@ -183,6 +184,7 @@ Rules of kir.md beyond its field tables, which lean/KV relies on:
 """
 
 import json
+import re
 import sys
 
 WIDTHS = (1, 32, 64)
@@ -241,11 +243,17 @@ EVENT_FIELDS = {
     "wait_reach": ({"bar", "lo", "hi"}, set()),  # KIR change 37
     "tma_load": ({"desc", "coords", "bar", "idx"}, {"cta_mask", "leader"}),
     "complete_tx": ({"bar", "idx", "bytes", "cta"}, set()),
-    "tma_store": ({"desc", "coords"}, set()),
-    "tma_reduce": ({"desc", "coords"}, set()),
+    "tma_store": ({"desc", "coords"}, {"issuer"}),
+    "tma_reduce": ({"desc", "coords"}, {"red", "issuer"}),
     "gload": ({"tensor", "offsets", "mask"}, set()),
-    "gstore": ({"tensor", "offsets", "mask"}, {"part"}),  # part: KIR change 48
-    "gatomic": ({"tensor", "offsets", "mask"}, set()),
+    "gstore": (
+        {"tensor", "offsets", "mask"},
+        {"part", "nondet", "nondet_maybe", "issuer"},
+    ),  # part: KIR change 48
+    "gatomic": (
+        {"tensor", "offsets", "mask"},
+        {"red", "nondet", "nondet_maybe", "issuer"},
+    ),
     "work": ({"fields"}, set()),
     "tmem": ({"inst", "warp", "rects"}, {"site", "cta_mask", "maybe"}),
     "tmem_wait": ({"ld"}, {"maybe"}),
@@ -313,17 +321,23 @@ SPECS = {
     "P1-1": ("tmemReuse", "TMEM reuse ordered"),
     "P1-2": ("storeReuse", "async store sources reuse ordered"),
     "P1-3": ("proxyFence", "async-proxy shared-memory accesses ordered"),
+    "P2-1": ("reduceOrder", "reductions in a fixed order"),
+    "P2-2": ("schedInvariant", "CLC schedule invariant writes"),
+    "P2-3": ("nondetStore", "no nondeterministic stored values"),
 }
 P0_LABELS = ["P0-1", "P0-2", "P0-3", "P0-4", "P0-5"]
 NB_LABELS = ["P0-6"]
 # P0-7: decided after the P0 specs on a P0 KIR with sync tensors (change 18)
 GLOBAL_LABELS = ["P0-7"]
 P1_LABELS = ("P1-1", "P1-2", "P1-3")
+# P2 (determinism, change 51): decided on a P0 KIR with `determinism` after its P0 specs
+DET_LABELS = ["P2-1", "P2-2", "P2-3"]
 TMEM_INSTS = ("ld", "st", "cp", "mma")
 RECT_USES = ("data", "d", "a", "sf")
 RECT_FIELDS = {"use", "write", "lane", "nlanes", "col", "ncols"}
 TMEM_COLS = (32, 64, 128, 256, 512)
 WRITE_EVENTS = ("gstore", "gatomic", "tma_store", "tma_reduce")
+RED = re.compile(r"[a-z?]+(\.[a-z0-9]+)?")  # a reduction's `red` (kir.md, change 51)
 TOP_FIELDS = {
     "kir_version",
     "kernel",
@@ -336,7 +350,16 @@ TOP_FIELDS = {
     "roles",
     "case",
 }
-TOP_OPTIONAL = {"target", "compiler", "tmem", "cluster", "nbar", "p1", "cta_threads"}
+TOP_OPTIONAL = {
+    "target",
+    "compiler",
+    "tmem",
+    "cluster",
+    "nbar",
+    "p1",
+    "cta_threads",
+    "determinism",
+}
 TOP_OPTIONAL |= {"representative"}  # change 18: the claims' representative schedule
 TOP_OPTIONAL |= {"spins"}  # change 29: spins on shared memory translated as nothing
 TOP_OPTIONAL |= {"counters"}  # change 35: shared-memory counter words
@@ -387,6 +410,9 @@ class _Checker:
         self.p1_events = 0  # tmem, tmem_wait and named_bar events seen
         self.tmem_events = 0  # tmem and tmem_wait events seen (P1-1)
         self.p1_2_events = 0  # P1-2 events seen
+        self.bulk_groups = (
+            0  # of them bulk_commit / bulk_wait (also in a P2 KIR: change 51)
+        )
         self.p1_3_marks = []  # (path, what): P1-3 events and fields (change 24) seen
         self.p1_2_fields = []  # paths of arrives' `every` (changes 24, 39): P1-2 or P1-3
         self.p1_2_who = []  # paths of arrives' `who` (change 46): P1-2 or P1-3
@@ -819,6 +845,7 @@ class _Checker:
             self._arrive_fields(path, s, scope)
         if ev == "inval" and "joined" in s:  # (change 44)
             self.bool_field(f"{path}.joined", s["joined"])
+        self._check_det_fields(path, s, scope)
         if ev in WRITE_EVENTS:
             name = s.get("desc", s.get("tensor"))
             t = self.tensors.get(name) if isinstance(name, str) else None
@@ -1057,6 +1084,19 @@ class _Checker:
                 self.err(f"{path}.w", f"must be the sync word's width {width}")
             self.bind(f"{path}.var", s["var"], s["w"], scope)
 
+    def _check_det_fields(self, path: str, s: dict, scope: dict) -> None:
+        """`red`, `nondet`, `nondet_maybe` and `issuer` of a write event (kir.md, change 51)."""
+        if "issuer" in s:
+            self.expr_w(f"{path}.issuer", s["issuer"], scope)
+        if "red" in s and not (isinstance(s["red"], str) and RED.fullmatch(s["red"])):
+            self.err(f"{path}.red", "must be '<op>' or '<op>.<type>', e.g. 'add.f32'")
+        if "nondet" in s and not (isinstance(s["nondet"], str) and s["nondet"]):
+            self.err(f"{path}.nondet", "must be a non-empty string")
+        if "nondet_maybe" in s:
+            self.bool_field(f"{path}.nondet_maybe", s["nondet_maybe"])
+            if "nondet" not in s:
+                self.err(f"{path}.nondet_maybe", "without nondet")
+
     def _check_cluster_fields(self, path: str, ev: str, s: dict, scope: dict) -> None:
         """`cta` / `cta_mask` (w=32 Exprs) and tma_load's `leader` (kir.md, change 11)."""
         named = [f for f in CLUSTER_FIELDS if f in s] + (
@@ -1170,6 +1210,7 @@ class _Checker:
         """bulk_store / bulk_commit / bulk_wait / smem_write / tmap_write (kir.md, change 15),
         warp_sync."""
         self.p1_2_events += 1
+        self.bulk_groups += ev in ("bulk_commit", "bulk_wait")
         if ev == "bulk_wait":
             self.int_field(f"{path}.n", s["n"], 0)
             self.bool_field(f"{path}.read", s["read"])
@@ -1376,10 +1417,21 @@ class _Checker:
             self.err("$.p1", "names P1-1 iff the KIR has a top-level 'tmem'")
         return p
 
+    def _determinism(self, k):
+        """The top-level `determinism` (kir.md, change 51): the P2 specs, on a P0 KIR only."""
+        if "determinism" not in k:
+            return
+        self.bool_field("$.determinism", k["determinism"])
+        if "p1" in k or "tmem" in k or "nbar" in k:
+            self.err("$.determinism", "only in a P0 KIR")
+
     def tmem_top(self, k):
+        self._determinism(k)
         specs = self.p1_specs(k)
         smem = "P1-2" in specs or "P1-3" in specs  # the specs that read the P1-2 events
-        self._smem_specs_named(specs, smem)
+        # change 51: a P0 KIR with `determinism` may carry bulk_commit / bulk_wait (P2-1)
+        groups = k.get("determinism") is True and self.p1_2_events == self.bulk_groups
+        self._smem_specs_named(specs, smem or groups)
         if "cta_threads" in k:
             n = k["cta_threads"]
             roles = sum(
@@ -1925,10 +1977,12 @@ class _Checker:
                 )
 
 
-def labels(k):
-    """The specs a valid KIR is decided for: its top-level "p1" (kir.md change 15), else P1-1
-    for a P1 KIR with a "tmem" (change 10), P0-6 for a P0-6 KIR (change 14), else the P0
-    specs, and P0-7 for one with sync tensors (change 18)."""
+def labels(k, inp=None):
+    """The specs a valid KIR is decided for (on input `inp`, a name; None: on some input): its
+    top-level "p1" (kir.md change 15), else P1-1 for a P1 KIR with a "tmem" (change 10), P0-6
+    for a P0-6 KIR (change 14), else the P0 specs, P0-7 for one with sync tensors (change 18)
+    and, with `determinism` (change 51), P2-1, P2-2 on a CLC schedule input (sched_refs) and
+    P2-3 on a KIR of the PTX translation (the legacy translations record no `nondet`)."""
     if "p1" in k:
         return k["p1"]
     if "tmem" in k:
@@ -1936,7 +1990,28 @@ def labels(k):
     if "nbar" in k:
         return NB_LABELS
     sync = any(t.get("sync") for t in k.get("tensors", []))
-    return P0_LABELS + (GLOBAL_LABELS if sync else [])
+    out = P0_LABELS + (GLOBAL_LABELS if sync else [])
+    if k.get("determinism") is True:
+        refs = sched_refs(k)
+        out += ["P2-1"] + ["P2-2"] * bool(inp in refs if inp is not None else refs)
+        out += ["P2-3"] * (k.get("ir") == "ptx")
+    return out
+
+
+def sched_refs(k):
+    """P2-2 (change 51): {input name: the name of its reference schedule input, None for the
+    reference itself} over the CLC schedule inputs `<name>@clc:<schedule>` of a KIR with
+    `determinism`, in groups of one <name> with two schedules or more; the reference is the
+    group's first input."""
+    if k.get("determinism") is not True:
+        return {}
+    groups: dict = {}
+    for inp in k["case"]["inputs"]:
+        base, sep, _ = inp["name"].partition("@clc:")
+        if sep:
+            groups.setdefault(base, []).append(inp["name"])
+    return {n: (None if j == 0 else g[0]) for g in groups.values() if len(g) > 1
+            for j, n in enumerate(g)}  # fmt: skip
 
 
 def nesting(obj) -> int:

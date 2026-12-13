@@ -19,6 +19,8 @@ inductive SpecId where
   | proxyFence
   /-- P0-7, global waits reached and co-residency (KIR change 18). -/
   | gwait
+  /-- P2-1, P2-2 and P2-3, the opt-in determinism specs (KIR change 51). -/
+  | reduceOrder | schedInvariant | nondetStore
   deriving BEq, Inhabited
 
 /-- The five P0 specs P0-1..P0-5 (decided on a P0 KIR, `runCase`). -/
@@ -38,6 +40,7 @@ def SpecId.label : SpecId → String
   | .bounds => "P0-1" | .tripCount => "P0-2" | .coverage => "P0-3" | .barrier => "P0-4"
   | .maskElision => "P0-5" | .namedBarriers => "P0-6" | .tmemReuse => "P1-1" | .storeReuse => "P1-2"
   | .proxyFence => "P1-3" | .gwait => "P0-7"
+  | .reduceOrder => "P2-1" | .schedInvariant => "P2-2" | .nondetStore => "P2-3"
 
 def SpecId.title : SpecId → String
   | .bounds => "global accesses in bounds"
@@ -50,6 +53,9 @@ def SpecId.title : SpecId → String
   | .storeReuse => "async store sources reuse ordered"
   | .proxyFence => "async-proxy shared-memory accesses ordered"
   | .gwait => "global waits reached, co-residency"
+  | .reduceOrder => "reductions in a fixed order"
+  | .schedInvariant => "CLC schedule invariant writes"
+  | .nondetStore => "no nondeterministic stored values"
 
 /-- One counterexample or note line: IR location, where (CTA/role/slot), what. -/
 structure Issue where

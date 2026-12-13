@@ -726,10 +726,38 @@ class Memory:
 
             gsev.store(tr, i, *arms[0][1][:2])
             return
-        for (c, g), part in zip(arms, parts):
-            self._under(
-                tr, c, lambda g=g, part=part: self._event(tr, "gstore", *g, part=part)
-            )
+        self._tagged(
+            tr,
+            i,
+            lambda: [
+                self._under(
+                    tr,
+                    c,
+                    lambda g=g, part=part: self._event(tr, "gstore", *g, part=part),
+                )
+                for (c, g), part in zip(arms, parts)
+            ],
+        )
+
+    @staticmethod
+    def _tagged(tr: Translator, i, f, red: bool = False):
+        """f() with the KIR fields of write instruction i under policy `det` (references/kir.md
+        change 51): with `red`, the reduction's `red` (ops.red_op), and `nondet` (plus
+        `nondet_maybe`) where the nondet pass (nondet.py) found its stored value derived from
+        a nondeterministic source."""
+        if not tr.k.det:
+            return f()
+        tags: dict[str, str | bool] = {"red": ops.red_op(i.opcode)} if red else {}
+        hit = tr.k.nondet.get(id(i))
+        if hit is not None:
+            tags["nondet"] = hit[0]
+            if not hit[1]:
+                tags["nondet_maybe"] = True
+        saved, tr.tags = tr.tags, tags
+        try:
+            return f()
+        finally:
+            tr.tags = saved
 
     def _shared_write(self, tr: Translator, i, op, nbytes: int) -> None:
         """A generic st/atom/red of shared memory: it closes the staging buffers it may
@@ -769,9 +797,13 @@ class Memory:
             self._shared_write(tr, i, op, nbytes)
         else:
             kind = "gstore" if mn.endswith(".exch") else "gatomic"
-            for c, g in arms:
-                assert g is not None  # both arms of a select are global (_global_arms)
-                self._under(tr, c, lambda g=g: self._event(tr, kind, *g))
+
+            def emit():
+                for c, g in arms:
+                    assert g is not None  # _global_arms
+                    self._under(tr, c, lambda g=g: self._event(tr, kind, *g))
+
+            self._tagged(tr, i, emit, kind == "gatomic")
         if ret:
             dst = i.operands[0]
             for r in dst[1] if dst[0] == "vec" else [dst]:

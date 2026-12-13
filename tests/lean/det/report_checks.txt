@@ -1,0 +1,4 @@
+# Lines each P2 fixture's report must contain, and (prefixed by !) must not: <fixture> <line>.
+sched NOTES moved@clc:greedy P2-2 1
+sched !NOTES same@clc:greedy P2-2 1
+sched !THEOREM plain P2-2 PASS

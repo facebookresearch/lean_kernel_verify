@@ -100,9 +100,12 @@ def _storage_dims(tr, op, ptr: Ptr, dims: list, bits: int):
     return k, out + ([(per, E.const(1, 64))] if per > 1 else [])
 
 
-def gaccess(tr, op, kind: str, ptr: Ptr, dims: list, bits: int | None = None):
+def gaccess(tr, op, kind: str, ptr: Ptr, dims: list, bits: int | None = None,
+            red: str | None = None):  # fmt: skip
     """A gload/gstore/gatomic event over the elements ptr + sum_k i_k * stride_k (dims in
-    ptr.bits elements), each `bits` wide (default ptr.bits)."""
+    ptr.bits elements), each `bits` wide (default ptr.bits); `red`: a gatomic's KIR `red`,
+    recorded for a case with `determinism` (references/kir.md change 51)."""
+    tag = {"red": red} if red and tr.k.det else {}
     if not isinstance(ptr, Ptr) or ptr.space != "gmem":
         tr.fail(
             op, "global access through a pointer that is not a kernel tensor pointer"
@@ -113,7 +116,8 @@ def gaccess(tr, op, kind: str, ptr: Ptr, dims: list, bits: int | None = None):
     tr.thread_event(
         op, [base] + [s for _n, s in sdims],
         lambda v, j: {"op": "event", "ev": kind, "tensor": ptr.base, "loc": tr.loc(op), "mask": None,
-                      "offsets": _offsets_texpr(j, v[0], [(n, x) for (n, _s), x in zip(sdims, v[1:])])},
+                      "offsets": _offsets_texpr(j, v[0], [(n, x) for (n, _s), x in zip(sdims, v[1:])]),
+                      **tag},
     )  # fmt: skip
 
 
@@ -594,8 +598,12 @@ def _tma_store(tr, op):
         E.resize(x, 64) for x in d["shape"] + d["strides"] + [d["off"]]
     ]
 
+    # KIR `red` (kir.md change 51, a case with `determinism`): the kind is <ADD>
+    ty = _ptx_type(d.get("format", "")) if is_reduce and tr.k.det else None
+    red = {"red": f"add.{ty}"} if ty else {}
+
     def build(v, j):
-        return {"op": "event", "ev": kind, "tensor": d["base"], "loc": tr.loc(op),
+        return {"op": "event", "ev": kind, "tensor": d["base"], "loc": tr.loc(op), **red,
                 **_box_footprint(j, d["box"], v[:r], v[r : 2 * r], v[2 * r : 3 * r], v[3 * r])}  # fmt: skip
 
     if is_reduce:
@@ -1149,7 +1157,9 @@ def _bulk_reduce(tr, op, ty: str, pi: int, si: int):
         or p.bits != bits
     ):
         tr.fail(op, "bulk reduce with a non-constant size or of another element type")
-    gaccess(tr, op, "gatomic", p, [(nbytes[2] * 8 // bits, E.const(1, 64))])
+    gaccess(
+        tr, op, "gatomic", p, [(nbytes[2] * 8 // bits, E.const(1, 64))], red=f"add.{ty}"
+    )
 
 
 def _st_global(tr: Translator, op, bits: int, ai: int):
@@ -1241,6 +1251,17 @@ def _tma_dims(tr: Translator, op, atom_type: str, lay):
     return dims
 
 
+def _ptx_type(fmt: str) -> str | None:
+    """The PTX type of a TMA data format (FP32 -> f32, BF16_RN -> bf16, U8 -> u8), None if
+    not one of these: a TMA reduce's KIR `red` (references/kir.md change 51)."""
+    m = re.match(r"(BF|TF|FP|F|U|S)(\d+)", fmt)
+    if not m:
+        return None
+    return {"BF": "bf", "TF": "tf", "FP": "f", "F": "f", "U": "u", "S": "s"}[
+        m.group(1)
+    ] + m.group(2)
+
+
 def _format_bits(tr: Translator, op, fmt: str) -> int:
     m = re.match(
         r"[A-Z]+?(\d+)", fmt
@@ -1323,6 +1344,7 @@ def _make_tma(tr, op):
         "base": g.ptr.base, "tensor_dims": tdims, "box": box, "shape": shape, "strides": strides,
         "elem_bytes": ebytes, "scale": scale, "pack": pack, "uses": set(),
         "off": E.const(0, 64) if off is None else off,
+        "format": _atom_field(atom_t, "tma_format"),
     }  # fmt: skip
     ref = quoted(rtype(tr, op, 1))
     base = L.parse_tuple(ref[0])

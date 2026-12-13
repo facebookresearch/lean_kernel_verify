@@ -141,7 +141,8 @@ def evalRef (k : Kernel) (inp : Input) : Except EvalError Run := evalWith evalAl
 /-- The parts of two role traces a spec (or a pass of `evalSyncPasses`) reads. -/
 def sameTrace (a b : RoleTrace) : Bool :=
   a.role == b.role && a.stopped == b.stopped && a.why == b.why && a.events.size == b.events.size &&
-  (a.events.zip b.events).all (fun (x, y) => x.ev == y.ev && x.loc == y.loc && x.work == y.work) &&
+  (a.events.zip b.events).all (fun (x, y) => x.ev == y.ev && x.loc == y.loc && x.work == y.work &&
+    x.red == y.red && x.nondet == y.nondet && x.issuer == y.issuer) &&
   a.blocked == b.blocked && a.claimed == b.claimed && a.puts == b.puts && a.claimWords == b.claimWords
 
 def sameCta (a b : CtaTrace) : Bool :=
@@ -202,6 +203,15 @@ def resultRef (s : SpecId) (r : Run) : SpecResult :=
     let o := Global.analyze r Ls
     { spec := s, holds := r.complete && decide (s.Holds r), issues := o.issues, notes := #[],
       certain := o.certain }
+  | .reduceOrder =>
+    p0 (r.complete && decide (Determinism.Holds r)) (Determinism.issuesOf r.host (Determinism.cells r.certainPart))
+      #[] (Determinism.undecidedOf r.host (Determinism.cells r))
+  | .schedInvariant =>
+    let ref := Determinism.refRun r
+    let (own, undec, nts) := Determinism.schedLines r ref
+    p0 (r.complete && decide (Determinism.SchedHolds r)) own nts undec
+  | .nondetStore => p0 (r.complete && decide (Determinism.NondetHolds r))
+      (Determinism.nondetLines r.certainPart true) #[] (Determinism.nondetLines r false)
 
 def sameResult (a b : SpecResult) : Bool :=
   a.holds == b.holds && a.certain == b.certain &&

@@ -61,6 +61,11 @@ export write fbsource PATHs at REV under OUT_DIR with read-only `sl files`/`sl c
        itself by its full path).
        OUT_DIR/LKV_EXPORT.json records the revision; `run --src OUT_DIR` reports it.
 
+P2 specs (opt-in, a case with `determinism`: references/specs.md "P2"): decided per input on
+the P0 KIR, P2-2 on the CLC schedule inputs (`<name>@clc:<schedule>`) against their group's
+first, P2-3 on the PTX translation only (the legacy translations record no nondet facts: "not
+checked"); reported with the P0 specs and part of the outcome.
+
 P1 specs: P1-1 (TMEM reuse ordered), P1-2 (async store sources reuse ordered) and P1-3
 (async-proxy shared-memory accesses ordered), each for both families in the PTX
 translation (the legacy translations: P1-1 of CuTe kernels only). Both frontends also
@@ -192,11 +197,17 @@ LABELS_NB = kir.NB_LABELS
 # (their columns appear once a checked KIR has sync tensors: labels_p0).
 LABELS_GLOBAL = kir.GLOBAL_LABELS
 GLOBAL_ON: list = []
+# P2: decided on a P0 KIR with `determinism` (kir.md change 51), reported with the P0 specs
+# (their columns appear once the case or a checked KIR asks for them: labels_p0).
+LABELS_P2 = kir.DET_LABELS
+P2_ON: list = []
 # kir.md change 18: a KIR whose top-level `representative` names "claims" (the claiming CTAs
 # claim in turn) was evaluated on one feasible schedule: every spec may depend on which work
 # a CTA claims, so a PASS is UNDECIDED (a FAIL is witnessed by that schedule and stays a FAIL;
 # Eval.lean `claimTurnsFeasible` refuses a schedule the run's cross-CTA order may contradict).
-SCHEDULE_SPECS = {"claims": tuple(LABELS + LABELS_NB + LABELS_GLOBAL + LABELS_P1)}
+SCHEDULE_SPECS = {
+    "claims": tuple(LABELS + LABELS_NB + LABELS_GLOBAL + LABELS_P1 + LABELS_P2)
+}
 SCHEDULE_WHY = {"claims": "the claiming CTAs claim in turn"}
 # kir.md change 29: the specs of hangs, which a KIR's `spins` (spins on shared memory the
 # translation dropped, assumed to end) leave undecided where they pass (_spins)
@@ -204,9 +215,10 @@ SPIN_SPECS = ("P0-2", "P0-7")
 
 
 def labels_p0(nb=False):
-    """The P0 columns: P0-1..P0-5, with `nb` P0-6, and P0-7 when a checked KIR has sync
-    tensors."""
-    return LABELS + (LABELS_NB if nb else []) + (LABELS_GLOBAL if GLOBAL_ON else [])
+    """The P0 columns: P0-1..P0-5, with `nb` P0-6, P0-7 when a checked KIR has sync
+    tensors, and P2-1..P2-3 when the case or a checked KIR asks for determinism."""
+    return (LABELS + (LABELS_NB if nb else []) + (LABELS_GLOBAL if GLOBAL_ON else [])
+            + (LABELS_P2 if P2_ON else []))  # fmt: skip
 
 
 def has_sync(k):
@@ -636,10 +648,10 @@ def _loc_lines(lines):
 
 
 REPORT_HEAD = re.compile(r"== .* / input (\S+)( \(flags .*\))?$")
-SPEC_LINE = re.compile(r"(P[01]-\d) .*: (PASS|FAIL|INCONSISTENT)$")
-NOTES_LINE = re.compile(r"NOTES (\S+) (P[01]-\d) (\d+)$")
+SPEC_LINE = re.compile(r"(P[012]-\d) .*: (PASS|FAIL|INCONSISTENT)$")
+NOTES_LINE = re.compile(r"NOTES (\S+) (P[012]-\d) (\d+)$")
 # A refuted spec without a certain counterexample (lean/KV/Check.lean `Report.render`).
-UNDECIDED_LINE = re.compile(r"UNDECIDED (\S+) (P[01]-\d)$")
+UNDECIDED_LINE = re.compile(r"UNDECIDED (\S+) (P[012]-\d)$")
 # An input whose evaluation stopped, with the error's kind (lean/KV/Eval.lean `ErrKind`).
 EVAL_ERROR_LINE = re.compile(
     r"evaluation error \((kernel error|model limit|unexpected)\): (.*)$"
@@ -658,7 +670,7 @@ EVAL_CONSEQUENCE = re.compile(
 MORE = re.compile(r"\.\.\. (\d+) more$")
 # The theorem `#lkv_check` proved for a spec (lean/KV/Command.lean): `KV.Holds` (PASS) or its
 # negation (FAIL), from the input's one evaluation.
-THEOREM_LINE = re.compile(r"^THEOREM (\S+) (P[01]-\d) (PASS|FAIL)$", re.M)
+THEOREM_LINE = re.compile(r"^THEOREM (\S+) (P[012]-\d) (PASS|FAIL)$", re.M)
 # kir.md change 38: the ticket certificate `#lkv_schedules` proved (`KV.TicketsCertified`, its
 # runs) or could not prove (why) for an input of a KIR with representative claims.
 SCHEDULES_LINE = re.compile(
@@ -732,9 +744,10 @@ def parse_report(text, names):
 
 def theorem_verdicts(text, names, labels, status):
     """(input, label) -> PASS | FAIL: the theorem Lean proved for the spec. `#lkv_check` output
-    (THEOREM lines): `KV.Holds` or its negation for every spec of every input, no Lean error,
-    exit status 0. The --legacy-theorems form (no THEOREM line): FAIL iff the spec's
-    native_decide theorem is refuted, no other Lean error, exit status 1 iff one is."""
+    (THEOREM lines): `KV.Holds` or its negation for every spec of every input (`labels`: input
+    -> its specs), no Lean error, exit status 0. The --legacy-theorems form (no THEOREM line):
+    FAIL iff the spec's native_decide theorem is refuted, no other Lean error, exit status 1
+    iff one is."""
     errors = len(re.findall(r"^\S+:\d+:\d+: error", text, re.M))
     proved = THEOREM_LINE.findall(text)
     if proved:
@@ -743,7 +756,7 @@ def theorem_verdicts(text, names, labels, status):
         if status != 0:
             raise RuntimeError(f"Lean exited with status {status}")
         got = {(n, label): v for n, label, v in proved}
-        missing = [(n, lb) for n in names for lb in labels if (n, lb) not in got]
+        missing = [(n, lb) for n in names for lb in labels[n] if (n, lb) not in got]
         if missing:
             raise RuntimeError(
                 f"no theorem for {len(missing)} (input, spec) pair(s), e.g. {missing[0]}"
@@ -761,7 +774,7 @@ def theorem_verdicts(text, names, labels, status):
     return {
         (n, lb): "FAIL" if (n, lb) in refuted else "PASS"
         for n in names
-        for lb in labels
+        for lb in labels[n]
     }
 
 
@@ -776,7 +789,7 @@ def parse_lean(text, k, status):
     report does not list and on an `UNDECIDED` proved theorem."""
     names = [i["name"] for i in k["case"]["inputs"]]
     inputs = parse_report(text, names)
-    labels = kir.labels(k)
+    labels = {n: kir.labels(k, n) for n in names}
     theorems = theorem_verdicts(text, names, labels, status)
     sched = {
         n: (bool(runs), runs or why) for n, runs, why in SCHEDULES_LINE.findall(text)
@@ -785,7 +798,7 @@ def parse_lean(text, k, status):
         n: (bool(runs), runs or why) for n, runs, why in CURSORS_LINE.findall(text)
     }
     for n, inp in inputs.items():
-        for label in labels:
+        for label in labels[n]:
             s = inp["specs"].setdefault(label, new_spec())
             theorem = theorems[(n, label)]
             # The theorem is the verdict; the #eval report must agree with it.
@@ -1063,6 +1076,12 @@ def check_kir(
         **(
             {"frontend_notes": k["notes"]} if k.get("notes") else {}
         ),  # kir.md change 27
+        # kir.md change 51: P2-3 is decided on the PTX translation only
+        **(
+            {"determinism": True, "p2_not_checked": ["P2-3"] * (k.get("ir") != "ptx")}
+            if k.get("determinism") is True
+            else {}
+        ),  # fmt: skip
     )
     if entry["p1"]:
         entry["p1_specs"] = kir.labels(k)
@@ -1301,7 +1320,13 @@ def p1_specs(x):
 def spec_labels(v):
     """The specs of a variant Lean checked or tried to: a P1 KIR's P1 specs, P0-6 for a
     P0-6 KIR, else the P0 columns (labels_p0)."""
-    return p1_specs(v) if v.get("p1") else LABELS_NB if v.get("nb") else labels_p0()
+    if v.get("p1"):
+        return p1_specs(v)
+    return (
+        LABELS_NB
+        if v.get("nb")
+        else [x for x in labels_p0() if x not in v.get("p2_not_checked", ())]
+    )
 
 
 def no_verdicts(report, labels):
@@ -1356,7 +1381,28 @@ def no_verdicts(report, labels):
                     "labels": part_labels or p1_specs(x),
                 }
             )
+    legacy = report.get("translation") == "legacy"
+    out = [x for u in out for x in _p2_split(u, legacy)]
     return [u for u in out if set(u["labels"]) & set(labels)]
+
+
+def _p2_split(u, legacy):
+    """A no-verdicts entry with its P2 specs per input (kir.md change 51): P2-2 for the inputs
+    of a group of CLC schedule inputs only (kir.sched_refs), P2-3 not on a legacy
+    translation."""
+    if "P2-1" not in u["labels"]:
+        return [u]
+    labels = [x for x in u["labels"] if not (legacy and x == "P2-3")]
+    groups = Counter(n.partition("@clc:")[0] for n in u["inputs"] if "@clc:" in n)
+    sched = [
+        n
+        for n in u["inputs"]
+        if groups.get(n.partition("@clc:")[0], 0) > 1 and "@clc:" in n
+    ]
+    other = [n for n in u["inputs"] if n not in sched]
+    return ([{**u, "inputs": sched, "labels": labels}] * bool(sched)
+            + [{**u, "inputs": other, "labels": [x for x in labels if x != "P2-2"]}]
+            * bool(other or not sched))  # fmt: skip
 
 
 def totals(variants, labels=None, no_verdicts=()):
@@ -1610,7 +1656,15 @@ def md_summary(report):
             f"| {label} {TITLES[label]} | {x['PASS']} | {x['FAIL']} | {x['ERROR']}{bad} "
             f"| {x['UNDECIDED']} | {x['with_notes']} |"
         )
+    if nc := p2_not_checked(report):
+        out += ["", f"P2-3 not checked on {nc} variant(s) of a legacy translation, which records "
+                    "no nondet facts (references/specs.md \"P2-3\"; `-` in the tables)."]  # fmt: skip
     return out
+
+
+def p2_not_checked(report):
+    """The checked P0 variants of a case with determinism whose KIR does not decide P2-3."""
+    return sum("P2-3" in v.get("p2_not_checked", ()) for v in report["variants"])
 
 
 def md_per_input(variants, no_verdicts=(), labels=None, intro=True):
@@ -2298,6 +2352,10 @@ def markdown(report):
 
 def write_report(report, out):
     GLOBAL_ON[:] = [True] if any(v.get("global") for v in report["variants"]) else []
+    det = report.get("determinism") or any(
+        v.get("determinism") for v in report["variants"]
+    )
+    P2_ON[:] = [True] if det else []
     report["variants_p1"] = [v for v in report["variants"] if v.get("p1")]
     report["variants_nb"] = [v for v in report["variants"] if v.get("nb")]
     report["variants"] = [
@@ -2329,6 +2387,11 @@ def write_report(report, out):
             f"({t[label]['with_notes']} with notes)"
             for label in labels_p0(nb=True)
         )
+        + (
+            f"; P2-3 not checked on {p2_not_checked(report)} legacy variant(s)"
+            if p2_not_checked(report)
+            else ""
+        )  # fmt: skip
     )
     for label in LABELS_P1:
         if not report["variants_p1"] and not report["p1_not_checked"]:
@@ -2393,6 +2456,7 @@ def cmd_run(args):
         "frontend_failures": [],
         "variants": [],
         "p1_strict": args.p1_strict,
+        "determinism": case.get("determinism") is True,
     }
     try:
         kirs, report["frontend_failures"], report["host_rejected"] = run_frontend(

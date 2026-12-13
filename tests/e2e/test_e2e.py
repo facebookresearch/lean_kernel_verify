@@ -1383,6 +1383,33 @@ class Unit(unittest.TestCase):
             md.split("## UNDECIDED")[1],
         )
 
+    def test_p2_counts_the_variants_without_verdicts(self):
+        # kir.md change 51: in a case with `determinism`, a P0 variant without verdicts counts
+        # for the P2 specs too: P2-2 on the inputs of a group of CLC schedule inputs only,
+        # P2-3 not on a legacy translation (it records no nondet facts).
+        refused = {"variant": "k__3", "kernel": "k", "kind": "gap", "error": "refused",
+                   "inputs": ["a@clc:none", "a@clc:greedy", "b"]}  # fmt: skip
+        report = {"case": "unit", "host_rejected": [], "frontend_failures": [refused],
+                  "variants": [], "determinism": True, "translation": "ptx"}  # fmt: skip
+        self.addCleanup(lkv_py.P2_ON.clear)
+        lkv_py.P2_ON[:] = [True]
+        p0 = lkv_py.LABELS
+        self.assertEqual(
+            [(u["inputs"], u["labels"]) for u in lkv_py.no_verdicts(report, lkv_py.LABELS_P2)],
+            [(["a@clc:none", "a@clc:greedy"], p0 + ["P2-1", "P2-2", "P2-3"]),
+             (["b"], p0 + ["P2-1", "P2-3"])],
+        )  # fmt: skip
+        report["translation"] = "legacy"
+        self.assertEqual(
+            [u["labels"][-1] for u in lkv_py.no_verdicts(report, lkv_py.LABELS_P2)],
+            ["P2-2", "P2-1"],
+        )
+        t = lkv_py.totals(
+            [], lkv_py.labels_p0(), lkv_py.no_verdicts(report, lkv_py.LABELS)
+        )
+        self.assertEqual((t["P2-1"]["UNDECIDED"], t["P2-2"]["UNDECIDED"], t["P2-3"]["UNDECIDED"]),
+                         (3, 2, 0))  # fmt: skip
+
     def test_p1_verdicts_are_reported_apart_and_keep_the_exit_status(self):
         text = (
             "== k / input a\ngrid (1,1,1): 1 CTA(s) x 2 role(s), 9 events; P1: 3 TMEM accesses\n"

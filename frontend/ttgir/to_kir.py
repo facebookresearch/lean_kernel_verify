@@ -1641,6 +1641,7 @@ def build_ptx(
                             for n, a in snap0.items() if a["kind"] == "tensor"}, blocks=_desc_blocks(launches),
                    work={"fields": list(work), "mode": "gate", "per": per, "sites": sites},
                    data_pred_ok=_unchecked_everywhere(case, launches),
+                   det=case.get("determinism") is True and not p1,  # kir.md change 51
                    **_gsync_policy(case))  # fmt: skip
     results = None
     if p1:
@@ -1711,6 +1712,8 @@ def build_ptx(
     if geometry is not None:
         doc["case"]["name"] += geometry_suffix(geometry)
     doc |= T.p1_top(facts) if p1 else T.p0_top(facts)
+    # `determinism`: a P0 KIR only (kir.md change 51)
+    doc = {f: v for f, v in doc.items() if not (p1 and f == "determinism")}
     if facts.representative:  # kir.md change 18
         doc["representative"] = list(facts.representative)
     doc |= T.notes_top(facts)
@@ -2587,6 +2590,8 @@ def _document(dump: dict, key: str, case: dict, ir: str, target: str, params: li
             "inputs": inputs,
             **({"elision_flags": elision} if elision else {}),
         },
+        # the P2 determinism specs (references/kir.md change 51; a P0 KIR only)
+        **({"determinism": True} if case.get("determinism") else {}),
     }
 
 

@@ -1251,6 +1251,28 @@ Coordinates, footprints, transaction bytes, issuing threads, sub-byte formats:
   initialized with one count from the ring's first one on at stride M (of one source line
   where M is 8).
 
+## Determinism facts (P2)
+
+Under policy `det` (the P0 translation of a case with `determinism`; both to_kir set it)
+the translation records, on the write events (`kir.md` change 51, `specs.md` "P2"): a
+reduction's `red` (`ops.red_op`: the op and type of an `atom`, `red` or bulk reduce opcode;
+a TMA reduce's type from its descriptor, `tma.Desc.dtype`: Triton's `host_dtype`, the host
+CUtensorMapDataType, or the decoded CUtensorMap dtype; without one, the op alone), and a
+store's `nondet` / `nondet_maybe` from the nondet pass (`nondet.py`): a forward dataflow
+over the function's CFG, run once per variant before the roles, that follows values
+derived from an `atom`'s result, a timer (`ops.TIMERS`, shared with the barrier pass),
+%smid, %gridid, %pm0..%pm7 (and `_64`), and with CLC %ctaid (on every path only), to the
+value operands of global `st`, `red` and `atom` instructions, with "on every path" (must:
+intersection at joins; a `selp` only if both arms or its condition are; a value computed
+under guard g is must for instructions under the same g) against "on some path" (may),
+through registers and the shared-memory cells (symbol, constant offset) of `st.shared` /
+`ld.shared` whose address it resolves (a write it does not resolve drops every cell's
+must). A bulk write (TMA or bulk store or reduce) issued by one thread names it (`issuer`,
+`Translator.issuer_expr`), and `cp.async.bulk.commit_group` / `wait_group{.read}` become the
+role's `bulk_commit` / `bulk_wait` events when every thread of the role runs them; otherwise
+the role's issuers and group events are dropped (`translate._strip_issuers`). Without the
+policy neither the pass nor the fields run, so the KIR is unchanged.
+
 ## Work anchors
 
 A case's `work` names, per work field, where its value comes from

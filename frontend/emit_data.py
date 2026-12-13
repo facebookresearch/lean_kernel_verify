@@ -17,6 +17,8 @@ declaration order, an absent KIR field given the value emit_lean.py's Lean terms
 a KIR that frontend/kir.py validated.
 """
 
+import kir  # (frontend/, on the path as for emit_lean.py)
+
 BIN_OPS = ["add", "sub", "mul", "sdiv", "udiv", "srem", "urem", "shl", "ashr", "lshr",
            "and", "or", "xor", "smin", "smax", "umin", "umax"]  # fmt: skip
 CMP_OPS = ["eq", "ne", "slt", "sle", "sgt", "sge", "ult", "ule", "ugt", "uge"]
@@ -53,11 +55,13 @@ EVENTS = {
     "tma_load": [("desc", "str"), ("coords", "exprs"), ("bar", "str"), ("idx", "expr"),
                  ("cta_mask", "oexpr"), ("leader", "bool", False)],
     "complete_tx": [("bar", "str"), ("idx", "expr"), ("bytes", "expr"), ("cta", "oexpr")],
-    "tma_store": [("desc", "str"), ("coords", "exprs")],
-    "tma_reduce": [("desc", "str"), ("coords", "exprs")],
+    "tma_store": [("desc", "str"), ("coords", "exprs"), ("issuer", "oexpr")],
+    "tma_reduce": [("desc", "str"), ("coords", "exprs"), ("red", "ostr"), ("issuer", "oexpr")],
     "gload": [("tensor", "str"), ("offsets", "texpr"), ("mask", "otexpr")],
-    "gstore": [("tensor", "str"), ("offsets", "texpr"), ("mask", "otexpr")],
-    "gatomic": [("tensor", "str"), ("offsets", "texpr"), ("mask", "otexpr")],
+    "gstore": [("tensor", "str"), ("offsets", "texpr"), ("mask", "otexpr"), ("nondet", "nondet"),
+               ("issuer", "oexpr")],
+    "gatomic": [("tensor", "str"), ("offsets", "texpr"), ("mask", "otexpr"), ("red", "ostr"),
+                ("nondet", "nondet"), ("issuer", "oexpr")],
     "work": [("fields", "fields")],
     "tmem": [("inst", "inst"), ("warp", "expr"), ("rects", "rects"), ("cta_mask", "oexpr"),
              ("site", "str", ""), ("maybe", "maybe")],
@@ -68,7 +72,7 @@ EVENTS = {
     "bulk_store": [("kind", "bulk"), ("warp", "expr"), ("lane", "oexpr"), ("sym", "str"),
                    ("src", "expr"), ("bytes", "nat"), ("tmap", "tmap"), ("misses", "runs")],
     "bulk_commit": [],
-    "bulk_wait": [("n", "nat")],
+    "bulk_wait": [("n", "nat"), ("read", "bool")],
     "smem_write": [("sym", "str"), ("offsets", "texpr"), ("bytes", "nat"), ("warp", "expr"),
                    ("lane", "oexpr"), ("sync", "bool", False), ("async", "bool", False),
                    ("cta", "oexpr"), ("bar", "slot"), ("proxy", "aproxy"), ("misses", "runs")],
@@ -97,7 +101,7 @@ EVENTS = {
     "ctr_wait": [("ctr", "str"), ("cmp", "ctrcmp"), ("bound", "expr")],
     # KIR change 48: a gstore with `part` (KV.Event.gstore_part)
     "gstore_part": [("tensor", "str"), ("offsets", "texpr"), ("mask", "otexpr"),
-                    ("part", "nat")],
+                    ("part", "nat"), ("nondet", "nondet")],
 }  # fmt: skip
 EVENT_TAGS = _index(EVENTS)  # Load.lean's `event` tags
 CTR_CMPS = _index(["sle", "slt", "ule", "ult"])  # KV.CtrCmp
@@ -304,6 +308,19 @@ def _compound(d: Data, kind: str, s: dict, key: str):
             lambda x: (d.string(x[0]), d.nat(x[1])),
         )
     else:
+        _det(d, kind, s, key)
+
+
+def _det(d: Data, kind: str, s: dict, key: str):
+    """The P2 fields of `EVENTS` (KIR change 51)."""
+    if kind == "ostr":  # Option String: a reduction's `red` (KIR change 51)
+        d.opt(s.get(key), d.string)
+    elif kind == "nondet":  # Option (origin, on every path) (KIR change 51)
+        d.opt(
+            s.get(key),
+            lambda o: (d.string(o), d.put(_b(not s.get("nondet_maybe", False)))),
+        )
+    else:
         raise AssertionError(kind)
 
 
@@ -424,6 +441,7 @@ def kernel_data(k, tix=None) -> str:
         d.put(_b(t.get("sync_free") is True)),
     ))  # fmt: skip
     d.string(why if info is None else "")
+    d.put(_b(k.get("determinism") is True))  # change 51
     return d.text("K")
 
 
@@ -437,8 +455,14 @@ def _intended(d: Data, v):
 
 def input_data(k, inp) -> str:
     """The data file of case input `inp` of KIR `k` (KV.Input: `KV.Load.inputP`), with the
-    case's `elision_flags`."""
+    case's `elision_flags` and, for a CLC schedule input, its reference schedule input
+    inline (change 51, `schedRef`)."""
     d = Data()
+    _input(d, k, inp)
+    return d.text("I")
+
+
+def _input(d: Data, k, inp):
     d.string(inp["name"])
     d.seq(list(inp["params"].items()), lambda kv: (d.string(kv[0]), d.nat(kv[1])))
     d.opt(inp["grid"] if "grid" in inp else None, lambda g: d.seq(g, d.nat))
@@ -463,4 +487,6 @@ def input_data(k, inp) -> str:
           lambda kv: (d.string(kv[0]), d.string(kv[1]["of"]), d.nat(kv[1]["offset"])))  # change 31  # fmt: skip
     d.seq(sorted(x for x, v in inp.get("views", {}).items() if v.get("unchecked")),
           d.string)  # change 31: the views named `unchecked`  # fmt: skip
-    return d.text("I")
+    ref = kir.sched_refs(k).get(inp["name"])  # change 51
+    by_name = {i["name"]: i for i in k["case"]["inputs"]}
+    d.opt(by_name.get(ref), lambda r: _input(d, k, r))

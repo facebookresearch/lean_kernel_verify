@@ -424,7 +424,7 @@ def accessesOf (croles : Array RoleTrace) (nr : Nat) : Array Store × Array Writ
         stores := stores.push { role := r, pos, who, cta := rank, kind, sym, lo, hi, tmap, loc := e.loc,
                                 done := rt.events.size, meets := metRuns lo hi misses }
       | .bulkCommit => commits := commits + 1
-      | .bulkWait n =>
+      | .bulkWait n _ =>
         -- the groups of all but the n most recent commits are complete
         let keep := pending.filter fun (_, c) => (commits : Int) - c < n + 1
         for (i, c) in pending do

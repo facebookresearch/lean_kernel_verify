@@ -139,11 +139,12 @@ def event : Event → Event
   | .tma_load desc coords bar idx mask leader loc =>
     .tma_load (str desc) (exprs coords) (str bar) (expr idx) (optExpr mask) leader (str loc)
   | .complete_tx bar idx bytes cta loc => .complete_tx (str bar) (expr idx) (expr bytes) (optExpr cta) (str loc)
-  | .tma_store desc coords loc => .tma_store (str desc) (exprs coords) (str loc)
-  | .tma_reduce desc coords loc => .tma_reduce (str desc) (exprs coords) (str loc)
+  | .tma_store desc coords issuer loc => .tma_store (str desc) (exprs coords) issuer (str loc)
+  | .tma_reduce desc coords red issuer loc => .tma_reduce (str desc) (exprs coords) red issuer (str loc)
   | .gload t offs mask loc => .gload (str t) (texpr offs) (optTExpr mask) (str loc)
-  | .gstore t offs mask loc => .gstore (str t) (texpr offs) (optTExpr mask) (str loc)
-  | .gatomic t offs mask loc => .gatomic (str t) (texpr offs) (optTExpr mask) (str loc)
+  | .gstore t offs mask nondet issuer loc => .gstore (str t) (texpr offs) (optTExpr mask) nondet issuer (str loc)
+  | .gatomic t offs mask red nondet issuer loc =>
+    .gatomic (str t) (texpr offs) (optTExpr mask) red nondet issuer (str loc)
   | .work fields loc => .work (fields.map fun (n, e) => (str n, expr e)) (str loc)
   | .tmem inst warp rects mask site maybe loc =>
     .tmem inst (expr warp) (rects.map rect) (optExpr mask) (str site) maybe (str loc)
@@ -155,7 +156,7 @@ def event : Event → Event
     .bulk_store kind (expr warp) (optExpr lane) (str sym) (expr src) bytes
       (tmap.map fun (b, a) => (str b, expr a)) (misses.map byteRun) (str loc)
   | .bulk_commit loc => .bulk_commit (str loc)
-  | .bulk_wait n loc => .bulk_wait n (str loc)
+  | .bulk_wait n read loc => .bulk_wait n read (str loc)
   | .smem_write sym offs bytes warp lane sync async cta slot aproxy misses loc =>
     .smem_write (str sym) (texpr offs) bytes (expr warp) (optExpr lane) sync async (optExpr cta)
       (slot.map fun (b, i, d) => (str b, expr i, d)) aproxy (misses.map byteRun) (str loc)
@@ -178,7 +179,8 @@ def event : Event → Event
   | .ctr_init ctr loc => .ctr_init (str ctr) (str loc)
   | .ctr_add ctr n cta loc => .ctr_add (str ctr) (expr n) (optExpr cta) (str loc)
   | .ctr_wait ctr cmp bound loc => .ctr_wait (str ctr) cmp (expr bound) (str loc)
-  | .gstore_part t offs mask part loc => .gstore_part (str t) (texpr offs) (optTExpr mask) part (str loc)
+  | .gstore_part t offs mask part nondet loc =>
+    .gstore_part (str t) (texpr offs) (optTExpr mask) part nondet (str loc)
 
 theorem event_eq (e : Event) : event e = e := by
   cases e <;> simp [event, str_eq, expr_eq, exprs_eq, optExpr_eq, texpr_eq, optTExpr_eq, rect_id, byteRun_id]
