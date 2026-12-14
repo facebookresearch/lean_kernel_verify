@@ -10,11 +10,11 @@ import unittest
 from ...frontend.rawptx import assemble, host
 
 
-def _comprehension(tables):
+def _comprehension(tables: list[object]) -> list[object]:
     return [t for t in tables]
 
 
-def _loop(xs):
+def _loop(xs: list[int]) -> int:
     out = 0
     for t in xs:
         out += t
@@ -22,12 +22,12 @@ def _loop(xs):
 
 
 class Naming(unittest.TestCase):
-    def test_loop_and_comprehension_targets(self):
+    def test_loop_and_comprehension_targets(self) -> None:
         self.assertIn("t", host._loop_vars(_comprehension.__code__))
         self.assertIn("t", host._loop_vars(_loop.__code__))
         self.assertNotIn("out", host._loop_vars(_loop.__code__))
 
-    def test_bindings_rank_loop_variables_last(self):
+    def test_bindings_rank_loop_variables_last(self) -> None:
         t = object()
         # `for t in (scr, wscr, plan)`: wscr itself, before the loop variable t
         names = host._bindings(
@@ -54,7 +54,7 @@ def _tensor(storage: int, **kw) -> dict:
 
 
 class LaunchRewrites(unittest.TestCase):
-    def test_names_unified_by_position(self):
+    def test_names_unified_by_position(self) -> None:
         # the second launch passes other tensors, which its host variables name otherwise
         first = _launch(["beta", "cu"], {"beta": _tensor(0), "cu": _tensor(64)})
         second = _launch(["beta_u", "cu"], {"beta_u": _tensor(128), "cu": _tensor(64)})
@@ -67,14 +67,14 @@ class LaunchRewrites(unittest.TestCase):
         self.assertEqual(la["stale"]["beta"], [{"launch": 0}])
         self.assertEqual(second["launch"]["params"][0]["name"], "beta_u")  # a copy
 
-    def test_name_of_another_tensor_is_kept(self):
+    def test_name_of_another_tensor_is_kept(self) -> None:
         first = _launch(["x", "y"], {"x": _tensor(0), "y": _tensor(64)})
         second = _launch(["y", "x"], {"x": _tensor(0), "y": _tensor(64)})
         out = assemble.unify_names([({"name": "a"}, first), ({"name": "b"}, second)])
         names = [p["resolved"]["tensor"] for p in out[1][1]["launch"]["params"]]
         self.assertEqual(names, ["y", "x"])  # param_table leaves both unnamed
 
-    def test_recorded_view_is_its_own_allocation(self):
+    def test_recorded_view_is_its_own_allocation(self) -> None:
         view = _tensor(0, storage_offset=3, data_ptr=12, values=[1, 2, 3, 4])
         plain = _tensor(64, values=[5, 6, 7, 8])
         floats = _tensor(128, storage_offset=2, data_ptr=136)  # no recorded contents

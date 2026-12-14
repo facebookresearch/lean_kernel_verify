@@ -9,6 +9,7 @@ import json
 import shutil
 import tempfile
 import unittest
+from collections.abc import Iterable
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -20,7 +21,9 @@ def _tensor(storage: int) -> dict:
             "strides": [1], "storage_offset": 0, "elem_bytes": 4, "data_ptr": storage}  # fmt: skip
 
 
-def _launch(spec: str, index: int, names: list, scratch: str = "", stale=None) -> dict:
+def _launch(
+    spec: str, index: int, names: list, scratch: str = "", stale: dict | None = None
+) -> dict:
     params = [{"i": k, "kind": "ptr", "name": n, "resolved": {"tensor": n, "elem_off": 0}}
               for k, n in enumerate(names)]  # fmt: skip
     if scratch:
@@ -60,7 +63,13 @@ class RefineStale(unittest.TestCase):
             (self.root / name / "dump.json").write_text(json.dumps(dump))
         self.kir(["o"])
 
-    def kir(self, outputs: list, kind: str = "global", more=(), roles=()) -> None:
+    def kir(
+        self,
+        outputs: list,
+        kind: str = "global",
+        more: Iterable[tuple[str, str]] = (),
+        roles: Iterable[dict] = (),
+    ) -> None:
         tensors = [{"name": n, "kind": kind, "role": "output"} for n in outputs]
         tensors.append({"name": "m", "kind": "global", "role": "input"})
         tensors += [{"name": n, "kind": "global", "role": r} for n, r in more]
