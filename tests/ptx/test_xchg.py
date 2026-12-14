@@ -100,13 +100,13 @@ class Values(unittest.TestCase):
         self.assertEqual(kir_errors(f), [])
         self.assertEqual(sorted(flat(stores(f, **kw))), sorted(want))
 
-    def test_layout_conversion(self):
+    def test_layout_conversion(self) -> None:
         f = go(LOAD + CONVERT.format(barrier="    bar.sync 0;") + SCATTER)
         self.check(f, [META[(t + 1) % 64] for t in range(64)])
         f = go(LOAD + CONVERT.format(barrier="    barrier.sync 2, 64;") + SCATTER)
         self.check(f, [META[(t + 1) % 64] for t in range(64)])
 
-    def test_broadcast_of_a_byte(self):
+    def test_broadcast_of_a_byte(self) -> None:
         body = (
             """
     ld.global.b32 %r2, [%rd2];
@@ -133,7 +133,7 @@ $DONE:
         self.assertEqual(flat(stores(f, meta=[3])), [5] * 64)
         self.assertEqual(stores(f, meta=[4]), [])
 
-    def test_cross_warp_reduction(self):
+    def test_cross_warp_reduction(self) -> None:
         body = (
             LOAD
             + """
@@ -161,7 +161,7 @@ $DONE:
         f = go(body)
         self.check(f, [sum(META)] * 64)
 
-    def test_reduction_in_one_warp(self):
+    def test_reduction_in_one_warp(self) -> None:
         # lanes 0 and 1 hold the partials (lane tables: a lane's value that reads the
         # register's undefined lanes is undefined, never bound), thread 0 the total
         body = (
@@ -185,7 +185,7 @@ $DONE:
         )
         self.check(go(body, threads=32), [META[0] + META[1]] * 32)
 
-    def test_cross_warp_reduction_in_a_loop(self):
+    def test_cross_warp_reduction_in_a_loop(self) -> None:
         # the partials' register, set on two threads only, is carried by the loop
         body = (
             LOAD
@@ -225,7 +225,7 @@ $L:
         f = go(body)
         self.check(f, [sum(META)] * 64 + [sum(META) + 64] * 64)
 
-    def test_one_value_in_two_orders(self):
+    def test_one_value_in_two_orders(self) -> None:
         # threads 0 and 1 both store meta[0] + meta[1], as a + b and as b + a
         body = (
             """
@@ -244,7 +244,7 @@ $L:
         )
         self.check(go(body), [META[0] + META[1]] * 64)
 
-    def test_same_store_in_both_arms(self):
+    def test_same_store_in_both_arms(self) -> None:
         body = (
             LOAD
             + """
@@ -266,7 +266,7 @@ $J:
         f = go(body, scalars=("n",))
         self.check(f, [META[(t + 1) % 64] for t in range(64)])
 
-    def test_exchange_in_each_trip(self):
+    def test_exchange_in_each_trip(self) -> None:
         body = (
             LOAD
             + """
@@ -294,7 +294,7 @@ $L:
         want += [META[(t + 1) % 64] + 1 for t in range(64)]
         self.assertEqual(sorted(flat(stores(f))), sorted(want))
 
-    def test_vector_store_and_wider_load(self):
+    def test_vector_store_and_wider_load(self) -> None:
         # each thread stores meta[tid] and 2 * meta[tid] as a v2; tid reads back the v4 of
         # the 16 bytes starting at its own pair (an even thread: its pair and the next)
         body = (
@@ -314,7 +314,7 @@ $L:
         )
         self.check(go(body), [2 * META[(t & 62) + 1] for t in range(64)])
 
-    def test_elements_of_other_widths(self):
+    def test_elements_of_other_widths(self) -> None:
         # halves stored as a v2.b16 read back as one b32; a b32 read back as its halves
         body = (
             LOAD
@@ -394,7 +394,7 @@ def matrix(num="x1", dst="{%r9}", off="", pred=""):
 class Matrices(unittest.TestCase):
     # ldmatrix reads of exchanged words (xchg.load_matrix): lane l of each warp receives
     # word l % 4 of the row lane 8 j + l / 4 addresses, for each matrix j
-    def test_rows_of_other_lanes(self):
+    def test_rows_of_other_lanes(self) -> None:
         meta = [(5 * n + 3) % 128 for n in range(128)]
         f = go(LOAD + matrix() + SCATTER, threads=128)
         self.assertEqual(f.refusals, [])
@@ -402,7 +402,7 @@ class Matrices(unittest.TestCase):
         got = sorted(flat(stores(f, meta=meta)))
         self.assertEqual(got, sorted(meta[matrix_word(t, 0)] for t in range(128)))
 
-    def test_two_and_four_matrices(self):
+    def test_two_and_four_matrices(self) -> None:
         meta = [(5 * n + 3) % 128 for n in range(128)]
         for num, regs in (("x2", 2), ("x4", 4)):
             dst = "{" + ", ".join(f"%r{40 + j}" for j in range(regs)) + "}"
@@ -414,7 +414,7 @@ class Matrices(unittest.TestCase):
             want = sorted(meta[matrix_word(t, regs - 1)] for t in range(128))
             self.assertEqual(got, want, num)
 
-    def test_refusals(self):
+    def test_refusals(self) -> None:
         # transposed (no exchange read in the kernel: no retry), some lanes of a warp only,
         # a row address off 16 bytes, a write of a read word by another thread before a
         # barrier: data, as before
@@ -442,13 +442,13 @@ class Refusals(unittest.TestCase):
         self.assertIn(why, msg)
         return msg
 
-    def test_no_barrier(self):
+    def test_no_barrier(self) -> None:
         self.refused(LOAD + CONVERT.format(barrier="") + SCATTER)
 
-    def test_barrier_of_fewer_threads(self):
+    def test_barrier_of_fewer_threads(self) -> None:
         self.refused(LOAD + CONVERT.format(barrier="    bar.sync 1, 32;") + SCATTER)
 
-    def test_strong_load(self):
+    def test_strong_load(self) -> None:
         # a volatile load of the exchanged element is data (a weak one beside it makes the
         # retry run)
         convert = CONVERT.format(barrier="    bar.sync 0;").replace(
@@ -459,12 +459,12 @@ class Refusals(unittest.TestCase):
         weak = convert.replace("ld.volatile.shared.b32", "ld.shared.b32")
         self.assertEqual(go(LOAD + weak + SCATTER).refusals, [])
 
-    def test_barrier_id_no_constant(self):
+    def test_barrier_id_no_constant(self) -> None:
         # (the id a parameter: which barrier it is, and who else uses it, is not known)
         barrier = "    ld.param.b32 %r20, [k_param_2];\n    bar.sync %r20;"
         self.refused(LOAD + CONVERT.format(barrier=barrier) + SCATTER)
 
-    def test_barrier_of_one_warp(self):
+    def test_barrier_of_one_warp(self) -> None:
         # (a condition uniform in each warp: bar.sync is .aligned)
         barrier = """
     setp.lt.u32 %p7, %r1, 32;
@@ -473,12 +473,12 @@ class Refusals(unittest.TestCase):
 $C:"""
         self.refused(LOAD + CONVERT.format(barrier=barrier) + SCATTER)
 
-    def test_write_after_read_race(self):
+    def test_write_after_read_race(self) -> None:
         body = (LOAD + CONVERT.format(barrier="    bar.sync 0;")
                 + "    st.shared.b32 [%r4], %r9;\n" + SCATTER)  # fmt: skip
         self.refused(body, "may race a read by another thread")
 
-    def test_stmatrix_rows(self):
+    def test_stmatrix_rows(self) -> None:
         # after the reads, one interval: a stmatrix writes the 16-byte rows its lanes 0-7
         # address (the other lanes' addresses, inside the exchanged bytes, are ignored);
         # rows over the exchanged bytes race the reads
@@ -501,7 +501,7 @@ $C:"""
         )
         self.refused(body(0), "may race a read by another thread")
 
-    def test_race_with_the_previous_trip(self):
+    def test_race_with_the_previous_trip(self) -> None:
         # no barrier between a trip's read and the next trip's store
         body = (
             LOAD
@@ -522,7 +522,7 @@ $L:
         )
         self.refused(body, "a read of the previous trip")
 
-    def test_two_values_in_one_interval(self):
+    def test_two_values_in_one_interval(self) -> None:
         body = (
             """
     setp.lt.u32 %p2, %r1, 2;
@@ -534,7 +534,7 @@ $L:
         )
         self.refused(body)
 
-    def test_different_stores_in_the_arms(self):
+    def test_different_stores_in_the_arms(self) -> None:
         body = (
             LOAD
             + """
@@ -555,7 +555,7 @@ $J:
         )
         self.refused(body)
 
-    def test_store_before_the_loop(self):
+    def test_store_before_the_loop(self) -> None:
         body = (
             LOAD
             + CONVERT.split("{barrier}")[0]
@@ -577,7 +577,7 @@ $L:
         )
         self.refused(body)
 
-    def test_value_set_on_some_threads(self):
+    def test_value_set_on_some_threads(self) -> None:
         # threads 0 and 1 load the partials; every thread stores through the register
         body = (
             LOAD
@@ -592,7 +592,7 @@ $L:
         msg = self.refused(body)
         self.assertNotIn("Undefined", msg)
 
-    def test_asynchronous_write_of_the_bytes(self):
+    def test_asynchronous_write_of_the_bytes(self) -> None:
         # a cp.async of floating-point data (xchg.cp_async does not follow it): issued
         # before a barrier and never waited for, it is in flight at the store, which races
         # it (xchg._copy_in_flight: the byte unknown); in the stores' interval it makes the
@@ -610,7 +610,7 @@ $L:
         self.refused(cp + "    bar.sync 0;\n" + LOAD + convert + SCATTER)
         self.refused(LOAD + convert + cp + SCATTER, "may race a read by another thread")
 
-    def test_mbarrier_array_over_the_bytes(self):
+    def test_mbarrier_array_over_the_bytes(self) -> None:
         init = """
     setp.eq.s32 %p8, %r1, 0;
     @%p8 mbarrier.init.shared::cta.b64 [%r30+16], 1;
@@ -619,7 +619,7 @@ $L:
         self.refused(init + LOAD + CONVERT.format(barrier="    bar.sync 0;") + SCATTER,
                      "lies in an mbarrier array")  # fmt: skip
 
-    def test_race_on_a_read_without_a_value(self):
+    def test_race_on_a_read_without_a_value(self) -> None:
         # a byte no exchange gives a value (never written) read by every thread, then
         # written by thread 0 or 1 before a barrier: the read has no value a write could
         # make wrong, so it races nothing (thread 1's write follows other threads' reads);
@@ -638,7 +638,7 @@ $L:
                     sorted(META[(t + 1) % 64] for t in range(64)),
                 )
 
-    def test_writes_of_the_previous_trip(self):
+    def test_writes_of_the_previous_trip(self) -> None:
         # thread 0 writes a byte before a loop body's barrier, thread 1 after it: the next
         # trip's first write is not ordered with the previous trip's second, which matters
         # only where the body reads the byte with a value (thread 1 its own write: then the
@@ -709,7 +709,7 @@ def role_stores(f, meta0=100):
 
 
 class Trials(unittest.TestCase):
-    def test_writes_of_a_tried_branch(self):
+    def test_writes_of_a_tried_branch(self) -> None:
         # warp 1 alone writes smem + 64 under a branch on the warp whose arms set registers
         # only (one role): only those bytes are unknown, the broadcast is carried; a write
         # of the broadcast's bytes, or at an address of no known bytes, there is not
@@ -760,7 +760,7 @@ $END:
     def split(self, w0="", w1=""):
         return self.BRANCH.replace("<W0>", w0).replace("<W1>", w1)
 
-    def test_load_before_the_split(self):
+    def test_load_before_the_split(self) -> None:
         # the broadcast read before the warps split: warp 1's part replays the load
         body = BCAST.format(split="").replace(SCATTER, "") + self.split(
             w1=SCATTER.replace("    ret;\n", ""))  # fmt: skip
@@ -773,7 +773,7 @@ $END:
                               "    @%p6 st.shared.b32 [%r30+4], %r1;\n")  # fmt: skip
         self.assertIn("may race a read", cute(racing).refusals[0]["msg"])
 
-    def test_split_at_an_instruction(self):
+    def test_split_at_an_instruction(self) -> None:
         # the warps split at a store through a base each warp selects (no branch, mem.py
         # _pick_bases), after thread 0's store and before the barrier: each part takes the
         # element over at that instruction (Translator.step: split_point)
@@ -803,7 +803,7 @@ $S:
         self.assertEqual(got, {"warps0_0": list(range(100, 132)),
                                "warps1_1": list(range(132, 164))})  # fmt: skip
 
-    def test_values_of_bindings_taken_over(self):
+    def test_values_of_bindings_taken_over(self) -> None:
         # an element warp 0 wrote before the split holds a value the whole role bound (a
         # table entry of the first exchange: meta[t ^ 1]): warp 1's part takes it over with
         # the binding expanded (xchg._portable), not as the whole role's variable, which
@@ -829,7 +829,7 @@ $S:
         self.assertEqual(sorted(o for t in trace if t[0] == "gstore" for o in t[2] if o < 32 or o >= 64),
                          [meta[k] for k in range(32)])  # fmt: skip
 
-    def test_element_taken_over_at_the_split(self):
+    def test_element_taken_over_at_the_split(self) -> None:
         # the warps split after thread 0's store, before the barrier: warp 1's part takes
         # the element over (written by a thread outside it), and its barrier orders it
         read = """
@@ -859,7 +859,7 @@ $S:
                 else:
                     self.assertEqual(len(f.refusals), 1)
 
-    def test_nested_splits(self):
+    def test_nested_splits(self) -> None:
         # 4 warps split into warps 0-1 and 2-3, then warps 0-1 into 0 and 1, all after
         # thread 0's store and before the barrier: every part reads the broadcast
         body = (
@@ -896,7 +896,7 @@ $END:
 
 
 class Assumes(unittest.TestCase):
-    def test_write_without_static_bytes(self):
+    def test_write_without_static_bytes(self) -> None:
         # after the reads, one interval: a store at smem + 4n (n a parameter) may meet the
         # read bytes [0, 256): assumed to miss them (the role stops where it meets them)
         body = (LOAD + CONVERT.format(barrier="    bar.sync 0;") + """
@@ -916,7 +916,7 @@ class Assumes(unittest.TestCase):
             self.assertEqual(any(t[0] == "assume" and t[1].startswith(miss) for t in trace),
                              met, n)  # fmt: skip
 
-    def test_write_without_static_bytes_in_a_loop(self):
+    def test_write_without_static_bytes_in_a_loop(self) -> None:
         # the same store in each trip of a loop without a barrier, after the reads: the
         # next trip's store follows the previous trip's reads too, which its assume covers
         loop = """
@@ -1043,7 +1043,7 @@ def relays(f, ev):
 
 
 class Relays(unittest.TestCase):
-    def test_ticket_broadcast_across_the_split(self):
+    def test_ticket_broadcast_across_the_split(self) -> None:
         f = relay()
         self.assertEqual(f.refusals, [])
         self.assertEqual([(r["name"], r["warps"]) for r in f.roles][:2],
@@ -1065,7 +1065,7 @@ class Relays(unittest.TestCase):
         (r,) = relay(exchanges=False).refusals
         self.assertIn("reaches a branch condition", r["msg"])
 
-    def test_counted_arrivals(self):
+    def test_counted_arrivals(self) -> None:
         # warps 1-3 arrive once more before: their read takes the slot of instance 2,
         # which no part puts (Lean: an unwritten slot, a limit where read; the gsync
         # fixture `relay`, input `unwritten`)
@@ -1078,7 +1078,7 @@ class Relays(unittest.TestCase):
         )
         self.assertEqual(put, {"e": "const", "w": 32, "v": 1})
 
-    def test_relay_in_a_loop(self):
+    def test_relay_in_a_loop(self) -> None:
         # (a barrier ends each trip: the next trip's store follows this one's reads)
         body = ("    mov.u32 %r40, 0;\n$LOOP:\n" + ticket()
                 + "    barrier.sync 2, 128;\n    add.s32 %r40, %r40, 1;\n"
@@ -1090,7 +1090,7 @@ class Relays(unittest.TestCase):
         self.assertNotEqual(put["e"], "const")  # (the counter the loop carries)
         self.assertEqual(kir_errors(f), [])
 
-    def test_other_part_in_an_earlier_interval(self):
+    def test_other_part_in_an_earlier_interval(self) -> None:
         # thread 64 writes the byte, then a barrier of the role before thread 0's store: its
         # write precedes that store, so the putter's own read of it stays exact (_aligned)
         f = relay(early=W64D + "\n    barrier.sync 2, 128;")
@@ -1101,7 +1101,7 @@ class Relays(unittest.TestCase):
             "    ld.shared.u8", "    @!%p6 bra $NEXT;\n    ld.shared.u8")  # fmt: skip
         self.assertNotEqual(relay(guarded).refusals, [])
 
-    def test_putter_does_not_read_it(self):
+    def test_putter_does_not_read_it(self) -> None:
         f = relay(OTHERS.format(again=""))
         self.assertEqual(f.refusals, [])
         self.assertEqual(len(relays(f, "rget")["default_w1_3"]), 1)
@@ -1109,7 +1109,7 @@ class Relays(unittest.TestCase):
         f = relay(OTHERS.format(again="    @%p12 st.shared.b8 [%r30+64], %rs5;\n"))
         self.assertIn("a relay of it to another part of the role", f.refusals[0]["msg"])
 
-    def test_put_of_a_byte_written_in_the_interval_before(self):
+    def test_put_of_a_byte_written_in_the_interval_before(self) -> None:
         # thread 0 stores it a barrier earlier: no put at the barrier the reads follow (Lean:
         # the read of an unwritten slot, a limit where used)
         f = relay(before="    barrier.sync 2, 128;")
@@ -1117,7 +1117,7 @@ class Relays(unittest.TestCase):
         self.assertEqual(relays(f, "rput"), {})
         self.assertEqual(len(relays(f, "rget")["default_w1_3"]), 1)
 
-    def test_no_relay_within_a_role(self):
+    def test_no_relay_within_a_role(self) -> None:
         # a role not split by warps reads data a thread stored two barriers before: its own
         # exchanges give no value, and no relay does (the data refusal stays)
         body = (
@@ -1135,7 +1135,7 @@ class Relays(unittest.TestCase):
         self.assertIn("reaches a global address", r["msg"])
         self.assertNotIn("relays", r["msg"])
 
-    def test_clean(self):
+    def test_clean(self) -> None:
         # a barrier id that orders a part's threads, used by another part without ordering
         # its threads (under a condition, an arrive, a reduction): no relay, nothing aligned
         a, b = xchg.State(role=(0, 4)), xchg.State(role=(0, 4))
@@ -1152,7 +1152,7 @@ class Relays(unittest.TestCase):
         )  # (another role: _barrier_shared's)
         self.assertTrue(xchg._clean(a, states + [("partition0", other)]))
 
-    def test_unfollowed_write_after_a_put(self):
+    def test_unfollowed_write_after_a_put(self) -> None:
         # a write the exchanges did not follow (an _inert trial's) while a put is open: the
         # element may be overwritten in that barrier instance, so check refuses
         st = xchg.State(role=(0, 4), relay_open={("smem", 64, 65)})
@@ -1161,7 +1161,7 @@ class Relays(unittest.TestCase):
         with self.assertRaises(xchg.Unsupported):
             xchg._check_relays(None, [("default", st)], [], set())
 
-    def test_refusals(self):
+    def test_refusals(self) -> None:
         for why, parts in (
             ("the putter writes it again before its next barrier", {"after": "    @%p12 st.shared.b8 [%r30+64], %rs2;"}),
             ("the putter writes it again before the reads",
@@ -1189,7 +1189,7 @@ class Relays(unittest.TestCase):
 
 
 class Unfollowed(unittest.TestCase):
-    def test_write_at_its_fork_counts(self):
+    def test_write_at_its_fork_counts(self) -> None:
         # a write the exchanges did not follow (State.havoc), made at fork count 1: another
         # role's exchange made at fork count 1 may race it (check refuses); one ended before
         # fork barrier 1 or begun after fork barrier 2 is ordered with it by those barriers
@@ -1219,7 +1219,7 @@ class Unfollowed(unittest.TestCase):
 
 
 class Retry(unittest.TestCase):
-    def test_retry_only_without_the_key(self):
+    def test_retry_only_without_the_key(self) -> None:
         body = LOAD + CONVERT.format(barrier="    bar.sync 0;") + SCATTER
         self.assertEqual(go(body).refusals, [])
         (r,) = go(body, exchanges=False).refusals
@@ -1228,7 +1228,7 @@ class Retry(unittest.TestCase):
 
 
 class P0_6(unittest.TestCase):
-    def test_bytes_the_p0_translation_read(self):
+    def test_bytes_the_p0_translation_read(self) -> None:
         # the P0-6 pass reads through an exchange only bytes the P0 translation's
         # exchanges read for the same warps (where its check passed): xchg.check_used
         def state(who, used):
@@ -1251,7 +1251,7 @@ class P0_6(unittest.TestCase):
 
 
 class Canon(unittest.TestCase):
-    def test_same_up_to_operand_order(self):
+    def test_same_up_to_operand_order(self) -> None:
         a, b, c = (E.var(n, 32) for n in "abc")
         x = E.bin("add", E.bin("add", a, b), c)
         y = E.bin("add", c, E.bin("add", b, a))
