@@ -45,6 +45,7 @@ import sys
 import tempfile
 import textwrap
 import unittest
+from collections.abc import Container, Iterable, Iterator
 from pathlib import Path
 from types import ModuleType
 from unittest import mock
@@ -260,7 +261,7 @@ def case(root: Path, entry: str, kernel: str, n_inputs: int = 1, **extra) -> dic
     }
 
 
-def events(stmts):
+def events(stmts: Iterable[dict]) -> Iterator[dict]:
     for s in stmts:
         if s["op"] == "event":
             yield s
@@ -268,7 +269,7 @@ def events(stmts):
             yield from events(s.get(k, []))
 
 
-def locs(kir: dict, kinds=("gload", "gstore")) -> set:
+def locs(kir: dict, kinds: Container[str] = ("gload", "gstore")) -> set:
     return {
         e["loc"] for r in kir["roles"] for e in events(r["body"]) if e["ev"] in kinds
     }
@@ -276,14 +277,14 @@ def locs(kir: dict, kinds=("gload", "gstore")) -> set:
 
 class CompilesTest(unittest.TestCase):
     @classmethod
-    def setUpClass(cls):
+    def setUpClass(cls) -> None:
         cls.root = Path(tempfile.mkdtemp(prefix="lkv_compiles_src_"))
         cls.out = Path(tempfile.mkdtemp(prefix="lkv_compiles_out_"))
         (cls.root / f"{MODULE}.py").write_text(textwrap.dedent(KERNELS))
         cls.lines = (cls.root / f"{MODULE}.py").read_text().splitlines()
 
     @classmethod
-    def tearDownClass(cls):
+    def tearDownClass(cls) -> None:
         shutil.rmtree(cls.root)
         shutil.rmtree(cls.out)
 
@@ -299,7 +300,7 @@ class CompilesTest(unittest.TestCase):
         with mock.patch.dict(os.environ, {"LKV_FRONTEND": frontend}):
             return to_kir.translate(self.out / c["name"] / "dump.json", c)
 
-    def test_knobs_set_around_the_launch_are_the_compiles(self):
+    def test_knobs_set_around_the_launch_are_the_compiles(self) -> None:
         c = case(self.root, "run_meta_ws", "ws_probe", n_inputs=2)
         c["inputs"][0]["args"]["again"] = True
         c["inputs"][1]["args"]["knob"] = None
@@ -329,7 +330,7 @@ class CompilesTest(unittest.TestCase):
         ttgir = (self.out / c["name"] / d["specs"][plain]["ttgir"]).read_text()
         self.assertIn("ttg.use_meta_ws = false", ttgir)
 
-    def test_settings_that_compile_as_the_defaults_are_none(self):
+    def test_settings_that_compile_as_the_defaults_are_none(self) -> None:
         # knobs.nvidia.use_meta_ws = False writes TRITON_USE_META_WS=0: the knob reads as
         # its default and the kernel compiles as without it: the same key, no setting
         plain = self.dump(case(self.root, "run_meta_ws", "ws_probe"), knob=None)
@@ -363,7 +364,7 @@ class CompilesTest(unittest.TestCase):
         self.assertEqual(records["1"], {"env": {"DISABLE_MMA_V5": "1"}})
         self.assertNotEqual(ttgir["1"], ttgir[None])
 
-    def test_compile_stage_hook_at_the_launch_is_applied(self):
+    def test_compile_stage_hook_at_the_launch_is_applied(self) -> None:
         c = case(self.root, "run_hooked", "probe")
         d = dump.run(c, self.out / c["name"])
         (inp,) = d["inputs"]
@@ -404,7 +405,7 @@ class CompilesTest(unittest.TestCase):
             str(legacy[hooked]), r"replaced the \['ptx'\] stage.*TTGIR is not what runs"
         )
 
-    def test_warmup_under_a_hook_gives_its_launches_its_kernel(self):
+    def test_warmup_under_a_hook_gives_its_launches_its_kernel(self) -> None:
         c = case(self.root, "run_hooked", "probe")
         c["name"] += "_warmup"
         d = self.dump(c, warmup=True)
@@ -413,7 +414,7 @@ class CompilesTest(unittest.TestCase):
         ptx = (self.out / c["name"] / d["specs"][hooked]["ptx"]).read_text()
         self.assertIn("// lkv-hooked", ptx)
 
-    def test_settings_lkv_does_not_reproduce_refuse_every_variant(self):
+    def test_settings_lkv_does_not_reproduce_refuse_every_variant(self) -> None:
         for entry, args, why in (
             (
                 "run_hooked",
@@ -438,7 +439,7 @@ class CompilesTest(unittest.TestCase):
                     nb = to_kir.translate_nb(self.out / c["name"] / "dump.json", c)
                 self.assertIsInstance(nb[key], to_kir.KirError)
 
-    def test_generated_sources_are_sources(self):
+    def test_generated_sources_are_sources(self) -> None:
         c = case(self.root, "run_generated", "gen_copy", work={"block": "pid"})
         d = dump.run(c, self.out / c["name"])
         name = "<lkv-gen-copy-1>"
@@ -479,7 +480,7 @@ class CompilesTest(unittest.TestCase):
             (nb,) = to_kir.translate_nb(self.out / c["name"] / "dump.json", c).values()
         self.assertIsInstance(nb, dict)
 
-    def test_library_kernels_are_their_own_sources(self):
+    def test_library_kernels_are_their_own_sources(self) -> None:
         # The kernel and its helper of the same Triton subpackage (triton/tlx/) are library
         # sources; the language's helpers (tl.max, tl.sum: triton/language/) are none, the
         # instructions inlined from them located at their callers' lines.
@@ -529,7 +530,7 @@ class CompilesTest(unittest.TestCase):
             {loc.split(":")[0] for loc in locs(kir)}, {f"fbcode/{MODULE}.py"}
         )
 
-    def test_texts_that_are_not_the_compiled_ones_are_refused(self):
+    def test_texts_that_are_not_the_compiled_ones_are_refused(self) -> None:
         for entry, kernel, args, why in (
             ("run_generated", "gen_copy", {"stale": True},
              r"gen_copy comes from <lkv-gen-copy-1>, which is no file, and the text"),
@@ -547,7 +548,7 @@ class CompilesTest(unittest.TestCase):
                 self.assertIsInstance(err, to_kir.KirError)
                 self.assertEqual(err.kind, "gap")
 
-    def test_two_texts_under_one_file_name_are_two_sources(self):
+    def test_two_texts_under_one_file_name_are_two_sources(self) -> None:
         c = case(self.root, "run_generated", "gen_copy", n_inputs=2)
         c["name"] += "_two"
         c["inputs"][1]["args"]["variant"] = True
