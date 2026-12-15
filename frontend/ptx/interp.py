@@ -1395,11 +1395,19 @@ class Translator:
     def _switch_index(self, i, n: int, line: int) -> None:
         """The index of a brx.idx lowered to a compare chain (cfg.lower_switches; i is
         the first case's setp) must lie in [0, n): an index out of range is undefined in
-        PTX, and the chain would take the last target."""
+        PTX, and the chain would take the last target. An index of the warp (a dispatch
+        switch on the warp id, cfg.py) is bounded in each of the translator's warps."""
         v = self.operand(i, 1, 32)
         r = None if isinstance(v, Data) else E.interval(v)
         if r is not None and 0 <= r[0] and r[1] < n:
             return
+        if not isinstance(v, Data) and "%warp" in E.free_vars(v):
+            rs = [
+                E.interval(E.subst(v, {"%warp": E.const(w, 32)}, self.memo(("w", w))))
+                for w in range(self.w0, self.w0 + self.nw)
+            ]
+            if all(x is not None and 0 <= x[0] and x[1] < n for x in rs):
+                return
         if r is None and not isinstance(v, Data):
             # An index without static bounds (e.g.
             # program_id(0) of a grid the input sizes) is checked per input by a KIR assert:

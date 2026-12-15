@@ -720,10 +720,11 @@ def _translate(
     specs = [s for s in specs if has[s]]
     extern = {v.name for v in module.vars + fn.vars if v.space == "shared" and v.extern}
     p1 = tmem.P1(specs) if specs else None  # interp.Kernel.p1
+    # work anchors by instruction, before the rewrites below shift the indices (they keep
+    # the other instructions' objects)
+    work_sites = _sites(fn, (pol.get("work") or {}).get("sites", ()))
     switches = C.lower_switches(fn)
     regions = []
-    # work anchors by instruction (the rewrite below keeps the other instructions' objects)
-    work_sites = _sites(fn, (pol.get("work") or {}).get("sites", ()))
     if pol.get(
         "protocols"
     ):  # protocol regions cut out before the shape check (proto.py)

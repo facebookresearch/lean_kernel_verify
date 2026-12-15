@@ -128,7 +128,8 @@ reducible flow, every exit edge of a natural loop leaving to one block, exactly 
 8-bit `ld.shared`) or a switch (LLVM's jump table of a select chain or `switch`), which
 `cfg.lower_switches` rewrites into the compare chain `@(i == k) bra T_k` (the last target
 when no case matched); the interpreter requires the index to be provably in range (its
-interval; out of range is undefined in PTX), for a table of one target too, and a kernel
+interval, or in each warp of a role or warp split for an index of the warp id, as in a
+dispatch switch; out of range is undefined in PTX), for a table of one target too, and a kernel
 that already has a register or label named like the chain's (`%__sw<line>_<k>`,
 `$__sw<line>_<k>`) is refused. A natural loop whose exit edges leave to several blocks
 (a `break` on one condition and the loop's own test) is first rewritten into one leaving
@@ -353,18 +354,31 @@ integer test of `a == 0 && b == 0`, a CuTe scheduler's `cta_rank == 0 and lane =
   region is a KIR `if` on it (the code before, the header's first pass included, runs in
   either case), so on an input where the default takes the zero-round side no worker
   event runs; the P0-6 pass does the same (and refuses a decision that is data).
-  The direct dispatch of Triton's single-warp-specialize lowering
-  (`tlx.async_tasks(exclusive=True)`: one warp_specialize in the module, no state bytes,
-  no switch loop) is matched too: the entry as above; the worker side's first block with
+  The direct dispatch (no state bytes, no switch loop) is matched too. Triton emits it
+  for a module with one warp_specialize (`tlx.async_tasks(exclusive=True)`, the
+  single-warp-specialize lowering: every region ends in `ret` after the barrier that
+  follows its captures' loads) and, since upstream #12664, for any single warp_specialize
+  that dominates the return (the default and the workers meet at a join barrier after
+  their regions; the captures' barrier comes first only if there are captures). Items:
+  the entry as above; the worker side's first block with
   a fork barrier (outside every loop; `barrier.sync 1`, optional `setmaxnreg`, pure
   instructions) ends in the first link of a chain of branches whose conditions compare
-  wid with an immediate (any comparison and type; each later link pure, with the previous
-  one as its only predecessor); each
+  wid, or a value computed from it by `mov` and integer `add`, `sub`, `and`, `or`, `xor`,
+  `shl`, `shr` with immediates (LLVM's switch lowering: a warpgroup test `wid & -4`, a
+  range `wid - k`, a bit `1 << wid`, or a jump table on `wid - k` behind a range check,
+  which `cfg.lower_switches` makes such a chain), with an immediate (any comparison and type; each
+  later link pure but for the `setmaxnreg` of a register group, with the previous one as
+  its only predecessor); each
   worker warp follows the comparisons, evaluated at its warp id, to its partition's
   first block (warps that reach one block through different links are refused, unless it
-  only synchronizes: that padding block has a role per path). Every partition region has
-  one fork barrier on every path to `ret`, the default two, and the regions share no
-  block with the default, the dispatch or the code before it but the `ret` block. Roles:
+  only synchronizes: that padding block has a role per path, and per run of consecutive
+  warps, as when the empty regions of several padding partitions all branch to their
+  join). Every partition region has n - 1 fork barriers on every path to `ret`, the
+  default n = 2 or 3 (3: captures and a join), and the regions share no
+  block with the default, the dispatch or the code before it but the `ret` block. When
+  every worker warp runs one partition no test follows the worker side's fork barrier:
+  that partition is the worker side from its first fork barrier, n on every path to
+  `ret`. Roles:
   `default`, then `partition<k>` numbered by first warp, the partitions that do more
   than synchronize first, padding last (Triton gives larger partitions the lower warps,
   so k is the TTGIR partition index where the warp counts do not grow in TTGIR order).
@@ -1103,7 +1117,11 @@ without a fork barrier after its last mbarrier event (the direct dispatch's work
   descriptor (address 0) has extent 0 and no footprint; every TMA instruction through it
   is a KIR `assert false` (the hardware reads its extents as 2^32 at address 0).
 * **In-kernel descriptor** (`tl.make_tensor_descriptor`): a 128-byte shared staging
-  buffer zeroed by a full warp (`st.shared.b32 0`, also of a register known to be 0),
+  buffer zeroed by a full warp (`st.shared.b32 0`, also of a register known to be 0), or
+  filled by it with a template, a constant word per lane (since upstream #12689 Triton
+  packs the fields it knows at compile time and replaces only the others), which is
+  decoded as the tiled CUtensorMap it is (`launch.decode`; a replace or copy of 32 words
+  that are none, with a bit outside its fields or address bits, is refused),
   filled by `tensormap.replace` and copied to global memory by
   `tensormap.cp_fenceproxy`. Each cp_fenceproxy takes the fields written since its
   buffer's last zeroing (one buffer may serve two descriptors in a tile); a rank never
@@ -1276,7 +1294,9 @@ policy neither the pass nor the fields run, so the KIR is unchanged.
 ## Work anchors
 
 A case's `work` names, per work field, where its value comes from
-(`frontend/ptx/anchors.py`):
+(`frontend/ptx/anchors.py`). A site names an instruction by its index in the entry
+function as parsed; `translate.py` resolves the sites before it lowers switches, whose
+compare chains would shift the indices:
 
 * **Assignment anchor** (TLX: `{"batch": "off_z"}`): each assignment of the variable in
   the kernel function's Python source is an occurrence; its instructions are those whose

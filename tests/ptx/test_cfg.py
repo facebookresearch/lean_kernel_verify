@@ -25,6 +25,12 @@ passing the links up to its own; looked for in Triton kernels only); padding sta
 roles (marked, translate.py keeps them only if they emit); the direct dispatch of the
 single-warp-specialize lowering (warp-id links, regions ending in ret, numbering, its
 refusals, a padding target reached through two links: a role per path, each translated);
+the direct dispatch of the general lowering of a warp_specialize that dominates the
+return (a join after the regions; with a capture, its counts and refusals; register
+groups behind a warpgroup test, their links' setmaxnreg; padding warps that are not
+consecutive, a role per run; every worker in one partition, no header; the dispatch
+switch as a jump table, its index bounded in each role's warps and asserted in a role
+with a warp past the table);
 fork barriers in each spelling (`bar.sync 1`, `barrier.sync.aligned 1` count too); and one
 refusal per protocol item (entry, header, table, exit, forks), each
 naming its item, among them branches on the complement result q of a `setp p|q` (not
@@ -36,6 +42,7 @@ after its fork barrier, of a state store before the decision and of fork counts 
 does not admit.
 """
 
+import json
 import sys
 import unittest
 from pathlib import Path
@@ -382,6 +389,192 @@ $RET:
     ret;
 """,
     threads=256,
+)
+
+
+# The direct dispatch of Triton's general lowering of a single warp_specialize that
+# dominates the return (upstream #12664): the default and the workers meet at a join
+# barrier after their regions, so the default reaches ret after 2 fork barriers and each
+# region after 1. The padding partitions' empty regions all branch to the join, where
+# LLVM sends warps 4, 5 and 7 at once (`wid != 6`): a padding role per run of warps.
+WS_DIRECT_JOIN = kernel(
+    """
+    mov.u32 %r1, %tid.x;
+    shr.u32 %r2, %r1, 5;
+    shfl.sync.idx.b32 %r3, %r2, 0, 31, -1;
+    ld.param.u64 %rd1, [k_param_0];
+    setp.lt.u32 %p1, %r3, 4;
+    @!%p1 bra $HDR;
+    barrier.sync 1;
+    st.global.b32 [%rd1], %r1;
+    barrier.sync 1;
+    bra.uni $RET;
+$HDR:
+    barrier.sync 1;
+    setp.eq.b32 %p2, %r3, 6;
+    @!%p2 bra $JOIN;
+    st.global.b32 [%rd1+4], %r3;
+$JOIN:
+    barrier.sync 1;
+$RET:
+    ret;
+""",
+    threads=256,
+)
+
+
+# WS_DIRECT_JOIN with a capture: the default stores it before its first fork barrier
+# and every region, padding included, loads what it captures and then passes a second
+# one before its work, so the counts are 3 for the default and 2 for each region.
+WS_DIRECT_CAPTURE = kernel(
+    """
+    mov.u32 %r1, %tid.x;
+    shr.u32 %r2, %r1, 5;
+    shfl.sync.idx.b32 %r3, %r2, 0, 31, -1;
+    ld.param.u64 %rd1, [k_param_0];
+    setp.lt.u32 %p1, %r3, 4;
+    @!%p1 bra $HDR;
+    st.shared.b32 [global_smem+8], %r1;
+    barrier.sync 1;
+    barrier.sync 1;
+    st.global.b32 [%rd1], %r1;
+    barrier.sync 1;
+    bra.uni $RET;
+$HDR:
+    barrier.sync 1;
+    setp.eq.b32 %p2, %r3, 6;
+    @%p2 bra $P0;
+    setp.eq.b32 %p3, %r3, 7;
+    @!%p3 bra $PAD;
+    barrier.sync 1;
+    bra.uni $JOIN;
+$P0:
+    ld.shared.b32 %r4, [global_smem+8];
+    barrier.sync 1;
+    st.global.b32 [%rd1+4], %r4;
+    bra.uni $JOIN;
+$PAD:
+    barrier.sync 1;
+$JOIN:
+    barrier.sync 1;
+$RET:
+    ret;
+""",
+    threads=256,
+)
+
+
+# Partitions in two register groups (12 warps): the header tests the group's warpgroup
+# (`wid & -4 == 8`); the second group's link sets its register limit before it tests
+# its warps. Warps 4-7 run one partition, warp 10 another; 8, 9 and 11 are padding.
+WS_DIRECT_GROUPS = kernel(
+    """
+    mov.u32 %r1, %tid.x;
+    shr.u32 %r2, %r1, 5;
+    shfl.sync.idx.b32 %r3, %r2, 0, 31, -1;
+    ld.param.u64 %rd1, [k_param_0];
+    setp.lt.u32 %p1, %r3, 4;
+    @%p1 bra $DFLT;
+    setmaxnreg.dec.sync.aligned.u32 120;
+    barrier.sync 1;
+    and.b32 %r5, %r3, -4;
+    setp.eq.b32 %p2, %r5, 8;
+    @!%p2 bra $A;
+    setmaxnreg.dec.sync.aligned.u32 40;
+    setp.eq.b32 %p3, %r3, 10;
+    @!%p3 bra $JOINB;
+    st.global.b32 [%rd1+8], %r3;
+$JOINB:
+    barrier.sync 1;
+    setmaxnreg.inc.sync.aligned.u32 120;
+    bra.uni $RET;
+$A:
+    setmaxnreg.inc.sync.aligned.u32 200;
+    st.global.b32 [%rd1+4], %r3;
+    barrier.sync 1;
+    setmaxnreg.dec.sync.aligned.u32 120;
+    bra.uni $RET;
+$DFLT:
+    barrier.sync 1;
+    st.global.b32 [%rd1], %r1;
+    barrier.sync 1;
+$RET:
+    ret;
+""",
+    threads=384,
+)
+
+
+# Every worker warp in one partition: no warp-id test follows the worker side's fork
+# barrier, whose block runs the region up to the join.
+WS_DIRECT_SINGLE = kernel(
+    """
+    mov.u32 %r1, %tid.x;
+    shr.u32 %r2, %r1, 5;
+    shfl.sync.idx.b32 %r3, %r2, 0, 31, -1;
+    ld.param.u64 %rd1, [k_param_0];
+    setp.lt.u32 %p1, %r3, 4;
+    @!%p1 bra $W;
+    barrier.sync 1;
+    st.global.b32 [%rd1], %r1;
+    barrier.sync 1;
+    bra.uni $RET;
+$W:
+    barrier.sync 1;
+    setmaxnreg.dec.sync.aligned.u32 232;
+    st.global.b32 [%rd1+4], %r3;
+    barrier.sync 1;
+    setmaxnreg.inc.sync.aligned.u32 256;
+$RET:
+    ret;
+""",
+    threads=256,
+)
+
+
+# The dispatch as LLVM lowers a dense switch (12 warps): a range check of wid - 8 sends
+# warps 4-7 to one partition, and a brx.idx jump table sends warps 8-11 to one partition
+# each (cfg.lower_switches makes it a compare chain on that index).
+WS_DIRECT_TABLE = kernel(
+    """
+JT:
+    .branchtargets $C0, $C1, $C2, $C3;
+    mov.u32 %r1, %tid.x;
+    shr.u32 %r2, %r1, 5;
+    shfl.sync.idx.b32 %r3, %r2, 0, 31, -1;
+    ld.param.u64 %rd1, [k_param_0];
+    setp.lt.u32 %p1, %r3, 4;
+    @!%p1 bra $HDR;
+    barrier.sync 1;
+    st.global.b32 [%rd1], %r1;
+    barrier.sync 1;
+    bra.uni $RET;
+$HDR:
+    barrier.sync 1;
+    add.s32 %r5, %r3, -8;
+    setp.gt.u32 %p2, %r5, 3;
+    @%p2 bra $A;
+    brx.idx %r5, JT;
+$C0:
+    st.global.b32 [%rd1+8], %r3;
+    bra.uni $JOIN;
+$C1:
+    st.global.b32 [%rd1+12], %r3;
+    bra.uni $JOIN;
+$C2:
+    st.global.b32 [%rd1+16], %r3;
+    bra.uni $JOIN;
+$C3:
+    st.global.b32 [%rd1+20], %r3;
+    bra.uni $JOIN;
+$A:
+    st.global.b32 [%rd1+4], %r3;
+$JOIN:
+    barrier.sync 1;
+$RET:
+    ret;
+""",
+    threads=384,
 )
 
 
@@ -1010,6 +1203,127 @@ class WarpSpecialize(unittest.TestCase):
         ):
             cfg.roles(build(text))
 
+    def test_direct_dispatch_with_a_join(self):
+        g = build(WS_DIRECT_JOIN)
+        rs, d = cfg.roles(g)
+        self.assertTrue(d.direct)
+        self.assertEqual((d.warps, d.padding), ({4: 1, 5: 1, 6: 0, 7: 2}, (1, 2)))
+        self.assertEqual(
+            [(r.name, r.warps, r.padding) for r in rs],
+            [("default", (0, 1, 2, 3), False), ("partition0", (6,), False),
+             ("partition1", (4, 5), True), ("partition2", (7,), True)],
+        )  # fmt: skip
+        # both padding roles take the one link to the join
+        for r in rs[2:]:
+            self.assertEqual(
+                (r.succs["$HDR"], r.succs["$JOIN"]), (("$JOIN",), ("$RET",))
+            )
+        for r in rs:
+            regions.build(g, r)
+
+    def test_direct_dispatch_with_a_capture(self):
+        rs, d = cfg.roles(build(WS_DIRECT_CAPTURE))
+        self.assertEqual((d.warps, d.padding), ({4: 1, 5: 1, 6: 0, 7: 2}, (1, 2)))
+        self.assertEqual([r.name for r in rs],
+                         ["default", "partition0", "partition1", "partition2"])  # fmt: skip
+        params = [{"ptx": "k_param_0", "kind": "ptr", "name": "x", "size": 8, "fields": {}},
+                  {"ptx": "k_param_1", "kind": "scalar", "name": "n", "size": 4, "fields": {}}]  # fmt: skip
+        pol = T.policy("ttgir", params=params, tensors={"x": {"elem_bytes": 4}})
+        f = T.translate(WS_DIRECT_CAPTURE, "k", [{"block": [256, 1, 1]}], pol)
+        self.assertEqual(f.refusals, [])
+        cases = [
+            (
+                "a region without the capture barrier",
+                r"the partition at \$P0 .* after 1 fork barriers, not 2",
+                WS_DIRECT_CAPTURE.replace(
+                    "    ld.shared.b32 %r4, [global_smem+8];\n    barrier.sync 1;\n",
+                    "    ld.shared.b32 %r4, [global_smem+8];\n"),
+            ),
+            (
+                "a default with one fork barrier too many",
+                "the default reaches ret after 4 fork barriers, not 2 or 3",
+                WS_DIRECT_CAPTURE.replace("    barrier.sync 1;\n    barrier.sync 1;\n",
+                                          "    barrier.sync 1;\n" * 3, 1),
+            ),
+        ]  # fmt: skip
+        for what, msg, text in cases:
+            with self.subTest(what):
+                self.assertNotEqual(text, WS_DIRECT_CAPTURE)
+                with self.assertRaisesRegex(
+                    cfg.CfgError, rf"dispatch \(forks\): .*{msg}"
+                ):
+                    cfg.roles(build(text))
+
+    def test_direct_dispatch_in_register_groups(self):
+        g = build(WS_DIRECT_GROUPS)
+        rs, d = cfg.roles(g)
+        self.assertEqual(
+            (d.warps, d.padding),
+            ({4: 0, 5: 0, 6: 0, 7: 0, 8: 2, 9: 2, 10: 1, 11: 3}, (2, 3)),
+        )
+        self.assertEqual(
+            [(r.name, r.warps, r.padding) for r in rs],
+            [("default", (0, 1, 2, 3), False), ("partition0", (4, 5, 6, 7), False),
+             ("partition1", (10,), False), ("partition2", (8, 9), True),
+             ("partition3", (11,), True)],
+        )  # fmt: skip
+        # the second group's link, with its setmaxnreg, is on the path of its warps only
+        link = g.blocks[g.blocks[g.entry].succs[1]].succs[1]
+        self.assertIn(link, rs[2].succs)
+        self.assertNotIn(link, rs[1].succs)
+        for r in rs:
+            regions.build(g, r)
+
+    def test_direct_dispatch_of_a_single_partition(self):
+        rs, d = cfg.roles(build(WS_DIRECT_SINGLE))
+        self.assertTrue(d.direct)
+        self.assertEqual(
+            (d.warps, d.padding, d.header), ({4: 0, 5: 0, 6: 0, 7: 0}, (), "$W")
+        )
+        self.assertEqual([(r.name, r.warps) for r in rs],
+                         [("default", (0, 1, 2, 3)), ("partition0", (4, 5, 6, 7))])  # fmt: skip
+        no_join = WS_DIRECT_SINGLE.replace(
+            "    barrier.sync 1;\n    setmaxnreg.inc", "    setmaxnreg.inc"
+        )
+        with self.assertRaisesRegex(
+            cfg.CfgError,
+            r"dispatch \(forks\): the partition at \$W .* after 1 fork barriers, not 2",
+        ):
+            cfg.roles(build(no_join))
+
+    def test_direct_dispatch_by_a_jump_table(self):
+        fn = parse.parse(WS_DIRECT_TABLE).function("k")
+        cfg.lower_switches(fn)
+        rs, d = cfg.roles(cfg.build(fn))
+        self.assertTrue(d.direct)
+        self.assertEqual(
+            [(r.name, r.warps) for r in rs],
+            [("default", (0, 1, 2, 3)), ("partition0", (4, 5, 6, 7)), ("partition1", (8,)),
+             ("partition2", (9,)), ("partition3", (10,)), ("partition4", (11,))],
+        )  # fmt: skip
+        params = [{"ptx": "k_param_0", "kind": "ptr", "name": "x", "size": 8, "fields": {}},
+                  {"ptx": "k_param_1", "kind": "scalar", "name": "n", "size": 4, "fields": {}}]  # fmt: skip
+        pol = T.policy("ttgir", params=params, tensors={"x": {"elem_bytes": 4}})
+        f = T.translate(WS_DIRECT_TABLE, "k", [{"block": [384, 1, 1]}], pol)
+        self.assertEqual(f.refusals, [])
+        # each role's warps bound the index statically: no KIR assert of it
+        self.assertFalse([r for r in f.roles if "index in [0, 4)" in json.dumps(r)])
+        # warp 11 reaches the table with index 4, past its 4 targets (undefined in PTX):
+        # its role, warps 10 and 11, asserts the index in range
+        bad = WS_DIRECT_TABLE.replace("%r3, -8;", "%r3, -7;").replace(
+            "%r5, 3;", "%r5, 4;"
+        )
+        f = T.translate(bad, "k", [{"block": [384, 1, 1]}], pol)
+        self.assertEqual(f.refusals, [])
+        self.assertEqual(
+            [
+                (r["name"], r["warps"])
+                for r in f.roles
+                if "index in [0, 4)" in json.dumps(r)
+            ],
+            [("partition4", 2)],
+        )
+
     def test_fork_barrier_spellings(self):
         # bar.sync 1 and barrier.sync.aligned 1 are fork barriers too, as the interpreter
         # counts them: the same dispatch, and one more in the default breaks the count
@@ -1024,7 +1338,7 @@ class WarpSpecialize(unittest.TestCase):
         three = (
             "    barrier.sync 1;\n    bar.sync 1;\n    barrier.sync 1;\n    st.global"
         )
-        for text, msg in ((WS_DIRECT, "after 3 fork barriers, not 2"),
+        for text, msg in ((WS_DIRECT, "reaches ret after 1 fork barriers, not 2"),
                           (WS_FALL, "after 5 fork barriers, not 4")):  # fmt: skip
             with self.subTest(msg):
                 with self.assertRaisesRegex(

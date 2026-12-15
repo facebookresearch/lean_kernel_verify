@@ -20,7 +20,8 @@ a control-flow shape a gap, an exception of the core an error at its instruction
 anchors under both rules (TTGIR gate: one event after the definition; CuTe each: -1 at
 the role's start, then the anchored load's index), and an anchored load counting only
 where its predicate holds. A switch is a compare chain (a module the caller parsed stays
-as parsed: the chain goes into a copy of the entry function). param_table names a struct's pointer field only by the tensor
+as parsed: the chain goes into a copy of the entry function), and a work site after it
+keeps its instruction. param_table names a struct's pointer field only by the tensor
 its address starts in every record that has a non-null pointer. Captures: forwarded
 (also bytewise, its bytes put back together in the KIR), unknown where the store may not
 happen (a predicate or a branch on a uniform runtime condition), runs in only some of the
@@ -389,6 +390,39 @@ class Contract(unittest.TestCase):
                             "    @%p1 st.global.b32 [%rd3], %r1;")  # fmt: skip
         f = run(addr, ptrs=("x", "seg"), scalars=(), floats=("seg",))
         self.assertIn("data value from ld.global.b32 of seg", f.refusals[0]["msg"])
+
+    def test_work_site_after_a_switch(self):
+        # A site indexes the instructions as parsed: the compare chain lower_switches
+        # makes of a switch before it does not shift the site.
+        body = """
+JT:
+    .branchtargets C0, C1;
+    mov.u32 %r5, %ctaid.x;
+    and.b32 %r6, %r5, 1;
+    brx.idx %r6, JT;
+C0:
+C1:
+    mov.u32 %r1, %tid.x;
+    ld.param.u64 %rd1, [k_param_0];
+    ld.param.u64 %rd5, [k_param_1];
+    mov.u32 %r2, %ctaid.x;
+    mul.wide.u32 %rd4, %r2, 4;
+    add.s64 %rd6, %rd5, %rd4;
+    ld.global.b32 %r4, [%rd6];
+    setp.eq.s32 %p1, %r1, 0;
+    @%p1 st.global.b32 [%rd1], %r4;
+    ret;
+"""
+        fn = parse.parse(kernel(body, ptrs=("x", "seg"), scalars=())).function("k")
+        k = next(
+            j for j, i in enumerate(fn.instructions()) if i.text.startswith("ld.global")
+        )
+        site = {"field": "batch", "kind": "load", "instr": ("k", k, fn.instructions()[k].line),
+                "detail": {"tensor": "seg"}}  # fmt: skip
+        f = run(body, ptrs=("x", "seg"), scalars=(), floats=("seg",),
+                work={"fields": ["batch"], "mode": "gate", "sites": [site]})  # fmt: skip
+        self.assertEqual(f.refusals, [])
+        self.assertEqual(len(events(f, "work")), 1)
 
     def test_work_anchors(self):
         f = self.work("ttgir", "assign")

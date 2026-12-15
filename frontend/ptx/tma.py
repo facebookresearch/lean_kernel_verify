@@ -50,7 +50,11 @@ Descriptors.
     has no base in those: refused (_make_host).
   * In-kernel (Triton `tl.make_tensor_descriptor`): a 128-byte shared
     staging buffer zeroed by one full warp (32 lanes x `st.shared.b32 0`, the exception
-    to the st.shared drop rule), filled by `tensormap.replace` (global_address,
+    to the st.shared drop rule) or filled by it with a template (a constant b32 word per
+    lane: Triton packs the fields it knows at compile time, upstream #12689), which is
+    decoded as the tiled CUtensorMap it is (launch.decode, its address bits 0; 32 words
+    that are none are a plain store, and a replace or cp_fenceproxy of them is refused),
+    then filled by `tensormap.replace` (global_address,
     elemtype, box_dim, global_dim, global_stride per dim; rank, which a 1-D descriptor
     leaves at the zeroed 0 = rank 1; element_stride 1, interleave 0; swizzle, fill and
     atomicity have no KIR meaning; a `.global` replace, editing a descriptor in global
@@ -238,6 +242,18 @@ _REDUCE_BITS = {"f16": 16, "bf16": 16, "f32": 32, "f64": 64, "u32": 32, "s32": 3
 # Elemtype may stay at the zeroed buffer's 0
 # (CU_TENSOR_MAP_DATA_TYPE_UINT8): Triton writes no elemtype for a uint8 descriptor.
 _KERNEL_FIELDS = ("global_address",)  # required besides per-dim ones
+# The tensormap.replace elemtype code of a staging template's dtype and TF32 bit as
+# launch.decode reads them (13-15, packed sub-byte, are refused as a replace of them is).
+_TEMPLATE_ELEMTYPE = {
+    ("UINT8", False): 0, ("UINT16", False): 1, ("UINT32", False): 2,
+    ("INT32", False): 3, ("UINT64", False): 4, ("INT64", False): 5,
+    ("FLOAT16", False): 6, ("FLOAT32", False): 7, ("FLOAT32_FTZ", False): 8,
+    ("FLOAT64", False): 9, ("BFLOAT16", False): 10, ("FLOAT32", True): 11,
+    ("FLOAT32_FTZ", True): 12, ("16U4_ALIGN8B", False): 13,
+    ("16U4_ALIGN16B", False): 14, ("16U6_ALIGN16B", False): 15,
+}  # fmt: skip
+# launch.decode's interleave names in tensormap.replace's code order.
+_INTERLEAVES = ("NONE", "16B", "32B")
 
 
 @dataclass
@@ -1223,31 +1239,80 @@ class Tma:
         return act
 
     def staging_store(self, tr: Translator, i, maybe: bool = False) -> None:
-        """st.shared (a drop): 32 lanes of one warp writing b32 zeros to the 128 bytes
-        from a constant offset zero a tensormap staging buffer; any other store that may
-        overlap an open staging buffer closes it (a later cp_fenceproxy of it is refused),
-        as does one that `maybe` happens (under a data predicate: of the mask's threads)."""
+        """st.shared (a drop): 32 lanes of one warp writing b32 words to the 128 bytes
+        from a constant offset open a tensormap staging buffer: zeros (its fields then
+        come from tensormap.replace alone), or a constant word per lane, the template in
+        which Triton packs the fields it knows at compile time before it replaces the
+        others (_template). Any other store that may overlap an open staging buffer
+        closes it (a later cp_fenceproxy of it is refused), as does one that `maybe`
+        happens (under a data predicate: of the mask's threads)."""
         stage = self._dyn(tr)["stage"]
         val = tr.operand_value(i.operands[1], 32) if len(i.operands) > 1 else None
-        zero = (
-            not maybe
-            and i.opcode.endswith(".b32")
-            and isinstance(val, tuple)
-            and E.is_const(val, 0)
-        )
-        if not zero and not stage:
+        word = not maybe and i.opcode.endswith(".b32") and isinstance(val, tuple)
+        zero = word and E.is_const(val, 0)
+        # A word per lane: a value of the thread index only (a select of constants).
+        fv = E.free_vars(val) if word and not zero else ()
+        template = bool(fv) and all(map(E.is_thread_var, fv))
+        if not zero and not template and not stage:
             return  # (most stores: nothing to check)
         a = self.mem.address(tr, i.operands[0])
         p = None if isinstance(a, Data) else _peel(a)
         span = None if p is None else _span(tr, p)
         if (
-            zero
+            (zero or template)
+            and p is not None
             and span is not None
-            and span[2] == list(range(span[1], span[1] + 128, 4))
+            and (span[2] == list(range(span[1], span[1] + 128, 4)))
         ):
-            stage[(span[0], span[1])] = _Stage({}, _Ctx.of(tr))
-            return
+            fields = {} if zero else self._template(tr, p[1], val, span[1])
+            if isinstance(fields, dict):
+                stage[(span[0], span[1])] = _Stage(fields, _Ctx.of(tr))
+                return
+            if fields is not None:  # no CUtensorMap: a plain store (_stage's refusal)
+                self._dyn(tr).setdefault("templates", {})[(span[0], span[1])] = fields
         _close(stage, span)
+
+    def _template(self, tr: Translator, off, val, first: int) -> dict | str | None:
+        """The fields of a staging buffer whose 32 words a warp writes as per-lane
+        constants (staging_store): the words decoded as the CUtensorMap they are
+        (launch.decode, its address field aside: Triton packs every field it knows at
+        compile time, leaves the others' bits 0 and replaces them, the global address
+        always), each field as tensormap.replace writes it. None if a word is no constant;
+        why not, if the words are no CUtensorMap launch.decode knows (a store of 32 words
+        that is no staging buffer: refused only if a replace or cp_fenceproxy uses it)."""
+        act = tr.active(tr.split_mask()[1])
+        offs, vals = tr.instances(off), tr.instances(val)
+        words = {}
+        for t in act or ():
+            if not (E.is_const(offs[t]) and E.is_const(vals[t])):
+                return None
+            words[(offs[t][2] - first) // 4] = vals[t][2] & 0xFFFFFFFF
+        if sorted(words) != list(range(32)):
+            return None
+        raw = b"".join(struct.pack("<I", words[k]) for k in range(32))
+        try:
+            d = launch.decode(raw)
+        except launch.LaunchError as e:
+            return str(e)
+        code = _TEMPLATE_ELEMTYPE.get((d["dtype"], d["tf32"]))
+        if code is None or d["address"]:
+            return (f"{d['dtype']} (TF32 {d['tf32']}) with address bits "
+                    f"{d['address']:#x}")  # fmt: skip
+        rank = d["rank"]
+        fields: dict[tuple[str, int | None], tuple] = {
+            ("rank", None): E.const(rank - 1, 32),
+            ("elemtype", None): E.const(code, 32),
+            ("interleave_layout", None): E.const(
+                _INTERLEAVES.index(d["interleave"]), 32
+            ),
+        }
+        for k in range(rank):
+            fields[("box_dim", k)] = E.const(d["box"][k], 32)
+            fields[("global_dim", k)] = E.const(d["dims"][k], 32)
+            fields[("element_stride", k)] = E.const(d["estrides"][k], 32)
+        for k, s in enumerate(d["strides_bytes"]):
+            fields[("global_stride", k)] = E.const(s, 64)
+        return fields
 
     def close_staging(self, tr: Translator, a=None, nbytes: int = 16) -> None:
         """A write of shared memory but st.shared, of nbytes per issuing thread at
@@ -1268,6 +1333,10 @@ class Tma:
         key = (sym, off[2])
         st = self._dyn(tr)["stage"].get(key)
         if st is None:
+            why = self._dyn(tr).get("templates", {}).get(key)
+            if why is not None:
+                tr.fail(i, f"{what} of a tensormap staging buffer filled with a template "
+                           f"that is no tiled CUtensorMap: {why}")  # fmt: skip
             tr.fail(i, f"{what} of a tensormap staging buffer that was not zeroed by "
                        "one warp first (32 lanes x st.shared.b32 0)")  # fmt: skip
         now = _Ctx.of(tr)

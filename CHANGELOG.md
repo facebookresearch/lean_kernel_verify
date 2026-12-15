@@ -6,6 +6,27 @@ All notable changes to this project are documented in this file.
 
 First public release.
 
+- PTX translation of Triton's direct warp-specialize dispatch as upstream Triton emits it
+  for any single warp_specialize that dominates the return (#12664), not only for
+  `tlx.async_tasks(exclusive=True)`: the default and the workers meet at a join barrier
+  after their regions (n fork barriers in the default, 3 with captures and 2 without, and
+  n - 1 in each region); a warp-id test may be on a value computed from the warp id (a
+  warpgroup test `wid & -4`, a range, a bit test, or a jump table on `wid - k`, whose
+  index the interpreter bounds in each warp of a role); a register group's link may set its
+  `setmaxnreg`; the padding warps of one target that are not consecutive get a role per
+  run; and a dispatch whose worker warps all run one partition (no warp-id test after the
+  worker side's fork barrier) is recognized, where it was translated as one role. Before,
+  such kernels were refused (`warps (4, 5, 7) are not contiguous`, `the default reaches
+  ret after 3 fork barriers, not 2`) or, with register groups or a single partition,
+  translated as one role.
+- In-kernel descriptors whose staging buffer a warp fills with a CUtensorMap template, a
+  constant word per lane (upstream Triton #12689 packs the fields it knows at compile time
+  and replaces only the others): the template is decoded with `launch.decode`, the
+  decoder of host CUtensorMaps, and the replaces apply on top. Before, the replaces of
+  such a buffer were refused (`not zeroed by one warp first`).
+- Work anchor sites are resolved before switches are lowered: a switch before an anchored
+  instruction no longer shifts its index (`work at line N: anchor site K is at line M`).
+
 - Barrier ledgers: the closures before every role's waits (and before the landings and arrive
   events the ledger asks about) are computed for every role at once (`surelyBeforeAllRoles`): one
   credit per wait and the strongly connected components of the waits' credits, as the P1-2/P1-3

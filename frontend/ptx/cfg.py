@@ -134,28 +134,42 @@ shared code and that region, and translate.py keeps its role only if that emits 
 (a cluster kernel's padding warps arrive on the cluster barrier). Roles: "default" (warps
 0..D-1) and "partition<k>" (the warps in state k), as the TTGIR frontend names them.
 
-Direct dispatch (Triton's single-warp-specialize lowering, `tlx.async_tasks(exclusive=
-True)`: a module with one warp_specialize, `ttg.single-warp-specialize`): no state bytes
-and no switch loop. The worker warps branch on their warp id to their partition
-directly, and every partition, padding included, ends in `ret`. Items:
+Direct dispatch: no state bytes and no switch loop; the worker warps branch on their warp
+id to their partition directly. Triton emits it for a module with one warp_specialize
+(`tlx.async_tasks(exclusive=True)`, `ttg.single-warp-specialize`: every region, padding
+included, ends in `ret` after the barrier that follows its captures' loads) and, since
+upstream #12664, for any single warp_specialize that dominates the return (the default and
+the workers meet at a join barrier after their regions, preceded by the captures' barrier
+only if there are captures). Items:
 
   entry    as above
   header   the block the worker side reaches first that holds a fork barrier and ends in
-           a branch on a comparison of wid with an immediate (optional setmaxnreg, one
-           fork barrier, pure instructions); outside every loop
+           a branch on a test of the warp id (optional setmaxnreg, one fork barrier, pure
+           instructions); outside every loop
   chain    from the header, links: a block ending in `@p bra` with p the only result of
-           `setp.cmp p, wid, imm` (any comparison and type; wid the entry's shuffle by
-           reaching definitions), holding only pure instructions besides, with the
-           previous link as its only predecessor (the header is the first link). Each
-           worker warp w (D <= w < nwarps) follows the links' comparisons evaluated at
-           w to the first block that is no link: its partition's target. Two warps that
-           reach one target through different links: refused, unless it is padding
-           (then a role per path)
-  forks    none before the header, 1 in it, 1 on every path of each partition from its
-           target to ret (the barrier after the captures' loads), 2 on every path of the
-           default to ret; the regions share no block with the default, the pre-dispatch
-           code, the worker side or the links but the ret block (two regions may share a
-           tail)
+           `setp.cmp p, x, imm`, x the entry's wid (by reaching definitions) or computed
+           from it by mov and integer add, sub, and, or, xor, shl, shr with immediates
+           (_wid_value: LLVM's switch lowering, a warpgroup test `wid & -4`, a range
+           `wid - k`, a bit `1 << wid`; any comparison and type), holding only pure
+           instructions besides, or a register group's setmaxnreg, with the previous link
+           as its only predecessor (the header is the first link). Each worker warp w
+           (D <= w < nwarps) follows the links' comparisons evaluated at w to the first
+           block that is no link: its partition's target. Two warps that reach one target
+           through different links: refused, unless it is padding (then a role per path,
+           and per run of consecutive warps: the empty regions of several padding
+           partitions all branch to their join)
+  forks    none before the header, 1 in it, n - 1 on every path of each partition from its
+           target to ret, n on every path of the default to ret: n = 2 (the captures'
+           barrier and no join, or a join and no captures) or 3 (both); the regions share
+           no block with the default, the pre-dispatch code, the worker side or the links
+           but the ret block (two regions may share a tail)
+  single   every worker warp in one partition (no test of the warp id follows the worker
+           side's fork barrier, so there is no header): the worker side's first fork
+           barrier is on every path, n on every path from its block to ret; partition0 is
+           every worker warp and its region the worker side from that block
+The captures' loads come between a worker's first and second fork barrier (interp.py),
+whichever barrier the second is: with a join and no captures there is nothing to load,
+and taking the join for the second only orders fewer writes after the loads.
 So partition k's role is the pre-dispatch code, the worker side, the links up to its
 target (branches resolved) and its region to ret. Roles: "default", then "partition<k>"
 numbered by their first warp, the partitions that do more than sync first and padding
@@ -966,7 +980,7 @@ def _direct(cfg, nwarps):
              and any(i.guard is None and _is_fork(i) for i in blk.instrs)
              and _wid_test(cfg, b, None) is not None]  # fmt: skip
     if not heads:
-        return None
+        return _single_partition(cfg, nwarps, looped)
     # A region's own branch on the warp after its fork barrier is no header: the header
     # dominates every block of the regions. One in the default fails item entry.
     top = [h for h in heads if not any(o != h and cfg.dominates(o, h) for o in heads)]
@@ -985,6 +999,59 @@ def _direct(cfg, nwarps):
     _direct_header(cfg, h)
     arms = _wid_chain(cfg, h, wid, D, nwarps)
     return _direct_roles(cfg, h, db, D, default, worker, arms)
+
+
+def _single_partition(cfg, nwarps, looped):
+    """([Role], Dispatch) of a direct dispatch whose worker warps all run one partition
+    (module doc, item single): the worker side's first fork barrier is followed by no test
+    of the warp id. None if no fork barrier outside every loop has the entry's dispatch
+    (a kernel without a warp-specialize dispatch); CfgError if one does but the rest
+    breaks an item."""
+    found = []
+    for h, blk in cfg.blocks.items():
+        if h in looped or not any(i.guard is None and _is_fork(i) for i in blk.instrs):
+            continue
+        try:
+            found.append((h, _entry(cfg, h, nwarps)))
+        except CfgError:
+            continue  # the default's, or no dispatch
+    if not found:
+        return None
+    top = [(h, e) for h, e in found
+           if not any(o != h and cfg.dominates(o, h) for o, _e in found)]  # fmt: skip
+    if len(top) > 1:
+        where = ", ".join(cfg.where(h) for h, _e in top)
+        raise _no(cfg, "single", f"the worker side has no first fork barrier ({where})")
+    ((h, (db, D, _wid, default, worker)),) = top
+    blocks = cfg.blocks
+    ret = _ret(cfg)
+    pre = _forks(cfg, cfg.entry, {default, worker}, "before the dispatch")
+    side = _forks(cfg, worker, {h}, "on the worker side") if worker != h else {}
+    dflt = _forks(cfg, default, set(), "in the default")
+    _check_sides(cfg, db, default, worker, pre, side, "worker side's first one")
+    n = dflt.get(ret)
+    if n not in (2, 3):
+        raise _no(cfg, "forks", f"the default reaches ret after "
+                                f"{'no' if n is None else n} fork barriers, not 2 or 3")  # fmt: skip
+    reg = _forks(cfg, h, set(), "in the partition")
+    if reg.get(ret) != n:
+        got = reg.get(ret, "no")
+        raise _no(cfg, "forks", f"the partition at {cfg.where(h)} reaches ret after "
+                                f"{got} fork barriers, not {n}")  # fmt: skip
+    fixed = {"pre-dispatch": set(pre), "worker-side": set(side),
+             "default": set(dflt) - {ret}, "partition": set(reg) - {ret}}  # fmt: skip
+    for a, c in combinations(fixed, 2):
+        if fixed[a] & fixed[c]:
+            shared = cfg.where(min(fixed[a] & fixed[c]))
+            raise _no(cfg, "forks", f"the {a} and {c} code share {shared}")
+    pad = all(_syncs_only(i) for u in reg if u != ret for i in blocks[u].instrs)
+    own = {u: blocks[u].succs for u in reg}
+    succs = _worker_flow(cfg, pre, db, worker, side, (), h, own, ret)
+    workers = tuple(range(D, nwarps))
+    out = [_default_role(cfg, D, pre, db, default, dflt),
+           Role("partition0", workers, cfg.entry, succs, pad)]  # fmt: skip
+    padding = (0,) if pad else ()
+    return out, Dispatch(D, dict.fromkeys(workers, 0), None, padding, db, h, True)
 
 
 def _direct_header(cfg, h):
@@ -1013,9 +1080,9 @@ _SETP_CMP = {
 
 def _wid_test(cfg, b, wid):
     """(taken(w), taken successor, other successor) if block b ends in `@p bra` (either
-    polarity) with p the only result of `setp.cmp p, x, imm` and x defined by the warp-id
-    shuffle at position wid (wid None: any `shfl.sync.idx` of %tid.x >> 5); taken(w)
-    tells whether warp w takes the branch. None otherwise."""
+    polarity) with p the only result of `setp.cmp p, x, imm` and x computed from the
+    warp-id shuffle at position wid (wid None: any `shfl.sync.idx` of %tid.x >> 5) by
+    _wid_value; taken(w) tells whether warp w takes the branch. None otherwise."""
     blk = cfg.blocks[b]
     br = blk.instrs[-1] if blk.instrs else None
     if br is None or br.base != "bra" or br.guard is None or len(blk.succs) != 2:
@@ -1023,22 +1090,86 @@ def _wid_test(cfg, b, wid):
     pp, p = _setp(cfg, b)
     if not p or p.operands[1][0] != "reg" or p.operands[2][0] != "imm":
         return None
-    d = _def(cfg, *pp, p.operands[1][1])
-    if d is None or (d != wid if wid is not None else not _is_wid(cfg, d)):
-        return None
     parts = p.opcode.split(".")
     ty = parts[-1]
     if len(parts) != 3 or parts[1] not in _SETP_CMP or ty[:1] not in "bsu":
         return None
-    bits = int(ty[1:]) if ty[1:].isdigit() else 0
+    bits = _int_bits(ty)
     if bits not in (16, 32, 64):
         return None
-    k = p.operands[2][1] & ((1 << bits) - 1)
-    if ty[0] == "s" and k >> (bits - 1):
-        k -= 1 << bits
-    op, neg = _SETP_CMP[parts[1]], br.guard[1]
+    x = _wid_value(cfg, pp, p.operands[1], wid)
+    if x is None or len(x[1]) != 1:
+        return None
+    k = _as_type(p.operands[2][1], ty[0], bits)
+    f, op, neg = x[0], _SETP_CMP[parts[1]], br.guard[1]
     taken, fall = blk.succs
-    return (lambda w: op(w, k) != neg), taken, fall
+    return (lambda w: op(_as_type(f(w), ty[0], bits), k) != neg), taken, fall
+
+
+def _int_bits(ty):
+    """The width of an integer type suffix (b32, s16, u64, ...); 0 for any other."""
+    return int(ty[1:]) if ty[:1] in ("b", "s", "u") and ty[1:].isdigit() else 0
+
+
+def _as_type(v, kind, bits):
+    """v at the width `bits`, signed for kind "s"."""
+    v &= (1 << bits) - 1
+    return v - (1 << bits) if kind == "s" and v >> (bits - 1) else v
+
+
+def _shr(a, b, kind, bits):
+    """`shr.<kind><bits>`: arithmetic for kind "s", logical otherwise (a shift by the width
+    or more shifts every bit out, as in PTX)."""
+    return _as_type(a, kind, bits) >> min(b, bits) if kind == "s" else a >> b
+
+
+# How LLVM lowers the direct dispatch's switch on the warp id: a test of wid itself, of a
+# warpgroup (`and.b32 r, wid, -4` before `setp.eq`), of a range (`add.s32 r, wid, -k`
+# before `setp.lt.u32`), of a bit (`shl.b32 r, 1, wid`, then `and` with the cases' mask);
+# a jump table, which lower_switches turns into a compare chain on its index (wid - k).
+_WID_OPS = {
+    "mov": lambda a, kind, bits: a,
+    "add": lambda a, b, kind, bits: a + b,
+    "sub": lambda a, b, kind, bits: a - b,
+    "and": lambda a, b, kind, bits: a & b,
+    "or": lambda a, b, kind, bits: a | b,
+    "xor": lambda a, b, kind, bits: a ^ b,
+    "shl": lambda a, b, kind, bits: a << b if b < bits else 0,
+    "shr": _shr,
+}
+
+
+def _wid_value(cfg, pos, op, wid, depth=6):
+    """(f, shuffles) of operand op of the instruction at pos: f(w) its value (at the width
+    of the instruction that computes it) in warp w, and the positions of the warp-id
+    shuffles it reads (wid, or any `shfl.sync.idx` of %tid.x >> 5 if wid is None), if it
+    is an immediate, such a shuffle, or computed from them by unguarded _WID_OPS of
+    integer type (each definition the only one that reaches its use, _def); None
+    otherwise. Exact: the caller decides each warp's branch by evaluating f."""
+    if op[0] == "imm":
+        return (lambda w, v=op[1]: v), frozenset()
+    d = _def(cfg, *pos, op[1]) if op[0] == "reg" and depth else None
+    if d is None:
+        return None
+    if d == wid or (wid is None and _is_wid(cfg, d)):
+        return (lambda w: w), frozenset([d])
+    x = _instr(cfg, d)
+    calc = _WID_OPS.get(ops.mnemonic(x.opcode))
+    ty = x.opcode.rsplit(".", 1)[-1]
+    bits = _int_bits(ty)
+    nargs = 1 if ops.mnemonic(x.opcode) == "mov" else 2
+    if calc is None or bits not in (16, 32, 64) or len(x.operands) != nargs + 1:
+        return None
+    args = [_wid_value(cfg, d, o, wid, depth - 1) for o in x.operands[1:]]
+    if any(a is None for a in args):
+        return None
+    fs = [a[0] for a in args]
+    kind = ty[0]
+    return (
+        lambda w: _as_type(calc(*(_as_type(g(w), "u", bits) for g in fs), kind, bits),
+                           "u", bits),
+        frozenset().union(*(a[1] for a in args)),
+    )  # fmt: skip
 
 
 def _is_wid(cfg, pos):
@@ -1073,9 +1204,26 @@ def _wid_chain(cfg, h, wid, D, nwarps):
 
 
 def _direct_link(cfg, b, path):
-    """b, reached from the last link of `path`, is the next link of the chain."""
+    """b, reached from the last link of `path`, is the next link of the chain: pure
+    instructions besides its branch, and the setmaxnreg of a group of partitions with a
+    register limit of its own (Triton's register groups: one link per group, below the
+    header's test of the group's warps)."""
     blk = cfg.blocks[b]
-    return blk.preds == [path[-1]] and all(_pure(i) for i in blk.instrs[:-1])
+    return blk.preds == [path[-1]] and all(
+        _pure(i) or (i.guard is None and i.opcode.startswith("setmaxnreg"))
+        for i in blk.instrs[:-1]
+    )
+
+
+def _runs(warps):
+    """The maximal runs of consecutive warps in the sorted `warps`."""
+    out = []
+    for w in warps:
+        if out and w == out[-1][-1] + 1:
+            out[-1].append(w)
+        else:
+            out.append([w])
+    return [tuple(r) for r in out]
 
 
 def _direct_roles(cfg, h, db, D, default, worker, arms):
@@ -1086,21 +1234,20 @@ def _direct_roles(cfg, h, db, D, default, worker, arms):
     side = _forks(cfg, worker, {h}, "on the worker side") if worker != h else {}
     dflt = _forks(cfg, default, set(), "in the default")
     _check_sides(cfg, db, default, worker, pre, side, "dispatch header")
-    if dflt.get(ret) != 2:
-        n = dflt.get(ret, "no")
-        raise _no(
-            cfg, "forks", f"the default reaches ret after {n} fork barriers, not 2"
-        )
+    n = dflt.get(ret)
+    if n not in (2, 3):
+        raise _no(cfg, "forks", f"the default reaches ret after "
+                                f"{'no' if n is None else n} fork barriers, not 2 or 3")  # fmt: skip
     links = {u for _t, path in arms for u in path} | {h}
     fixed = {"pre-dispatch": set(pre), "worker-side": set(side),
              "default": set(dflt) - {ret}, "dispatch chain": links}  # fmt: skip
     regions = {}
     for t in dict.fromkeys(t for t, _path in arms):
         reg = regions[t] = _forks(cfg, t, set(), f"in the partition at {cfg.where(t)}")
-        if reg.get(ret) != 1:
-            n = reg.get(ret, "no")
+        if reg.get(ret) != n - 1:
+            got = reg.get(ret, "no")
             raise _no(cfg, "forks", f"the partition at {cfg.where(t)} reaches ret after "
-                                    f"{n} fork barriers, not 1")  # fmt: skip
+                                    f"{got} fork barriers, not {n - 1}")  # fmt: skip
         fixed[f"partition at {cfg.where(t)}"] = set(reg) - {ret}
     names = list(fixed)
     for a, c in combinations(names, 2):
@@ -1117,16 +1264,20 @@ def _direct_roles(cfg, h, db, D, default, worker, arms):
             ws = sorted(w for a in paths for w in arms[a])
             raise _no(cfg, "chain", f"warps {ws} reach the partition at {cfg.where(t)} "
                                     "through different links")  # fmt: skip
-    order = sorted(arms, key=lambda a: (a[0] in pad, min(arms[a])))
+    # A padding target reached by warps that are not consecutive (Triton's empty padding
+    # regions all branch to their group's join, where LLVM sends them at once): a role per
+    # run of consecutive warps, as for one reached through several links.
+    parts = [(t, path, run) for (t, path), ws in arms.items()
+             for run in (_runs(sorted(ws)) if t in pad else [tuple(sorted(ws))])]  # fmt: skip
+    order = sorted(parts, key=lambda a: (a[0] in pad, a[2][0]))
     out = [_default_role(cfg, D, pre, db, default, dflt)]
     warps = {}
-    for k, (t, path) in enumerate(order):
-        ws = arms[t, path]
+    for k, (t, path, ws) in enumerate(order):
         warps.update(dict.fromkeys(ws, k))
         own = {u: blocks[u].succs for u in regions[t]}
         succs = _worker_flow(cfg, pre, db, worker, side, path, t, own, ret)
-        out.append(Role(f"partition{k}", tuple(sorted(ws)), cfg.entry, succs, t in pad))
-    padding = tuple(k for k, (t, _path) in enumerate(order) if t in pad)
+        out.append(Role(f"partition{k}", ws, cfg.entry, succs, t in pad))
+    padding = tuple(k for k, (t, _path, _ws) in enumerate(order) if t in pad)
     return out, Dispatch(D, dict(sorted(warps.items())), None, padding, db, h, True)
 
 

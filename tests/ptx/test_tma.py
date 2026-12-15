@@ -30,7 +30,7 @@ address, shared source), the cache policy not part of it, as tests/ptx/test_gpu_
 measures; refused unless the compiler is in tma.ISSUE_PTXAS and the target in
 tma.ISSUE_TARGETS, and a store whose copies depend on the elected lane; a single thread's
 per-warp operand splits the role; tkinfo_version); bulk copies
-(g2s: gload + tma_load of bulk_<T>_<n>; s2g; reduce, its type checked); in-kernel descriptors (zeroed staging buffer, replace under a thread mask,
+(g2s: gload + tma_load of bulk_<T>_<n>; s2g; reduce, its type checked); in-kernel descriptors (zeroed staging buffer, or one a warp fills with a CUtensorMap template, decoded, a template with an unknown bit refused; replace under a thread mask,
 cp_fenceproxy to the scratch, a store through it clipped at the extents, one buffer reused
 for two descriptors, other shared-memory writes closing the buffer (generic st/atom/red
 through cvta.shared unless of static bytes outside it, stmatrix, cp.async, mbarrier, a
@@ -1019,6 +1019,24 @@ class GlobalTensormap(unittest.TestCase):
         self.assertEqual(f.refusals, [])
         self.assertEqual([e["desc"] for e in events(f, "tma_load")], ["box_2B_64x32"])
 
+    def test_in_kernel_descriptor_from_a_template(self):
+        # Triton packs the fields it knows at compile time into the staging buffer's
+        # words, one constant per lane, and replaces only the others: REWRITE's
+        # descriptor; a template with a bit no tiled CUtensorMap has is refused
+        f = run_rewrite(REWRITE_TEMPLATE + REWRITE_TMA)
+        self.assertEqual(f.refusals, [])
+        self.assertEqual([e["desc"] for e in events(f, "tma_load")], ["box_2B_64x32"])
+        self.assertEqual([e["tensor"] for e in events(f, "gload")], ["dv"])
+        bad = REWRITE_TEMPLATE.replace("17680", str(17680 | 1 << 22))
+        self.assertNotEqual(bad, REWRITE_TEMPLATE)
+        f = run_rewrite(bad + REWRITE_TMA)
+        self.assertIn("filled with a template that is no tiled CUtensorMap",
+                      f.refusals[0]["msg"] if f.refusals else "")  # fmt: skip
+        # the same 32 words that no replace or cp_fenceproxy uses: a plain store
+        store = bad[: bad.index("    @!%p1 bra SKIP0;")]
+        f = run_rewrite(store + REWRITE_TMA)
+        self.assertEqual(f.refusals, [])
+
 
 # The kernel stages a descriptor over dv (rows = the scalar param) and copies it into XMap's
 # bytes; a TMA load through XMap + 0 (run_rewrite: XMap holds a host record).
@@ -1051,6 +1069,34 @@ REWRITE_TMA = """
     add.s32 %r52, %r2, 8192;
     @%p2 mbarrier.arrive.expect_tx.shared::cta.b64 _, [%r2], 4096;
     @%p2 cp.async.bulk.tensor.2d.shared::cta.global.mbarrier::complete_tx::bytes [%r52], [%rd10, {%r50, %r51}], [%r2];
+"""
+# REWRITE's descriptor as Triton writes it when it knows all but the global address and
+# dim 1 (the rows) at compile time (upstream #12689): each lane stores its word of the
+# packed CUtensorMap (word 2: rank 2, bf16, 64B swizzle; 3: stride 256 bytes / 16; 8:
+# dim 0 - 1; 13, 14: box dims - 1), then lane 0 replaces the two others.
+REWRITE_TEMPLATE = """
+    add.s32 %r40, %r2, 4096;
+    shl.b32 %r41, %r1, 2;
+    add.s32 %r42, %r40, %r41;
+    setp.eq.b32 %p10, %r1, 2;
+    selp.b32 %r43, 17680, 0, %p10;
+    setp.eq.b32 %p11, %r1, 3;
+    selp.b32 %r43, 16, %r43, %p11;
+    setp.eq.b32 %p12, %r1, 8;
+    selp.b32 %r43, 127, %r43, %p12;
+    setp.eq.b32 %p13, %r1, 13;
+    selp.b32 %r43, 520093696, %r43, %p13;
+    setp.eq.b32 %p14, %r1, 14;
+    selp.b32 %r43, 63, %r43, %p14;
+    st.shared.b32 [%r42], %r43;
+    @!%p1 bra SKIP0;
+    cvt.u64.u32 %rd15, %r40;
+    ld.param.u64 %rd14, [k_param_1];
+    tensormap.replace.tile.global_address.shared::cta.b1024.b64 [%rd15], %rd14;
+    tensormap.replace.tile.global_dim.shared::cta.b1024.b32 [%rd15], 0x1, %r5;
+SKIP0:
+    cvt.u64.u32 %rd16, %r40;
+    tensormap.cp_fenceproxy.global.shared::cta.tensormap::generic.release.gpu.sync.aligned [%rd10], [%rd16], 0x80;
 """
 
 
