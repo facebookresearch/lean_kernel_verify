@@ -382,12 +382,12 @@ MATRIX = """
 """
 
 
-def matrix_word(t, j):
+def matrix_word(t: int, j: int) -> int:
     w, ln = divmod(t, 32)
     return 64 * (w % 2) + 32 * (j % 2) + 4 * ((ln // 4 + 1) % 8) + ln % 4
 
 
-def matrix(num="x1", dst="{%r9}", off="", pred=""):
+def matrix(num: str = "x1", dst: str = "{%r9}", off: str = "", pred: str = "") -> str:
     return MATRIX.format(num=num, dst=dst, off=off, pred=pred)
 
 
@@ -434,7 +434,9 @@ class Matrices(unittest.TestCase):
 
 
 class Refusals(unittest.TestCase):
-    def refused(self, body, why=NOT_CARRIED, threads=64, **pol):
+    def refused(
+        self, body: str, why: str = NOT_CARRIED, threads: int = 64, **pol
+    ) -> str:
         f = go(body, threads=threads, **pol)
         self.assertEqual(len(f.refusals), 1, f.refusals)
         msg = f.refusals[0]["msg"]
@@ -482,7 +484,7 @@ $C:"""
         # after the reads, one interval: a stmatrix writes the 16-byte rows its lanes 0-7
         # address (the other lanes' addresses, inside the exchanged bytes, are ignored);
         # rows over the exchanged bytes race the reads
-        def body(row):
+        def body(row: int) -> str:
             return (LOAD + CONVERT.format(barrier="    bar.sync 0;") + f"""
     and.b32 %r20, %r1, 31;
     setp.lt.u32 %p6, %r20, 8;
@@ -757,7 +759,7 @@ $END:
     ret;
 """
 
-    def split(self, w0="", w1=""):
+    def split(self, w0: str = "", w1: str = "") -> str:
         return self.BRANCH.replace("<W0>", w0).replace("<W1>", w1)
 
     def test_load_before_the_split(self) -> None:
@@ -1025,7 +1027,7 @@ $SKIP:
 """
 
 
-def ticket(early="", before="", after=""):
+def ticket(early: str = "", before: str = "", after: str = "") -> str:
     return TICKET.format(early=early, before=before, after=after)
 
 

@@ -862,7 +862,7 @@ class Records(unittest.TestCase):
         # a strided ring's elements are the words 48 apart only: an access whose offset is
         # not 164 plus multiples of 48 by its form assumes it is one of them (else no put of
         # the channel holds the word); the accesses of the stage struct are by their form
-        def stride_assumes(f, role):
+        def stride_assumes(f: "T.Facts", role: str) -> list[str]:
             (r,) = [r for r in f.roles if r["name"] == role]
             return [x.get("msg", "") for x in _exprs(r["body"])
                     if x.get("op") == "assume" and STRIDE_MSG in x.get("msg", "")]  # fmt: skip
@@ -1139,7 +1139,7 @@ $PW:
 """
 
 
-def run_g(put: str = "", get: str = G_GET, default: str = "", grid=(2, 1, 1),
+def run_g(put: str = "", get: str = G_GET, default: str = "", grid: tuple[int, int, int] = (2, 1, 1),
           stride: str = "1", value: str = "%r51") -> "T.Facts":  # fmt: skip
     """translate() of BODY with the words of the sync tensor w (gring.py) for the channel:
     `put` partition1's store (default G_PUT with `stride` the shift of pid and `value` the
@@ -1548,7 +1548,7 @@ RELAY_STORE = (
 )
 
 
-def _statements(stmts):
+def _statements(stmts: Iterable[dict]) -> Iterator[dict]:
     for s in stmts:
         yield s
         for k in ("then", "else", "body"):
@@ -1663,11 +1663,11 @@ class AsyncPuts(unittest.TestCase):
                          {"%extern+16"})  # fmt: skip
 
     # review (G1-B child C): the put's index, the uniform gate, the ring assume
-    def _ring_run(self, body):
+    def _ring_run(self, body: str) -> "T.Facts":
         return run_family(body, family="cute", threads=64, cluster=(2, 1, 1),
                           extra=".extern .shared .align 1024 .b8 smem2[];")  # fmt: skip
 
-    def _lets(self, f):
+    def _lets(self, f: "T.Facts") -> dict:
         return {
             s["var"]: s["expr"]
             for r in f.roles
@@ -1675,7 +1675,7 @@ class AsyncPuts(unittest.TestCase):
             if s["op"] == "let"
         }
 
-    def test_put_index_is_the_round_mod_2(self):
+    def test_put_index_is_the_round_mod_2(self) -> None:
         f = self._ring_run(RING_RELAY)
         lets = self._lets(f)
         idx = events(f, "handoff_put")["warps1_1"][0]["index"]
@@ -1686,7 +1686,7 @@ class AsyncPuts(unittest.TestCase):
             ("bin", "and", {"e": "const", "w": 32, "v": 1}),
         )
 
-    def test_uniform_condition_gates_the_puts(self):
+    def test_uniform_condition_gates_the_puts(self) -> None:
         body = RING_RELAY.replace(
             "    setp.ne.s32 %p6, %r5, 0;\n    @%p6 bra $DONE;\n", ""
         )
@@ -1713,7 +1713,7 @@ class AsyncPuts(unittest.TestCase):
                         return got
             return None
 
-        def expand(e, d=0):
+        def expand(e: object, d: int = 0) -> object:
             if isinstance(e, dict):
                 if e.get("e") == "var" and e.get("name") in lets and d < 8:
                     return expand(lets[e["name"]], d + 1)
@@ -1725,7 +1725,7 @@ class AsyncPuts(unittest.TestCase):
         )
         self.assertTrue(any('"pid"' in json.dumps(expand(c)) for c in conds), conds)
 
-    def test_put_assumes_its_element_where_bounds_are_not_exact(self):
+    def test_put_assumes_its_element_where_bounds_are_not_exact(self) -> None:
         body = RING_RELAY.replace(
             "    mov.u32 %r41, 0;\n", "    mov.u32 %r41, 0;\n    mov.u32 %r50, %r2;\n"
         )
