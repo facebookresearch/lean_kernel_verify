@@ -247,7 +247,9 @@ def run_library(x, y):
 X = {"dtype": "float32", "shape": [300]}
 
 
-def case(root: Path, entry: str, kernel: str, n_inputs: int = 1, **extra) -> dict:
+def case(
+    root: Path, entry: str, kernel: str, n_inputs: int = 1, **extra: object
+) -> dict:
     return {
         "name": f"test_compiles_{entry}",
         "src_root": str(root),
@@ -291,7 +293,7 @@ class CompilesTest(unittest.TestCase):
     def line_of(self, text: str) -> int:
         return next(i for i, s in enumerate(self.lines, 1) if s.startswith(text))
 
-    def dump(self, c: dict, **args) -> dict:
+    def dump(self, c: dict, **args: object) -> dict:
         for inp in c["inputs"]:
             inp["args"].update(args)
         return dump.run(c, self.out / c["name"])

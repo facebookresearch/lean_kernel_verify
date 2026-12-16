@@ -183,20 +183,20 @@ COPY = {
 
 class DriverLaunchTest(unittest.TestCase):
     @classmethod
-    def setUpClass(cls):
+    def setUpClass(cls) -> None:
         cls.root = Path(tempfile.mkdtemp(prefix="lkv_driver_src_"))
         cls.out = Path(tempfile.mkdtemp(prefix="lkv_driver_out_"))
         (cls.root / f"{MODULE}.py").write_text(textwrap.dedent(KERNELS))
 
     @classmethod
-    def tearDownClass(cls):
+    def tearDownClass(cls) -> None:
         shutil.rmtree(cls.root)
         shutil.rmtree(cls.out)
 
     def dump(self, c: dict) -> dict:
         return dump.run(c, self.out / c["name"])
 
-    def test_launches_by_host_code_are_recorded_as_jit_launches(self):
+    def test_launches_by_host_code_are_recorded_as_jit_launches(self) -> None:
         for how in ("driver", "compiled_kernel"):
             with self.subTest(how=how):
                 c = case(self.root, "run_copy", "tma_copy",
@@ -211,7 +211,7 @@ class DriverLaunchTest(unittest.TestCase):
                 # it may write what the JIT launch wrote: tracked as for any launch
                 self.assertEqual(list(own["stale"]), ["out_ptr"])
 
-    def test_the_kernel_a_launch_returns_launches_as_a_warmup_kernel(self):
+    def test_the_kernel_a_launch_returns_launches_as_a_warmup_kernel(self) -> None:
         for how in ("subscript", "run"):
             with self.subTest(how=how):
                 c = case(self.root, "run_bound", "tma_copy", {**COPY, "how": how},
@@ -227,7 +227,7 @@ class DriverLaunchTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "specialize the kernel otherwise"):
             self.dump(c)
 
-    def test_occupancy_queries_are_answered_for_the_modeled_gpu(self):
+    def test_occupancy_queries_are_answered_for_the_modeled_gpu(self) -> None:
         d = self.dump(case(self.root, "run_copy", "tma_copy", COPY, num_sms=8))
         (q,) = d["inputs"][0]["host_queries"]
         self.assertEqual(q["call"], "cuOccupancyMaxActiveClusters")
@@ -248,7 +248,7 @@ class DriverLaunchTest(unittest.TestCase):
         (la,) = d["inputs"][0]["launches"]
         self.assertNotIn("via", la)
 
-    def test_driver_launches_the_dump_cannot_map_back_fail(self):
+    def test_driver_launches_the_dump_cannot_map_back_fail(self) -> None:
         for misuse, msg in (
             ("computed", r"pointer argument out_ptr is 0x[0-9a-f]+, the data pointer of no CUDA tensor"),
             ("box", r"driver launch parameter in_desc is .*Triton's launcher would pass"),
@@ -261,7 +261,7 @@ class DriverLaunchTest(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, msg):
                     self.dump(c)
 
-    def test_a_driver_launch_translates(self):
+    def test_a_driver_launch_translates(self) -> None:
         c = case(self.root, "run_probe", "probe",
                  {"x": {"dtype": "float32", "shape": [300]}})  # fmt: skip
         d = self.dump(c)
