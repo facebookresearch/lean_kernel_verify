@@ -272,8 +272,8 @@ Checked, not assumed:
 **DSL version.** The frontend supports two CuTe DSL releases, one binary each; a case
 names the release its sources target (`dsl`, default 4.4.2) and `scripts/lkv.py` runs the
 matching binary. `lkv_cute` loads nvidia-cutlass-dsl 4.4.2 (the Python package and
-`_cutlass_ir` from nvidia-cutlass-dsl-libs-base 4.4.2) with quack-kernels 0.3.11 and CUDA
-13.0, `lkv_cute_461` nvidia-cutlass-dsl 4.6.1 (the Python package from -libs-core,
+`_cutlass_ir` from nvidia-cutlass-dsl-libs-base 4.4.2) with quack-kernels 0.3.11 and the
+default CUDA, `lkv_cute_461` nvidia-cutlass-dsl 4.6.1 (the Python package from -libs-core,
 `_cutlass_ir.cu13` from -libs-cu13 4.6.1) with quack-kernels 0.6.1 and CUDA 13.3, both
 with Python 3.14. `dump.py` records and prints the loaded DSL (`dump.json` `"dsl"`);
 `to_kir.py` accepts the releases in `ops.DSL_NATIVE` (the op table's issuing threads were
