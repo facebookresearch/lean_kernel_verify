@@ -435,7 +435,7 @@ class Matrices(unittest.TestCase):
 
 class Refusals(unittest.TestCase):
     def refused(
-        self, body: str, why: str = NOT_CARRIED, threads: int = 64, **pol
+        self, body: str, why: str = NOT_CARRIED, threads: int = 64, **pol: object
     ) -> str:
         f = go(body, threads=threads, **pol)
         self.assertEqual(len(f.refusals), 1, f.refusals)

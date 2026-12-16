@@ -82,12 +82,12 @@ def refusal(f) -> str:
 
 
 class Exchange(unittest.TestCase):
-    def ok(self, body: str, want: list, **kw) -> None:
+    def ok(self, body: str, want: list, **kw: object) -> None:
         f = run(body, **kw)
         self.assertEqual((f.refusals, kir_errors(f)), ([], []))
         self.assertEqual(stores(f), sorted(want))
 
-    def refused(self, body: str, why: str = REFUSED, **kw) -> None:
+    def refused(self, body: str, why: str = REFUSED, **kw: object) -> None:
         self.assertIn(why, refusal(run(body, **kw)))
 
     def test_forwarded(self) -> None:

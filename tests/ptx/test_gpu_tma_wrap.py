@@ -95,7 +95,7 @@ STORE = (
 class _Cuda:
     """The primary context of device 0 (test_gpu_tma_issue.py's, without its kernels)."""
 
-    def __init__(self):
+    def __init__(self) -> None:
         self.cu = cu = C.CDLL("libcuda.so.1")
         dev, ctx, mj, mn = C.c_int(), C.c_void_p(), C.c_int(), C.c_int()
         if (cu.cuInit(0) or cu.cuDeviceGet(C.byref(dev), 0)
@@ -106,7 +106,7 @@ class _Cuda:
         self.cc = mj.value * 10 + mn.value
         self.target = f"sm_{self.cc}a"
 
-    def ok(self, rc):
+    def ok(self, rc: int) -> None:
         if rc:
             raise RuntimeError(f"CUDA error {rc}")
 
@@ -143,7 +143,7 @@ def module(target: str) -> str:
 
 class TmaWrapTest(unittest.TestCase):
     @classmethod
-    def setUpClass(cls):
+    def setUpClass(cls) -> None:
         if not PTXAS:
             raise unittest.SkipTest("no compiler: LKV_PTXAS")
         try:
@@ -174,7 +174,7 @@ class TmaWrapTest(unittest.TestCase):
         cu.ok(cu.cu.cuLaunchKernel(f, 1, 1, 1, 32, 1, 1, 0, None, ptrs, None))
         cu.ok(cu.cu.cuCtxSynchronize())
 
-    def test_wrapped_addresses(self):
+    def test_wrapped_addresses(self) -> None:
         cu = self.cu
         cubin = ptxas_cubin(PTXAS[0], module(cu.target), cu.target)
         mod = C.c_void_p()
