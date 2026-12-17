@@ -153,7 +153,7 @@ class TmaWrapTest(unittest.TestCase):
         if cls.cu.cc < 100:
             raise unittest.SkipTest(f"{cls.cu.target}: needs sm_100 or later")
 
-    def tmap(self, base: int, stride: int):
+    def tmap(self, base: int, stride: int) -> "C.Array[C.c_uint8]":
         """A 2-D u32 tiled CUtensorMap of extents (8, 2^31), row stride `stride` bytes,
         box 8 x 1, no swizzle, at global address `base` (modulo 2^64)."""
         cu = self.cu
@@ -165,7 +165,9 @@ class TmaWrapTest(unittest.TestCase):
             (U64 * 1)(stride), (U32 * 2)(8, 1), (U32 * 2)(1, 1), 0, 0, 0, 0))  # fmt: skip
         return (C.c_uint8 * 128).from_buffer_copy(C.string_at(at, 128))
 
-    def launch(self, mod, name: str, tm, out: int, c1: int) -> None:
+    def launch(
+        self, mod: "C.c_void_p", name: str, tm: "C.Array[C.c_uint8]", out: int, c1: int
+    ) -> None:
         cu = self.cu
         f = C.c_void_p()
         cu.ok(cu.cu.cuModuleGetFunction(C.byref(f), mod, name.encode()))

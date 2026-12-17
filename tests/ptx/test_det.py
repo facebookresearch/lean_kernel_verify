@@ -63,7 +63,7 @@ def writes(body, det=True):
 
 
 class Red(unittest.TestCase):
-    def test_red_op(self):
+    def test_red_op(self) -> None:
         for opcode, want in [
             ("red.global.add.f32", "add.f32"),
             ("red.relaxed.gpu.global.add.s32", "add.s32"),
@@ -79,7 +79,7 @@ class Red(unittest.TestCase):
         self.assertEqual(ops.red_op(tma, "f32"), "add.f32")
         self.assertEqual(ops.red_op(tma), "add")
 
-    def test_atom_and_red_events(self):
+    def test_atom_and_red_events(self) -> None:
         w = writes("""
     .loc 1 5 0
     red.global.add.f32 [%rd3], %f1;
@@ -95,7 +95,7 @@ class Red(unittest.TestCase):
         self.assertEqual(w[7], ("gstore", None, None, False))  # an exchange is a store
         self.assertEqual(w[8], ("gstore", None, None, False))
 
-    def test_opt_in(self):
+    def test_opt_in(self) -> None:
         body = """
     atom.global.add.u32 %r2, [%rd3], 1;
     .loc 1 5 0
@@ -110,7 +110,7 @@ class Red(unittest.TestCase):
 
 
 class Nondet(unittest.TestCase):
-    def test_sources_and_flow(self):
+    def test_sources_and_flow(self) -> None:
         w = writes("""
     atom.global.add.u32 %r2, [%rd3], 1;
     .loc 1 10 0
@@ -155,7 +155,7 @@ class Nondet(unittest.TestCase):
             w[17][2:], ("%clock at fbcode/k.py:11", False)
         )  # a shared cell
 
-    def test_more_sources(self):
+    def test_more_sources(self) -> None:
         w = writes("""
     mov.u32 %r2, %clock_hi;
     .loc 1 10 0
@@ -175,7 +175,7 @@ class Nondet(unittest.TestCase):
         )
         self.assertEqual(w[13][2], None)  # %ctaid: only with CLC
 
-    def test_scalar_atomic_broadcast(self):
+    def test_scalar_atomic_broadcast(self) -> None:
         # Triton's tl.atomic_add on a scalar: one thread's atom, its result through shared
         # memory to every thread (LoadStoreOpToLLVM.cpp, AtomicRMWOpConversion)
         w = writes("""
@@ -205,7 +205,7 @@ class Nondet(unittest.TestCase):
             w[12][3]
         )  # a shared write the pass does not resolve: some paths
 
-    def test_ctaid_under_clc(self):
+    def test_ctaid_under_clc(self) -> None:
         # the pass alone: the minimal kernel's CLC query is no complete CLC protocol
         text = kernel(
             PRE

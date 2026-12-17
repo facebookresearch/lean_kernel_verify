@@ -579,7 +579,7 @@ def _loads(stmt: dict) -> list:
     """(tensor, constant index) of the `load` Exprs in a statement's own fields."""
     out = []
 
-    def walk(x):
+    def walk(x: object) -> None:
         if isinstance(x, dict):
             if x.get("e") == "load":
                 idx = x["index"][0] if x.get("index") else {}
