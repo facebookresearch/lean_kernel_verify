@@ -93,7 +93,7 @@ STEP = """
 """
 
 
-def p12(body, threads=128, **kw):
+def p12(body: str, threads: int = 128, **kw: object) -> "T.Facts":
     return run(PRE + body + "\n    ret;\n", threads=threads, **P12, **kw)
 
 
@@ -427,10 +427,10 @@ LOOP:
         class Tr:
             iv_steps = {"i": 1}
 
-            def iv_bounds(self, e):
+            def iv_bounds(self, e: object) -> None:
                 return None
 
-            def _footprint(self, a, nbytes, iv):
+            def _footprint(self, a: object, nbytes: int, iv: object) -> tuple | None:
                 return ("%s:smem", -(1 << 29), 1 << 29)
 
         self.assertIsNone(bulk._range_iv(Tr(), None, 2048, None))
@@ -1184,7 +1184,7 @@ D2:
         self.assertIn("part of a warp", refusal(p12(other, threads=32)))
 
 
-def _arrives(f):
+def _arrives(f: "T.Facts") -> list:
     """The arrives on the barrier array at smem+4096 (slot 1 at +4104), by slot."""
     got = [e for e in events(f, "arrive") if e["bar"] == "mbar_4096"]
     return sorted(got, key=lambda e: e["idx"]["v"])

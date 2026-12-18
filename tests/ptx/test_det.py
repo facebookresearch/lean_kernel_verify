@@ -45,7 +45,7 @@ PRE = """
 """
 
 
-def writes(body, det=True):
+def writes(body: str, det: bool = True) -> dict:
     """{line: (ev, red, nondet, nondet_maybe)} of the gstore/gatomic events (policy `det`)."""
     f = run(PRE + body + "    ret;\n", det=det)
     assert kir_errors(f) == [], kir_errors(f)

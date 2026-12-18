@@ -1030,7 +1030,7 @@ class Remainders(unittest.TestCase):
 
     X = E.var("x", 32)
 
-    def udiv(self, m: int, s: int):
+    def udiv(self, m: int, s: int) -> tuple:
         p = E.bin("mul", E.ext(self.X, 64, False), E.const(m, 64))
         q = E.trunc(E.bin("lshr", p, E.const(32, 64)), 32)
         return E.bin("lshr", q, E.const(s, 32)) if s else q
