@@ -33,6 +33,7 @@ import sys
 import unittest
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
+from typing import TYPE_CHECKING
 
 if __package__ in (None, ""):
     sys.dont_write_bytecode = True
@@ -43,6 +44,9 @@ if __package__ in (None, ""):
 
 from ...frontend.ptx import expr as E, interp, xchg  # noqa: E402
 from .fixtures.kernels import evaluate, events, kir_errors, run  # noqa: E402
+
+if TYPE_CHECKING:
+    from ...frontend.ptx import translate as T
 
 PRE = """
     mov.u32 %r1, %tid.x;
@@ -79,23 +83,23 @@ META = [(7 * n) % 64 for n in range(64)]
 NOT_CARRIED = "translated again with shared-memory exchanges"
 
 
-def go(body, threads=64, **pol):
+def go(body: str, threads: int = 64, **pol: object) -> "T.Facts":
     return run(PRE + body, ptrs=("x", "meta"), threads=threads, **pol)
 
 
-def stores(f, meta=META, n=1):
+def stores(f: "T.Facts", meta: list[int] = META, n: int = 1) -> list:
     """{thread order index: [offsets]} of the role's gstores, in trace order."""
     return [
         t[2] for t in evaluate(f, {"n": n}, metadata={"meta": meta}) if t[0] == "gstore"
     ]
 
 
-def flat(offsets):
+def flat(offsets: list) -> list:
     return [o for x in offsets for o in x]
 
 
 class Values(unittest.TestCase):
-    def check(self, f, want, **kw):
+    def check(self, f: "T.Facts", want: list, **kw) -> None:
         self.assertEqual(f.refusals, [])
         self.assertEqual(kir_errors(f), [])
         self.assertEqual(sorted(flat(stores(f, **kw))), sorted(want))
@@ -697,11 +701,11 @@ $S:
 )
 
 
-def cute(body, threads=64):
+def cute(body: str, threads: int = 64) -> "T.Facts":
     return run(PRE + body, "cute", ptrs=("x", "meta"), threads=threads)
 
 
-def role_stores(f, meta0=100):
+def role_stores(f: "T.Facts", meta0: int = 100) -> dict:
     """{role: sorted gstore offsets} on meta = [meta0]."""
     out = {}
     for k, r in enumerate(f.roles):
@@ -1039,7 +1043,7 @@ def relay(body=None, late="", exchanges=None, gsync=None, **parts):
                **pol)  # fmt: skip
 
 
-def relays(f, ev):
+def relays(f: "T.Facts", ev: str) -> dict:
     return {r["name"]: [(e["chan"], e["ord"]) for e in events(f, ev, r["name"])]
             for r in f.roles if events(f, ev, r["name"])}  # fmt: skip
 
@@ -1233,7 +1237,7 @@ class P0_6(unittest.TestCase):
     def test_bytes_the_p0_translation_read(self) -> None:
         # the P0-6 pass reads through an exchange only bytes the P0 translation's
         # exchanges read for the same warps (where its check passed): xchg.check_used
-        def state(who, used):
+        def state(who: tuple, used: list) -> "xchg.State":
             st = xchg.State(who=who)
             st.used = set(used)
             return st
