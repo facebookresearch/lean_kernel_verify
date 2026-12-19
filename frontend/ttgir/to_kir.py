@@ -2724,6 +2724,7 @@ def _input(
 ) -> dict:
     snap = launch["args"]
     ranks = {t["name"]: len(t["shape"]) for t in tensors if t["kind"] == "global"}
+    recorded = {r["name"]: r for r in (launch.get("launch") or {}).get("params", ())}
     values = {}
     for p in params:
         pname = p["name"]
@@ -2735,7 +2736,9 @@ def _input(
             values[pname] = int(synthetic[pname])
             continue
         if pname in snap:
-            values[pname] = int(snap[pname]["value"])
+            values[pname] = _scalar_value(
+                name, p, snap[pname]["value"], recorded.get(pname)
+            )
             continue
         base, field_, idx = pname.rsplit(".", 2)
         rank = ranks.get(base, len(snap[base]["shape"]))
@@ -2813,6 +2816,30 @@ def _input(
         "intended_writes": intended,
         **({"views": views} if views else {}),
     }
+
+
+def _scalar_value(input_name: str, param: dict, value, rec: dict | None) -> int:
+    """The value in an input of KIR param `param` (name, type) whose launch argument is
+    scalar `value` (its snapshot's) and whose launch record entry is `rec`: the bits
+    the kernel reads (ptx_launch.record_value: a Triton record's host value packed as
+    its type says, so a float parameter's IEEE bits, which a float compare of the param
+    compares: frontend/ptx/interp.py _float_compare). A raw-PTX launch's argument is its
+    bytes already, as the KIR value (frontend/rawptx/dump.py); one without a record
+    entry (a dump without launch records) must be an integer. KirError (error) where
+    the bits are unknown."""
+    width = int(param["type"][1:])
+    try:
+        if rec is not None and "bytes" not in rec:
+            return ptx_launch.record_value({**rec, "value": value}, width)
+        if isinstance(value, int):
+            return int(value)
+        raise ptx_launch.LaunchError(
+            f"{value!r} without a recorded type: its bits are unknown"
+        )
+    except ptx_launch.LaunchError as e:
+        raise KirError(
+            f"input {input_name}: scalar parameter {param['name']}: {e}", kind="error"
+        ) from e
 
 
 def _span(t: dict, launch: dict, desc_bases: dict, values: dict,

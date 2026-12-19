@@ -145,16 +145,18 @@ bundled `ptxas` and `cuobjdump`). Around it:
 * **LaunchRecord** (`host.complete`): entry, grid, block, cluster (launch attribute, else
   `.reqnctapercluster`), dynamic shared memory, attributes (PDL, cooperative, preferred
   cluster, scheduling policy), and every parameter by the PTX `.entry` list: pointers,
-  scalars (value), tensormaps (decoded fields, the encode call that made them, the tensor
-  at their global address) and aggregates (fields at the offsets the kernel reads with
-  `ld.param`; an 8-byte field holding a tensor address is a pointer field). A pointer is
-  named by the tensor whose storage holds the address, among all tensors the host call
-  created or received (case arguments, outputs, workspaces, views): first an exact
-  `data_ptr()` the host read (the largest such tensor), then an address inside a tensor
-  whose `data_ptr()` was read (with its element offset: `param<i>.off`), then any live
-  tensor's storage; an address in none is a scalar (`declared_ptr`). Triton's two
-  trailing scratch pointers are marked (global scratch: in-kernel descriptors). Integer
-  tensor contents are recorded as the other dumps record them.
+  scalars (value: the parameter's bytes, which an input gives its KIR param as the signed
+  value of the param's width whatever the PTX type, a float parameter's IEEE bits:
+  `frontend_ptx.md`, "Launch records"), tensormaps (decoded fields, the encode call that
+  made them, the tensor at their global address) and aggregates (fields at the offsets
+  the kernel reads with `ld.param`; an 8-byte field holding a tensor address is a pointer
+  field). A pointer is named by the tensor whose storage holds the address, among all
+  tensors the host call created or received (case arguments, outputs, workspaces, views):
+  first an exact `data_ptr()` the host read (the largest such tensor), then an address
+  inside a tensor whose `data_ptr()` was read (with its element offset: `param<i>.off`),
+  then any live tensor's storage; an address in none is a scalar (`declared_ptr`).
+  Triton's two trailing scratch pointers are marked (global scratch: in-kernel
+  descriptors). Integer tensor contents are recorded as the other dumps record them.
 * **Regions** (`dump.split_regions`): a pointer parameter or pointer field into a tensor the
   case's `regions` lays out points at the region holding its byte offset, as the tensor
   `<tensor>_<name>` (its element offset in the region's elements). A region is an

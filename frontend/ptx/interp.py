@@ -3917,10 +3917,11 @@ class Translator:
 
     def _float_compare(self, i) -> bool:
         """setp.{eq,ne,equ,neu}{.ftz}.{f32,f16,bf16} p{|q}, a, b with one operand a
-        constant and the other a known value (the bits of a float metadata element:
-        mem.py): the comparison as one on the bits, exact (ISA setp: a NaN compares
-        unordered, -0 equals +0, .ftz flushes subnormal inputs to zero), written as an
-        integer setp's. False for any other form (the op table's drop: data)."""
+        constant and the other a known value (the bits of a float metadata element or of
+        a scalar parameter, whose KIR param holds them: mem.py): the comparison as one on
+        the bits, exact (ISA setp: a NaN compares unordered, -0 equals +0, .ftz flushes
+        subnormal inputs to zero), written as an integer setp's. False for any other form
+        (the op table's drop: data)."""
         parts = i.opcode.split(".")
         fmt = _FLOAT_FORMATS.get(parts[-1])
         mods = [m for m in parts[1:-1] if m != "ftz"]

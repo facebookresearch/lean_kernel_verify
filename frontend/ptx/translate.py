@@ -174,6 +174,7 @@ from . import (  # noqa: E402
     gsev,
     gsync,
     interp,
+    launch,
     mem as M,
     nondet,
     ops,
@@ -1881,7 +1882,8 @@ def _minimal_kir(
     facts: Facts, label: str, record: dict, shapes: dict, params: list
 ) -> dict:
     """A KIR around the Facts with the first launch's constant tensor shapes, its scalar
-    values and zero metadata contents: enough for frontend/kir.py."""
+    values (the bits the kernel reads: launch.record_value) and zero metadata contents:
+    enough for frontend/kir.py."""
     tensors, metadata = [], {}
     for name, t in facts.tensors.items():
         s = shapes.get(name, {"shape": [1], "strides": [1]})
@@ -1910,21 +1912,12 @@ def _minimal_kir(
                         "metadata": False})  # fmt: skip
     values = dict(facts.values[0]) if facts.values else {}
     for p, rp in zip(params, record["params"]):
-        if p["kind"] == "scalar":
-            values[p["name"]] = rp.get("value") or 0
-        for off, f in p["fields"].items():
-            if f["kind"] == "scalar":
-                values[f["name"]] = (
-                    next(
-                        (
-                            x.get("value")
-                            for x in rp.get("fields", [])
-                            if x["off"] == off
-                        ),
-                        0,
-                    )
-                    or 0
-                )
+        entries = [(p["name"], rp)] if p["kind"] == "scalar" else []
+        entries += [(f["name"], next((x for x in rp.get("fields", []) if x["off"] == off), None))
+                    for off, f in p["fields"].items() if f["kind"] == "scalar"]  # fmt: skip
+        for name, rec in entries:
+            if name in facts.params and rec is not None:
+                values[name] = launch.record_value(rec, facts.params[name])
     return {
         "kir_version": 1, "kernel": "k", "source": "ptx", "ir": "ptx", "target": facts.target,
         "grid": [{"e": "const", "w": 32, "v": g} for g in record["grid"]],
@@ -2010,7 +2003,10 @@ def main() -> None:
         if a.body:
             print(json.dumps(facts.roles, indent=1))
         if a.kir and not facts.refusals:
-            errors = _validate(_minimal_kir(facts, label, recs[0], shapes, params))
+            try:
+                errors = _validate(_minimal_kir(facts, label, recs[0], shapes, params))
+            except launch.LaunchError as e:  # a scalar's bits are unknown
+                errors = [str(e)]
             print(f"  kir.py: {'OK' if not errors else errors[:5]}")
             bad += bool(errors)
         bad += bool(facts.refusals)

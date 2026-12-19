@@ -26,7 +26,9 @@ extent). TTGIR assembly (frontend/ttgir/to_kir.py build_ptx): host descriptor bl
 CLC tables; translate_nb in forked processes (the sequential results) and its
 all-preferred `<spec>@cluster<dims>` P0-6 KIR, translate_p1's P1 KIR per geometry (each P1
 spec's result; a kernel with tcgen05 instructions or a bulk store translated, its KIR with
-the top-level fields of the specs it decides), and
+the top-level fields of the specs it decides), the inputs' scalar params (the bits the
+PTX reads: a float parameter's as Triton's launcher packs it, so a branch on it goes the
+GPU's way; to_kir._input, translate.py --kir), and
 to_kir's report.json (the variants, their inputs and results; what a to_kir that stops
 leaves; the legacy translation's).
 """
@@ -2229,6 +2231,127 @@ class TtgirAssembly(unittest.TestCase):
                          [("__clc_response", "desc", False), ("__clc_schedule", "global", True),
                           ("__clc_launched", "global", True)])  # fmt: skip
         self.assertEqual(len(params), 6)  # shape and stride of 2 + 1 dims
+
+
+class FloatScalarParams(unittest.TestCase):
+    """A scalar parameter the PTX reads with ld.param is a KIR param holding the bits it
+    reads (mem.py), and a float compare of it compares those bits
+    (interp._float_compare): the TTGIR assembly's inputs (to_kir._input) carry them as
+    the launcher packs the host value, so a branch on a float parameter takes the path
+    the GPU takes."""
+
+    # `if scale != 0.0: y[tid] = tid` (LLVM reads an f32 parameter into a .b32 register)
+    NONZERO = """
+    mov.u32 %r1, %tid.x;
+    ld.param.u64 %rd1, [k_param_0];
+    ld.param.b32 %r9, [k_param_1];
+    setp.neu.f32 %p1, %r9, 0f00000000;
+    @!%p1 bra $SKIP;
+    mul.wide.u32 %rd2, %r1, 4;
+    add.s64 %rd3, %rd1, %rd2;
+    st.global.b32 [%rd3], %r1;
+$SKIP:
+    ret;
+"""
+
+    @staticmethod
+    def values(rec: dict, width: int = 32, arg=None) -> dict:
+        """to_kir._input's params of a launch with one scalar parameter `p` (its launch
+        record entry `rec`, its argument snapshot's value `arg`, the record's by default)
+        of a KIR param of `width` bits."""
+        p = {"name": "p", "kind": "scalar", **rec}
+        launch = {"index": 0, "grid": [1, 1, 1], "launch": {"params": [p]},
+                  "args": {"p": {"kind": "scalar", "value": rec["value"] if arg is None else arg}}}  # fmt: skip
+        inp = {"name": "i", "stale_reads": [], "launches": [launch]}
+        return ttgir_to_kir._input("i", inp, launch, [{"name": "p", "type": f"i{width}"}],
+                                   [], {"constexprs": {}}, {"inputs": []}, set(), {})["params"]  # fmt: skip
+
+    def test_f32_compare_takes_the_gpu_path(self):
+        f = run(self.NONZERO, ptrs=("y",), scalars=("p",))
+        self.assertEqual(f.refusals, [])
+        for value, stores in ((0.18, True), (0.0, False), (-0.0, False), (-2.5, True),
+                              (1e-40, True), (float("nan"), True), (float("-inf"), True),
+                              (3, True), (True, True), (False, False)):  # fmt: skip
+            with self.subTest(value=value):
+                params = self.values({"type": "fp32", "size": 4, "value": value})
+                trace = evaluate(f, params)
+                self.assertEqual(any(t[0] == "gstore" for t in trace), stores)
+
+    def test_16_bit_compares_take_the_gpu_path(self):
+        # a .b16 parameter's register is narrow: its i32 param holds the 16 bits
+        # zero-extended (expr.lower_narrow); `scale != 0.0` in fp16, `scale == 1.0` in
+        # bf16 (whose launcher truncates the float32: 1.006 is 1.0 there)
+        for ty, op, const, cases in (
+            ("fp16", "neu.f16", 0, ((3e-8, True), (1e-8, False), (-0.0, False),
+                                    (-65504, True), (float("nan"), True))),
+            ("bf16", "eq.bf16", 0x3F80, ((1.0, True), (1.006, True), (1.0078125, False),
+                                         (-1.0, False), (0.18, False))),
+        ):  # fmt: skip
+            body = self.NONZERO.replace(
+                "    ld.param.b32 %r9, [k_param_1];\n    setp.neu.f32 %p1, %r9, 0f00000000;",
+                f"    ld.param.b16 %rs1, [k_param_1];\n    mov.b16 %rs2, {const};\n"
+                f"    setp.{op} %p1, %rs1, %rs2;",
+            )
+            f = run(body, ptrs=("y",), scalars=("p",), sizes={"p": 2})
+            self.assertEqual((f.refusals, f.params["p"]), ([], 32))
+            for value, stores in cases:
+                with self.subTest(ty=ty, value=value):
+                    params = self.values({"type": ty, "size": 2, "value": value})
+                    self.assertTrue(0 <= params["p"] < 1 << 16)
+                    trace = evaluate(f, params)
+                    self.assertEqual(any(t[0] == "gstore" for t in trace), stores)
+
+    def test_input_values(self):
+        for rec, width, want in (
+            ({"type": "fp32", "size": 4, "value": 0.18}, 32, 0x3E3851EC),
+            ({"type": "fp32", "size": 4, "value": -0.5}, 32, 0xBF000000 - 2**32),
+            ({"type": "fp64", "size": 8, "value": 0.18}, 64, 0x3FC70A3D70A3D70A),
+            ({"type": "fp64", "size": 8, "value": -0.18}, 64, 0xBFC70A3D70A3D70A - 2**64),
+            ({"type": "fp16", "size": 2, "value": -2.0}, 32, 0xC000),
+            ({"type": "i32", "size": 4, "value": -7}, 32, -7),
+            ({"type": "u32", "size": 4, "value": 3_000_000_000}, 32, 3_000_000_000 - 2**32),
+            ({"type": "i16", "size": 2, "value": -1}, 32, 0xFFFF),
+            ({"type": "u1", "size": 1, "value": True}, 32, 1),
+            ({"type": "u1", "size": 1, "value": True}, 1, 1),  # the legacy translation's i1
+            ({"type": "i64", "size": 8, "value": -(2**40)}, 64, -(2**40)),
+        ):  # fmt: skip
+            with self.subTest(rec=rec, width=width):
+                self.assertEqual(self.values(rec, width), {"p": want})
+        # a raw-PTX launch: the argument is the parameter's bytes already, signed
+        # (frontend/rawptx/dump.py); its record's PTX type does not repack it
+        raw = {"type": "f32", "size": 4, "bytes": "000000bf", "value": 0xBF000000}
+        self.assertEqual(
+            self.values(raw, arg=0xBF000000 - 2**32), {"p": 0xBF000000 - 2**32}
+        )
+        # no record entry (a dump without launch records): an integer as it is
+        p = {"name": "p", "type": "i32"}
+        self.assertEqual(ttgir_to_kir._scalar_value("i", p, 5, None), 5)
+        # bits LKV does not know: refused, not guessed
+        for rec, why in (({"type": "fp16", "size": 2, "value": 1e6}, "beyond the range"),
+                         ({"type": "i32", "size": 4, "value": 0.5}, "bits are unknown"),
+                         ({"type": "fp8e4nv", "size": 1, "value": 1.0}, "bits are unknown")):  # fmt: skip
+            with (
+                self.subTest(rec=rec),
+                self.assertRaisesRegex(ttgir_to_kir.KirError, f"input i: scalar parameter p: .*{why}"),
+            ):  # fmt: skip
+                self.values(rec)
+        with self.assertRaisesRegex(
+            ttgir_to_kir.KirError, "0.5 without a recorded type"
+        ):
+            ttgir_to_kir._scalar_value("i", p, 0.5, None)
+
+    def test_minimal_kir_values(self):
+        # translate.py --kir's KIR: a TTGIR record's host value and a CuTe one's bytes
+        f = run(self.NONZERO, ptrs=("y",), scalars=("p",))
+        table = [{"ptx": "k_param_0", "kind": "ptr", "name": "y", "size": 8, "fields": {}},
+                 {"ptx": "k_param_1", "kind": "scalar", "name": "p", "size": 4, "fields": {}}]  # fmt: skip
+        for rec, want in (({"type": "fp32", "size": 4, "value": 0.18}, 0x3E3851EC),
+                          ({"type": "b32", "size": 4, "bytes": "000000bf",
+                            "value": 0xBF000000}, 0xBF000000 - 2**32)):  # fmt: skip
+            record = {"grid": [1, 1, 1], "params": [{"kind": "ptr", "value": 0}, rec]}
+            obj = T._minimal_kir(f, "k", record, {}, table)
+            self.assertEqual(obj["case"]["inputs"][0]["params"], {"p": want})
+            self.assertEqual(T._validate(obj), [])
 
 
 class Switch(unittest.TestCase):

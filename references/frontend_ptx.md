@@ -86,6 +86,20 @@ without the mark: the trailing parameters if they agree with the `jit_params`, e
 one choice that does). A pointer no tensor can be named for exactly is
 unnamed: its value is Data, so an access through it is refused (slice soundness).
 
+A scalar parameter (or struct field) that `ld.param` reads is a KIR param holding the
+bits it reads, whatever its type (`mem.Memory._param_value`; one of 8 or 16 bits is an
+`i32` param with them zero-extended, as `expr.lower_narrow` carries a narrow register):
+an integer instruction on it computes on those bits, a float `setp` of it against a
+constant is the same comparison on them (`interp._float_compare`, as for float metadata,
+"Memory"), and any other float instruction on it gives Data. So an input's value of such
+a param is those bits (kir.md, `params`): the recorded bytes of a CuTe or raw-PTX launch,
+and for a TLX/Triton launch its host value packed as Triton's launcher packs the
+parameter's signature type (`launch.host_bits`, `launch.record_value`;
+`frontend_ttgir.md`, "PTX translation"): an fp32 scale of 0.18 is the param value
+0x3E3851EC, not 0, so `if scale != 0.0` takes the branch the GPU takes. An argument whose
+bits are not known (a float of no recorded type, a value its type cannot hold) refuses
+the input instead of a guess.
+
 CuTe host code encodes its TMA descriptors in software; the decoder reads the tiled
 CUtensorMap layout (checked against the driver's `cuTensorMapEncodeTiled`,
 `tests/ptx/test_gpu_tmap.py`) and refuses any unknown bit. CuTe DSL 4.4.2's encoder

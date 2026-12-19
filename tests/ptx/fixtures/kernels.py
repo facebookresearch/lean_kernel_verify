@@ -8,7 +8,8 @@ test_translate): a kernel builder, translate() with a ready policy, and evaluate
 small KIR evaluator of one role (values, select arms, addr wraps, metadata bounds).
 
 A kernel `k` has the parameters `ptrs` (pointer params, the tensors of the same name,
-f32 unless `elem`), then `scalars` (.b32 params), and an extern shared array `smem`;
+f32 unless `elem`), then `scalars` (.b32 params, or of the bytes `sizes` gives), and an
+extern shared array `smem`;
 `body` is the PTX between the register declarations and the closing brace. Locations
 name the file `/src/k.py` (below the policy's src_root `/src`).
 """
@@ -18,11 +19,14 @@ from ....frontend.ptx import translate as T
 SRC = "/src"
 
 
-def kernel(body, ptrs=("x",), scalars=("n",), threads=128, extra="", src=SRC):
+def kernel(body, ptrs=("x",), scalars=("n",), threads=128, extra="", src=SRC,
+           sizes=None):  # fmt: skip
+    sizes = sizes or {}
     params = [
         f".param .u64 .ptr .global .align 1 k_param_{i}" for i in range(len(ptrs))
     ]
-    params += [f".param .b32 k_param_{len(ptrs) + i}" for i in range(len(scalars))]
+    params += [f".param .b{8 * sizes.get(s, 4)} k_param_{len(ptrs) + i}"
+               for i, s in enumerate(scalars)]  # fmt: skip
     return f"""
 .version 9.3
 .target sm_100a
@@ -48,24 +52,24 @@ def kernel(body, ptrs=("x",), scalars=("n",), threads=128, extra="", src=SRC):
 
 def run(body, family="ttgir", ptrs=("x",), scalars=("n",), threads=128, elem=None,
         cluster=(1, 1, 1), extra="", src=SRC, floats=(), offsets=None, float_meta=(),
-        **pol):  # fmt: skip
+        sizes=None, **pol):  # fmt: skip
     """Facts of kernel(body, ...) under the family's policy (overrides in pol); the
     source root is `src`; the tensors in `floats` hold floating-point data (those in
     `float_meta` too, with contents the case gives: mem.py); a pointer in
     `offsets` points inside its tensor at the element offset of the KIR param it maps to
-    (mem.py `off_param`)."""
-    elem, offsets = elem or {}, offsets or {}
+    (mem.py `off_param`); a scalar in `sizes` has that many bytes (else 4)."""
+    elem, offsets, sizes = elem or {}, offsets or {}, sizes or {}
     params = [{"ptx": f"k_param_{i}", "kind": "ptr", "name": p, "size": 8, "fields": {},
                "off_param": offsets.get(p)} for i, p in enumerate(ptrs)]  # fmt: skip
-    params += [{"ptx": f"k_param_{len(ptrs) + i}", "kind": "scalar", "name": s, "size": 4,
-                "fields": {}} for i, s in enumerate(scalars)]  # fmt: skip
+    params += [{"ptx": f"k_param_{len(ptrs) + i}", "kind": "scalar", "name": s,
+                "size": sizes.get(s, 4), "fields": {}} for i, s in enumerate(scalars)]  # fmt: skip
     policy = T.policy(family, src_root=src, params=params,
                       tensors={p: {"elem_bytes": elem.get(p, 4), "float": p in floats + float_meta,
                                    "float_meta": p in float_meta} for p in ptrs},
                       **pol)  # fmt: skip
     rec = {"block": [threads, 1, 1], "cluster": list(cluster)}
     return T.translate(
-        kernel(body, ptrs, scalars, threads, extra, src), "k", [rec], policy
+        kernel(body, ptrs, scalars, threads, extra, src, sizes), "k", [rec], policy
     )
 
 

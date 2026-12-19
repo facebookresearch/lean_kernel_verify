@@ -751,6 +751,17 @@ translation's (`frontend_ptx.md`, "Family conventions"). `--frontend legacy`
 the PTX translation refuses, refuses 2-CTA kernels and launches with a preferred cluster,
 and checks neither P1 spec (P0-6, whose KIR comes from the PTX, is checked under both).
 
+A scalar param's value in an input is the bits the PTX reads of the parameter
+(`frontend_ptx.md`, "Launch records"; kir.md, `params`): the launch's argument packed as
+Triton's launcher packs the LaunchRecord's signature `type` (`launch.host_bits`: an
+integer's two's complement in the parameter's bytes, fp16 the IEEE half rounded to
+nearest even, bf16 the float32's high 16 bits truncated, fp32 the float32 rounded to
+nearest even, fp64 the double), as the signed value of the param's width, one of fewer
+than 32 bits zero-extended into its `i32` param (`to_kir._scalar_value`, every pass: P0,
+P0-6, P1). An fp32 argument 0.18 is 0x3E3851EC, so a branch on `scale != 0.0` takes the
+path the GPU takes. A float argument of no recorded type, or a value its type cannot hold
+(beyond the fp16, bf16 or fp32 range), refuses the input (error).
+
 ## Limitations
 
 * Occupancy queries (patch 18) are answered for the modeled GPU: the case's `num_sms` SMs

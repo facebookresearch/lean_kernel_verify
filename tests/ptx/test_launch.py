@@ -13,7 +13,8 @@ byte structs); CUtensorMap decoding of real driver and CuTe DSL 4.4.2 encodings
 (fixtures/tmaps.py) and of synthesized descriptors over every field, with every bit
 outside a field refused; the KIR view of a descriptor (packed sub-byte formats in bytes);
 address resolution against named tensors (views, aliases, zero-length tensors, a ragged
-TMA base shifted below its storage).
+TMA base shifted below its storage); a scalar parameter's KIR value (the bytes Triton's
+launcher packs for a host value, signed or zero-extended into its KIR param).
 """
 
 import random
@@ -35,10 +36,13 @@ if __package__ in (None, ""):
 
 from ...frontend.ptx.launch import (  # noqa: E402
     decode,
+    host_bits,
     kir_desc,
+    kir_value,
     LaunchError,
     merge_intended,
     ptx_params,
+    record_value,
     resolve,
     ViewError,
     views,
@@ -159,6 +163,86 @@ class ParamsTest(unittest.TestCase):
                     LaunchError, "unsupported kernel parameter"
                 ):
                     ptx_params(f".entry k({decl})")
+
+
+class ScalarBitsTest(unittest.TestCase):
+    """A scalar parameter's KIR value: the bytes Triton's launcher packs for a host value
+    (host_bits), as the KIR param holding what ld.param reads (kir_value), of a
+    LaunchRecord entry (record_value)."""
+
+    def test_host_bits(self) -> None:
+        for ty, size, value, bits in (
+            ("fp32", 4, 0.18, 0x3E3851EC), ("fp32", 4, -0.5, 0xBF000000),
+            ("fp32", 4, -0.0, 0x80000000), ("fp32", 4, float("inf"), 0x7F800000),
+            ("fp32", 4, float("nan"), 0x7FC00000), ("fp32", 4, 1e-40, 0x000116C2),
+            ("fp32", 4, 3, 0x40400000), ("fp32", 4, True, 0x3F800000),
+            ("fp32", 4, 3.4028235e38, 0x7F7FFFFF),  # rounds to the largest finite one
+            ("fp16", 2, 1.0, 0x3C00), ("fp16", 2, -2.0, 0xC000), ("fp16", 2, 65504, 0x7BFF),
+            ("fp16", 2, 3e-8, 0x0001), ("fp16", 2, 1e-8, 0), ("fp16", 2, float("nan"), 0x7E00),
+            # bf16: the float32's high half, truncated (rounding would give 0x3F81)
+            ("bf16", 2, 1.006, 0x3F80), ("bf16", 2, 1.0078125, 0x3F81), ("bf16", 2, -0.0, 0x8000),
+            ("fp64", 8, 0.18, 0x3FC70A3D70A3D70A), ("fp64", 8, -1.5, 0xBFF8000000000000),
+            ("i32", 4, -5, 0xFFFFFFFB), ("i32", 4, 2**32 + 5, 5), ("u32", 4, 3_000_000_000, 3_000_000_000),
+            ("i16", 2, -1, 0xFFFF), ("i8", 1, -128, 0x80), ("u1", 1, True, 1), ("i1", 1, False, 0),
+            ("i64", 8, -1, 2**64 - 1), ("u64", 8, 2**63, 2**63),
+        ):  # fmt: skip
+            with self.subTest(ty=ty, value=value):
+                self.assertEqual(host_bits(ty, size, value), bits)
+        for ty, size, value, why in (
+            ("i32", 4, 0.5, "its bits are unknown"), ("u1", 1, 1.0, "its bits are unknown"),
+            ("fp32", 4, "0.5", "its bits are unknown"), ("fp32", 4, None, "its bits are unknown"),
+            ("fp8e4nv", 1, 1.0, "of type 'fp8e4nv': its bits are unknown"),
+            ("f32", 4, 1.0, "of type 'f32'"),  # a PTX type, not a Triton one
+            ("fp32", 8, 1.0, "of 8 bytes"), ("fp32", 4, 1e39, "beyond the range"),
+            ("bf16", 2, -1e39, "beyond the range"), ("fp16", 2, 65520.0, "beyond the range"),
+            ("fp64", 8, 10**400, "beyond the range"),
+        ):  # fmt: skip
+            with (
+                self.subTest(ty=ty, value=value),
+                self.assertRaisesRegex(LaunchError, why),
+            ):
+                host_bits(ty, size, value)
+
+    def test_kir_value(self) -> None:
+        for bits, size, width, value in (
+            (0x3E3851EC, 4, 32, 0x3E3851EC), (0xBF000000, 4, 32, 0xBF000000 - 2**32),
+            (0x80000000, 4, 32, -(2**31)), (2**64 - 1, 8, 64, -1), (2**63 - 1, 8, 64, 2**63 - 1),
+            # fewer than 32 bits: zero-extended into the i32 param (expr.lower_narrow)
+            (0xC000, 2, 32, 0xC000), (0xFF, 1, 32, 0xFF), (0, 2, 32, 0),
+            (1, 1, 1, 1), (0, 1, 1, 0),  # an i1 param
+        ):  # fmt: skip
+            with self.subTest(bits=hex(bits), size=size, width=width):
+                self.assertEqual(kir_value(bits, size, width), value)
+        for bits, size, width, why in (
+            (5, 8, 32, "8-byte parameter value 0x5 in an i32"),
+            (5, 4, 64, "4-byte parameter value 0x5 in an i64"), (2, 1, 1, "in an i1"),
+            (0x10000, 2, 32, "no 2-byte parameter value"), (-1, 4, 32, "no 4-byte"),
+        ):  # fmt: skip
+            with self.subTest(bits=bits), self.assertRaisesRegex(LaunchError, why):
+                kir_value(bits, size, width)
+
+    def test_record_value(self) -> None:
+        # a TTGIR entry: the host value of its Triton type
+        self.assertEqual(
+            record_value({"type": "fp32", "size": 4, "value": 0.18}, 32), 0x3E3851EC
+        )
+        self.assertEqual(
+            record_value({"type": "i16", "size": 2, "value": -2}, 32), 0xFFFE
+        )
+        # a CuTe or raw-PTX entry: its bytes, whatever its PTX type (bf16 here, a Triton
+        # type name too), and a struct field's unsigned value
+        raw = {"type": "bf16", "size": 2, "bytes": "803f", "value": 0x3F80}
+        self.assertEqual(record_value(raw, 32), 0x3F80)
+        self.assertEqual(record_value({"type": "f32", "size": 4, "bytes": "000000bf",
+                                       "value": 0xBF000000}, 32), 0xBF000000 - 2**32)  # fmt: skip
+        self.assertEqual(record_value({"size": 2, "value": 0xC000}, 32), 0xC000)
+        for rec in ({"type": "f32", "size": 4, "value": 0.5}, {"size": 4, "value": -1},
+                    {"size": 1, "value": True}, {"size": 4, "value": None}):  # fmt: skip
+            with (
+                self.subTest(rec=rec),
+                self.assertRaisesRegex(LaunchError, "bits are unknown"),
+            ):
+                record_value(rec, 32)
 
 
 # Field slots of the CUtensorMap layout (launch.py's module doc), transcribed word by word

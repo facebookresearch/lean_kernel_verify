@@ -777,7 +777,14 @@ follow items 1 to 3, 6 and 8.
   `nvidia-cutlass-dsl` distribution the dump loaded). Both are informational:
   Layer 2 ignores them and `emit_lean` does not emit them.
 - `params`: scalar kernel arguments (runtime ints). Values come from
-  `case.inputs`.
+  `case.inputs`. A param holds its argument's bits as the kernel reads them, as the
+  signed value of the param's width: an integer's two's complement, a floating-point
+  argument's IEEE encoding in the parameter's format (f16 and bf16 16 bits, f32 32, f64
+  64), not its numeric value; the PTX translation types a parameter of fewer than 32 bits
+  `i32` and carries its bits zero-extended (`expr.lower_narrow`). Layer 2 reads a value as
+  the bit-vector of the param's width, so the float compares the PTX translation writes on
+  a parameter's bits (`frontend_ptx.md`, "Launch records") decide as the GPU does. A
+  frontend refuses an input whose argument bits it does not know.
 - `representative` (optional, change 18): `["claims"]` when the KIR's claims take the
   representative schedule (the claiming CTAs claim in turn, specs.md "P0-7"); required
   with `gclaim` events. `scripts/lkv.py` reports every PASS of such a KIR UNDECIDED, except
@@ -1125,7 +1132,8 @@ translation refuses an instruction it cannot express rather than approximate it.
 ```
 
 - Each input is one concrete run. `name` and `params` (every kernel param,
-  signed values, i1 as 0/1) are required. `grid` overrides the grid Exprs,
+  signed values of its width, i1 as 0/1; a float argument's bits: `params` above) are
+  required. `grid` overrides the grid Exprs,
   `shapes` the tensor shape Exprs; `metadata` gives the contents of every
   metadata tensor as a flat buffer (element (i0, i1, ...) is
   `contents[i0*strides[0] + i1*strides[1] + ...]`).

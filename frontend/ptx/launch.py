@@ -7,6 +7,9 @@
 descriptors and the tensors behind global addresses. Pure stdlib.
 
     ptx_params(ptx_text, entry=None) -> [{i, name, decl, kind, type, size, align}]
+    host_bits(type, size, value) -> int  (a Triton launch's scalar parameter bytes)
+    kir_value(bits, size, width) -> int  (the KIR param value of parameter bytes)
+    record_value(entry, width) -> int    (kir_value of a LaunchRecord's scalar entry)
     decode(raw128) -> {dtype, elem_bits, tf32, rank, address, dims, strides_bytes, box,
                        estrides, interleave, swizzle, swizzle_atom, oob_nan, l2,
                        encoder_variant}
@@ -47,6 +50,7 @@ unknown bit is refused instead of guessed at.
 
 import math
 import re
+import struct
 
 
 class LaunchError(Exception):
@@ -106,6 +110,84 @@ def _param(i: int, decl: str) -> dict:
         "size": size * int(m["n"] or 1),
         "align": int(m["align"] or size),
     }
+
+
+# Triton signature types of scalar parameters (a TTGIR LaunchRecord entry's `type`, whose
+# `value` is the host value: frontend/ttgir/capture.py) -> (bytes, float format or None).
+HOST_SCALARS = {
+    "i1": (1, None), "u1": (1, None),
+    **{f"{s}{8 * n}": (n, None) for s in "iu" for n in (1, 2, 4, 8)},
+    "fp16": (2, "f16"), "bf16": (2, "bf16"), "fp32": (4, "f32"), "fp64": (8, "f64"),
+}  # fmt: skip
+
+
+def host_bits(ty: str, size: int, value) -> int:
+    """The bytes (little-endian, unsigned) of a scalar parameter of Triton signature type
+    `ty` and `size` bytes that a launch with host value `value` passes, as Triton's
+    launcher packs it (third_party/nvidia/backend/driver.c): an integer's two's
+    complement modulo 2^(8 size); fp16 the IEEE half, rounded to nearest even
+    (PyFloat_Pack2); bf16 the high 16 bits of the value's float32 (truncated, not
+    rounded); fp32 the float32, rounded to nearest even; fp64 the double. LaunchError for
+    another type, a size that is not the type's, a float value of an integer type (its
+    bits would be a guess), and a value beyond the finite range of fp16, bf16 or fp32
+    (the C launcher packs garbage or infinity there, the ctypes one raises)."""
+    if ty not in HOST_SCALARS:
+        raise LaunchError(f"scalar parameter of type {ty!r}: its bits are unknown")
+    want, fmt = HOST_SCALARS[ty]
+    if size != want:
+        raise LaunchError(f"a {ty} parameter of {size} bytes (a {ty} has {want})")
+    if not isinstance(value, (int, float)) or (
+        fmt is None and isinstance(value, float)
+    ):
+        raise LaunchError(f"{value!r} for a {ty} parameter: its bits are unknown")
+    if fmt is None:
+        return int(value) % (1 << 8 * size)
+    try:
+        x = float(value)
+        if fmt == "f64":
+            return struct.unpack("<Q", struct.pack("<d", x))[0]
+        if fmt == "f16":
+            return struct.unpack("<H", struct.pack("<e", x))[0]
+        f32 = struct.unpack("<I", struct.pack("<f", x))[0]
+    except OverflowError:
+        raise LaunchError(
+            f"{value!r} is beyond the range of a {ty} parameter"
+        ) from None
+    return f32 >> 16 if fmt == "bf16" else f32
+
+
+def kir_value(bits: int, size: int, width: int) -> int:
+    """The value of the KIR param of `width` bits (1, 32 or 64; kir.md: a signed value, an
+    i1's 0 or 1) that holds the `size` bytes `bits` (unsigned) a kernel's ld.param reads
+    (mem.py): those bits, as a signed value of the param's width; a parameter of fewer
+    than 32 bits (an i32 param) zero-extended, the value expr.lower_narrow carries for its
+    narrow register; an i1 param's 0 or 1. LaunchError for a parameter wider than the
+    param."""
+    n = 8 * size
+    if not 0 <= bits < 1 << n:
+        raise LaunchError(f"{bits:#x} is no {size}-byte parameter value")
+    if width == 1 and bits in (0, 1):
+        return bits
+    if n == width:
+        return bits - (1 << width) if bits >> (width - 1) else bits
+    if n < 32 and width == 32:
+        return bits
+    raise LaunchError(f"a {size}-byte parameter value {bits:#x} in an i{width} param")
+
+
+def record_value(rec: dict, width: int) -> int:
+    """kir_value of a scalar entry of a LaunchRecord (a parameter or a struct field): a
+    TTGIR entry's host `value` of its Triton `type` packed (host_bits), a CuTe or raw-PTX
+    entry's bytes (`bytes`; a field's `value`, unsigned). LaunchError where the bits are
+    unknown (a value of another type that is no unsigned integer)."""
+    value, ty = rec.get("value"), rec.get("type")
+    if "bytes" not in rec and ty in HOST_SCALARS:
+        return kir_value(host_bits(ty, rec["size"], value), rec["size"], width)
+    if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+        raise LaunchError(
+            f"{value!r} for a parameter of type {ty!r}: its bits are unknown"
+        )
+    return kir_value(value, rec["size"], width)
 
 
 # Device dtype code (w1[7:11]) -> (CUtensorMapDataType name, element bits).
