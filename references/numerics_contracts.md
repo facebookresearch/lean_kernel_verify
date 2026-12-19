@@ -610,8 +610,9 @@ more cross combinations, which the model must also give. The vector families
   0, 1, 254 and NaN scales, overflow through the scales;
 - `accalign/*`: the alignment exponent of a zero and of a subnormal accumulator: tiny
   products (bf16, tf32, or scaled down by the mxf8f6f4 scales) that survive only where the
-  accumulator does not set the alignment, and for an f16 D half an ulp of 2^-24 and a tiny
-  term that breaks the tie where it survives;
+  accumulator does not set the alignment; for the FP4 kinds with ue8m0 scales, which keep 35
+  bits, a unit scaled to 2^-149 and one more than 35 bits below -126 (2^-163, 2^-170); for
+  an f16 D, half an ulp of 2^-24 and a tiny term that breaks the tie where it survives;
 - `i8/*`: extreme products and accumulators at the s32 limits, with and without the
   saturate bit.
 

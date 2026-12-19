@@ -1230,6 +1230,27 @@ class _ScaledProbes:
             self.add(
                 [(self.o_a, self.o_b)] * self.k, c, f"accalign/scaled c={c}", tiny, tiny
             )
+        if self.k == 64:
+            self.fp4_acc_alignment()
+
+    def fp4_acc_alignment(self) -> None:
+        """The FP4 kinds keep 35 bits below the alignment exponent, so only a unit more than
+        35 bits below a zero or subnormal accumulator's exponent field (-126) shows whether
+        that accumulator sets the alignment: n products 1 in the unit of scale block 0,
+        scaled to n 2^-149, and a product -1 in the first unit of block 1, scaled to -2^t.
+        Where C does not set the alignment the tiny unit survives and the sum rounds down."""
+        one_p, neg_p = (self.o_a, self.o_b), (neg(self.fa, self.o_a), self.o_b)
+        for n in (1, 2):
+            for t in (-163, -170):
+                sfa, sfb = [self.one] * self.nb, [self.one] * self.nb
+                sfa[0], sfb[0] = (lambda: self.S(-75)), (lambda: self.S(-74))
+                sfa[1], sfb[1] = (
+                    (lambda t=t: self.S(t // 2)),
+                    (lambda t=t: self.S(t - t // 2)),
+                )
+                prods = [one_p] * n + [(0, 0)] * (self.vec - n) + [neg_p]
+                for c in (0, 0x80000000, None, 1, 3, 0x80000001, 0x80000003):
+                    self.add(prods, c, f"accalign/fp4 n={n} t={t} c={c}", sfa, sfb)
 
     def special_scales(self) -> None:
         """ue4m3 significands, subnormal and zero scales; ue8m0 extremes; NaN scales;
@@ -1657,13 +1678,12 @@ def neighbours(rule: dict, k: int) -> dict:
 
 def acc_alignment_shows(rule: dict) -> bool:
     """Whether an input shows how a zero or subnormal accumulator aligns: one with products
-    more than `frac` bits below its exponent field that still change D (bf16 and tf32
-    operands and the mxf8f6f4 scales with an f32 D, f16 operands with an f16 D); for the
-    other configurations every choice gives the same D words."""
+    or units more than `frac` bits below its exponent field that still change D (bf16 and
+    tf32 operands and ue8m0 scales with an f32 D, f16 operands with an f16 D); for the other
+    configurations (narrow operands without scales, ue4m3 scales) every choice gives the
+    same D words."""
     if rule["d"] == "f32":
-        return rule["a"] in ("bf16", "tf32") or (
-            rule["scale"] == "ue8m0" and rule["unit"] == 1
-        )
+        return rule["a"] in ("bf16", "tf32") or rule["scale"] == "ue8m0"
     return rule["d"] == "f16" and rule["a"] == "f16"
 
 
