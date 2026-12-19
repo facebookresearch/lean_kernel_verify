@@ -171,6 +171,12 @@ UNDECIDED; an instruction without a row of the PTX op table is an error, ERROR).
   cluster (the roles of all its CTAs; transaction bytes another CTA lands are
   attributed by its issue order, each landing to the first phase it can
   complete, and P0-4 is undecided where only those lower bounds break it).
+- `Val/` (not used by a spec yet): a decision procedure for the equality of real-valued
+  expressions (sums of monomials with exponential factors, quotients by positive denominators,
+  `log`, `max`/`min`, branches on boolean atoms), the checker of a planned spec on the kernel's
+  values: `Val/Sound.lean` `checkEq_sound` proves that `equal` means equal values in every
+  `ExpField` (an ordered field with `exp` and `log`; the reals are one), and `Val/Norm.lean`
+  documents the normal form and what it decides completely.
 - `Spec/*.lean`: the seven P0 specs (P0-7, `Global.lean`, only on a P0 KIR with sync
   tensors, kir.md change 18) and the two P1 specs (`TmemReuse.lean`, `StoreReuse.lean`) as
   `Prop`s over traces, each with a `Decidable` instance, plus a counterexample extractor

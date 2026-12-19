@@ -75,7 +75,10 @@
 #    and P1's) are those of the ledger with the reference helpers; one `SELFCHECK <input> OK`
 #    line per input. The fixtures of NO_SELFCHECK below have none. emit_shared.py: the
 #    emitted Lean's shared terms (`sx<n>`, emit_lean.py --text) are defined before their uses
-#    and emits from several threads equal the serial ones.
+#    and emits from several threads equal the serial ones. val_real.lean: the equivalence
+#    checker of lean/KV/Val decides online softmax (eager and lazy rescale), attention,
+#    log-sum-exp and a backward identity equal to their references and catches their bugs,
+#    and proves two of them; its size check prints a `VAL` line with timings.
 # 9. rand_ledger.py: random cluster kernels of landings, arrivals and waits, each checked with
 #    the self-checks on, so that every cluster's barrier ledger is the one the reference helpers
 #    give (no expected verdicts: the reference ledger is the oracle).
@@ -311,6 +314,8 @@ check_fixtures det "$OUT/gen/det" P0-1 P0-2 P0-3 P0-4 P0-5 P0-7 P2-1 P2-2 P2-3
 # 8. self-checks
 "$S/scripts/run_lean_check.sh" "$T/fast_paths.lean" >"$OUT/fast_paths.out" 2>&1 || bad "fast_paths.lean (output in $OUT/fast_paths.out)"
 grep -q "error" "$OUT/fast_paths.out" && bad "fast_paths.lean: errors (output in $OUT/fast_paths.out)"
+"$S/scripts/run_lean_check.sh" "$T/val_real.lean" >"$OUT/val_real.out" 2>&1 || bad "val_real.lean (output in $OUT/val_real.out)"
+grep -q "error" "$OUT/val_real.out" && bad "val_real.lean: errors (output in $OUT/val_real.out)"
 
 # 9. random cluster kernels
 python3 -I "$T/rand_ledger.py" "$OUT/rand" || bad "rand_ledger.py"

@@ -6,6 +6,13 @@ All notable changes to this project are documented in this file.
 
 First public release.
 
+- `lean/KV/Val`: a decision procedure for the equality of real-valued expressions (sums of
+  monomials with exponential factors, quotients by positive denominators, `log`, `max`/`min`,
+  branches on boolean atoms), proved sound in Lean for every ordered field with `exp` and `log`,
+  the reals among them. It decides that online softmax, with or without FlashAttention 4's lazy
+  rescale, attention, log-sum-exp and a backward identity equal their naive references, and
+  catches a missing rescale, a scale applied twice, a padded key, a dropped block and `log₂` for
+  `ln` (`tests/lean/val_real.lean`). Not used by a spec yet.
 - PTX translation of Triton's direct warp-specialize dispatch as upstream Triton emits it
   for any single warp_specialize that dominates the return (#12664), not only for
   `tlx.async_tasks(exclusive=True)`: the default and the workers meet at a join barrier
