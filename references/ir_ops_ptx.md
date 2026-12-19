@@ -452,7 +452,8 @@ its block, which goes on at the other side of the conditional branch that reache
 
 The approximate instructions among the dropped floating-point ones (`ex2`, `lg2`, `rcp`,
 `rsqrt`, `sqrt`, `tanh`, `sin`, `cos` with `.approx`) have numeric contracts measured on
-the hardware per compiler and target, for a numerics layer: `numerics_contracts.md`.
+the hardware per compiler and target, for a numerics layer: `numerics_contracts.md`. So
+has the arithmetic of `tcgen05.mma` (a bit-exact model of one instruction).
 
 `lkv.outcome` is synthetic, not PTX: the outcome of a protocol region the frontend cut out
 of the kernel (policy protocols, `frontend_ptx.md`, "Protocol regions"), a read of its

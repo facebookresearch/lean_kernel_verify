@@ -1,0 +1,37 @@
+{
+  "doc": "references/numerics_contracts.md, \"Tensor-core MMA (tcgen05.mma)\"",
+  "scope": {
+    "cta_group": [1],
+    "a_from": ["smem"],
+    "major": ["k"],
+    "swizzle": ["none"],
+    "sparse": [false],
+    "ws": [false],
+    "negate": [false],
+    "scale_input_d": [0],
+    "collector": ["discard"]
+  },
+  "special": {
+    "nan": "0x7fffffff",
+    "nan16": "0x7fff",
+    "zero": "zero products (a zero operand or a zero scale) and a zero accumulator take no part in the alignment; every zero result is +0",
+    "subnormal": "subnormal operands are exact and align at their format's exponent field 1 - bias; a subnormal accumulator aligns at -126 (f32 D) or -14 (f16 D); subnormal results are kept (rounded as any other)",
+    "overflow": "a rounded magnitude of 2^(emax_D + 1) or more gives the signed infinity (also under round toward zero)",
+    "nonfinite": "a NaN operand, accumulator or scale, Inf * 0, or infinities of both signs give the NaN word; otherwise an infinite product or accumulator gives that infinity",
+    "tf32": "the operand is the top 19 bits of its 32-bit word (the low 13 bits are dropped: an f32 NaN whose payload lies only there reads as an infinity)"
+  },
+  "rules": [
+    {"on": [["sm_100a", "12.8.93"], ["sm_100a", "13.0.88"], ["sm_100a", "13.3.33"], ["sm_100a", "13.4.92"], ["sm_100a", "13.5.37"]], "kind": "f16", "a": ["f16"], "b": ["f16"], "d": ["f32", "f16"], "k": 16, "m": [64, 128], "n": [64, 128, 256], "group": 16, "frac": 25, "align": "fields", "acc": "in", "trunc": "rz", "round": {"f32": "rz", "f16": "rne"}, "sass": "UTCHMMA"},
+    {"on": [["sm_100a", "12.8.93"], ["sm_100a", "13.0.88"], ["sm_100a", "13.3.33"], ["sm_100a", "13.4.92"], ["sm_100a", "13.5.37"]], "kind": "f16", "a": ["bf16"], "b": ["bf16"], "d": ["f32"], "k": 16, "m": [64, 128], "n": [64, 128, 256], "group": 16, "frac": 25, "align": "fields", "acc": "in", "trunc": "rz", "round": "rz", "sass": "UTCHMMA"},
+    {"on": [["sm_100a", "12.8.93"], ["sm_100a", "13.0.88"], ["sm_100a", "13.3.33"], ["sm_100a", "13.4.92"], ["sm_100a", "13.5.37"]], "kind": "tf32", "a": ["tf32"], "b": ["tf32"], "d": ["f32"], "k": 8, "m": [64, 128], "n": [64, 128, 256], "group": 8, "frac": 25, "align": "fields", "acc": "in", "trunc": "rz", "round": "rz", "sass": "UTCHMMA"},
+    {"on": [["sm_100a", "12.8.93"], ["sm_100a", "13.0.88"], ["sm_100a", "13.3.33"], ["sm_100a", "13.4.92"], ["sm_100a", "13.5.37"]], "kind": "f8f6f4", "a": ["e4m3", "e5m2", "e2m3", "e3m2", "e2m1"], "b": ["e4m3", "e5m2", "e2m3", "e3m2", "e2m1"], "d": ["f32", "f16"], "k": 32, "m": [64, 128], "n": [64, 128, 256], "group": 32, "frac": 25, "align": "fields", "acc": "in", "trunc": "rz", "round": {"f32": "rz", "f16": "rne"}, "sass": "UTCQMMA"},
+    {"on": [["sm_100a", "12.8.93"], ["sm_100a", "13.0.88"], ["sm_100a", "13.3.33"], ["sm_100a", "13.4.92"], ["sm_100a", "13.5.37"]], "kind": "i8", "a": ["s8", "u8"], "b": ["s8", "u8"], "d": ["s32"], "k": 32, "m": [64, 128], "n": [64, 128, 256], "int": "exact sum, wrapped modulo 2^32, or clamped to s32 with the idesc saturate bit (`sat`)", "sass": "UTCIMMA"},
+    {"on": [["sm_100a", "12.8.93"], ["sm_100a", "13.0.88"], ["sm_100a", "13.3.33"], ["sm_100a", "13.4.92"], ["sm_100a", "13.5.37"]], "kind": "mxf8f6f4", "a": ["e4m3", "e5m2", "e2m3", "e3m2", "e2m1"], "b": ["e4m3", "e5m2", "e2m3", "e3m2", "e2m1"], "d": ["f32"], "k": 32, "m": [128], "n": [64, 128, 256], "scales": [["ue8m0", 32]], "group": 32, "frac": 25, "align": "fields", "acc": "in", "trunc": "rz", "round": "rz", "sass": "UTCQMMA"},
+    {"on": [["sm_100a", "12.8.93"], ["sm_100a", "13.0.88"], ["sm_100a", "13.3.33"], ["sm_100a", "13.4.92"], ["sm_100a", "13.5.37"]], "kind": "mxf4", "a": ["e2m1"], "b": ["e2m1"], "d": ["f32"], "k": 64, "m": [128], "n": [64, 128, 256], "scales": [["ue8m0", 32]], "group": 64, "unit": 16, "frac": 35, "align": "scales", "acc": "in", "trunc": "rz", "round": "rz", "sass": "UTCOMMA"},
+    {"on": [["sm_100a", "12.8.93"], ["sm_100a", "13.0.88"], ["sm_100a", "13.3.33"], ["sm_100a", "13.4.92"], ["sm_100a", "13.5.37"]], "kind": "mxf4nvf4", "a": ["e2m1"], "b": ["e2m1"], "d": ["f32"], "k": 64, "m": [128], "n": [64, 128, 256], "scales": [["ue8m0", 32], ["ue8m0", 16], ["ue4m3", 16]], "group": 64, "unit": 16, "frac": 35, "align": "scales", "acc": "in", "trunc": "rz", "round": "rz", "sass": "UTCOMMA (block32), UTCOMMA.4X / UTCOMMA.BLOCK16 (block16 on sm_100 / sm_103)"}
+  ],
+  "unsupported": [
+    {"kind": "f16", "a": "bf16", "b": "bf16", "d": "f16", "what": "illegal instruction at run time", "targets": ["sm_100a", "sm_103a"]},
+    {"kind": "i8", "what": "ptxas rejects .kind::i8 for the target", "targets": ["sm_103a"]}
+  ]
+}

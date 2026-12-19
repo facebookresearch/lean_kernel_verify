@@ -238,3 +238,159 @@ def check_table(t: dict) -> list:
                 f"{op}: pairs {sorted(pairs[op] - pairs.get(scalar, set()))} without {scalar}"
             )
     return out
+
+
+# ------------------------------------------------------------------------ tcgen05.mma
+# The tensor-core MMA contracts (references/numerics_contracts.md, "Tensor-core MMA"): per
+# kind and formats a rule of the bit-exact model tests/ptx/mma_model.py, keyed like the
+# table above by `[target, ptxas]` pairs, measured by tests/ptx/test_gpu_mma_numerics.py.
+MMA_TABLE = Path(__file__).with_name("numeric_contracts_mma.json")
+# kind -> (A and B formats, D formats, K, (scale format, elements per scale) pairs)
+_F8F6F4 = ("e4m3", "e5m2", "e2m3", "e3m2", "e2m1")
+MMA_KINDS = {
+    "f16": (("f16", "bf16"), ("f32", "f16"), 16, ()),
+    "tf32": (("tf32",), ("f32",), 8, ()),
+    "f8f6f4": (_F8F6F4, ("f32", "f16"), 32, ()),
+    "i8": (("s8", "u8"), ("s32",), 32, ()),
+    "mxf8f6f4": (_F8F6F4, ("f32",), 32, (("ue8m0", 32),)),
+    "mxf4": (("e2m1",), ("f32",), 64, (("ue8m0", 32),)),
+    "mxf4nvf4": (
+        ("e2m1",),
+        ("f32",),
+        64,
+        (("ue8m0", 32), ("ue8m0", 16), ("ue4m3", 16)),
+    ),
+}
+# The instruction's form, beyond kind, formats and shape: the keys of the table's `scope`.
+MMA_FORM = ("cta_group", "a_from", "major", "swizzle", "sparse", "ws", "negate",
+            "scale_input_d", "collector")  # fmt: skip
+_mma_table: dict | None = None
+
+
+def mma_table() -> dict:
+    """The tcgen05.mma table (shared: do not modify)."""
+    global _mma_table
+    if _mma_table is None:
+        _mma_table = json.loads(MMA_TABLE.read_text())
+    return _mma_table
+
+
+def _mma_unsupported(t: dict, kind: str, a: str, b: str, d: str, target: str) -> bool:
+    return any(
+        u["kind"] == kind and target in u["targets"]
+        and all(u.get(key, v) == v for key, v in (("a", a), ("b", b), ("d", d)))
+        for u in t["unsupported"]
+    )  # fmt: skip
+
+
+def mma_contract(kind: str, a: str, b: str, d: str, target: str, ptxas: str | None, *,
+                 k: int, m: int, n: int, form: dict, scale: str | None = None,
+                 vec: int | None = None) -> dict | None:  # fmt: skip
+    """The rule of one tcgen05.mma configuration on (target, ptxas): kind the PTX `.kind`
+    (e.g. "mxf4nvf4"), a, b and d the A, B and D formats, k, m and n the shape, scale and
+    vec a block-scaled kind's scale format and elements per scale, form the instruction's
+    form (a value for each key of MMA_FORM: cta_group, where A is read from, majorness,
+    swizzle, sparsity, `.ws`, negation, the scale_input_d shift, `.collector::a`). A copy of
+    the table's rule with the table's `special`, or None for anything not measured: a pair
+    not in the rule's `on` (as for `contract`, a plain or family target has none), a shape,
+    scale or form outside the rule and the table's `scope`, or a form that is no
+    instruction (`unsupported`). ValueError if form lacks a key of MMA_FORM or has another."""
+    t = mma_table()
+    if set(form) != set(MMA_FORM):
+        raise ValueError(f"form keys {sorted(form)}, not {sorted(MMA_FORM)}")
+    if any(form[key] not in t["scope"][key] for key in MMA_FORM):
+        return None
+    if _mma_unsupported(t, kind, a, b, d, target):
+        return None
+    for rule in t["rules"]:
+        fmts = a in rule["a"] and b in rule["b"] and d in rule["d"]
+        if rule["kind"] != kind or not fmts or [target, ptxas] not in rule["on"]:
+            continue
+        scales = [list(p) for p in rule.get("scales", [])]
+        sv = [scale, vec] in scales if scales else (scale, vec) == (None, None)
+        if rule["k"] == k and m in rule["m"] and n in rule["n"] and sv:
+            return dict(copy.deepcopy(rule), special=copy.deepcopy(t["special"]))
+        return None
+    return None
+
+
+def _mma_format_problems(where: str, r: dict) -> list:
+    ab, ds, k, scales = MMA_KINDS[r["kind"]]
+    out = [f"{where}: k {r.get('k')}, not {k}"] if r.get("k") != k else []
+    for key, allowed in (("a", ab), ("b", ab), ("d", ds)):
+        vals = r.get(key, [])
+        if not vals or set(vals) - set(allowed):
+            out.append(f"{where}: {key} {vals} (some of {list(allowed)})")
+    got = {tuple(p) for p in r.get("scales", [])}
+    if bool(got) != bool(scales) or got - set(scales):
+        out.append(f"{where}: scales {sorted(got)} (some of {list(scales)})")
+    if not r.get("m") or set(r["m"]) - {64, 128} or not r.get("n"):
+        out.append(f"{where}: m {r.get('m')} (64, 128), n {r.get('n')}")
+    elif any(x % 8 or not 8 <= x <= 256 for x in r["n"]):
+        out.append(f"{where}: n {r['n']} (multiples of 8 from 8 to 256)")
+    return out
+
+
+def _mma_float_problems(where: str, r: dict) -> list:
+    if r["kind"] == "i8":
+        return [] if "int" in r else [f"{where}: kind::i8 without its `int` rule"]
+    need = ("group", "frac", "align", "acc", "trunc", "round")
+    if any(x not in r for x in need):
+        return [f"{where}: needs {list(need)}, has {sorted(r)}"]
+    rnd = (
+        r["round"]
+        if isinstance(r["round"], dict)
+        else dict.fromkeys(r["d"], r["round"])
+    )
+    out = []
+    if set(rnd) != set(r["d"]) or set(rnd.values()) - {"rz", "rne"}:
+        out.append(f"{where}: round {r['round']} (rz or rne for each of {r['d']})")
+    scaled = r["align"] == "scales"
+    if r["align"] not in ("fields", "scales") or scaled != (r.get("unit", 1) > 1):
+        out.append(f"{where}: align {r['align']} with unit {r.get('unit', 1)}")
+    if (r["acc"], r["trunc"]) != ("in", "rz") or r["group"] != r["k"]:
+        out.append(
+            f"{where}: acc / trunc / group {r['acc']} / {r['trunc']} / {r['group']}"
+        )
+    if not isinstance(r["frac"], int) or r["frac"] < 1:
+        out.append(f"{where}: frac {r['frac']!r}")
+    return out
+
+
+def _mma_pair_problems(where: str, j: int, r: dict, seen: dict, t: dict) -> list:
+    out = []
+    for p in r.get("on", []):
+        if len(p) != 2 or p[0] not in TARGETS or not isinstance(p[1], str):
+            out.append(f"{where}: pair {p} (target in {TARGETS}, version)")
+            continue
+        for a, b, d in ((a, b, d) for a in r["a"] for b in r["b"] for d in r["d"]):
+            cfg = (r["kind"], a, b, d)
+            if seen.setdefault((cfg, tuple(p)), j) != j:
+                out.append(
+                    f"{where}: {cfg} on {p} also in rule {seen[(cfg, tuple(p))]}"
+                )
+            if _mma_unsupported(t, r["kind"], a, b, d, p[0]):
+                out.append(f"{where}: {cfg} on {p} is unsupported")
+    return out
+
+
+def check_mma_table(t: dict) -> list:
+    """What makes the tcgen05.mma table t inconsistent (empty: none): the scope's keys,
+    kinds, formats, shapes and scales, the model's parameters, pairs (target in TARGETS), a
+    configuration and pair in two rules or unsupported, the special-value words."""
+    out = []
+    if set(t["scope"]) != set(MMA_FORM) or not all(t["scope"].values()):
+        out.append(f"scope: a list of values for each of {list(MMA_FORM)}")
+    try:
+        [int(t["special"][w], 16) for w in ("nan", "nan16")]
+    except (KeyError, ValueError):
+        out.append("special: the nan and nan16 words")
+    seen: dict = {}
+    for j, r in enumerate(t["rules"]):
+        where = f"rule {j} ({r.get('kind')})"
+        if r.get("kind") not in MMA_KINDS:
+            out.append(f"{where}: kind not in {sorted(MMA_KINDS)}")
+            continue
+        out += _mma_format_problems(where, r) + _mma_float_problems(where, r)
+        out += _mma_pair_problems(where, j, r, seen, t)
+    return out

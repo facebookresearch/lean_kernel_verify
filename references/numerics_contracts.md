@@ -1,4 +1,4 @@
-# Hardware numeric contracts of the approximate instructions
+# Hardware numeric contracts
 
 The PTX ISA defines its IEEE-rounded floating-point operations exactly, but gives the
 approximate ones (`ex2.approx`, `lg2.approx`, `rcp.approx`, `rsqrt.approx`,
@@ -21,6 +21,9 @@ families' kernels, the way `tma.ISSUE_PTXAS` gates the TMA issuing rules (`ir_op
 - The measurement: `tests/ptx/test_gpu_numerics.py`, a GPU test (it skips without a GPU)
   that re-measures every rule and claim on every input and fails when a maximum, a result
   (the fingerprint) or the compiler and target pair differs from the table.
+
+The tensor-core MMA (`tcgen05.mma`) has a contract of another kind, a bit-exact model of
+what one instruction computes: "Tensor-core MMA (`tcgen05.mma`)" at the end.
 
 ## Table format
 
@@ -386,7 +389,8 @@ In the table, every instruction has one entry: every compiler and target measure
 - `sin.approx.2pi`, `cos.approx.2pi` (PTX ISA 9.5, input in turns): no compiler in
   `tma.ISSUE_PTXAS` accepts PTX 9.5 (CUDA 13.5's ptxas does, and emits `MUFU.SIN` alone,
   without the `FMUL.RZ`).
-- Tensor-core accumulation (`tcgen05.mma` kinds, `wgmma`, `mma.sync`).
+- Tensor-core accumulation: `tcgen05.mma` in its own section below; `wgmma` and `mma.sync`
+  not measured.
 
 ## Extending
 
@@ -398,3 +402,242 @@ form. Where the fingerprint is an entry's, add the pair to that entry's `on`; ot
 an entry (the rules that still hold, the new maxima). A new instruction needs its row in
 `numeric_contracts.py` (`F32`, `H16`, `X2`), a reference in the test, and rules chosen from
 its errors per binade.
+
+## Tensor-core MMA (`tcgen05.mma`)
+
+How a tensor-core MMA aligns, truncates and rounds its products is not in the PTX ISA. Its
+contract is a bit-exact model of one instruction, with rules per kind measured on the
+hardware: with it a verifier can evaluate an MMA bit for bit on concrete inputs
+(counterexamples, bitwise equivalence) and bound its rounding error ("Error bound" below).
+
+- The table: `frontend/ptx/numeric_contracts_mma.json`, keyed as the table above: a rule
+  holds for the `[target, ptxas]` pairs in its `on` (arch-specific targets only).
+  `numeric_contracts.mma_contract(kind, a, b, d, target, ptxas, k=, m=, n=, form=,
+  scale=, vec=)` gives the rule of one instruction, or None for anything not measured: a
+  pair not in the rule's `on`, a shape, scale format or elements per scale not in the
+  rule, a form outside the table's `scope`, or a form that is no instruction
+  (`unsupported`). A spec that needs the contract is then undecided. `check_mma_table`
+  lists what makes the table inconsistent.
+- The model: `tests/ptx/mma_model.py`. `rule` turns the contract of a configuration into
+  the model's parameters, `step` computes one D element of one instruction and `chain`
+  the D of accumulating instructions; stdlib only, integer arithmetic.
+- The measurement: `tests/ptx/test_gpu_mma_numerics.py` (hand-written PTX through the
+  driver API, compiled by each ptxas of `LKV_PTXAS`; it skips without a GPU) and
+  `tests/ptx/test_mma_model.py` (the model, the table and the probes without a GPU, and the
+  model against the D words a B200 gave on the targeted vectors,
+  `tests/ptx/fixtures/mma_targeted.json`).
+
+Each PTX instruction is one SASS instruction: `UTCHMMA` (kind::f16, kind::tf32),
+`UTCQMMA` (kind::f8f6f4, kind::mxf8f6f4), `UTCIMMA` (kind::i8), `UTCOMMA` (kind::mxf4,
+kind::mxf4nvf4 block32) and `UTCOMMA.4X` (kind::mxf4nvf4 block16; ptxas emits
+`UTCOMMA.BLOCK16` for sm_103a).
+
+### Table format
+
+`scope` is the instruction form every rule was measured in, a list of values for each
+key: `cta_group` (1), `a_from` (`smem`: A in shared memory, not tensor memory), `major`
+(`k`: A and B K-major), `swizzle` (`none`), `sparse` (false), `ws` (false), `negate`
+(false: neither A nor B negated in the instruction descriptor), `scale_input_d` (0: no
+shift of the accumulator) and `collector` (`discard`: no `.collector::a::fill`, `use` or
+`lastuse`); enable_input_d may be true or false. `rules` is a list of rules. A rule holds
+for the configurations of its kind and formats on the pairs in its `on`; no configuration
+and pair is in two rules, and none is in `unsupported`.
+
+| key | meaning |
+|---|---|
+| `on` | `[target, ptxas]` pairs measured, as `on` in the table above |
+| `kind` | the PTX `.kind`: `f16`, `tf32`, `f8f6f4`, `i8`, `mxf8f6f4`, `mxf4`, `mxf4nvf4` |
+| `a`, `b`, `d` | the A, B and D formats covered (any A with any B) |
+| `k` | K of one instruction |
+| `m`, `n` | the shapes measured (M 64 and 128, M 128 alone for the block-scaled kinds; N 64, 128 and 256) |
+| `scales` | block-scaled kinds: the `[scale format, elements per scale]` pairs measured (mxf8f6f4 and mxf4: ue8m0 per 32; mxf4nvf4: ue8m0 per 32 and 16, ue4m3 per 16) |
+| `group` | the products added in one sum (K: all of one instruction) |
+| `unit` | the FP4 kinds: the products added exactly before their scales apply (16) |
+| `frac` | the bits kept below the alignment exponent |
+| `align` | the alignment exponent of a term: `fields`, the sum of its operands' (and scales') exponent fields; `scales`, the sum of its unit's scale exponent fields |
+| `acc` | `in`: the accumulator is one of the aligned terms |
+| `trunc` | `rz`: the terms are truncated toward zero |
+| `round` | the rounding to D, per D format: `rz` (toward zero) or `rne` (to nearest even) |
+| `int` | kind::i8: its integer rule |
+| `sass` | the SASS instruction (documentation) |
+
+`special` holds the special-value rules (the NaN words, zeros, subnormals, overflow) and
+`unsupported` the forms that are no instruction.
+
+### The model of one instruction
+
+One D element is a function of the K element codes of its A row and B column, its
+accumulator word (none without enable_input_d) and, for the block-scaled kinds, the scale
+codes of its K blocks:
+
+1. Every element is decoded exactly: a finite value is (-1)^s M 2^(A - mb) with M the
+   integer significand (hidden bit included) and A its *alignment exponent*, the unbiased
+   exponent field (1 - bias for a subnormal or zero). A tf32 operand is the top 19 bits of
+   its 32-bit word.
+2. Terms. Each product a_k b_k, exact, with alignment exponent A_a + A_b; under block
+   scaling times its block's scales sa sb (exact), with A_sa + A_sb added. For kind::mxf4
+   and kind::mxf4nvf4 the products of each *unit* of 16 consecutive K elements are added
+   exactly first, the sum is multiplied by the unit's sa sb, and the unit's alignment
+   exponent is A_sa + A_sb alone (the products' exponents take no part). A product or unit
+   none of whose products times its scales is nonzero is no term (a zero operand, a zero
+   ue4m3 scale); a unit whose products cancel is a term of value 0. The accumulator is a
+   term with its own alignment exponent (-126 if subnormal, -14 for a subnormal f16); a
+   zero accumulator is none.
+3. emax is the largest alignment exponent of the terms. Every term is truncated toward zero
+   to a multiple of Q = 2^(emax - frac), frac = 25 (35 for the FP4 kinds), and the
+   truncated terms are added exactly: one fixed-point sum, so the order of the terms does
+   not matter.
+4. The sum is rounded once to D: toward zero to f32 (every kind with an f32 D), to nearest
+   even to f16 (an f16 D). Zero results are +0; subnormal results are kept; a rounded
+   magnitude of 2^128 (f32) or 65520 (f16) or more is the signed infinity, also under
+   round toward zero (which gives FLT_MAX just below 2^128).
+
+Special values: a NaN operand, accumulator or scale (ue8m0 0xff, ue4m3 0x7f), Inf * 0, or
+infinite terms of both signs give 0x7fffffff (f32 D) / 0x7fff (f16 D), whatever the NaN
+inputs' signs and payloads; otherwise an infinite product or accumulator gives that
+infinity. kind::i8 adds exactly and wraps modulo 2^32, or with the idesc saturate bit
+clamps the final sum to s32.
+
+| kind | A, B | D | K | terms | frac | D rounding |
+|---|---|---|---|---|---|---|
+| f16 | f16 x f16 | f32, f16 | 16 | 16 products + C | 25 | RZ, RNE |
+| f16 | bf16 x bf16 | f32 | 16 | 16 products + C | 25 | RZ |
+| tf32 | tf32 x tf32 | f32 | 8 | 8 products + C | 25 | RZ |
+| f8f6f4 | e4m3, e5m2, e2m3, e3m2, e2m1 (any pair) | f32, f16 | 32 | 32 products + C | 25 | RZ, RNE |
+| mxf8f6f4 | as f8f6f4, ue8m0 per 32 | f32 | 32 | 32 scaled products + C | 25 | RZ |
+| mxf4, mxf4nvf4 block32 | e2m1, ue8m0 per 32 | f32 | 64 | 4 units of 16 + C | 35 (scales) | RZ |
+| mxf4nvf4 block16 | e2m1, ue8m0 or ue4m3 per 16 | f32 | 64 | 4 units of 16 + C | 35 (scales) | RZ |
+| i8 | s8, u8 (any pair) | s32 | 32 | exact | - | wrap / saturate |
+
+Not an instruction: kind::f16 with bf16 operands and an f16 D (illegal instruction at run
+time); kind::i8 for sm_103a (ptxas: not supported on sm_103a).
+
+### The questions, answered
+
+- Products are exact (no truncation of a product before the alignment).
+- One block per instruction: all K products and the accumulator are aligned together (no
+  internal block of 4 or 8; the FP4 kinds add their 16-element units exactly before the one
+  alignment). The result is normalized and rounded once per instruction; between
+  instructions the accumulator is exactly its f32 (f16) word in tensor memory.
+- Alignment is to the largest *field* exponent sum, not to the leading bit of the largest
+  product: a product of significand 2 or more (1.5 x 1.5) aligns one binade below its
+  value, and a subnormal operand at 1 - bias. Terms keep frac = 25 bits below that
+  exponent (two bits below the f32 LSB of a term at it, plus the product's carry bit
+  above) and are truncated toward zero (sign-magnitude); there are no guard or sticky
+  bits: bits below Q are lost, also for the f16 D's round-to-nearest (a tiny term below Q
+  does not break a tie).
+- The accumulator is one of the aligned terms, not added after the products: products
+  below 2^(emax - 25) are lost next to a large accumulator, and a large scaled product
+  truncates a small accumulator.
+- Subnormals are not flushed anywhere: operands, accumulators and results.
+- Scales: under mxf8f6f4 the block's sa sb multiply every product exactly (one scale pair
+  per instruction, so the scales shift the products against the accumulator only). Under
+  the FP4 kinds they multiply each 16-element unit's exact sum exactly (all four bits of a
+  ue4m3 scale), and the alignment uses only the scale exponent fields of the live units.
+- A zero accumulator of either sign, like enable_input_d false, is no term: it does not
+  set the alignment exponent (16 products of 2^-153 with C = +0 or -0 add up to 2^-149).
+  A subnormal accumulator aligns at its exponent field, -126 (f16: -14), not at its
+  leading bit.
+- The results do not depend on M (64 or 128), N (64, 128 or 256), the CTA, the launch or
+  the compiler (the cubins of every measured ptxas give the same words).
+
+### Error bound (for N3)
+
+For one instruction with terms t_1..t_n (n - 1 products or units and the accumulator) and
+exact sum T: a term at the alignment exponent emax is a multiple of Q (its significand has
+at most 22 bits below its alignment exponent for the 16-bit kinds, 11 + 3 + 3 + 2 for the
+FP4 units, 24 for the accumulator), every other term loses less than Q, so the truncated
+sum S satisfies |S - T| < (n - n_max) Q <= (n - 1) Q. The rounding adds less than one ulp
+of S under RZ (half an ulp under RNE): |D - S| < 2^-23 |S| for a normal f32 result, less
+than 2^-149 for a subnormal one. When the term at emax has normal operands (and nonzero
+ue4m3 scales), |t_max| >= 2^emax (2^(emax - 2) for an FP4 unit), so Q <= 2^-25 sum |t_i|
+(2^-33 for the FP4 kinds) and
+
+    |D - T| < (n - 1) 2^-25 sum |t_i| + 2^-23 (|T| + (n - 1) 2^-25 sum |t_i|),
+
+about 5 f32 ulps of sum |t_i| for kind::f16 (n = 17) and 9 for kind::f8f6f4 (n = 33).
+With a subnormal operand at emax the relative form fails (|t_max| may be far below
+2^emax); the absolute form (n - 1) 2^(emax - 25) holds with emax from the exponent fields.
+
+### How it was measured
+
+The method of Fasi, Higham, Mikaitis and Pranesh ("Numerical behavior of NVIDIA tensor
+cores", PeerJ CS 2021): inputs chosen so that one rule parameter decides the D word. One
+probe launch runs one CTA per job; a job holds up to 128 targeted vectors on the diagonal
+of a 128 x 128 tile (vector i in A row i and B row i), so its off-diagonal outputs are 16K
+more cross combinations, which the model must also give. The vector families
+(`targeted`, `targeted_scaled`, `targeted_int`):
+- `cancel/*`: x and -x set emax and add nothing, the accumulator has every significand
+  bit set at a chosen offset below emax: D shows where the truncation cuts (frac, the
+  alignment exponent of 1.5 x 1.5, of the largest significands, of subnormal operands, of a
+  zero times the largest value), for both D formats;
+- `frac/*`, `round/*`, `accin`, `trunc/*`: a tiny negative term next to the largest one
+  (it pulls the sum below a power of two, where the f32 result shows it), quarter-ulp
+  sums, accumulator-in-group sums, negative terms below Q (truncation toward zero, not
+  toward minus infinity);
+- `f16/*`: for an f16 D, a tie term half an f16 ulp above the largest term and a tiny term
+  that breaks the tie only if it survives the truncation;
+- `group/*`: tiny terms before or after the large one, and four half-ulp terms split over
+  two halves or quarters of K (one group of K adds them to one ulp, groups of K/2 or K/4
+  rounded in turn lose them);
+- `align/*`, `sub/*`, `zero/*`, `ovf/*`, `nan/*`, `inf/*`, `tf32/*`: the alignment
+  exponent of a product, subnormal operands, accumulators and results, signed zeros,
+  overflow at the f32 limit, every NaN code of the 8-bit formats and a sample of the
+  16-bit ones, infinities, tf32 words with nonzero low bits;
+- `scale/*`, `unit/*`, `ue4m3/*`, `ue8m0/*`: scales against the accumulator, the units'
+  frac and alignment, dead units (zero products under a large scale), cancelling units,
+  two units far apart in scale, ue4m3 significands and subnormal and zero scales, ue8m0
+  0, 1, 254 and NaN scales, overflow through the scales;
+- `accalign/*`: the alignment exponent of a zero and of a subnormal accumulator: tiny
+  products (bf16, tf32, or scaled down by the mxf8f6f4 scales) that survive only where the
+  accumulator does not set the alignment, and for an f16 D half an ulp of 2^-24 and a tiny
+  term that breaks the tie where it survives;
+- `i8/*`: extreme products and accumulators at the s32 limits, with and without the
+  saturate bit.
+
+Besides: exact jobs (small values whose sums every rule gets exactly: the layouts of A,
+B, C, D and the scales, M = 64, chains, enable_input_d), random chains of 3 MMAs over four
+input distributions (normal, wide exponent range with subnormal accumulators, uniformly
+random codes, nearly cancelling pairs), and a determinism check (the same job in five
+CTAs, a second launch, N = 64 and M = 64 against the full tile). `test_mma_model.py`
+checks without a GPU that for every configuration each rule one parameter away from the
+measured one (frac +-3, the other rounding, truncation toward minus infinity, the
+accumulator added after the products, alignment at the products' leading bits or the
+operands' leading bits, groups of K/2 and K/4, units of 1 for the FP4 kinds, and where an
+input can show it a subnormal accumulator aligned at its leading bit or a zero one taking
+part in the alignment) gives some targeted vector another D word; the GPU run matches the
+measured rule on all of them, so it rules each neighbour out. `LKV_MMA_EXPLORE=1` prints
+that report per configuration (`LKVMMA` lines), with each neighbour's score on the GPU's
+words and the digests of the targeted vectors' D words, which
+`tests/ptx/fixtures/mma_targeted.json` records for sm_100a: `test_mma_model.py` checks the
+model against them without a GPU.
+
+### Measured pairs
+
+- `sm_100a` (B200): 12.8.93, 13.0.88, 13.3.33, 13.4.92, 13.5.37 (CUDA 12.8, 13.0, 13.3,
+  13.4 and 13.5 ptxas); every compiler gives the same D words on every probe.
+- `sm_103a` (GB300): not measured yet.
+
+The CuTe DSLs' embedded compilers (12.9.83, 13.3.27) are not measured: the MMAs of a CuTe
+DSL kernel have no contract yet.
+
+### Not covered
+
+No rule (so no contract) for: cta_group::2, A from tensor memory, MN-major or swizzled
+operands (the layout should not change the arithmetic, but it is not measured here),
+sparse MMAs, `.ws`, `scale_input_d`, negation, `.collector::*` reuse, N other than 64, 128
+and 256, kind::mxf4nvf4 with ue4m3 scales per 32 or with K = 96 (sm_103a), other compilers
+or targets, and the other tensor-core instructions (`wgmma`, `mma.sync`). Within the scope
+the measured behavior is a function: no output was outside the model and every
+neighbouring rule is ruled out for every configuration, so the contract needs no result
+sets.
+
+### Extending
+
+A new ptxas or target: run `tests/ptx/test_gpu_mma_numerics.py` on the GPU with the
+compiler in `LKV_PTXAS` and `LKV_MMA_EXPLORE=1`. Where the report has no mismatch, no
+neighbour that matches every targeted vector, the other compilers' words equal and the
+digests the recorded ones, add the pair to every rule's `on` (and, for a new target, its
+digests to the fixture); otherwise the target needs rules of its own. A new shape or form
+needs probes in that form first. After a change of the probes, record the new digests from
+the report.
