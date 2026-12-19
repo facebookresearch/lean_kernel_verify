@@ -87,6 +87,14 @@
 #    generated set) the data files read every KIR key the fixture's Lean terms read
 #    (emit_lean.py --text), and the values decoded from them equal the values Lean elaborates
 #    from those terms; data the decoder must reject is rejected.
+# 11. lean/KV/Fp.lean (the floating-point model): fp/fp_gen.py checks its reference fp/fp_ref.py
+#    (against Python floats and a search among the values of each format of at most 16 bits) and
+#    writes vectors of every operation x format x mode (edge cases, ties, overflow boundaries,
+#    random operands) with the codes the reference computes; fp/fp_vectors.lean evaluates them
+#    with KV.Fp, computes the exhaustive tables of fp/tables.txt (every pair of e4m3, e5m2 and e2m1
+#    codes through the binary operations, every code of the formats of at most 16 bits through
+#    the unary ones and cvt) against the reference's digests, checks `.sat` and `.relu` against
+#    their definitions, and decode then pack on every code of at most 16 bits.
 #
 # Generated fixtures, Lean files and outputs are kept in $LKV_TEST_OUT (default ${TMPDIR:-/tmp}/lkv_lean_tests_$USER).
 set -uo pipefail
@@ -322,6 +330,14 @@ python3 -I "$T/rand_ledger.py" "$OUT/rand" || bad "rand_ledger.py"
 
 # 10. KIR data files
 python3 -I "$T/load_roundtrip.py" "$OUT/roundtrip" "$T" "$OUT"/gen/*/ || bad "load_roundtrip.py"
+
+# 11. the floating-point model
+python3 -I "$T/fp/fp_gen.py" "$OUT/fp" >"$OUT/fp_gen.out" 2>&1 || bad "fp/fp_gen.py (output in $OUT/fp_gen.out)"
+LKV_FP_DIR="$OUT/fp" LKV_FP_SPEC="$T/fp/tables.txt" "$S/scripts/run_lean_check.sh" "$T/fp/fp_vectors.lean" \
+  >"$OUT/fp_vectors.out" 2>&1 || bad "fp/fp_vectors.lean (output in $OUT/fp_vectors.out)"
+for check in vectors tables clamps 'round trip'; do
+  grep -q "^FP $check OK" "$OUT/fp_vectors.out" || bad "fp/fp_vectors.lean: no FP $check OK line (output in $OUT/fp_vectors.out)"
+done
 
 if (( failures )); then
   echo "run_all: $failures check(s) failed ($nfix fixtures, outputs in $OUT)"
