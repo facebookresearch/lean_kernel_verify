@@ -26,24 +26,28 @@ Format (all ASCII but the strings' bytes; tokens separated by whitespace). A fil
 `LKVD1 K` (a kernel) or `LKVD1 I` (an input), then
 * the string table: a count, then each string as `<bytes>:<UTF-8 bytes>`;
 * (a kernel only) the expression table: a count, then each `Expr` node, then the tensor
-  expression table: a count, then each `TExpr` node. A node is a constructor tag (its index in
-  KV/IR.lean's declaration order) and its fields in declaration order; an operand is the index
-  of an earlier node of its table (a `TExpr`'s scalar operand: an index into the `Expr` table),
-  so a subterm that recurs is decoded once and shared;
+  expression table: a count, then each `TExpr` node, then the value expression table (KIR change
+  52): a count, then each `VExpr` node. A node is a constructor tag (its index in KV/IR.lean's
+  declaration order) and its fields in declaration order; an operand is the index of an earlier
+  node of its table (a `TExpr`'s scalar operand: an index into the `Expr` table; a `VExpr`
+  `int`'s tensor expression: an index into the `TExpr` table), so a subterm that recurs is
+  decoded once and shared;
 * the payload: the `Kernel` or `Input` fields in declaration order.
 Fields: a `Nat` in decimal, an `Int` in decimal with a leading `-` if negative, a `Bool` 0 or 1,
 an enum its constructor's index, a `String` its index in the string table, an `Option` 0 (none)
-or 1 and the value, a `List` or `Array` its length and the elements. A `Stmt` is inline: its tag
-and fields, a block a list of them. `frontend/emit_data.py` (`Data`) writes it; anything else in
-a file (a bad tag, an index out of range, a forward reference, trailing data) fails to decode,
-and the elaborator rejects the file.
+or 1 and the value, a `List` or `Array` its length and the elements, a `VFmt` its constructor's
+index and, for `b`, `s` and `u`, the width. A `Stmt` is inline: its tag and fields (a `val`'s
+`VInstr` its tag and fields too), a block a list of them. `frontend/emit_data.py` (`Data`)
+writes it; anything else in a file (a bad tag, an index out of range, a forward reference,
+trailing data) fails to decode, and the elaborator rejects the file.
 
 The format follows KV/IR.lean field by field, so the decoder builds every IR structure with an
 anonymous constructor, its fields in declaration order (`⟨...⟩`, never `{ f := ... }`, which
-would give a field it does not read its default), and every constructor of `Expr`, `TExpr` and
-`Stmt` by positional application: a field added to IR.lean is a compile error here until the
-format carries it. `tests/lean/load_roundtrip.py` checks the writer side: every KIR key the
-Lean terms read (`emit_lean.py --text`) is in the data files too, on every fixture.
+would give a field it does not read its default), and every constructor of `Expr`, `TExpr`,
+`VExpr`, `VInstr` and `Stmt` by positional application: a field added to IR.lean is a compile
+error here until the format carries it. `tests/lean/load_roundtrip.py` checks the writer side:
+every KIR key the Lean terms read (`emit_lean.py --text`) is in the data files too, on every
+fixture.
 -/
 import KV.IR
 
@@ -233,6 +237,81 @@ def texprNode (E : Array Expr) (T : Array TExpr) : P TExpr := do
   | 9 => return .trunc (← t) (← shape) (← nat) (← addr)
   | k => throw s!"LKVD: TExpr tag {k}"
 
+/-! Values (KIR change 52) -/
+
+/-- A value format: its constructor's index, then the width of `b`, `s` and `u`. -/
+def vfmt : P VFmt := do
+  match ← nat with
+  | 0 => pure .f64 | 1 => pure .f32 | 2 => pure .tf32 | 3 => pure .f16 | 4 => pure .bf16
+  | 5 => pure .e4m3 | 6 => pure .e5m2 | 7 => pure .e2m3 | 8 => pure .e3m2 | 9 => pure .e2m1
+  | 10 => pure .ue8m0 | 11 => pure .ue4m3
+  | 12 => return .b (← nat) | 13 => return .s (← nat) | 14 => return .u (← nat)
+  | 15 => pure .pred
+  | t => throw s!"LKVD: VFmt tag {t}"
+
+def vop : P VOp := do
+  match ← nat with
+  | 0 => pure .add | 1 => pure .sub | 2 => pure .mul | 3 => pure .fma | 4 => pure .div
+  | 5 => pure .sqrt | 6 => pure .rcp | 7 => pure .min | 8 => pure .max | 9 => pure .minNaN
+  | 10 => pure .maxNaN | 11 => pure .abs | 12 => pure .neg | 13 => pure .copysign | 14 => pure .ex2
+  | 15 => pure .lg2 | 16 => pure .rcpApprox | 17 => pure .rsqrt | 18 => pure .sqrtApprox
+  | 19 => pure .tanh | 20 => pure .sin | 21 => pure .cos | 22 => pure .divApprox | 23 => pure .divFull
+  | t => throw s!"LKVD: VOp tag {t}"
+
+def iop : P IOp := do
+  match ← nat with
+  | 0 => pure .add | 1 => pure .sub | 2 => pure .mul | 3 => pure .mulhi | 4 => pure .mulhiU
+  | 5 => pure .and | 6 => pure .or | 7 => pure .xor | 8 => pure .not | 9 => pure .shl
+  | 10 => pure .lshr | 11 => pure .ashr | 12 => pure .smin | 13 => pure .smax | 14 => pure .umin
+  | 15 => pure .umax
+  | t => throw s!"LKVD: IOp tag {t}"
+
+def fcmp : P FCmp := do
+  match ← nat with
+  | 0 => pure .eq | 1 => pure .ne | 2 => pure .lt | 3 => pure .le | 4 => pure .gt | 5 => pure .ge
+  | 6 => pure .equ | 7 => pure .neu | 8 => pure .ltu | 9 => pure .leu | 10 => pure .gtu
+  | 11 => pure .geu | 12 => pure .num | 13 => pure .nan
+  | t => throw s!"LKVD: FCmp tag {t}"
+
+def rnd : P Rnd := do
+  match ← nat with
+  | 0 => pure .rn | 1 => pure .rz | 2 => pure .rm | 3 => pure .rp | 4 => pure .rna
+  | t => throw s!"LKVD: Rnd tag {t}"
+
+def sat : P Sat := do
+  match ← nat with
+  | 0 => pure .none | 1 => pure .sat | 2 => pure .satfinite
+  | t => throw s!"LKVD: Sat tag {t}"
+
+def vredOp : P VRed := do
+  match ← nat with
+  | 0 => pure .add | 1 => pure .min | 2 => pure .max
+  | t => throw s!"LKVD: VRed tag {t}"
+
+def vspace : P VSpace := do
+  match ← nat with
+  | 0 => pure .global | 1 => pure .shared
+  | t => throw s!"LKVD: VSpace tag {t}"
+
+/-- One `VExpr` node; its operands are nodes of `V` (the nodes before it), an `int`'s tensor
+expression a node of `T`. -/
+def vexprNode (S : Array String) (T : Array TExpr) (V : Array VExpr) : P VExpr := do
+  let v := ref V "VExpr"
+  match ← nat with
+  | 0 => return .var (← ref S "string") (← vfmt)
+  | 1 => return .const (← nat) (← vfmt)
+  | 2 => return .int (← ref T "TExpr") (← vfmt)
+  | 3 => return .op (← vop) (← list v) (← opt rnd) (← bool) (← bool) (← bool) (← vfmt)
+  | 4 => return .cvt (← v) (← opt rnd) (← sat) (← bool) (← vfmt)
+  | 5 => return .cmp (← fcmp) (← v) (← opt v) (← vfmt)
+  | 6 => return .sel (← v) (← v) (← v) (← vfmt)
+  | 7 => return .bits (← v) (← vfmt)
+  | 8 => return .iop (← iop) (← list v) (← vfmt)
+  | 9 => return .pack (← list v) (← vfmt)
+  | 10 => return .extract (← v) (← nat) (← vfmt)
+  | 11 => return .undef (← vfmt)
+  | t => throw s!"LKVD: VExpr tag {t}"
+
 /-- A node table: a count, then the nodes, each read by `node` from the nodes before it. -/
 def table {α : Type} (node : Array α → P α) : P (Array α) := do
   let n ← nat
@@ -246,10 +325,12 @@ structure Tables where
   S : Array String
   E : Array Expr
   T : Array TExpr
+  V : Array VExpr
 
 def Tables.str (t : Tables) : P String := ref t.S "string"
 def Tables.expr (t : Tables) : P Expr := ref t.E "Expr"
 def Tables.texpr (t : Tables) : P TExpr := ref t.T "TExpr"
+def Tables.vexpr (t : Tables) : P VExpr := ref t.V "VExpr"
 
 def byteRun (t : Tables) : P ByteRun := do return ⟨← int, ← int, ← t.str⟩
 
@@ -326,6 +407,19 @@ def event (t : Tables) : P Event := do
   | 41 => return .gstore_part (← s) (← x) (← opt x) (← nat) (← opt nd) (← s)
   | k => throw s!"LKVD: Event tag {k}"
 
+/-- A value instruction (KIR change 52; its `Stmt.val`'s loc follows it). -/
+def vinstr (t : Tables) : P VInstr := do
+  let s := t.str
+  let x := t.texpr
+  let v := t.vexpr
+  match ← nat with
+  | 0 => return .vlet (← s) (← v)
+  | 1 => return .vload (← vspace) (← s) (← x) (← opt x) (← vfmt) (← s) (← opt v)
+  | 2 => return .vstore (← vspace) (← s) (← x) (← opt x) (← v)
+  | 3 => return .vred (← vspace) (← s) (← x) (← opt x) (← vredOp) (← v) (← opt s)
+  | 4 => return .vshfl (← s) (← v) (← x) (← opt x)
+  | k => throw s!"LKVD: VInstr tag {k}"
+
 /-- A block of statements, nested at most `fuel` deep (`kernelP` passes the data's size, which
 no nesting reaches: every statement takes at least one byte). -/
 def block (t : Tables) : Nat → P (List Stmt)
@@ -344,6 +438,7 @@ def block (t : Tables) : Nat → P (List Stmt)
         | 4 => return Stmt.event (← event t)
         | 5 => return Stmt.assert (← t.expr) (← t.str) (← t.str)
         | 6 => return Stmt.assume (← t.expr) (← t.str) (← t.str)
+        | 7 => return Stmt.val (← vinstr t) (← t.str)
         | k => throw s!"LKVD: Stmt tag {k}" : P Stmt)
       out := out.push st
     return out.toList
@@ -382,7 +477,8 @@ def kernelP (fuel : Nat) : P Kernel := do
   let S ← strTable
   let E ← table (exprNode S)
   let T ← table (texprNode E)
-  let t : Tables := { S, E, T }
+  let V ← table (vexprNode S T)
+  let t : Tables := { S, E, T, V }
   let kir_version ← nat
   let kernel ← t.str
   let source ← t.str
@@ -404,9 +500,10 @@ def kernelP (fuel : Nat) : P Kernel := do
     return ⟨← list (do return (← t.str, ← t.str)), ← list (do return (← nat, ← int)), ← bool, ← bool⟩)
   let ticketsWhy ← t.str
   let determinism ← bool
+  let values ← bool
   finish
   return ⟨kir_version, kernel, source, ir, grid, params, tensors, barriers, roles, tmem, cluster,
-          cta_threads, witness, p1, spins, tickets, ticketsWhy, determinism⟩
+          cta_threads, witness, p1, spins, tickets, ticketsWhy, determinism, values⟩
 
 def intended : P Intended := do
   match ← nat with
@@ -440,7 +537,7 @@ def inputFields (t : Tables) : Nat → P Input
 def inputP : P Input := do
   expect "LKVD1"
   expect "I"
-  let t : Tables := { S := ← strTable, E := #[], T := #[] }
+  let t : Tables := { S := ← strTable, E := #[], T := #[], V := #[] }
   let i ← inputFields t 2
   finish
   return i

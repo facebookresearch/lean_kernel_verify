@@ -324,6 +324,118 @@ inductive Event where
       (nondet : Option (String × Bool)) (loc : Loc)
   deriving Repr, Inhabited
 
+/-! ## Values (V KIR, KIR change 52)
+
+A V KIR carries the kernel's data flow besides its control flow: register values as vectors
+over the role's threads (lane `l` is thread `l` of the role, as the `range` lanes of the PTX
+translation's tensor expressions), the loads and stores of data in global and shared memory,
+warp shuffles. Layer 2 evaluates them symbolically (lean/KV/Val/). -/
+
+/-- The format of a value (KIR change 52): a floating-point format, untyped bits `b`, signed
+`s` or unsigned `u` integers of a width, or a predicate. -/
+inductive VFmt where
+  | f64 | f32 | tf32 | f16 | bf16 | e4m3 | e5m2 | e2m3 | e3m2 | e2m1 | ue8m0 | ue4m3
+  | b (w : Nat) | s (w : Nat) | u (w : Nat)
+  | pred
+  deriving Repr, BEq, DecidableEq, Hashable, Inhabited
+
+/-- The width of a value of the format, in bits (a register's or a memory element's). -/
+def VFmt.width : VFmt → Nat
+  | .f64 => 64 | .f32 | .tf32 => 32 | .f16 | .bf16 => 16
+  | .e4m3 | .e5m2 | .ue8m0 | .ue4m3 => 8 | .e2m3 | .e3m2 => 6 | .e2m1 => 4
+  | .b w | .s w | .u w => w
+  | .pred => 1
+
+/-- A floating-point instruction of a `VExpr.op` (KIR change 52): the IEEE operations with one
+rounding (`add` .. `rcp`, `min`/`max` and their `.NaN` forms, `abs`, `neg`, `copysign`) and the
+approximate ones (`ex2` .. `divApprox`; `divFull` is `div.full`). -/
+inductive VOp where
+  | add | sub | mul | fma | div | sqrt | rcp | min | max | minNaN | maxNaN | abs | neg | copysign
+  | ex2 | lg2 | rcpApprox | rsqrt | sqrtApprox | tanh | sin | cos | divApprox | divFull
+  deriving Repr, BEq, DecidableEq, Hashable, Inhabited
+
+/-- A rounding mode (`rna`: to nearest, ties away from zero). -/
+inductive Rnd where
+  | rn | rz | rm | rp | rna
+  deriving Repr, BEq, DecidableEq, Hashable, Inhabited
+
+/-- Saturation of a `cvt`: none, `.sat` (to [0, 1] for floats, the target range for integers) or
+`.satfinite` (to the format's finite range). -/
+inductive Sat where
+  | none | sat | satfinite
+  deriving Repr, BEq, DecidableEq, Hashable, Inhabited
+
+/-- A comparison of `setp` on floats: ordered (`eq` .. `ge`: false if an operand is NaN),
+unordered (`equ` .. `geu`: true if one is), `num` (neither is NaN), `nan` (one is). -/
+inductive FCmp where
+  | eq | ne | lt | le | gt | ge | equ | neu | ltu | leu | gtu | geu | num | nan
+  deriving Repr, BEq, DecidableEq, Hashable, Inhabited
+
+/-- An integer instruction on the bits of values (`VExpr.iop`), modulo 2^width of its format;
+`mulhi`/`mulhiU`: the high half of the double-width product. -/
+inductive IOp where
+  | add | sub | mul | mulhi | mulhiU | and | or | xor | not | shl | lshr | ashr
+  | smin | smax | umin | umax
+  deriving Repr, BEq, DecidableEq, Hashable, Inhabited
+
+/-- A reduction of a `vred` (an atomic or `red` on data). -/
+inductive VRed where
+  | add | min | max
+  deriving Repr, BEq, DecidableEq, Hashable, Inhabited
+
+/-- Where a value access goes: a global tensor (element offsets) or a shared-memory symbol
+(byte offsets). -/
+inductive VSpace where
+  | global | shared
+  deriving Repr, BEq, DecidableEq, Hashable, Inhabited
+
+/-- A value expression (KIR change 52): one value per lane of the role; `fmt` is the result's
+format. `int` is the integer lanes of a tensor expression as bits of `fmt` (two's complement
+in its width); `const` the bits of a constant in every lane; `op` a floating-point
+instruction on operands of format `fmt` (`rnd` none: the instruction's default; `contract`: a
+`mul`, `add` or `sub` without a rounding modifier, which ptxas may fuse into an `fma`); `cvt`
+the conversion of `a` (its own format) to `fmt`; `cmp` a `pred` from two values of one float
+format (`b` none: a unary test, `num`/`nan` of one value); `sel` takes `a` where the `pred` `c`
+holds, else `b`; `bits` reinterprets `a`'s bits (same width); `iop` an integer instruction on
+values of integer format `fmt`; `pack` concatenates its parts' bits, the first lowest;
+`extract` bits `[lo, lo + width)` of `a`; `undef` a value the program never defined. -/
+inductive VExpr where
+  | var (name : String) (fmt : VFmt)
+  | const (bits : Nat) (fmt : VFmt)
+  | int (t : TExpr) (fmt : VFmt)
+  | op (o : VOp) (args : List VExpr) (rnd : Option Rnd) (ftz : Bool) (sat : Bool) (contract : Bool) (fmt : VFmt)
+  | cvt (a : VExpr) (rnd : Option Rnd) (sa : Sat) (relu : Bool) (fmt : VFmt)
+  | cmp (o : FCmp) (a : VExpr) (b : Option VExpr) (fmt : VFmt)
+  | sel (c a b : VExpr) (fmt : VFmt)
+  | bits (a : VExpr) (fmt : VFmt)
+  | iop (o : IOp) (args : List VExpr) (fmt : VFmt)
+  | pack (parts : List VExpr) (fmt : VFmt)
+  | extract (a : VExpr) (lo : Nat) (fmt : VFmt)
+  | undef (fmt : VFmt)
+  deriving Repr, Inhabited
+
+/-- A value instruction of a V KIR (KIR change 52), each a statement of its own (KIR `op`
+`vlet`, `vload`, `vstore`, `vred`, `vshfl`):
+* `vlet var v`: every lane's `var` := its value of `v`.
+* `vload space name offsets mask fmt var other`: each lane where `mask` holds (none: every lane)
+  reads the `fmt` element at its offset (`global`: element offset in tensor `name`; `shared`:
+  byte offset in symbol `name`) into `var`; the other lanes take `other` (none: `var`'s value
+  before, `undef` if it had none).
+* `vstore space name offsets mask v`: each lane where `mask` holds writes its value of `v`.
+* `vred space name offsets mask o v var`: each such lane reduces its value of `v` into the
+  element (an atomic `o`); `var` (if any) receives the element's value before it.
+* `vshfl var v src valid`: lane `l` takes `v` of lane `32 ⌊l / 32⌋ + src[l]` of its warp where
+  `valid` holds (none: every lane), else its own `v` (`shfl.sync`). -/
+inductive VInstr where
+  | vlet (var : String) (v : VExpr)
+  | vload (space : VSpace) (name : String) (offsets : TExpr) (mask : Option TExpr) (fmt : VFmt)
+      (var : String) (other : Option VExpr)
+  | vstore (space : VSpace) (name : String) (offsets : TExpr) (mask : Option TExpr) (v : VExpr)
+  | vred (space : VSpace) (name : String) (offsets : TExpr) (mask : Option TExpr) (o : VRed) (v : VExpr)
+      (var : Option String)
+  | vshfl (var : String) (v : VExpr) (src : TExpr) (valid : Option TExpr)
+  deriving Repr, Inhabited
+
 inductive Stmt where
   /-- `var := expr`. A lazy one (KIR change 42) has no effect at the `let`: the first read of
   `var` evaluates `expr` with the values its variables had at the `let`, its events and its
@@ -337,6 +449,8 @@ inductive Stmt where
   /-- A model assumption the frontend could not prove statically (KIR change 16): false on
   an input, the role stops there as at an out-of-bounds metadata load (Eval.lean). -/
   | assume (cond : Expr) (msg : String) (loc : Loc)
+  /-- A value instruction (V KIR only, KIR change 52). -/
+  | val (i : VInstr) (loc : Loc)
   deriving Repr, Inhabited
 
 inductive TensorKind where
@@ -470,6 +584,9 @@ structure Kernel where
   ticketsWhy : String := ""
   /-- A P0 KIR whose case asks for the P2 determinism specs (KIR change 51). -/
   determinism : Bool := false
+  /-- A V KIR (KIR change 52): its roles carry value instructions, and Layer 2 decides the value
+  specs on it. -/
+  values : Bool := false
   deriving Repr
 
 /-- P0-3 target region of one output tensor: rows of its segment dim (dim 0 without

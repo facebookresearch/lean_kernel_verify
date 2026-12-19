@@ -8,7 +8,9 @@ SHARE_MIN is one `def sx<n>`, emitted before its first use and named at every us
 several threads at once (scripts/lkv.py checks KIRs in a thread pool) equal the serial ones.
 Deep expressions: a gload whose offsets are an add chain far deeper than Python's default
 recursion limit validates (frontend/kir.py) and emits, also in a worker thread, and the
-explicit-stack emission gives the text of a plain recursive one.
+explicit-stack emission gives the text of a plain recursive one. A V KIR (KIR change 52) whose
+value expression is that deep validates and emits too, as Lean terms and as data, and its equal
+long value expressions name one shared term.
 
     python3 -I tests/lean/emit_shared.py      exit 0 iff every check passes
 """
@@ -24,6 +26,7 @@ import threading
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.join(HERE, "..", "..", "frontend"))
+import emit_data  # noqa: E402
 import emit_lean  # noqa: E402
 import kir  # noqa: E402
 
@@ -146,9 +149,69 @@ def check_deep(bad):
         bad.append("the explicit-stack emission differs from the recursive one")
 
 
+def deep_values(depth):
+    """A V KIR (KIR change 52) of two vlets of add(...add(a, 1.0)..., 1.0), `depth` adds of
+    f32 values."""
+    one = {"e": "const", "v": 1, "w": 32}
+    v = {"x": "var", "name": "a", "fmt": "f32"}
+    for _ in range(depth):
+        v = {"x": "op", "o": "add", "fmt": "f32",
+             "args": [v, {"x": "const", "bits": 0x3F800000, "fmt": "f32"}]}  # fmt: skip
+    lanes = {"t": "range", "start": 0, "end": 32, "shape": [32], "w": 32}
+    body = [{"op": "vload", "space": "global", "tensor": "x", "offsets": lanes, "mask": None,
+             "fmt": "f32", "var": "a", "loc": "dv.py:1"},
+            {"op": "vlet", "var": "y", "v": v, "loc": "dv.py:2"},
+            {"op": "vlet", "var": "z", "v": copy.deepcopy(v), "loc": "dv.py:3"}]  # fmt: skip
+    x = {"name": "x", "kind": "global", "elem_bytes": 4, "shape": [{**one, "v": 32}],
+         "strides": [one], "segments": None, "role": "input", "metadata": False}  # fmt: skip
+    return {"kir_version": 1, "kernel": "deep_values", "source": "emit_shared", "ir": "ptx",
+            "grid": [one, one, one], "params": [], "tensors": [x], "barriers": [],
+            "roles": [{"name": "r", "warps": 1, "threads_per_issue": 32, "body": body}],
+            "case": {"name": "deep_values", "inputs": [{"name": "i", "params": {}}]},
+            "values": True}  # fmt: skip
+
+
+def check_values(bad):
+    """V KIRs (KIR change 52): a value expression far deeper than Python's default recursion
+    limit validates and emits, as Lean terms and as data, in a worker thread; the data hold
+    each distinct VExpr node once; two equal long VExprs name one shared `KV.VExpr` term."""
+    for depth in (12, 20000):
+        k = deep_values(depth)
+
+        def check(k=k):
+            return kir.validate(k), emit_lean.emit(k, "deep"), emit_data.kernel_data(k)
+
+        try:
+            with concurrent.futures.ThreadPoolExecutor(1) as pool:
+                errors, text, data = pool.submit(check).result()
+        except RecursionError:
+            bad.append(
+                f"a depth-{depth} VExpr does not validate and emit (RecursionError)"
+            )
+            continue
+        if errors:
+            bad.append(f"the depth-{depth} V KIR is invalid: {errors[0][-200:]}")
+        lines = data.split("\n")
+        at = 2 + int(lines[1])  # the Expr table, then the TExpr and VExpr tables
+        at += 1 + int(lines[at])
+        at += 1 + int(lines[at])
+        if int(lines[at]) != depth + 2:
+            bad.append(
+                f"the depth-{depth} V KIR's data hold {lines[at]} VExpr nodes, not {depth + 2}"
+            )
+        if not re.search(r"^def sx\d+ : KV\.VExpr := ", text, re.M):
+            bad.append(f"the depth-{depth} V KIR's long VExpr is no shared term")
+        uses = re.findall(r'\(\.val \(\.vlet "[yz]" (sx\d+)\) "dv\.py:\d"\)', text)
+        if len(uses) != 2 or uses[0] != uses[1]:
+            bad.append(
+                f"the depth-{depth} V KIR's two equal vlets name no one shared term: {uses}"
+            )
+
+
 def main():
     bad = []
     check_deep(bad)
+    check_values(bad)
     k = fixture("eval_semantics")
     role = k["roles"][0]
     e = big(12)

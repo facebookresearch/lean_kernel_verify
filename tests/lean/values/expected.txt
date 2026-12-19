@@ -1,0 +1,13 @@
+# V KIR fixtures (kir.md change 52; written by make_fixtures.py): fixture, input, then the
+# verdicts of P0-1 P0-2 P0-3 P0-4 P0-5 (run_all.sh, section 7). The P0 evaluation passes over the
+# value statements, so these are the verdicts of the fixtures' P0 events alone: every input
+# PASSes but cast_quant's x_short, whose gload reads 36 lanes past the end of x (P0-1 FAIL).
+softmax_row               rows32           PASS PASS PASS PASS PASS
+softmax_row               rows20           PASS PASS PASS PASS PASS
+rmsnorm_row               n128             PASS PASS PASS PASS PASS
+rmsnorm_row               n100             PASS PASS PASS PASS PASS
+cast_quant                n128             PASS PASS PASS PASS PASS
+cast_quant                n100             PASS PASS PASS PASS PASS
+cast_quant                x_short          FAIL PASS PASS PASS PASS
+value_ops                 k1               PASS PASS PASS PASS PASS
+value_ops                 k0               PASS PASS PASS PASS PASS

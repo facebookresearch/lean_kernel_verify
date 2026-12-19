@@ -4,8 +4,8 @@
 # LICENSE file in the root directory of this source tree.
 
 """Negative controls for frontend/kir.py: every mutation of a valid fixture in MUTATIONS
-(and P1_MUTATIONS, P1_2_MUTATIONS, P1_3_MUTATIONS, NB_MUTATIONS) must be rejected with the expected
-message; every mutation in ACCEPTED (P1_ACCEPTED) must stay valid.
+(and P1_MUTATIONS, P1_2_MUTATIONS, P1_3_MUTATIONS, NB_MUTATIONS, VALUE_MUTATIONS, ...) must be
+rejected with the expected message; every mutation in ACCEPTED (P1_ACCEPTED) must stay valid.
 
     python3 -I kir_negative.py      (exit 1 if some mutation is not handled as expected)
 """
@@ -1232,6 +1232,38 @@ ACCEPTED = [
         "elision flags no input names",
         lambda k: k["case"].update(elision_flags=["FULL_TILES", "EVEN_N"]),
     ),
+    # KIR change 52
+    (
+        "pipeline_ok",
+        "a V KIR without value statements",
+        lambda k: k.update(values=True),
+    ),
+    ("pipeline_ok", "values false", lambda k: k.update(values=False)),
+    (
+        "values/softmax_row",
+        "a vload without other and mask",
+        lambda k: (vs(k, "vload").pop("other"), vs(k, "vload").update(mask=None)),
+    ),
+    (
+        "values/rmsnorm_row",
+        "shared byte offsets of 64 bits",
+        lambda k: vs(k, "vload", "part").update(
+            offsets={
+                "t": "ext",
+                "signed": False,
+                "a": vs(k, "vload", "part")["offsets"],
+                "shape": [128],
+                "w": 64,
+            }
+        ),  # fmt: skip
+    ),
+    (
+        "values/cast_quant",
+        "a value variable assigned again with its format",
+        lambda k: insert_after(
+            k, "vlet", "xc", {"op": "vlet", "var": "xc", "loc": VLOC, "v": vv("xz")}
+        ),  # fmt: skip
+    ),
 ]
 
 
@@ -1737,6 +1769,240 @@ LAZY_MUTATIONS = [
 ]
 
 
+def vs(k, op, var=None, n=0):  # values: the n-th value statement `op` (binding `var`)
+    found = []
+
+    def walk(stmts):
+        for x in stmts:
+            if x["op"] == op and var in (None, x.get("var")):
+                found.append(x)
+            for key in ("then", "else", "body"):
+                walk(x.get(key, []))
+
+    for r in k["roles"]:
+        walk(r["body"])
+    return found[n]
+
+
+def vv(name, fmt="f32"):  # a value variable's VExpr
+    return {"x": "var", "name": name, "fmt": fmt}
+
+
+def vk(bits, fmt="f32"):  # a constant VExpr
+    return {"x": "const", "bits": bits, "fmt": fmt}
+
+
+def lanes(n, w=32):  # range(0, n) as a TExpr of width w
+    return {"t": "range", "start": 0, "end": n, "shape": [n], "w": w}
+
+
+def insert_after(
+    k, op, var, stmt
+):  # `stmt` after the value statement `op` binding `var`
+    def walk(stmts):
+        for i, x in enumerate(stmts):
+            if x["op"] == op and x.get("var") == var:
+                stmts.insert(i + 1, stmt)
+                return True
+            if any(walk(x.get(key, [])) for key in ("then", "else", "body")):
+                return True
+        return False
+
+    assert walk(k["roles"][0]["body"])
+
+
+def after_if(k, stmt):  # value_ops: `stmt` after its if
+    body = k["roles"][0]["body"]
+    body.insert(next(i for i, x in enumerate(body) if x["op"] == "if") + 1, stmt)
+
+
+def vlet_v(k, var):  # the VExpr of the vlet of `var`
+    return vs(k, "vlet", var)["v"]
+
+
+VLOC = "v.py:1"
+# KIR change 52: V KIR fixtures (tests/lean/values) with a broken value statement or VExpr
+VALUE_MUTATIONS = [
+    ("softmax_row", "a value statement in a KIR without values", lambda k: k.pop("values"),
+     "vload outside a V KIR (top-level 'values' true, change 52)"),
+    ("rmsnorm_row", "named barriers in a P0 KIR that is no V KIR", lambda k: k.update(values=False),
+     "tmem, tmem_wait or named_bar events without a top-level 'tmem'"),
+    ("softmax_row", "values that is no boolean", lambda k: k.update(values=1),
+     "$.values: expected a boolean"),
+    ("softmax_row", "values in a P1 KIR", lambda k: k.update(p1=["P1-2"]),
+     "only in a P0 KIR (a V KIR, change 52)"),
+    ("softmax_row", "a value statement without a loc", lambda k: vs(k, "vlet", "m").pop("loc"),
+     "missing field 'loc'"),
+    ("softmax_row", "a lazy flag on a vlet", lambda k: vs(k, "vlet", "m").update(lazy=True),
+     "unknown field 'lazy'"),
+    ("softmax_row", "a VExpr of an unknown kind",
+     lambda k: vs(k, "vlet", "m").update(v={"x": "fadd", "fmt": "f32"}),
+     "expected a VExpr with 'x' in"),
+    ("softmax_row", "a VExpr without a format", lambda k: vlet_v(k, "m").pop("fmt"),
+     "missing field 'fmt'"),
+    ("value_ops", "a 65-bit format", lambda k: vlet_v(k, "k_b64").update(fmt="b65"),
+     "expected a value format"),
+    ("value_ops", "a 0-bit format", lambda k: vlet_v(k, "k_b1").update(fmt="u0"),
+     "expected a value format"),
+    ("value_ops", "an unknown float format", lambda k: vlet_v(k, "k_f16").update(fmt="f8"),
+     "expected a value format"),
+    ("value_ops", "a constant past its width", lambda k: vlet_v(k, "k_u33").update(bits=1 << 33),
+     "8589934592 does not fit in 33 bits"),
+    ("value_ops", "a negative constant", lambda k: vlet_v(k, "k_s8").update(bits=-1),
+     ".bits: must be >= 0"),
+    ("value_ops", "a boolean constant", lambda k: vlet_v(k, "k_pred").update(bits=True),
+     ".bits: expected an integer"),
+    ("value_ops", "an fma of two operands", lambda k: vlet_v(k, "op_fma")["args"].pop(),
+     "fma takes 3 operand(s), got 2"),
+    ("value_ops", "an op on an operand of another format",
+     lambda k: vlet_v(k, "op_add")["args"].__setitem__(0, vv("h", "f16")),
+     "operand of format f16, the op's is f32"),
+    ("value_ops", "an op of an integer format",
+     lambda k: vs(k, "vlet", "op_neg").update(
+         v={"x": "op", "o": "neg", "args": [vk(1, "s32")], "fmt": "s32"}),
+     "an op computes a floating-point format, not s32"),
+    ("value_ops", "an unknown op", lambda k: vlet_v(k, "op_add").update(o="exp"),
+     "unknown op 'exp'"),
+    ("value_ops", "an integer rounding mode", lambda k: vlet_v(k, "op_add").update(rnd="rni"),
+     "must be one of ('rn', 'rz', 'rm', 'rp', 'rna')"),
+    ("value_ops", "a contractible fma", lambda k: vlet_v(k, "op_fma").update(contract=True),
+     "only on an add, sub or mul without a rounding modifier"),
+    ("value_ops", "a contractible mul with a rounding mode",
+     lambda k: vlet_v(k, "op_mul").update(contract=True),
+     "only on an add, sub or mul without a rounding modifier"),
+    ("value_ops", "an ftz that is no boolean", lambda k: vlet_v(k, "op_add").update(ftz=1),
+     ".ftz: expected a boolean"),
+    ("value_ops", "an iop of a float format", lambda k: vlet_v(k, "iop_add").update(fmt="f32"),
+     "an iop computes an integer format (b, s or u; pred for and, or, xor, not), not f32"),
+    ("value_ops", "an add of predicates", lambda k: vlet_v(k, "pred_and").update(o="add"),
+     "an iop computes an integer format (b, s or u; pred for and, or, xor, not), not pred"),
+    ("value_ops", "a not of two operands",
+     lambda k: vlet_v(k, "pred_not")["args"].append(vlet_v(k, "pred_and")["args"][0]),
+     "not takes 1 operand(s), got 2"),
+    ("value_ops", "an unknown iop", lambda k: vlet_v(k, "iop_add").update(o="rotl"),
+     "unknown iop 'rotl'"),
+    ("value_ops", "a cmp that is no pred", lambda k: vlet_v(k, "cmp_lt").update(fmt="b1"),
+     "a cmp gives a pred, not b1"),
+    ("value_ops", "a cmp of integers",
+     lambda k: vlet_v(k, "cmp_lt").update(a=vk(1, "s32"), b=vk(2, "s32")),
+     "a cmp compares floating-point values, not s32"),
+    ("value_ops", "a cmp lt of one operand", lambda k: vlet_v(k, "cmp_lt").pop("b"),
+     "a cmp 'lt' has two operands (num and nan alone may test one)"),
+    ("value_ops", "a cmp of two formats", lambda k: vlet_v(k, "cmp_eq").update(b=vv("h", "f16")),
+     "operand of format f16, the other's is f32"),
+    ("value_ops", "an unknown cmp", lambda k: vlet_v(k, "cmp_eq").update(o="ord"),
+     "unknown cmp 'ord'"),
+    ("value_ops", "a sel on a float", lambda k: vlet_v(k, "pick").update(c=vv("a")),
+     "a sel's condition is a pred, not f32"),
+    ("value_ops", "a sel arm of another format", lambda k: vlet_v(k, "pick").update(b=vk(0, "f16")),
+     "arm of format f16, the sel's is f32"),
+    ("value_ops", "bits of another width", lambda k: vlet_v(k, "bp").update(fmt="b8"),
+     "bits reads the 1 bits of its operand as b8: the same width"),
+    ("value_ops", "a pack wider than its parts", lambda k: vlet_v(k, "pk3").update(fmt="b48"),
+     "the parts have 32 bits, the b48 48"),
+    ("value_ops", "a pack of no part", lambda k: vlet_v(k, "pk3").update(parts=[]),
+     "expected a non-empty list of VExprs"),
+    ("value_ops", "an extract past its operand", lambda k: vlet_v(k, "ex").update(lo=29),
+     "bits [29, 33) are not inside the 32 bits of its operand"),
+    ("value_ops", "an extract at a negative bit", lambda k: vlet_v(k, "ex").update(lo=-1),
+     ".lo: must be >= 0"),
+    ("value_ops", "a cvt of a pred",
+     lambda k: vlet_v(k, "cvt_sat").update(a={"x": "cmp", "o": "num", "a": vv("a"), "fmt": "pred"}),
+     "a cvt converts numbers (floats, signed and unsigned integers), not pred"),
+    ("value_ops", "a cvt to bits", lambda k: vlet_v(k, "cvt_rn").update(fmt="b16"),
+     "a cvt converts numbers (floats, signed and unsigned integers), not b16"),
+    ("value_ops", "an unknown saturation", lambda k: vlet_v(k, "cvt_sat").update(sat="clamp"),
+     'must be "sat" or "satfinite"'),
+    ("value_ops", "a relu that is no boolean", lambda k: vlet_v(k, "cvt_rz").update(relu="yes"),
+     ".relu: expected a boolean"),
+    ("softmax_row", "an unbound value variable", lambda k: vs(k, "vlet", "y").update(v=vv("q")),
+     "unbound value variable 'q'"),
+    ("softmax_row", "a read after the loop of a value variable first bound in its body",
+     lambda k: vs(k, "vlet", "y").update(v=vv("t")), "unbound value variable 't'"),
+    ("value_ops", "a read after the if of a value variable bound in its arms",
+     lambda k: after_if(k, {"op": "vlet", "var": "w", "v": vv("z"), "loc": VLOC}),
+     "unbound value variable 'z'"),
+    ("softmax_row", "a value variable read as another format",
+     lambda k: vs(k, "vlet", "y").update(v=vv("e", "bf16")),
+     "value variable 'e' has format f32, used as bf16"),
+    ("cast_quant", "a value variable assigned another format",
+     lambda k: vs(k, "vlet", "xc").update(var="yb"),
+     "assignment changes the format of value variable 'yb' from f32 to bf16"),
+    ("value_ops", "a vred's old value assigned another format",
+     lambda k: vs(k, "vred", "old_u").update(var="old_s"),
+     "assignment changes the format of value variable 'old_s' from s32 to u32"),
+    ("softmax_row", "a value variable named as an integer one",
+     lambda k: vs(k, "vlet", "m").update(var="base"),
+     "'base' is an integer variable or param: a value variable needs a name of its own"),
+    ("value_ops", "a vshfl into a param", lambda k: vs(k, "vshfl", "t1").update(var="K"),
+     "'K' is an integer variable or param: a value variable needs a name of its own"),
+    ("softmax_row", "an integer variable named as a value one",
+     lambda k: insert_after(k, "vload", "v", {"op": "let", "var": "v", "expr": c(0), "loc": VLOC}),
+     "'v' is a value variable: an integer variable needs a name of its own"),
+    ("softmax_row", "an Expr that reads a value variable",
+     lambda k: insert_after(k, "vload", "v", {"op": "let", "var": "u", "loc": VLOC,
+                                               "expr": {"e": "var", "name": "v", "w": 32}}),
+     "unbound variable 'v'"),
+    ("softmax_row", "a VExpr that reads an integer variable",
+     lambda k: vs(k, "vlet", "y").update(v=vv("base")),
+     "unbound value variable 'base' (an integer variable: a VExpr reads an integer as `int`)"),
+    ("softmax_row", "offsets of fewer lanes than the role's",
+     lambda k: vs(k, "vload").update(offsets=lanes(16)),
+     "shape [16]: a value statement's TExpr has one value per lane of the role, shape [32]"),
+    ("value_ops", "an int of more lanes than the role's", lambda k: vlet_v(k, "lane").update(t=lanes(64)),
+     "shape [64]: a value statement's TExpr has one value per lane of the role, shape [32]"),
+    ("softmax_row", "offsets of one bit", lambda k: vs(k, "vload").update(offsets=vs(k, "vload")["mask"]),
+     ".offsets: must have w=32 or 64"),
+    ("softmax_row", "a mask of 32 bits", lambda k: vs(k, "vload").update(mask=lanes(32)),
+     ".mask: must have w=1"),
+    ("softmax_row", "a shuffle source of 64 bits",
+     lambda k: vs(k, "vshfl", "total").update(src={"t": "full", "v": 0, "shape": [32], "w": 64}),
+     ".src: must have w=32"),
+    ("softmax_row", "a shuffle valid of 32 bits", lambda k: vs(k, "vshfl", "total").update(valid=lanes(32)),
+     ".valid: must have w=1"),
+    ("softmax_row", "an unknown space", lambda k: vs(k, "vload").update(space="local"),
+     "must be one of ('global', 'shared')"),
+    ("softmax_row", "a global access naming a sym", lambda k: vs(k, "vload").update(sym="s"),
+     "a global access names a tensor, not a sym"),
+    ("rmsnorm_row", "a shared access naming a tensor", lambda k: vs(k, "vstore").update(tensor="x"),
+     "a shared access names a sym, not a tensor"),
+    ("softmax_row", "a global access naming no tensor", lambda k: vs(k, "vload").pop("tensor"),
+     "missing field 'tensor' (a global access)"),
+    ("softmax_row", "an unknown tensor", lambda k: vs(k, "vload").update(tensor="nope"),
+     "'nope' is not a global tensor"),
+    ("rmsnorm_row", "an empty shared symbol", lambda k: vs(k, "vstore").update(sym=""),
+     ".sym: must not be empty"),
+    ("cast_quant", "an atomic on a sync tensor",
+     lambda k: next(t for t in k["tensors"] if t["name"] == "cnt").update(sync={"width": 32}),
+     "'cnt' is a sync tensor: only sync events access it (change 18)"),
+    ("softmax_row", "a vstore to an input (KIR change 6)",
+     lambda k: next(t for t in k["tensors"] if t["name"] == "y").update(role="input"),
+     "vstore writes 'y', declared role 'input': declare it 'output' or 'workspace' (change 6)"),
+    ("value_ops", "a vred to an input", lambda k: next(t for t in k["tensors"] if t["name"] == "gs").update(role="input"),
+     "vred writes 'gs', declared role 'input'"),
+    ("value_ops", "a vstore to a metadata tensor (KIR change 41)",
+     lambda k: next(t for t in k["tensors"] if t["name"] == "gw").update(metadata=True),
+     "'gw' is a metadata tensor: a write of it needs metadata_written (change 41)"),
+    ("softmax_row", "a load of a 4-bit format", lambda k: vs(k, "vload").update(fmt="e2m1"),
+     "format e2m1 (4 bits) is no memory format: a value in memory is whole bytes"),
+    ("cast_quant", "a store of a pred",
+     lambda k: vs(k, "vstore", n=2).update(v={"x": "cmp", "o": "num", "a": vv("xz"), "fmt": "pred"}),
+     "format pred (1 bits) is no memory format"),
+    ("softmax_row", "a load of a format the tensor's elements do not have",
+     lambda k: vs(k, "vload").update(fmt="f16"),
+     "format f16 (16 bits) is not that of the elements of 'x' (elem_bytes 4)"),
+    ("cast_quant", "a store of a format the tensor's elements do not have",
+     lambda k: vs(k, "vstore").update(v=vv("xz")),
+     "format f32 (32 bits) is not that of the elements of 'y' (elem_bytes 2)"),
+    ("softmax_row", "a load's other of another format", lambda k: vs(k, "vload").update(other=vk(0, "f16")),
+     "has format f16, the load's is f32"),
+    ("cast_quant", "an unknown reduction", lambda k: vs(k, "vred").update(o="mul"),
+     "must be one of ('add', 'min', 'max')"),
+    ("value_ops", "a reduction of bits",
+     lambda k: vs(k, "vred", "old_u")["v"].update(fmt="b32"),
+     "a reduction's value is a float or a signed or unsigned integer (min and max need its signedness), not b32"),
+]  # fmt: skip
+
 # The mutation tables, with the directory of their fixtures
 TABLES = (
     ("", MUTATIONS),
@@ -1756,6 +2022,8 @@ TABLES = (
     ("counters", COUNTER_MUTATIONS),
     # Lazy-let fixtures (tests/lean/lazy, references/kir.md change 42)
     ("lazy", LAZY_MUTATIONS),
+    # V KIR fixtures (tests/lean/values, references/kir.md change 52)
+    ("values", VALUE_MUTATIONS),
 )
 
 

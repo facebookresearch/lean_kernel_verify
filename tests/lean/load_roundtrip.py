@@ -9,7 +9,8 @@ decoded from its data files (frontend/emit_data.py, lean/KV/Load.lean: `lkv_kern
 their `repr`; every key of the fixture that the Lean terms read, the data files read too (a KIR
 field the data format would drop: `left_out`); and data the decoder must reject (truncated, a
 forward or out-of-range reference, an unknown tag, trailing data, a string past the end,
-invalid UTF-8) is rejected. One Lean file for all of them.
+invalid UTF-8; in the value expression table of a V KIR, KIR change 52, a forward reference, an
+unknown tag and an unknown format) is rejected. One Lean file for all of them.
 
     python3 -I tests/lean/load_roundtrip.py OUT_DIR KIR_OR_DIR...
 
@@ -63,11 +64,19 @@ class Tracked(dict):
         return super().__iter__()
 
 
+def name_of(x: dict, path: str) -> str:
+    """The name of a KIR object in `left_out`'s list: an event's `ev`, `expr <e>`, `vexpr <x>`
+    (a value expression, KIR change 52), `stmt <op>`, or else its path."""
+    for key, prefix in (("ev", ""), ("e", "expr "), ("x", "vexpr "), ("op", "stmt ")):
+        if isinstance(x.get(key), str):
+            return prefix + x[key]
+    return path
+
+
 def track(x, kind="kernel"):
-    """`x` with every JSON object a `Tracked`, named by its `ev` (an event or statement), its `e`
-    (an expression) or else its path."""
+    """`x` with every JSON object a `Tracked`, named by `name_of`."""
     if isinstance(x, dict):
-        name = f"{x['ev']}" if "ev" in x else f"expr {x['e']}" if "e" in x else kind
+        name = name_of(x, kind)
         return Tracked({k: track(v, f"{kind}.{k}") for k, v in x.items()}, name)
     if isinstance(x, list):
         return [track(v, f"{kind}[]") for v in x]
@@ -109,7 +118,16 @@ def check_tracking():
     c, d = track({"p1": {}, "q": 1}), track({"p1": {}, "q": 1})
     probed = ["p1" in c, c["q"], d["q"]]
     assert probed == [True, 1, 1]
-    return missing(a, b) == {("wait", "z")} and missing(c, d) == {("kernel", "p1")}
+    # a value statement's VExpr (KIR change 52): an op's `rnd` one copy probed
+    v = {"op": "vlet", "var": "y", "v": {"x": "op", "o": "add", "rnd": "rn"}}
+    e, f = track(v), track(v)
+    vread = [e["var"], "rnd" in e["v"], f["var"], f["v"]["o"]]
+    assert vread == ["y", True, "y", "add"]
+    return (
+        missing(a, b) == {("wait", "z")}
+        and missing(c, d) == {("kernel", "p1")}
+        and missing(e, f) == {("vexpr op", "rnd")}
+    )
 
 
 def fixtures(args):
@@ -120,6 +138,39 @@ def fixtures(args):
 
 def lean_str(s):
     return emit_lean.lstr(s)
+
+
+def table_lines(text: str) -> dict:
+    """The line of the count of each node table of kernel data `text`: its Expr ("e"), TExpr
+    ("t") and VExpr ("v") table (Load.lean's module doc)."""
+    lines = text.split("\n")
+    at, out = 2 + int(lines[1]), {}
+    for table in ("e", "t", "v"):
+        out[table] = at
+        at += 1 + int(lines[at])
+    return out
+
+
+def bad_values(kernels):
+    """(name, text) of data the decoder must reject, made from the kernel data of the first V
+    KIR (KIR change 52) of `kernels` ((KIR, kernel data) pairs) with value expressions: its
+    first VExpr node a sel of itself (a forward reference), with an unknown tag, an undef of an
+    unknown format; none without such a KIR."""
+    vgood = next((text for k, text in kernels if k.get("values")
+                  and int(text.split("\n")[table_lines(text)["v"]])), None)  # fmt: skip
+    if vgood is None:
+        return []
+    lines = vgood.split("\n")
+    first = table_lines(vgood)["v"] + 1
+
+    def node(text):
+        return "\n".join(lines[:first] + [text] + lines[first + 1 :])
+
+    return [
+        ("vforward", node("6 0 0 0 1")),
+        ("vtag", node("42 1")),
+        ("vfmt", node("11 99")),
+    ]
 
 
 def bad_data(good):
@@ -153,7 +204,7 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     lean = ["import KV", "", "set_option maxHeartbeats 0", ""]
     names = []
-    good = None
+    good, kernels = None, []
     if not check_tracking():
         print("load_roundtrip: the key tracking misses a key read by one copy only")
         return 1
@@ -169,6 +220,7 @@ def main():
         for name, text in files.items():
             (out / name).write_text(text, encoding="utf-8")
         good = good or files[f"{stem}.kernel.lkvd"]
+        kernels.append((k, files[f"{stem}.kernel.lkvd"]))
         inputs = emit_lean.input_names(k)
         lean += [f"namespace T{i}", *emit_lean.text_defs(k), f"end T{i}", f"namespace D{i}",
                  f'def kernel : KV.Kernel := lkv_kernel% "{stem}.kernel.lkvd"']  # fmt: skip
@@ -189,7 +241,11 @@ def main():
         for line in dropped[:40]:
             print("    " + line)
         return 1
-    cases = bad_data(good)
+    vcases = bad_values(kernels)
+    if not vcases:
+        print("load_roundtrip: no fixture has value expressions (KIR change 52)")
+        return 1
+    cases = bad_data(good) + vcases
     for case, text in cases:
         decoder = "KV.Load.inputE" if case == "utf8" else "KV.Load.kernelE"
         lean.append(

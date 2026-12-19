@@ -1,0 +1,10 @@
+# Lines each V KIR fixture's report must contain: <fixture> <line>. The value statements are no
+# events of the P0 evaluation: each CTA has the events of its P0 statements alone (softmax_row:
+# a gload and a gstore; rmsnorm_row: two gloads, two named barrier syncs and a gstore;
+# cast_quant: a gload, three gstores and two gatomics; value_ops: none).
+softmax_row grid (2,1,1): 2 CTA(s) x 1 role(s), 4 events
+softmax_row grid (3,1,1): 3 CTA(s) x 1 role(s), 6 events
+rmsnorm_row grid (2,1,1): 2 CTA(s) x 1 role(s), 10 events
+rmsnorm_row grid (3,1,1): 3 CTA(s) x 1 role(s), 15 events
+cast_quant grid (2,1,1): 2 CTA(s) x 1 role(s), 12 events
+value_ops grid (1,1,1): 1 CTA(s) x 1 role(s), 0 events

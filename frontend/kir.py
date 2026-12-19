@@ -181,6 +181,24 @@ Rules of kir.md beyond its field tables, which lean/KV relies on:
 * Lazy lets (kir.md, change 42): a `let` may carry "lazy" (a boolean): with true, nothing
   happens at the `let`, and the first read of its variable evaluates its expression with the
   values its variables had at the `let` (its events and failure happen at that read).
+* Values (kir.md, change 52): a P0 KIR with a top-level "values" (a boolean) true is a V KIR.
+  Only it has the value statements `vlet`, `vload`, `vstore`, `vred` and `vshfl` (each with a
+  `loc`), and it may carry `named_bar` events without a top-level "tmem". Every TExpr of a value
+  statement or VExpr has shape [T], T = 32 x the role's warps: `offsets` w=32 or 64, `mask` and
+  `valid` w=1 (or null), `src` w=32. A global access names a global data tensor (no sync
+  tensor), a shared one a symbol; vstore and vred write no input (change 6) and a metadata
+  tensor only with metadata_written (change 41); the element's format is whole bytes, a global
+  tensor's elem_bytes, and a vred's a float or a signed or unsigned integer. Value variables
+  are bound like `let`s (vlet, vload, vshfl and a vred's `var`; readable in the block of the
+  binding and the blocks it encloses, assigned again only with their format), and no value
+  variable has the name of an integer variable or param visible there, nor an integer
+  variable a value variable's. A VExpr ("x") has a format "fmt" (a float format, b<w>, s<w>,
+  u<w> with 1 <= w <= 64, or pred) and operands of the formats its node needs: `op`, a float
+  format and its operand count; `iop`, b, s or u (pred for and, or, xor, not) and its count;
+  `cmp`, a pred from one float format (num and nan alone may test one operand); `sel`, a pred
+  condition and arms of its format; `cvt`, no b or pred on either side; `bits`, one width;
+  `pack`, a non-empty list of parts whose widths sum to its own; `extract`, bits inside its
+  operand; `const`, bits that fit; `contract` only on an add, sub or mul without `rnd`.
 """
 
 import json
@@ -233,6 +251,55 @@ STMT_FIELDS = {
     "assume": {"cond", "msg"},
 }
 STMT_OPTIONAL = {"let": {"lazy"}}
+# The value statements of a V KIR (kir.md change 52): required and optional fields besides "op"
+# and "loc" (a global access names a "tensor", a shared one a "sym")
+VALUE_STMTS = {
+    "vlet": ({"var", "v"}, set()),
+    "vload": ({"space", "offsets", "mask", "fmt", "var"}, {"tensor", "sym", "other"}),
+    "vstore": ({"space", "offsets", "mask", "v"}, {"tensor", "sym"}),
+    "vred": ({"space", "offsets", "mask", "o", "v"}, {"tensor", "sym", "var"}),
+    "vshfl": ({"var", "v", "src", "valid"}, set()),
+}
+# The value expressions (VExpr, tagged "x", each with "fmt"): required and optional fields
+VEXPR_FIELDS = {
+    "var": ({"name"}, set()),
+    "const": ({"bits"}, set()),
+    "int": ({"t"}, set()),
+    "op": ({"o", "args"}, {"rnd", "ftz", "sat", "contract"}),
+    "cvt": ({"a"}, {"rnd", "sat", "relu"}),
+    "cmp": ({"o", "a"}, {"b"}),
+    "sel": ({"c", "a", "b"}, set()),
+    "bits": ({"a"}, set()),
+    "iop": ({"o", "args"}, set()),
+    "pack": ({"parts"}, set()),
+    "extract": ({"a", "lo"}, set()),
+    "undef": (set(), set()),
+}
+# The floating-point value formats and their widths (IR.lean `VFmt`, `VFmt.width`); besides
+# them b<w>, s<w> and u<w> (bits, signed and unsigned integers, 1 <= w <= 64) and pred
+VFMT_FLOATS = {"f64": 64, "f32": 32, "tf32": 32, "f16": 16, "bf16": 16, "e4m3": 8, "e5m2": 8,
+               "e2m3": 6, "e3m2": 6, "e2m1": 4, "ue8m0": 8, "ue4m3": 8}  # fmt: skip
+VFMT_INT = re.compile(r"([bsu])([1-9][0-9]?)")
+VFMT_EXPECTED = (
+    "expected a value format: f64, f32, tf32, f16, bf16, e4m3, e5m2, e2m3, e3m2, e2m1, "
+    "ue8m0, ue4m3, b<w>, s<w>, u<w> (1 <= w <= 64) or pred"
+)
+# `op` (floating-point) and `iop` (integer) instructions and their operand counts, in IR.lean's
+# `VOp` and `IOp` order; the iops that also take predicates
+VOPS = {"add": 2, "sub": 2, "mul": 2, "fma": 3, "div": 2, "sqrt": 1, "rcp": 1, "min": 2,
+        "max": 2, "min_nan": 2, "max_nan": 2, "abs": 1, "neg": 1, "copysign": 2,
+        "ex2_approx": 1, "lg2_approx": 1, "rcp_approx": 1, "rsqrt_approx": 1,
+        "sqrt_approx": 1, "tanh_approx": 1, "sin_approx": 1, "cos_approx": 1,
+        "div_approx": 2, "div_full": 2}  # fmt: skip
+IOPS = {"add": 2, "sub": 2, "mul": 2, "mulhi": 2, "mulhi_u": 2, "and": 2, "or": 2, "xor": 2,
+        "not": 1, "shl": 2, "lshr": 2, "ashr": 2, "smin": 2, "smax": 2, "umin": 2, "umax": 2}  # fmt: skip
+PRED_IOPS = ("and", "or", "xor", "not")
+FCMPS = ("eq", "ne", "lt", "le", "gt", "ge", "equ", "neu", "ltu", "leu", "gtu", "geu",
+         "num", "nan")  # fmt: skip
+RNDS = ("rn", "rz", "rm", "rp", "rna")
+CVT_SATS = ("sat", "satfinite")
+VREDS = ("add", "min", "max")
+VSPACES = ("global", "shared")
 EVENT_FIELDS = {
     "bar_init": ({"bar", "idx", "count"}, set()),
     "inval": ({"bar", "idx"}, {"joined"}),
@@ -364,6 +431,7 @@ TOP_OPTIONAL |= {"representative"}  # change 18: the claims' representative sche
 TOP_OPTIONAL |= {"spins"}  # change 29: spins on shared memory translated as nothing
 TOP_OPTIONAL |= {"counters"}  # change 35: shared-memory counter words
 TOP_OPTIONAL |= {"notes"}  # change 27: findings of the frontend that block no verdict
+TOP_OPTIONAL |= {"values"}  # change 52: a V KIR
 CLUSTER_FIELDS = ("cta", "cta_mask")
 TENSOR_FIELDS = {
     "name",
@@ -400,6 +468,24 @@ def fits_signed(v, w):
     return v in (0, 1) if w == 1 else -(1 << (w - 1)) <= v < (1 << (w - 1))
 
 
+def vfmt_width(f):
+    """The width in bits of value format `f` (kir.md change 52), None if `f` is none."""
+    if not isinstance(f, str):
+        return None
+    if f in VFMT_FLOATS:
+        return VFMT_FLOATS[f]
+    if f == "pred":
+        return 1
+    m = VFMT_INT.fullmatch(f)
+    return int(m[2]) if m and int(m[2]) <= 64 else None
+
+
+def signed_or_unsigned(f) -> bool:
+    """`f` is a signed or unsigned integer format (s<w>, u<w>)."""
+    m = VFMT_INT.fullmatch(f) if isinstance(f, str) else None
+    return m is not None and m[1] in "su"
+
+
 class _Checker:
     def __init__(self, errors):
         self.errors = errors
@@ -427,6 +513,7 @@ class _Checker:
         self.handoffs = []  # (role index, put?, channel, path) of each handoff event
         self.claims = 0  # gclaim events seen
         self.ctr_uses = []  # (path, counter) of each counter event (change 35)
+        self.values = False  # a V KIR (top-level "values" true, change 52)
 
     def err(self, path, msg):
         self.errors.append(f"{path}: {msg}")
@@ -737,10 +824,20 @@ class _Checker:
             return
         scope = dict(scope)
         for i, s in enumerate(stmts):
-            self.stmt(f"{path}[{i}]", s, scope)
+            op = tag(s, "op")
+            if op in VALUE_STMTS:  # change 52
+                self.value_stmt(f"{path}[{i}]", op, s, scope)
+            else:
+                self.stmt(f"{path}[{i}]", s, scope)
 
     def bind(self, path, name, w, scope, readonly=False):
         if not self.string(path, name):
+            return
+        if ("v", name) in scope:  # a value variable (change 52: `vbind`)
+            self.err(
+                path,
+                f"'{name}' is a value variable: an integer variable needs a name of its own",
+            )
             return
         if name in scope:
             if scope[name][1]:
@@ -764,7 +861,7 @@ class _Checker:
         if op not in STMT_FIELDS:
             self.err(
                 path,
-                f"expected a statement with 'op' in {sorted(STMT_FIELDS) + ['event']}",
+                f"expected a statement with 'op' in {sorted(STMT_FIELDS) + ['event'] + list(VALUE_STMTS)}",
             )
             return
         if not self.keys(
@@ -800,6 +897,341 @@ class _Checker:
     def cond(self, path, e, scope):
         if self.expr(path, e, scope) not in (1, None):
             self.err(path, "condition must have w=1")
+
+    # --------------------------------------------------------------------- values
+
+    def value_stmt(self, path, op, s, scope):
+        """A value statement of a V KIR (kir.md change 52): `vlet`, `vload`, `vstore`, `vred` or
+        `vshfl`, its operands checked before the variable it binds."""
+        if not self.values:
+            self.err(path, f"{op} outside a V KIR (top-level 'values' true, change 52)")
+        required, optional = VALUE_STMTS[op]
+        if not self.keys(path, s, {"op", "loc"} | required, optional):
+            return
+        self.string(f"{path}.loc", s["loc"])
+        if op in ("vlet", "vshfl"):
+            f = self.vexpr(f"{path}.v", s["v"], scope)
+            if op == "vshfl":
+                self.lanes(f"{path}.src", s["src"], scope, (32,))
+                self.lane_mask(f"{path}.valid", s["valid"], scope)
+            self.vbind(f"{path}.var", s["var"], f, scope)
+        elif op == "vload":
+            self.vload(path, s, scope)
+        else:
+            self.vwrite(path, op, s, scope)
+
+    def vload(self, path, s, scope):
+        """A vload: its memory, its element's format (a memory format of the tensor's elements),
+        `other` of that format, then the variable it binds."""
+        t = self.value_access(path, "vload", s, scope)
+        f = s["fmt"] if vfmt_width(s["fmt"]) is not None else None
+        if f is None:
+            self.err(f"{path}.fmt", VFMT_EXPECTED)
+        self.elem_fmt(f"{path}.fmt", f, t)
+        if "other" in s:
+            fo = self.vexpr(f"{path}.other", s["other"], scope)
+            if f is not None and fo not in (f, None):
+                self.err(f"{path}.other", f"has format {fo}, the load's is {f}")
+        self.vbind(f"{path}.var", s["var"], f, scope)
+
+    def vwrite(self, path, op, s, scope):
+        """A vstore or vred: its memory and its value (of a memory format of the tensor's
+        elements); a vred's reduction, a format whose reductions are defined, and its `var`."""
+        t = self.value_access(path, op, s, scope)
+        f = self.vexpr(f"{path}.v", s["v"], scope)
+        self.elem_fmt(f"{path}.v", f, t)
+        if op != "vred":
+            return
+        if s["o"] not in VREDS:
+            self.err(f"{path}.o", f"must be one of {VREDS}")
+        if f is not None and f not in VFMT_FLOATS and not signed_or_unsigned(f):
+            self.err(
+                f"{path}.v",
+                f"a reduction's value is a float or a signed or unsigned integer (min and "
+                f"max need its signedness), not {f}",
+            )
+        if "var" in s:
+            self.vbind(f"{path}.var", s["var"], f, scope)
+
+    def value_access(self, path, op, s, scope):
+        """The memory of a vload, vstore or vred: `space` with `tensor` (global: a global data
+        tensor, element offsets) or `sym` (shared: a symbol, byte offsets), and its `offsets`
+        and `mask` per lane. Returns the global tensor, if any."""
+        space = s["space"]
+        if space not in VSPACES:
+            self.err(f"{path}.space", f"must be one of {VSPACES}")
+            return None
+        key, other = ("tensor", "sym") if space == "global" else ("sym", "tensor")
+        if other in s:
+            self.err(
+                f"{path}.{other}", f"a {space} access names a {key}, not a {other}"
+            )
+        self.lanes(f"{path}.offsets", s["offsets"], scope, (32, 64))
+        self.lane_mask(f"{path}.mask", s["mask"], scope)
+        if key not in s:
+            self.err(path, f"missing field '{key}' (a {space} access)")
+            return None
+        if space == "shared":
+            if self.string(f"{path}.sym", s["sym"]) and not s["sym"]:
+                self.err(f"{path}.sym", "must not be empty")
+            return None
+        name = s["tensor"]
+        t = self.tensors.get(name) if isinstance(name, str) else None
+        if t is None or t.get("kind") != "global":
+            self.err(f"{path}.tensor", f"{name!r} is not a global tensor")
+            return None
+        if "sync" in t:
+            self.err(
+                f"{path}.tensor",
+                f"{name!r} is a sync tensor: only sync events access it (change 18)",
+            )
+        if op != "vload" and t.get("role") == "input":
+            self.err(
+                path,
+                f"{op} writes '{name}', declared role 'input': declare it 'output' or 'workspace' (change 6)",
+            )
+        elif (
+            op != "vload"
+            and t.get("metadata") is True
+            and t.get("metadata_written") is not True
+        ):
+            self.err(
+                f"{path}.tensor",
+                f"{name!r} is a metadata tensor: a write of it needs metadata_written (change 41)",
+            )
+        return t
+
+    def elem_fmt(self, path, f, t):
+        """The format `f` of the element a vload, vstore or vred accesses: whole bytes, those of
+        the elements of global tensor `t`."""
+        w = vfmt_width(f)
+        if w is None:
+            return
+        if w % 8:
+            self.err(
+                path,
+                f"format {f} ({w} bits) is no memory format: a value in memory is whole bytes",
+            )
+        elif t is not None and is_int(t.get("elem_bytes")) and 8 * t["elem_bytes"] != w:
+            self.err(
+                path,
+                f"format {f} ({w} bits) is not that of the elements of '{t['name']}' "
+                f"(elem_bytes {t['elem_bytes']})",
+            )
+
+    def lanes(self, path, t, scope, widths=None):
+        """A TExpr of a value statement or VExpr: one value per lane of the role, shape [T] with
+        T = 32 x its warps, of a width in `widths` (None: any)."""
+        r = self.texpr(path, t, scope)
+        if r is None:
+            return
+        if is_int(self.role_warps) and r[0] != [32 * self.role_warps]:
+            self.err(
+                path,
+                f"shape {r[0]}: a value statement's TExpr has one value per lane of the role, "
+                f"shape [{32 * self.role_warps}] (32 x its warps)",
+            )
+        if widths is not None and r[1] not in widths:
+            self.err(path, f"must have w={' or '.join(map(str, widths))}")
+
+    def lane_mask(self, path, m, scope):
+        """A value statement's `mask` or `valid`: null (every lane) or a w=1 TExpr per lane."""
+        if m is not None:
+            self.lanes(path, m, scope, (1,))
+
+    def vbind(self, path, name, f, scope):
+        """Bind value variable `name` of format `f` as a `let` binds an integer one: it creates
+        the variable or assigns a visible one of the same format; no integer variable or param
+        visible there has its name."""
+        if not self.string(path, name):
+            return
+        if name in scope:
+            self.err(
+                path,
+                f"'{name}' is an integer variable or param: a value variable needs a name of its own",
+            )
+            return
+        old = scope.get(("v", name))
+        if old is None:
+            if f is not None:
+                scope[("v", name)] = f
+        elif f is not None and old != f:
+            self.err(
+                path,
+                f"assignment changes the format of value variable '{name}' from {old} to {f}",
+            )
+
+    def vexpr(self, path, x, scope):
+        """Check a VExpr (kir.md change 52); return its format or None."""
+        if not isinstance(x, dict) or tag(x, "x") not in VEXPR_FIELDS:
+            self.err(path, f"expected a VExpr with 'x' in {sorted(VEXPR_FIELDS)}")
+            return None
+        kind = x["x"]
+        required, optional = VEXPR_FIELDS[kind]
+        if not self.keys(path, x, {"x", "fmt"} | required, optional):
+            return None
+        if vfmt_width(x["fmt"]) is None:
+            self.err(f"{path}.fmt", VFMT_EXPECTED)
+            return None
+        check = {"var": self.vvar, "op": self.vinst, "iop": self.vinst, "cvt": self.vcvt,
+                 "cmp": self.vcmp, "sel": self.vsel, "bits": self.vslice,
+                 "extract": self.vslice, "pack": self.vpack}  # fmt: skip
+        check.get(kind, self.vleaf)(path, kind, x, scope)
+        return x["fmt"]
+
+    def vleaf(self, path, kind, x, scope):
+        """A VExpr `const` (bits that fit in its width), `int` (a TExpr per lane) or `undef`."""
+        w = vfmt_width(x["fmt"])
+        if kind == "int":
+            self.lanes(f"{path}.t", x["t"], scope)
+        elif kind == "const" and self.int_field(f"{path}.bits", x["bits"], 0):
+            if x["bits"] >> w:
+                self.err(f"{path}.bits", f"{x['bits']} does not fit in {w} bits")
+
+    def vvar(self, path, kind, x, scope):
+        """A VExpr `var`: a value variable visible here, of the node's format."""
+        name, f = x["name"], x["fmt"]
+        if not self.string(f"{path}.name", name):
+            return
+        old = scope.get(("v", name))
+        if old is None:
+            why = " (an integer variable: a VExpr reads an integer as `int`)"
+            self.err(
+                f"{path}.name",
+                f"unbound value variable '{name}'{why if name in scope else ''}",
+            )
+        elif old != f:
+            self.err(path, f"value variable '{name}' has format {old}, used as {f}")
+
+    def vslice(self, path, kind, x, scope):
+        """A VExpr `bits` (its operand's bits: the same width) or `extract` (bits inside its
+        operand)."""
+        f, w = x["fmt"], vfmt_width(x["fmt"])
+        wa = vfmt_width(self.vexpr(f"{path}.a", x["a"], scope))
+        if kind == "bits":
+            if wa not in (w, None):
+                self.err(
+                    path,
+                    f"bits reads the {wa} bits of its operand as {f}: the same width",
+                )
+        elif (
+            self.int_field(f"{path}.lo", x["lo"], 0)
+            and wa is not None
+            and x["lo"] + w > wa
+        ):
+            self.err(
+                path,
+                f"bits [{x['lo']}, {x['lo'] + w}) are not inside the {wa} bits of its operand",
+            )
+
+    def vpack(self, path, kind, x, scope):
+        """A VExpr `pack`: a non-empty list of parts whose widths sum to its own."""
+        f, w, parts = x["fmt"], vfmt_width(x["fmt"]), x["parts"]
+        if not (isinstance(parts, list) and parts):
+            self.err(f"{path}.parts", "expected a non-empty list of VExprs")
+            return
+        ws = [
+            vfmt_width(self.vexpr(f"{path}.parts[{i}]", p, scope))
+            for i, p in enumerate(parts)
+        ]
+        if None not in ws and sum(ws) != w:
+            self.err(path, f"the parts have {sum(ws)} bits, the {f} {w}")
+
+    def vinst(self, path, kind, x, scope):
+        """A VExpr `op` (a floating-point instruction) or `iop` (an integer one): its operation,
+        operand count and operands of its format, and an op's modifiers."""
+        f, table, o = x["fmt"], VOPS if kind == "op" else IOPS, tag(x, "o")
+        if o not in table:
+            self.err(f"{path}.o", f"unknown {kind} {x['o']!r}")
+        if kind == "op" and f not in VFMT_FLOATS:
+            self.err(path, f"an op computes a floating-point format, not {f}")
+        if kind == "iop" and not (
+            VFMT_INT.fullmatch(f) or (f == "pred" and o in PRED_IOPS)
+        ):
+            self.err(
+                path,
+                f"an iop computes an integer format (b, s or u; pred for {', '.join(PRED_IOPS)}), not {f}",
+            )
+        if kind == "op":
+            self.op_mods(path, x)
+        args = x["args"]
+        if not self.list_field(f"{path}.args", args):
+            return
+        if o in table and len(args) != table[o]:
+            self.err(
+                f"{path}.args", f"{o} takes {table[o]} operand(s), got {len(args)}"
+            )
+        for i, a in enumerate(args):
+            fa = self.vexpr(f"{path}.args[{i}]", a, scope)
+            if fa not in (f, None):
+                self.err(
+                    f"{path}.args[{i}]", f"operand of format {fa}, the {kind}'s is {f}"
+                )
+
+    def op_mods(self, path, x):
+        """An op's optional `rnd`, `ftz`, `sat` and `contract` (a mul, add or sub without a
+        rounding modifier, which ptxas may fuse into an fma)."""
+        if "rnd" in x and x["rnd"] not in RNDS:
+            self.err(f"{path}.rnd", f"must be one of {RNDS}")
+        for k in ("ftz", "sat", "contract"):
+            if k in x:
+                self.bool_field(f"{path}.{k}", x[k])
+        if x.get("contract") is True and (
+            x["o"] not in ("add", "sub", "mul") or "rnd" in x
+        ):
+            self.err(
+                f"{path}.contract",
+                "only on an add, sub or mul without a rounding modifier",
+            )
+
+    def vsel(self, path, kind, x, scope):
+        """A VExpr `sel`: a pred condition, arms of the node's format."""
+        fc = self.vexpr(f"{path}.c", x["c"], scope)
+        if fc not in ("pred", None):
+            self.err(f"{path}.c", f"a sel's condition is a pred, not {fc}")
+        for k in ("a", "b"):
+            fk = self.vexpr(f"{path}.{k}", x[k], scope)
+            if fk not in (x["fmt"], None):
+                self.err(f"{path}.{k}", f"arm of format {fk}, the sel's is {x['fmt']}")
+
+    def vcvt(self, path, kind, x, scope):
+        """A VExpr `cvt`: a number converted to a number (no b<w> or pred on either side), its
+        optional `rnd`, `sat` and `relu`."""
+        fa = self.vexpr(f"{path}.a", x["a"], scope)
+        if "rnd" in x and x["rnd"] not in RNDS:
+            self.err(f"{path}.rnd", f"must be one of {RNDS}")
+        if "sat" in x and x["sat"] not in CVT_SATS:
+            self.err(f"{path}.sat", 'must be "sat" or "satfinite"')
+        if "relu" in x:
+            self.bool_field(f"{path}.relu", x["relu"])
+        for g in (x["fmt"], fa):
+            if g == "pred" or (
+                isinstance(g, str) and g[0] == "b" and VFMT_INT.fullmatch(g)
+            ):
+                self.err(
+                    path,
+                    f"a cvt converts numbers (floats, signed and unsigned integers), not {g}",
+                )
+
+    def vcmp(self, path, kind, x, scope):
+        """A VExpr `cmp`: a pred from operands of one floating-point format, two of them but
+        for num and nan."""
+        if x["fmt"] != "pred":
+            self.err(path, f"a cmp gives a pred, not {x['fmt']}")
+        if x["o"] not in FCMPS:
+            self.err(f"{path}.o", f"unknown cmp {x['o']!r}")
+        fa = self.vexpr(f"{path}.a", x["a"], scope)
+        if fa is not None and fa not in VFMT_FLOATS:
+            self.err(f"{path}.a", f"a cmp compares floating-point values, not {fa}")
+        if "b" in x:
+            fb = self.vexpr(f"{path}.b", x["b"], scope)
+            if fa is not None and fb not in (fa, None):
+                self.err(f"{path}.b", f"operand of format {fb}, the other's is {fa}")
+        elif x["o"] not in ("num", "nan"):
+            self.err(
+                path,
+                f"a cmp {x['o']!r} has two operands (num and nan alone may test one)",
+            )
 
     def _check_tma_coords(self, path: str, s: dict, scope: dict) -> None:
         t = self.tensors.get(s["desc"]) if isinstance(s["desc"], str) else None
@@ -1425,6 +1857,14 @@ class _Checker:
         if "p1" in k or "tmem" in k or "nbar" in k:
             self.err("$.determinism", "only in a P0 KIR")
 
+    def _values(self, k):
+        """The top-level `values` (kir.md, change 52): a V KIR, which is a P0 KIR."""
+        if "values" not in k:
+            return
+        self.values = self.bool_field("$.values", k["values"]) and k["values"]
+        if "p1" in k or "tmem" in k or "nbar" in k:
+            self.err("$.values", "only in a P0 KIR (a V KIR, change 52)")
+
     def tmem_top(self, k):
         self._determinism(k)
         specs = self.p1_specs(k)
@@ -1461,10 +1901,10 @@ class _Checker:
             if t is None:
                 return
         elif t is None:
-            if self.p1_events == self.named_bars and any(
-                "sync" in x for x in self.tensors.values()
+            if self.p1_events == self.named_bars and (
+                self.values or any("sync" in x for x in self.tensors.values())
             ):
-                return  # named barriers of a KIR with sync tensors (change 18)
+                return  # named barriers of a V KIR (change 52) or of one with sync tensors (change 18)
             if self.p1_events:
                 self.err(
                     "$",
@@ -1554,6 +1994,7 @@ class _Checker:
         self.witness = self._witness_flag(k)
         if self.nbar and ("tmem" in k or "p1" in k):
             self.err("$", "a KIR with both 'nbar' (P0-6) and 'tmem' or 'p1' (P1)")
+        self._values(k)
         self._check_header(k)
         self._check_cluster(k)
         self._check_params(k)
@@ -1980,7 +2421,8 @@ class _Checker:
 def labels(k, inp=None):
     """The specs a valid KIR is decided for (on input `inp`, a name; None: on some input): its
     top-level "p1" (kir.md change 15), else P1-1 for a P1 KIR with a "tmem" (change 10), P0-6
-    for a P0-6 KIR (change 14), else the P0 specs, P0-7 for one with sync tensors (change 18)
+    for a P0-6 KIR (change 14), else the P0 specs (a V KIR's too, change 52, whose value
+    statements the P0 evaluation passes over), P0-7 for one with sync tensors (change 18)
     and, with `determinism` (change 51), P2-1, P2-2 on a CLC schedule input (sched_refs) and
     P2-3 on a KIR of the PTX translation (the legacy translations record no `nondet`)."""
     if "p1" in k:

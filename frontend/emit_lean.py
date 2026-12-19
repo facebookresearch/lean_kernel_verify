@@ -15,8 +15,8 @@ OUT.lean (`OUT.kernel.lkvd`, `OUT.input<i>.lkvd`; frontend/emit_data.py), as
 `def kernel : KV.Kernel := lkv_kernel% "OUT.kernel.lkvd"` and
 `def input0_x : KV.Input := lkv_input% "OUT.input0.lkvd"`, which Lean decodes
 (lean/KV/Load.lean) instead of elaborating terms; to stdout or with --text, as Lean terms (one
-constructor per KIR node, see lean/KV/IR.lean; an Expr or TExpr whose text is longer than
-SHARE_MIN characters is a definition `sx<n>` of its own, named wherever it recurs), whose
+constructor per KIR node, see lean/KV/IR.lean; an Expr, TExpr or VExpr whose text is longer
+than SHARE_MIN characters is a definition `sx<n>` of its own, named wherever it recurs), whose
 elaboration grows fast with their size. Then per input one
 `#lkv_check kernel <input> <spec>...` (lean/KV/Command.lean;
 the five P0 specs, and P0-7 `gwait` for a KIR with sync tensors, KIR change 18):
@@ -107,11 +107,11 @@ def ctor(name, *args):
     return "(." + " ".join([name, *args]) + ")"
 
 
-# Shared terms: an Expr or TExpr whose Lean text is longer than SHARE_MIN characters becomes a
-# definition of its own (`sx<n>`), one per distinct text of a kernel's role bodies, emitted before
-# its first use: KIRs repeat large subtrees (a lane's select chain in many events), which the
-# text would otherwise copy at every use (a DAG of tens of thousands of distinct nodes printed as
-# millions); the values, and so every verdict, are the same.
+# Shared terms: an Expr, TExpr or VExpr whose Lean text is longer than SHARE_MIN characters
+# becomes a definition of its own (`sx<n>`), one per distinct text of a kernel's role bodies,
+# emitted before its first use: KIRs repeat large subtrees (a lane's select chain in many
+# events), which the text would otherwise copy at every use (a DAG of tens of thousands of
+# distinct nodes printed as millions); the values, and so every verdict, are the same.
 SHARE_MIN = 256
 
 
@@ -148,50 +148,79 @@ def texpr(t):
     return _shared(_texpr(t), "KV.TExpr")
 
 
+def vexpr(v):
+    """The Lean text of a VExpr (KIR change 52), shared as an Expr's."""
+    return _shared(_emit(v, "v"), "KV.VExpr")
+
+
 def _expr(e):
     """The Lean text of an Expr, its operands through `_shared` (not itself)."""
-    return _emit(e, False)
+    return _emit(e, "e")
 
 
 def _texpr(t):
     """The Lean text of a TExpr, its operands through `_shared` (not itself)."""
-    return _emit(t, True)
+    return _emit(t, "t")
 
 
-def _operands(n, tensor: bool) -> list:
-    """The operands of an Expr (tensor False) or TExpr node, each with whether it is a TExpr,
+# The Lean type of each kind of node: "e" an Expr, "t" a TExpr, "v" a VExpr (KIR change 52)
+NODE_TYPES = {"e": "KV.Expr", "t": "KV.TExpr", "v": "KV.VExpr"}
+
+
+def _operands(n, kind: str) -> list:
+    """The operands of an Expr (kind "e"), TExpr ("t") or VExpr ("v") node, each with its kind,
     in the order its Lean constructor takes them."""
-    if not tensor:
+    if kind == "e":
         k = n["e"]
         if k in ("bin", "cmp"):
-            return [(n["a"], False), (n["b"], False)]
+            return [(n["a"], "e"), (n["b"], "e")]
         if k == "select":
-            return [(n["c"], False), (n["a"], False), (n["b"], False)]
+            return [(n["c"], "e"), (n["a"], "e"), (n["b"], "e")]
         if k in ("ext", "trunc"):
-            return [(n["a"], False)]
+            return [(n["a"], "e")]
         if k == "load":
-            return [(x, False) for x in n["index"]]
+            return [(x, "e") for x in n["index"]]
         return []
+    if kind == "v":
+        return _vexpr_operands(n)
     k = n["t"]
     if k == "splat":
-        return [(n["a"], False)]
+        return [(n["a"], "e")]
     if k in ("bcast", "expand", "ext", "trunc"):
-        return [(n["a"], True)]
+        return [(n["a"], "t")]
     if k in ("bin", "cmp"):
-        return [(n["a"], True), (n["b"], True)]
+        return [(n["a"], "t"), (n["b"], "t")]
     if k == "select":
-        return [(n["c"], True), (n["a"], True), (n["b"], True)]
+        return [(n["c"], "t"), (n["a"], "t"), (n["b"], "t")]
     return []
 
 
-def _emit(root, tensor: bool) -> str:
-    """`_expr` / `_texpr` with an explicit stack instead of recursion: KIR expressions can be
-    thousands of nodes deep (a lane's select or add chain), deeper than Python's recursion
-    limit. Operands are emitted in constructor order and each passes through `_shared` when it
-    is complete, as the recursive form did, so the text and the shared definitions' order are
-    the same."""
+def _vexpr_operands(n) -> list:
+    """The operands of a VExpr node (`_operands`): VExprs, an `int`'s a TExpr."""
+    k = n["x"]
+    if k == "int":
+        return [(n["t"], "t")]
+    if k in ("op", "iop"):
+        return [(x, "v") for x in n["args"]]
+    if k == "pack":
+        return [(x, "v") for x in n["parts"]]
+    if k in ("cvt", "bits", "extract"):
+        return [(n["a"], "v")]
+    if k == "cmp":
+        return [(n["a"], "v"), (n["b"], "v")] if "b" in n else [(n["a"], "v")]
+    if k == "sel":
+        return [(n["c"], "v"), (n["a"], "v"), (n["b"], "v")]
+    return []
+
+
+def _emit(root, kind: str) -> str:
+    """`_expr` / `_texpr` (a VExpr's text likewise) with an explicit stack instead of recursion:
+    KIR expressions can be thousands of nodes deep (a lane's select or add chain), deeper than
+    Python's recursion limit. Operands are emitted in constructor order and each passes through
+    `_shared` when it is complete, as the recursive form did, so the text and the shared
+    definitions' order are the same."""
     texts: list = []
-    stack = [(root, tensor, False)]
+    stack = [(root, kind, False)]
     while stack:
         n, t, ready = stack.pop()
         ops = _operands(n, t)
@@ -201,10 +230,8 @@ def _emit(root, tensor: bool) -> str:
             continue
         args = texts[len(texts) - len(ops) :]
         del texts[len(texts) - len(ops) :]
-        text = _texpr_text(n, args) if t else _expr_text(n, args)
-        texts.append(
-            text if not stack else _shared(text, "KV.TExpr" if t else "KV.Expr")
-        )
+        text = {"e": _expr_text, "t": _texpr_text, "v": _vexpr_text}[t](n, args)
+        texts.append(text if not stack else _shared(text, NODE_TYPES[t]))
     return texts[0]
 
 
@@ -260,9 +287,80 @@ def _texpr_text(t, args):
     raise AssertionError(k)
 
 
+# KIR change 52: the IR.lean names of the `op` and `iop` instructions whose JSON names differ
+VOP_NAMES = {"min_nan": "minNaN", "max_nan": "maxNaN", "ex2_approx": "ex2", "lg2_approx": "lg2",
+             "rcp_approx": "rcpApprox", "rsqrt_approx": "rsqrt", "sqrt_approx": "sqrtApprox",
+             "tanh_approx": "tanh", "sin_approx": "sin", "cos_approx": "cos",
+             "div_approx": "divApprox", "div_full": "divFull"}  # fmt: skip
+IOP_NAMES = {"mulhi_u": "mulhiU"}
+
+
+def vfmt(f):
+    """The KV.VFmt of a value format (KIR change 52): `.f32`, `(.b 32)`, `.pred`."""
+    if f[0] in "bsu" and f[1:].isdigit():
+        return ctor(f[0], f[1:])
+    return "." + f
+
+
+def opt_rnd(n):
+    """A VExpr's optional `rnd` (KIR change 52) as an Option KV.Rnd."""
+    return f"(some .{n['rnd']})" if "rnd" in n else "none"
+
+
+def _vexpr_text(v, args):
+    """The Lean text of VExpr node `v` (KIR change 52) given its operands' texts (`_operands`
+    order)."""
+    k, f = v["x"], vfmt(v["fmt"])
+    if k == "var":
+        return ctor("var", lstr(v["name"]), f)
+    if k == "const":
+        return ctor("const", str(v["bits"]), f)
+    if k == "op":
+        mods = [lbool(v.get(m, False)) for m in ("ftz", "sat", "contract")]
+        return ctor(
+            "op", "." + VOP_NAMES.get(v["o"], v["o"]), llist(args), opt_rnd(v), *mods, f
+        )
+    if k == "cvt":
+        return ctor("cvt", args[0], opt_rnd(v), "." + (v.get("sat") or "none"),
+                    lbool(v.get("relu", False)), f)  # fmt: skip
+    if k == "cmp":
+        b = f"(some {args[1]})" if len(args) == 2 else "none"
+        return ctor("cmp", "." + v["o"], args[0], b, f)
+    if k == "iop":
+        return ctor("iop", "." + IOP_NAMES.get(v["o"], v["o"]), llist(args), f)
+    if k == "pack":
+        return ctor("pack", llist(args), f)
+    if k == "extract":
+        return ctor("extract", args[0], str(v["lo"]), f)
+    return ctor(k, *args, f)  # int, sel, bits, undef
+
+
 def opt_expr(e):
     """`none` or `(some <Expr>)` for an optional Expr field."""
     return "none" if e is None else f"(some {expr(e)})"
+
+
+def opt_texpr(t):
+    """`none` or `(some <TExpr>)` for an optional TExpr field (a null `mask`)."""
+    return "none" if t is None else f"(some {texpr(t)})"
+
+
+def value_stmt(s, loc):
+    """A value statement (KIR change 52) as its `Stmt.val`: the KV.VInstr and the loc."""
+    op = s["op"]
+    if op in ("vlet", "vshfl"):
+        shfl = [texpr(s["src"]), opt_texpr(s["valid"])] if op == "vshfl" else []
+        return ctor("val", ctor(op, lstr(s["var"]), vexpr(s["v"]), *shfl), loc)
+    name = s["tensor"] if s["space"] == "global" else s["sym"]  # IR.lean's `name`
+    head = ["." + s["space"], lstr(name), texpr(s["offsets"]), opt_texpr(s["mask"])]
+    if op == "vload":
+        other = "none" if s.get("other") is None else f"(some {vexpr(s['other'])})"
+        tail = [vfmt(s["fmt"]), lstr(s["var"]), other]
+    elif op == "vstore":
+        tail = [vexpr(s["v"])]
+    else:  # vred
+        tail = ["." + s["o"], vexpr(s["v"]), opt_str(s.get("var"))]
+    return ctor("val", ctor(op, *head, *tail), loc)
 
 
 def opt_who(w):
@@ -506,6 +604,8 @@ def stmt(s, indent, chunks):
     op, loc = s["op"], lstr(s.get("loc", ""))
     if op == "event":
         return ctor("event", event(s))
+    if op in emit_data.VINSTR:  # KIR change 52
+        return value_stmt(s, loc)
     if op == "let":  # lazy: KIR change 42
         lazy = "true" if s.get("lazy") else "false"
         return ctor("let", lstr(s["var"]), expr(s["expr"]), lazy, loc)
@@ -815,6 +915,7 @@ def text_defs(k):
                 f"syncFreeOutcomes := {lbool(info['sync_free'])} }}"
             )
     out += ["  determinism := true"] * (k.get("determinism") is True)  # change 51
+    out += ["  values := true"] * (k.get("values") is True)  # change 52
     out.append("")
     elision = llist(map(lstr, k["case"].get("elision_flags", [])))
     refs = kir.sched_refs(k)  # P2-2 (change 51): an input's reference schedule

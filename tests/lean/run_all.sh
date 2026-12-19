@@ -55,7 +55,10 @@
 #    and for every tests/lean/cursors fixture (the cursor certificate, lean/KV/Cursors.lean;
 #    cursors/make_fixtures.py) against cursors/expected.txt (P0-1..P0-5 and P0-7) and
 #    cursors/expected_messages.txt (its CURSORS lines); cursors/enumerate.py compares the
-#    certificate's enumeration of fetch-add orders with a brute force.
+#    certificate's enumeration of fetch-add orders with a brute force; and for every
+#    tests/lean/values fixture (V KIRs, kir.md change 52, whose value statements the P0
+#    evaluation passes over; values/make_fixtures.py) against values/expected.txt (P0-1..P0-5)
+#    and its message files.
 # 8. fast_paths.lean: the evaluator's lane loops give what the zips and lane-state loops they
 #    replace give, on synthetic operands, and the barrier ledger's cuts (`mayBeforeReturn`: the
 #    warm-started chains and the scan of a lander's slot) and `TxIndex.landed` over landing runs
@@ -261,7 +264,7 @@ check_fixtures() {
   done
 }
 
-for sub in p0_2 p1 p1_2 p1_3 nb gsync handoff counters lazy cursors det; do
+for sub in p0_2 p1 p1_2 p1_3 nb gsync handoff counters lazy cursors det values; do
   python3 -I "$T/$sub/make_fixtures.py" "$OUT/gen/$sub" || bad "$sub/make_fixtures.py"
 done
 check_fixtures "" "$T" P0-1 P0-2 P0-3 P0-4 P0-5
@@ -294,6 +297,9 @@ check_fixtures lazy "$OUT/gen/lazy" P0-1 P0-2 P0-3 P0-4 P0-5
 check_fixtures cursors "$OUT/gen/cursors" P0-1 P0-2 P0-3 P0-4 P0-5 P0-7
 python3 -I "$T/cursors/enumerate.py" >"$OUT/cursors_enumerate.out" 2>&1 ||
   bad "cursors/enumerate.py (output in $OUT/cursors_enumerate.out)"
+# V KIR fixtures (kir.md change 52; written by values/make_fixtures.py): the five P0 verdicts per
+# input against values/expected.txt, the value statements passed over.
+check_fixtures values "$OUT/gen/values" P0-1 P0-2 P0-3 P0-4 P0-5
 
 # Handoff fixtures (kir.md changes 17, 22, 28, 32, 36; written by handoff/make_fixtures.py): the five P0
 # verdicts per input against handoff/expected.txt.

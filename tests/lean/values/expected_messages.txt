@@ -1,0 +1,2 @@
+# Counterexample text each V KIR fixture's report must contain: <fixture> <substring>.
+cast_quant cq.py:11: cta (1,0,0) role default: gload x: 36 lane(s) outside allocation [0, 63]: offsets [64, 100)

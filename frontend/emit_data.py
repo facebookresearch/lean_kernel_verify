@@ -10,11 +10,11 @@ Lean file that names them).
     kernel_data(k) -> str        the kernel's data (`LKVD1 K ...`)
     input_data(k, inp) -> str    one case input's data (`LKVD1 I ...`)
 
-The format is lean/KV/Load.lean's (its module doc): a string table, the kernel's `Expr` and
-`TExpr` nodes in tables, each distinct node once (a subterm that recurs, e.g. a lane's select
-chain in many events, is one node its uses share), then the payload, every field in KV/IR.lean's
-declaration order, an absent KIR field given the value emit_lean.py's Lean terms give it. Run on
-a KIR that frontend/kir.py validated.
+The format is lean/KV/Load.lean's (its module doc): a string table, the kernel's `Expr`,
+`TExpr` and `VExpr` (KIR change 52) nodes in tables, each distinct node once (a subterm that
+recurs, e.g. a lane's select chain in many events, is one node its uses share), then the payload,
+every field in KV/IR.lean's declaration order, an absent KIR field given the value emit_lean.py's
+Lean terms give it. Run on a KIR that frontend/kir.py validated.
 """
 
 import kir  # (frontend/, on the path as for emit_lean.py)
@@ -29,7 +29,7 @@ def _index(names):
 
 
 BIN, CMP = _index(BIN_OPS), _index(CMP_OPS)
-STMT_TAGS = _index(["let", "for", "while", "if", "event", "assert", "assume"])
+STMT_TAGS = _index(["let", "for", "while", "if", "event", "assert", "assume", "val"])
 TMEM_INSTS = _index(["ld", "st", "cp", "mma"])
 RECT_USES = _index(["data", "d", "a", "sf"])
 BULK_KINDS = _index(["tensor", "tensor_reduce", "bulk", "bulk_reduce"])
@@ -106,6 +106,27 @@ EVENTS = {
 EVENT_TAGS = _index(EVENTS)  # Load.lean's `event` tags
 CTR_CMPS = _index(["sle", "slt", "ule", "ult"])  # KV.CtrCmp
 
+# KIR change 52, the value statements (one `Stmt.val` each) and expressions, in IR.lean's order:
+# KV.VInstr, KV.VExpr, KV.VFmt (b<w>, s<w> and u<w> the tags 12, 13 and 14 and the width, pred
+# 15), KV.VOp, KV.IOp, KV.FCmp, KV.Rnd, KV.Sat, KV.VRed and KV.VSpace
+VINSTR = _index(["vlet", "vload", "vstore", "vred", "vshfl"])
+VEXPR = _index(["var", "const", "int", "op", "cvt", "cmp", "sel", "bits", "iop", "pack",
+                "extract", "undef"])  # fmt: skip
+VFMT = _index(["f64", "f32", "tf32", "f16", "bf16", "e4m3", "e5m2", "e2m3", "e3m2", "e2m1",
+               "ue8m0", "ue4m3", "b", "s", "u", "pred"])  # fmt: skip
+VOP = _index(["add", "sub", "mul", "fma", "div", "sqrt", "rcp", "min", "max", "min_nan", "max_nan",
+              "abs", "neg", "copysign", "ex2_approx", "lg2_approx", "rcp_approx", "rsqrt_approx",
+              "sqrt_approx", "tanh_approx", "sin_approx", "cos_approx", "div_approx",
+              "div_full"])  # fmt: skip
+IOP = _index(["add", "sub", "mul", "mulhi", "mulhi_u", "and", "or", "xor", "not", "shl", "lshr",
+              "ashr", "smin", "smax", "umin", "umax"])  # fmt: skip
+FCMP = _index(["eq", "ne", "lt", "le", "gt", "ge", "equ", "neu", "ltu", "leu", "gtu", "geu", "num",
+               "nan"])  # fmt: skip
+RND = _index(["rn", "rz", "rm", "rp", "rna"])
+SAT = {None: 0, "sat": 1, "satfinite": 2}  # a cvt's `sat` (absent: KV.Sat.none)
+VRED = _index(["add", "min", "max"])
+VSPACE = _index(["global", "shared"])
+
 
 def _expr_operands(n):
     k = n["e"]
@@ -132,6 +153,29 @@ def _texpr_operands(n):
     return []
 
 
+def _vexpr_operands(n):
+    """The VExpr operands of a VExpr node (KIR change 52; an `int`'s operand is a TExpr)."""
+    k = n["x"]
+    if k in ("op", "iop"):
+        return list(n["args"])
+    if k == "pack":
+        return list(n["parts"])
+    if k in ("cvt", "bits", "extract"):
+        return [n["a"]]
+    if k == "cmp":
+        return [n["a"], n["b"]] if "b" in n else [n["a"]]
+    if k == "sel":
+        return [n["c"], n["a"], n["b"]]
+    return []
+
+
+def _vfmt(f):
+    """The tokens of a value format (KV.Load.vfmt): its tag, the width after b, s and u."""
+    if f in VFMT:
+        return [str(VFMT[f])]
+    return [str(VFMT[f[0]]), f[1:]]
+
+
 def _b(v):
     return "1" if v else "0"
 
@@ -146,7 +190,8 @@ class Data:
 
     def __init__(self):
         self.strs: dict = {}
-        self.tables = {"e": ({}, []), "t": ({}, [])}  # node key -> index, node lines
+        # per node table (Expr "e", TExpr "t", VExpr "v"): node key -> index, node lines
+        self.tables = {table: ({}, []) for table in ("e", "t", "v")}
         self._ids: dict = {}  # (table, id of a JSON node) -> index: a KIR may share dicts
         self._keep: list = []  # the nodes `_ids` names, alive while it is (ids stay unique)
         self.out: list = []
@@ -162,9 +207,13 @@ class Data:
         return str(i)
 
     def node(self, table, root) -> str:
-        """The index of the Expr (`table` "e") or TExpr ("t") `root` in its table, its operands
-        first (an explicit stack: KIR expressions can be thousands of nodes deep)."""
-        operands = _expr_operands if table == "e" else _texpr_operands
+        """The index of the Expr (`table` "e"), TExpr ("t") or VExpr ("v") `root` in its table,
+        its operands first (an explicit stack: KIR expressions can be thousands of nodes deep)."""
+        operands, toks_of = {
+            "e": (_expr_operands, self._expr_toks),
+            "t": (_texpr_operands, self._texpr_toks),
+            "v": (_vexpr_operands, self._vexpr_toks),
+        }[table]
         stack = [(root, False)]
         while stack:
             n, ready = stack.pop()
@@ -178,7 +227,7 @@ class Data:
                 )
                 continue
             a = [str(self._ids[(table, id(c))]) for c in ops]
-            toks = self._expr_toks(n, a) if table == "e" else self._texpr_toks(n, a)
+            toks = toks_of(n, a)
             keys, lines = self.tables[table]
             key = tuple(toks)
             i = keys.get(key)
@@ -236,8 +285,40 @@ class Data:
             return ["9", *a, *sh, w, _a(n.get("addr", False))]
         raise AssertionError(k)
 
+    def _vexpr_toks(self, n, a):
+        """A VExpr node (KV.Load.vexprNode, KIR change 52) given its VExpr operands' indices
+        `a`."""
+        k, f = n["x"], _vfmt(n["fmt"])
+        tag = str(VEXPR[k])
+        if k == "var":
+            return [tag, self.sid(n["name"]), *f]
+        if k == "const":
+            return [tag, str(n["bits"]), *f]
+        if k == "int":
+            return [tag, self.node("t", n["t"]), *f]
+        if k == "op":
+            rnd = ["1", str(RND[n["rnd"]])] if "rnd" in n else ["0"]
+            mods = [_b(n.get(m, False)) for m in ("ftz", "sat", "contract")]
+            return [tag, str(VOP[n["o"]]), str(len(a)), *a, *rnd, *mods, *f]
+        if k == "cvt":
+            rnd = ["1", str(RND[n["rnd"]])] if "rnd" in n else ["0"]
+            return [tag, *a, *rnd, str(SAT[n.get("sat")]), _b(n.get("relu", False)), *f]
+        if k == "cmp":
+            b = ["1", a[1]] if len(a) == 2 else ["0"]
+            return [tag, str(FCMP[n["o"]]), a[0], *b, *f]
+        if k == "iop":
+            return [tag, str(IOP[n["o"]]), str(len(a)), *a, *f]
+        if k == "pack":
+            return [tag, str(len(a)), *a, *f]
+        if k == "extract":
+            return [tag, *a, str(n["lo"]), *f]
+        return [tag, *a, *f]  # sel, bits, undef
+
     def expr(self, e):
         self.put(self.node("e", e))
+
+    def vexpr(self, v):
+        self.put(self.node("v", v))
 
     def texpr(self, t):
         self.put(self.node("t", t))
@@ -261,7 +342,7 @@ class Data:
         parts = [f"LKVD1 {kind}", str(len(self.strs))]
         parts += [f"{len(s.encode())}:{s}" for s in self.strs]  # in index order
         if kind == "K":
-            for table in ("e", "t"):
+            for table in ("e", "t", "v"):
                 lines = self.tables[table][1]
                 parts += [str(len(lines)), *lines]
         parts.append(" ".join(self.out))
@@ -347,10 +428,42 @@ def _event(d: Data, s: dict):
     d.string(s["loc"])
 
 
+def _vinstr(d: Data, s: dict):
+    """A value statement's KV.VInstr (KIR change 52; its `Stmt.val` loc follows)."""
+    op = s["op"]
+    d.nat(VINSTR[op])
+    if op in ("vlet", "vshfl"):
+        d.string(s["var"])
+        d.vexpr(s["v"])
+        if op == "vshfl":
+            d.texpr(s["src"])
+            d.opt(s["valid"], d.texpr)
+        return
+    d.nat(VSPACE[s["space"]])
+    d.string(s["tensor"] if s["space"] == "global" else s["sym"])  # IR.lean's `name`
+    d.texpr(s["offsets"])
+    d.opt(s["mask"], d.texpr)
+    if op == "vload":
+        d.put(*_vfmt(s["fmt"]))
+        d.string(s["var"])
+        d.opt(s.get("other"), d.vexpr)
+    elif op == "vstore":
+        d.vexpr(s["v"])
+    else:  # vred
+        d.nat(VRED[s["o"]])
+        d.vexpr(s["v"])
+        d.opt(s.get("var"), d.string)
+
+
 def _block(d: Data, stmts):
     d.nat(len(stmts))
     for s in stmts:
         op = s["op"]
+        if op in VINSTR:  # KIR change 52
+            d.nat(STMT_TAGS["val"])
+            _vinstr(d, s)
+            d.string(s["loc"])
+            continue
         d.nat(STMT_TAGS[op])
         if op == "event":
             _event(d, s)
@@ -442,6 +555,7 @@ def kernel_data(k, tix=None) -> str:
     ))  # fmt: skip
     d.string(why if info is None else "")
     d.put(_b(k.get("determinism") is True))  # change 51
+    d.put(_b(k.get("values") is True))  # change 52
     return d.text("K")
 
 

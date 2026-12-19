@@ -194,6 +194,7 @@ def stmt : Stmt → Stmt
   | .event ev => .event (event ev)
   | .assert c msg loc => .assert (expr c) (str msg) (str loc)
   | .assume c msg loc => .assume (expr c) (str msg) (str loc)
+  | .val i loc => .val i (str loc)
 
 def stmts : List Stmt → List Stmt
   | [] => []
@@ -209,6 +210,7 @@ theorem stmt_eq : (s : Stmt) → stmt s = s
   | .event ev => by simp [stmt, event_eq]
   | .assert .. => by simp [stmt, str_eq, expr_eq]
   | .assume .. => by simp [stmt, str_eq, expr_eq]
+  | .val .. => by simp [stmt, str_eq]
 
 theorem stmts_eq : (ss : List Stmt) → stmts ss = ss
   | [] => rfl

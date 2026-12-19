@@ -13,6 +13,13 @@ as one `slot` triple, `bulk_store`'s `tmap` object as a pair, `gsig`'s `data_lo`
 tensor's `sync` object as its width, `case.elision_flags` as a field of every input,
 an input's `capacity` as a pair and `sync_groups` as `syncGroups`, the top-level
 `tmem.base` as `zeroBase`, a top-level `tmem` or `p1` (a P1 KIR) as the flag `p1` (change 33),
+a value statement (change 52) as `Stmt.val` of its `VInstr` and its `loc`, a `vload`'s,
+`vstore`'s or `vred`'s `tensor` or `sym` as `name` (its `space` says which), a VExpr's `fmt` as
+its last field (as a node's `w`) and a format as a `VFmt` (`b32` as `.b 32`), a `cvt`'s `sat` as
+`sa` (absent: `.none`), the `op`s `min_nan`, `max_nan`, `ex2_approx`, `lg2_approx`,
+`rcp_approx`, `rsqrt_approx`, `sqrt_approx`, `tanh_approx`, `sin_approx`, `cos_approx`,
+`div_approx` and `div_full` as `minNaN`, `maxNaN`, `ex2`, `lg2`, `rcpApprox`, `rsqrt`,
+`sqrtApprox`, `tanh`, `sin`, `cos`, `divApprox` and `divFull`, the `iop` `mulhi_u` as `mulhiU`,
 and the fields no spec reads, which IR.lean omits:
 `nb_open`'s `kind`, `id`, `count` and `sync`, `nb_rep`'s `why` (for audit),
 `bulk_wait`'s `read`, `gwait`'s `timeout` and `smem_write`'s `mask`, always null).
@@ -721,6 +728,24 @@ follow items 1 to 3, 6 and 8.
     files (`lkv_kernel%` / `lkv_input%`: frontend/emit_data.py, lean/KV/Load.lean)
     carry them, a reference schedule input inline in its group's other inputs' files.
 
+52. **Values (V KIR).** A V KIR (file suffix `.v.json`, from the value pass of the PTX
+    translation) carries the kernel's data flow besides its control flow, for the value specs
+    (which Layer 2 does not decide yet): an optional top-level `values` (bool, a P0 KIR only)
+    marks it, and only its roles hold the value statements `vlet`, `vload`, `vstore`, `vred` and
+    `vshfl` (section "Values"), whose operands are value expressions (`VExpr`, tagged `"x"`).
+    Everything else is a P0 KIR's: the value pass keeps the variant's control flow, `let`s and
+    events and emits the role's barrier syncs as `named_bar` events (change 14; a V KIR has them
+    without a top-level `tmem`), the order the value layer reads. Values are vectors over the
+    role's threads, lane l being thread l of the role, as the `range` lanes of the PTX
+    translation's tensor expressions: every TExpr of a value statement has the shape [T], T = 32
+    x the role's `warps`. IR.lean: `VFmt`, `VOp`, `Rnd`, `Sat`, `FCmp`, `IOp`, `VRed`, `VSpace`,
+    `VExpr`, `VInstr`, the statement `Stmt.val` and the field `Kernel.values`; the data files
+    carry them (`frontend/emit_data.py`, `lean/KV/Load.lean`: a third node table, of `VExpr`s,
+    after the `TExpr` one, `Stmt` tag 7, `values` after `determinism`), and `emit_lean.py`
+    emits `values := true` only where it is set. P0, P0-6 and P1 KIRs carry none of it and are
+    decided as before. A V KIR is decided for the P0 specs (frontend/kir.py `labels`); their
+    evaluation passes over the value statements, which are no events.
+
 ## Top level
 
 ```json
@@ -765,6 +790,8 @@ follow items 1 to 3, 6 and 8.
   P0-2 and of P0-7 on such a KIR UNDECIDED.
   with `gclaim` events. `scripts/lkv.py` reports every PASS of such a KIR UNDECIDED.
 - `determinism` (optional, change 51; a P0 KIR only): decide the P2 specs too.
+- `values` (optional, change 52; a P0 KIR only): a V KIR, whose roles may hold the value
+  statements (section "Values").
 - `cluster` (optional, change 11): the thread-block cluster dims, three
   positive ints (default `[1, 1, 1]`, no clusters). Consecutive CTAs form a
   cluster: CTA `(x, y, z)` is in cluster `(x / cx, y / cy, z / cz)` with rank
@@ -877,8 +904,10 @@ it is 1 (an arrive's `n` is its arrivals), so P1-2 takes no arrive as every thre
 | `event`  | the Event's fields inline: `{"op": "event", "ev": "wait", "bar": ..., "idx": ..., "parity": ..., "loc": ...}` |
 | `assert` | `cond`, `msg` (device-side assert in the IR)                                                                  |
 | `assume` | `cond`, `msg` (a model assumption, change 16: false on an input, the role stops there, undecided)             |
+| `vlet`, `vload`, `vstore`, `vred`, `vshfl` | a V KIR's value statements (change 52, section "Values")                   |
 
-Every Stmt carries `"loc": "file:line"` when the IR has one; events always do.
+Every Stmt carries `"loc": "file:line"` when the IR has one; events and value statements always
+do.
 
 Variables: one mutable environment per role, with the params pre-bound. `let`
 assigns: it creates a variable or overwrites a visible one of the same width
@@ -977,6 +1006,67 @@ Tagged by `"ev"`; all carry `loc`.
 | `ctr_add`                      | `ctr`, `n` (w=32), optional `cta` (w=32: a rank of the cluster): an atomic add of `n` modulo 2^32 to the counter's word in that CTA (absent: the issuing CTA's) (change 35) |
 | `ctr_wait`                     | `ctr`, `cmp` (`sle`, `slt`, `ule` or `ult`), `bound` (w=32): a spin that reads the issuing CTA's word of the counter until `word cmp bound` no longer holds (change 35) |
 | `rget`                         | `chan`, `ord`, `field`, `var`, `w` (1, 32 or 64): `var` := that field of the slot, written by an earlier role of the CTA or earlier in this role (change 18) |
+
+## Values (V KIR, change 52)
+
+A V KIR (`values: true`) adds statements for the kernel's data: register values, their loads
+and stores in global and shared memory, warp shuffles. Every value statement has a `loc`. A
+value is a vector over the role's threads (T = 32 x `warps` lanes, lane l = thread l of the
+role); every TExpr of a value statement or of a VExpr has shape [T] (offsets and masks per lane,
+as the PTX translation's TLX/Triton convention); every `VExpr` evaluates to one value per lane.
+
+| op | fields |
+| --- | --- |
+| `vlet` | `var`, `v` (VExpr): every lane's `var` := its value of `v` |
+| `vload` | `space` (`"global"` or `"shared"`), `tensor` (global: element offsets in this tensor) or `sym` (shared: byte offsets in this symbol, the PTX translation's shared symbols), `offsets` (w=32 or 64 TExpr), `mask` (w=1 TExpr or null: every lane), `fmt` (the element's format), `var`, optional `other` (VExpr of format `fmt`: the value of the lanes outside the mask; absent: `var`'s value before, `undef` where it had none) |
+| `vstore` | `space`, `tensor` or `sym`, `offsets`, `mask`, `v` (VExpr): each lane in the mask writes its value of `v` (the element's format is `v`'s) |
+| `vred` | `space`, `tensor` or `sym`, `offsets`, `mask`, `o` (`add`, `min`, `max`), `v` (of a floating-point format or `s<w>` or `u<w>`: `min` and `max` read its signedness), optional `var`: each lane in the mask reduces its value of `v` into the element, atomically (`red`, `atom`); `var`, if present, receives the element's value before the lane's reduction, in `v`'s format |
+| `vshfl` | `var`, `v`, `src` (w=32 TExpr: per lane, the source lane in its warp, 0..31 where `valid` holds), `valid` (w=1 TExpr or null: every lane): lane l takes `v` of lane 32 floor(l / 32) + `src`[l] where `valid` holds, else its own value of `v` (`shfl.sync` with the full member mask; a shuffle down or up leaves `valid` false where its source lane leaves the warp) |
+
+Value variables are bound by `vlet`, `vload`, `vshfl` and a `vred`'s `var` and are readable as a
+`let`'s are: after the binding in its block or an enclosing block (a name first bound inside a
+branch or loop body is not readable after it); a binding of a visible value variable keeps its
+format. No value variable is bound under the name of a visible integer variable (a param, a
+`let`'s, a `for`'s or an event's), nor an integer variable under a visible value variable's: a
+VExpr reads an integer only as `int` of a TExpr.
+
+A global access names a global data tensor, not a sync tensor (only sync events access those,
+change 18); `vstore` and `vred` write no `input` tensor (change 6), and a metadata tensor only
+with `metadata_written` (change 41). A global element read by `vload` of a tensor no `vstore` or
+`vred` of the KIR writes is the input's element: a symbol of its own, `tensor[offset]`, for the
+value specs. A value in memory is whole bytes, and a global tensor's `elem_bytes` is the byte
+width of the formats its value statements access it with.
+
+`VExpr` is a JSON object tagged by `"x"`; every node has `fmt`: a floating-point format
+(`f64`, `f32`, `tf32`, `f16`, `bf16`, `e4m3`, `e5m2`, `e2m3`, `e3m2`, `e2m1`, `ue8m0`,
+`ue4m3`), bits `b<w>`, a signed `s<w>` or unsigned `u<w>` integer (1 <= w <= 64), or `pred`.
+The width of a format is its register width in bits (`VFmt.width`: 64, 32 for `f32` and
+`tf32`, 16, 8 for the 8-bit formats and the scale formats, 6 for `e2m3`/`e3m2`, 4 for `e2m1`,
+w, 1 for `pred`).
+
+| x | fields | value per lane |
+| --- | --- | --- |
+| `var` | `name` | the value variable's value (`fmt` its format) |
+| `const` | `bits` | the constant whose bits (an integer, 0 <= bits < 2^width) are given, in every lane |
+| `int` | `t` (TExpr) | the lane's integer value of `t` (signed, 0 or 1 for w=1, as KIR reads integers) as `fmt` bits (two's complement, the low width bits): an integer the input fixes |
+| `op` | `o`, `args`, optional `rnd` (`rn`, `rz`, `rm`, `rp`, `rna`; absent: the instruction's default), `ftz`, `sat`, `contract` (bools, default false) | a floating-point instruction on operands of the floating-point format `fmt`: `add`, `sub`, `mul`, `fma`, `div`, `sqrt`, `rcp` (IEEE, one rounding), `min`, `max`, `min_nan`, `max_nan` (the `.NaN` forms), `abs`, `neg`, `copysign`, and the approximate `ex2_approx`, `lg2_approx`, `rcp_approx`, `rsqrt_approx`, `sqrt_approx`, `tanh_approx`, `sin_approx`, `cos_approx`, `div_approx`, `div_full`; `contract`: a `mul`, `add` or `sub` without a rounding modifier in the PTX (so without `rnd`), which ptxas may fuse into an `fma` |
+| `cvt` | `a`, optional `rnd`, optional `sat` (`"sat"` or `"satfinite"`), optional `relu` (bool) | `a` (of its own format) converted to `fmt`, neither of them `b<w>` or `pred`; `rnd` on a conversion to an integer format or between equal floating-point formats rounds to an integral value (PTX `.rni`, `.rzi`, `.rmi`, `.rpi`; `cvt.rmi.f32.f32` is a floor) |
+| `cmp` | `o`, `a`, optional `b` | `fmt` `pred`: `a o b` for `o` in `eq`, `ne`, `lt`, `le`, `gt`, `ge` (ordered: false if an operand is NaN), `equ`, `neu`, `ltu`, `leu`, `gtu`, `geu` (unordered: true if one is), `num` (no operand NaN), `nan` (some operand NaN), on operands of one floating-point format; without `b` only `num`/`nan` (a test of `a`) |
+| `sel` | `c` (`pred`), `a`, `b` | `a` where `c` holds, else `b` |
+| `bits` | `a` | `a`'s bits read as `fmt` (same width) |
+| `iop` | `o`, `args` | an integer instruction on values of the format `fmt`, modulo 2^width: `b<w>`, `s<w>` or `u<w>`, or `pred` for `and`, `or`, `xor` and `not`; `add`, `sub`, `mul`, `mulhi`, `mulhi_u` (the high half of the double-width product, signed or unsigned), `and`, `or`, `xor`, `not`, `shl`, `lshr`, `ashr`, `smin`, `smax`, `umin`, `umax` |
+| `pack` | `parts` | the parts' bits concatenated, the first part lowest (width = the parts' widths' sum) |
+| `extract` | `a`, `lo` | bits [lo, lo + width) of `a` |
+| `undef` | | a value the program never defined (an unwritten register, shared or tensor memory) |
+
+Operand counts: `fma` 3; `add`, `sub`, `mul`, `div`, `min`, `max`, `min_nan`, `max_nan`,
+`copysign`, `div_approx`, `div_full` 2; the other `op`s 1; `iop` `not` 1, the others 2.
+`frontend/kir.py` checks the fields, the formats (`op` and `iop` operands of format `fmt`,
+`cmp` operands of one floating-point format, a `pred` `sel` condition and `sel` arms of `fmt`,
+`bits` of the same width, `pack` parts of `fmt`'s width, `extract` inside its operand, `const`
+bits inside the width, `cvt` and `vred` formats, `other` of the load's format, memory formats),
+the counts, `contract`, the TExpr shapes and widths, the tensors and symbols the statements
+access, and the value variables' bindings and names.
 
 ## Inputs
 
