@@ -299,8 +299,8 @@ F32_OPS = numeric_contracts.F32  # instruction -> its exact function
 EXACT = ("rcp", "sqrt", "rsqrt")  # faithful rounding decided exactly (residuals)
 H16_OPS = numeric_contracts.H16  # instruction -> (function, format)
 H16X2 = numeric_contracts.X2  # x2 form -> its scalar form
-# Per input the sweeps count the violations of each monotonicity and symmetry claim.
-CLAIMS = numeric_contracts.MONOTONE + numeric_contracts.SYMMETRY
+# Per input the sweeps count the violations of each monotonicity and symmetry property.
+PROPERTIES = numeric_contracts.MONOTONE + numeric_contracts.SYMMETRY
 
 
 def kname(op: str, kind: str) -> str:
@@ -536,7 +536,7 @@ def sweep_tail(a: Asm, j: str, out: str, adds: list, maxes: list = ()) -> str:
 def claim_violations(
     a: Asm, op: str, c: str, y: str, yb: str, yprev: str, cnt: dict
 ) -> None:
-    """Count, per claim of CLAIMS, its violations at code c: monotonicity on the pair
+    """Count, per property of PROPERTIES, its violations at code c: monotonicity on the pair
     (c - 1, c) of the same sign, neither input NaN (a NaN result compares false);
     symmetry of y(-x) against y(x) for positive non-NaN x (two NaN results agree)."""
     neg = a.ins("pred", "setp.ne.u32", a.ins("u32", "shr.u32", c, 31), 0)
@@ -577,12 +577,12 @@ def check_kernel(op: str, rules: list) -> str:
     """The exhaustive sweep of an f32 instruction against its rules: per thread PER
     consecutive codes from p_base + PER * thread; at p_out + 8 j, for rule j, the largest
     value of its metric over the inputs of its domain (u64: value << 32 | the largest input
-    code holding it); then u32 counters: the violations of each claim of CLAIMS and the
+    code holding it); then u32 counters: the violations of each property of PROPERTIES and the
     fingerprint (two 32-bit sums of splitmix64(code << 32 | result))."""
     a = Asm()
     av = [a.reg("u32", "acc") for _ in rules]
     aa = [a.reg("u32", "acc") for _ in rules]
-    cnt = {k: a.reg("u32", "acc") for k in CLAIMS + ("fp_lo", "fp_hi")}
+    cnt = {k: a.reg("u32", "acc") for k in PROPERTIES + ("fp_lo", "fp_hi")}
     out, c0, j = sweep_head(a, av + aa + list(cnt.values()))
     yprev = a.reg("f32", "yp")
     a(
@@ -603,7 +603,7 @@ def check_kernel(op: str, rules: list) -> str:
     fingerprint(a, c, yb, (cnt["fp_lo"], cnt["fp_hi"]))
     a(f"mov.f32 {yprev}, {y};")
     sweep_tail(
-        a, j, out, [cnt[k] for k in CLAIMS + ("fp_lo", "fp_hi")], list(zip(av, aa))
+        a, j, out, [cnt[k] for k in PROPERTIES + ("fp_lo", "fp_hi")], list(zip(av, aa))
     )
     return a.kernel(kname(op, "ck"), ".param .u64 p_out, .param .u32 p_base")
 
@@ -1071,7 +1071,7 @@ METRICS = numeric_contracts.METRICS
 def judge(entry: dict, maxima: list, viol: dict, fp: str, fmt: str = "f32") -> tuple:
     """(problems, measured) of one instruction: maxima[j] = (value, input code) of rule j
     (metric: its maximum, f32 bits or steps; yes / no rule: 1 where it fails); viol: the
-    violations of each claim of CLAIMS; fp: the fingerprint."""
+    violations of each property of PROPERTIES; fp: the fingerprint."""
     problems, measured = [], []
     for j, (rule, (v, at)) in enumerate(zip(entry["rules"], maxima)):
         k = rule_kind(rule)
@@ -1101,10 +1101,10 @@ def judge(entry: dict, maxima: list, viol: dict, fp: str, fmt: str = "f32") -> t
 
 def check_f32(cu: _Cuda, mod, op: str, entry: dict) -> tuple:
     r = len(entry["rules"])
-    words = sweep(cu, mod, kname(op, "ck"), 2 * r + len(CLAIMS) + 2, [])
+    words = sweep(cu, mod, kname(op, "ck"), 2 * r + len(PROPERTIES) + 2, [])
     maxima = [(words[2 * j + 1], words[2 * j]) for j in range(r)]
-    viol = dict(zip(CLAIMS, words[2 * r : 2 * r + len(CLAIMS)]))
-    fp = words[2 * r + len(CLAIMS) :]
+    viol = dict(zip(PROPERTIES, words[2 * r : 2 * r + len(PROPERTIES)]))
+    fp = words[2 * r + len(PROPERTIES) :]
     problems, measured = judge(entry, maxima, viol, f"{fp[1]:08x}{fp[0]:08x}")
     if sweep(cu, mod, kname(op, "fp"), 2, [], reverse=True) != fp:
         problems.append("a rerun in another order differs: not deterministic")
@@ -1172,7 +1172,7 @@ def check_h16(results: list, op: str, entry: dict) -> tuple:
 
 def violations16(fmt: str, results: list) -> dict:
     """claim_violations over the 2^16 results of a 16-bit instruction."""
-    viol = dict.fromkeys(CLAIMS, 0)
+    viol = dict.fromkeys(PROPERTIES, 0)
     sign = 0x8000
     for c in range(1 << 16):
         x, y = fvalue(fmt, c), fvalue(fmt, results[c])

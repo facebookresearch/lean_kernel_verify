@@ -57,6 +57,20 @@ class NumericContractsTest(unittest.TestCase):
         _rule(self.t, "ex2.approx.f32", "steps")["steps"] = 1
         self.assertProblem("max 2 above the bound 1")
 
+    def test_entry_keys(self):
+        del _entry(self.t, "rsqrt.approx.f32")["rules"]
+        self.assertProblem("rsqrt.approx.f32 entry 0: keys")
+        self.t = copy.deepcopy(nc.table())
+        del _entry(self.t, "ex2.approx.f16x2")["on"]
+        self.assertProblem("an x2 entry is")
+
+    def test_claim_values(self):
+        _rule(self.t, "ex2.approx.f32", "steps")["steps"] = True
+        self.assertProblem("steps and its max are integers")
+        _rule(self.t, "ex2.approx.f32", "steps")["steps"] = 2
+        _rule(self.t, "sqrt.approx.f32", "faithful")["faithful"] = False
+        self.assertProblem("faithful is true")
+
     def test_metric_rule_without_max(self):
         del _rule(self.t, "lg2.approx.f32", "abs")["max"]
         self.assertProblem("no measured max")

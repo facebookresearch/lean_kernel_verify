@@ -131,8 +131,10 @@ def _parse(fmt: str, rule: dict, k: str) -> tuple:
     if k in ("ulp", "rel", "abs"):
         number(rule[k])
         number(rule.get("max", "0x0p+0"))
-    if k == "steps" and not all(isinstance(rule.get(n, 0), int) for n in (k, "max")):
+    if k == "steps" and not all(type(rule.get(n, 0)) is int for n in (k, "max")):
         raise TypeError("steps and its max are integers")
+    if k == "faithful" and rule[k] is not True:
+        raise ValueError("faithful is true")
     return lo, hi
 
 
@@ -180,11 +182,7 @@ def _entry_problems(op: str, j: int, e: dict) -> list:
     where = f"{op} entry {j}"
     out = []
     if op in X2:
-        if (
-            e.get("same_as") != X2[op]
-            or set(e) - {"on", "same_as", "rules"}
-            or e.get("rules")
-        ):
+        if e.get("same_as") != X2[op] or set(e) != {"on", "same_as"}:
             out.append(f"{where}: an x2 entry is {{on, same_as: {X2[op]}}}")
         return out
     fn, fmt = (F32[op], "f32") if op in F32 else H16[op]
@@ -196,10 +194,11 @@ def _entry_problems(op: str, j: int, e: dict) -> list:
         out.append(f"{where}: monotone {e['monotone']!r} not in {MONOTONE}")
     if e.get("symmetry") not in (None,) + SYMMETRY:
         out.append(f"{where}: symmetry {e['symmetry']!r} not in {SYMMETRY}")
-    known = {"on", "fn", "format", "fingerprint", "monotone", "symmetry", "rules"}
-    if set(e) - known or not isinstance(e.get("fingerprint"), str):
+    need = {"on", "fn", "format", "fingerprint", "rules"}
+    known = need | {"monotone", "symmetry"}
+    if not need <= set(e) <= known or not isinstance(e.get("fingerprint"), str):
         out.append(
-            f"{where}: keys {sorted(e)} (a fingerprint and {sorted(known)} only)"
+            f"{where}: keys {sorted(e)} ({sorted(need)}, maybe monotone, symmetry)"
         )
     for i, rule in enumerate(e.get("rules", [])):
         out += _rule_problems(f"{where} rule {i}", rule, e)

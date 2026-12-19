@@ -7,11 +7,11 @@ input range, some with "no defined error guarantees" outside it. A verifier of k
 numerics needs, for each such instruction, rules it may take as axioms: for every input
 x of a domain, the result y relates to the exact value f(x) in a stated way. This file
 gives those rules for the MUFU (special function unit) instructions on Blackwell
-(sm_100a (B200)), each measured on **every input** (all 2^32 f32 codes, all 2^16 codes of a
-16-bit format, all 2^32 input pairs of an x2 form) for each compiler that builds the
-families' kernels, the way `tma.ISSUE_PTXAS` gates the TMA issuing rules (`ir_ops_ptx.md`,
-"Issuing threads"). No spec uses them yet: the P0 to P2 passes drop floating-point values
-(`ir_ops_ptx.md`, "Drop and refuse").
+(sm_100a (B200) and sm_103a (GB300)), each measured on **every input** (all 2^32 f32
+codes, all 2^16 codes of a 16-bit format, all 2^32 input pairs of an x2 form) for each
+compiler that builds the families' kernels, the way `tma.ISSUE_PTXAS` gates the TMA
+issuing rules (`ir_ops_ptx.md`, "Issuing threads"). No spec uses them yet: the P0 to P2
+passes drop floating-point values (`ir_ops_ptx.md`, "Drop and refuse").
 
 - The table: `frontend/ptx/numeric_contracts.json` (rules and measured maxima, no raw
   sweeps). `frontend/ptx/numeric_contracts.py` looks an entry up by (instruction, target,
@@ -82,17 +82,18 @@ thread:
   2|x| ≤ 1; sin, cos: x − k π/2 in double-double with π/2 in four parts, for |x| ≤ 2^20).
   `test_references` checks each against Python's `decimal` module at 110 digits on about
   10^4 inputs per function (powers of two and their neighbors, the inputs where a
-  reduction is delicate, random codes): all within 2^−51.4 of the exact value, where the
-  contract assumes 2^−48 (`DELTA`). Where |x| > 2^20 there is no sin or cos reference,
-  and every metric or faithful rule fails there.
+  reduction is delicate, random codes): all within about 2^−51 of the exact value
+  (2^−51.4 on these inputs), where the contract assumes 2^−48 (`DELTA`). Where
+  |x| > 2^20 there is no sin or cos reference, and every metric or faithful rule fails
+  there.
 
 `DELTA` rests on this error analysis, not on a proof: `div.rn.f64` and `sqrt.rn.f64` are
 correctly rounded (2^−53; `rsqrt` = 1/sqrt, two roundings); the range reductions are exact
 (x − rint(x) for an f32 x, the exponent split of log2, the first Cody-Waite step) or carried
 in double-double (sin, cos); each polynomial's truncation error is below 2^−60 on its
 reduced range; a Horner evaluation of n terms adds about n roundings of 2^−53 relative to
-a sum dominated by its first terms, and the final scalings by 2^n are exact. That gives a few
-units of 2^−53, as measured (2^−51.4); `DELTA` is 8 times the measured maximum.
+a sum dominated by its first terms, and the final scalings by 2^n are exact. That gives a
+few units of 2^−53, about 2^−51 as measured; `DELTA` is about 8 times that.
 
 Every metric is an upper bound of the error against the exact f(x) given that accuracy:
 the distance to the reference rounded up plus 2·DELTA·|r|, divided by the least |f(x)| it
@@ -110,7 +111,8 @@ fingerprint alone, in the opposite chunk order with another block size, must giv
 fingerprint (the instructions are deterministic). The 16-bit instructions run on all 2^16
 codes, twice, and are compared on the host against `decimal` references with the same
 metrics; an x2 form runs on all 2^32 input pairs, each lane against the scalar form's
-results. `test_contracts` takes about 25 s for four compilers on a B200.
+results. `test_contracts` takes about 25 s for four compilers on a B200 and
+35 s for three on a GB300.
 
 ## Lowering
 
@@ -348,7 +350,8 @@ values away from the correctly rounded result.
 ## Compared with the PTX ISA
 
 The ISA's bounds (PTX ISA 9.5, sections "Floating Point Instructions" and "Half Precision
-Floating Point Instructions") against the maxima measured on sm_100a:
+Floating Point Instructions") against the measured maxima (the same on every target and
+compiler in the table):
 
 | instruction | ISA bound | measured | |
 |---|---|---|---|
@@ -374,10 +377,15 @@ x · 1/(2π) is a multiple of 1/2, resp. an integer), and their absolute error g
 
 ## Measured pairs
 
-- `sm_100a` (B200): 12.8.93 (CUDA 12.8 ptxas); 12.9.83 (CuTe DSL 4.4.2's embedded compiler); 13.0.88 (CUDA 13.0 ptxas); 13.3.27 (CuTe DSL 4.6.1's embedded compiler); 13.3.33 (CUDA 13.3 ptxas, Triton's ptxas-blackwell); 13.4.92 (CUDA 13.4 ptxas).
-- `sm_103a` (GB300): not measured yet.
+- `sm_100a` (B200): 12.8.93 (CUDA 12.8 ptxas); 12.9.83 (CuTe DSL 4.4.2's embedded
+  compiler); 13.0.88 (CUDA 13.0 ptxas); 13.3.27 (CuTe DSL 4.6.1's embedded compiler);
+  13.3.33 (CUDA 13.3 ptxas, Triton's ptxas-blackwell); 13.4.92 (CUDA 13.4 ptxas).
+- `sm_103a` (GB300): 12.9.83 (CuTe DSL 4.4.2's embedded compiler); 13.0.88 (CUDA 13.0
+  ptxas); 13.3.27 (CuTe DSL 4.6.1's embedded compiler); 13.3.33 (CUDA 13.3 ptxas, Triton's
+  ptxas-blackwell); 13.4.92 (CUDA 13.4 ptxas).
 
-In the table, every instruction has one entry: every compiler and target measured gives the same function. CUDA 12.8's ptxas cannot target sm_103a.
+In the table, every instruction has one entry: every compiler and target measured gives
+the same function. CUDA 12.8's ptxas cannot target sm_103a.
 
 ## Not covered
 
