@@ -227,9 +227,15 @@ class ContractTest(unittest.TestCase):
             "mxf4nvf4 M = 64": {**nvf4, "scale": "ue8m0", "vec": 32, "m": 64},
             "i8 on sm_103a": {"kind": "i8", "a": "s8", "b": "s8", "d": "s32", "k": 32, "target": "sm_103a"},
             "cta_group::2": {"cta_group": 2}, "A from TMEM": {"a_from": "tmem"},
-            "MN-major": {"major": "mn"}, "swizzled": {"swizzle": "128B"}, "sparse": {"sparse": True},
-            ".ws": {"ws": True}, "negated": {"negate": True}, "scale_input_d": {"scale_input_d": 3},
-            "collector": {"collector": "fill"},
+            "A MN-major": {"a_major": "mn"}, "B MN-major": {"b_major": "mn"},
+            "A swizzled": {"a_swizzle": "128B"}, "B swizzled": {"b_swizzle": "128B"},
+            "sparse": {"sparse": True}, ".ws": {"ws": True}, "A negated": {"a_negate": True},
+            "B negated": {"b_negate": True}, ".ashift": {"ashift": True},
+            "scale_input_d": {"scale_input_d": 3}, "collector": {"collector": "fill"},
+            "disable-output-lane": {"disable_output_lane": "mask"}, "SFA id 1": {"a_sf_id": 1},
+            "SFB id 2": {"b_sf_id": 2},
+            "cta_group True (not 1)": {"cta_group": True}, "sparse 0 (not False)": {"sparse": 0},
+            "scale_input_d False (not 0)": {"scale_input_d": False}, "a_sf_id 0.0": {"a_sf_id": 0.0},
         }  # fmt: skip
         for name, kw in cases.items():
             with self.subTest(name):
@@ -264,18 +270,21 @@ class ContractTest(unittest.TestCase):
                     )
 
     def test_model_gives_the_recorded_words(self):
-        """The model gives the D words a B200 gave on every targeted vector: the digests of
-        fixtures/mma_targeted.json, per configuration and family."""
-        recorded = G.fixture()["sm_100a"]
-        self.assertEqual(set(recorded), {G.cfg_name(c) for c in G.configs(100)})
-        for cfg in G.configs(100):
-            with self.subTest(cfg=G.cfg_name(cfg)):
-                jobs, rule = G.jobs_of(cfg, G.vectors(cfg)), G.rule_for(cfg)
-                got = G.targeted_digests(
-                    jobs,
-                    lambda ji, i, jobs=jobs, rule=rule: jobs[ji].expect(rule, i, i),
-                )
-                self.assertEqual(got, recorded[G.cfg_name(cfg)])
+        """The model gives the D words the GPUs gave on every targeted vector: the digests of
+        fixtures/mma_targeted.json, per target, configuration and family."""
+        targets = {k: v for k, v in G.fixture().items() if k != "doc"}
+        self.assertIn("sm_100a", targets)
+        for target, recorded in targets.items():
+            cfgs = G.configs(int(target[3:6]))
+            self.assertEqual(set(recorded), {G.cfg_name(c) for c in cfgs}, target)
+            for cfg in cfgs:
+                with self.subTest(target=target, cfg=G.cfg_name(cfg)):
+                    jobs, rule = G.jobs_of(cfg, G.vectors(cfg)), G.rule_for(cfg)
+                    got = G.targeted_digests(
+                        jobs,
+                        lambda ji, i, jobs=jobs, rule=rule: jobs[ji].expect(rule, i, i),
+                    )
+                    self.assertEqual(got, recorded[G.cfg_name(cfg)])
 
 
 if __name__ == "__main__":

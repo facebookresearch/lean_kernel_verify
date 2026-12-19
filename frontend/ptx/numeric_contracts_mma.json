@@ -3,13 +3,20 @@
   "scope": {
     "cta_group": [1],
     "a_from": ["smem"],
-    "major": ["k"],
-    "swizzle": ["none"],
+    "a_major": ["k"],
+    "b_major": ["k"],
+    "a_swizzle": ["none"],
+    "b_swizzle": ["none"],
     "sparse": [false],
     "ws": [false],
-    "negate": [false],
+    "a_negate": [false],
+    "b_negate": [false],
+    "ashift": [false],
     "scale_input_d": [0],
-    "collector": ["discard"]
+    "collector": ["discard"],
+    "disable_output_lane": ["none"],
+    "a_sf_id": [0],
+    "b_sf_id": [0]
   },
   "special": {
     "nan": "0x7fffffff",

@@ -434,20 +434,34 @@ kind::mxf4nvf4 block32) and `UTCOMMA.4X` (kind::mxf4nvf4 block16; ptxas emits
 
 ### Table format
 
-`scope` is the instruction form every rule was measured in, a list of values for each
-key: `cta_group` (1), `a_from` (`smem`: A in shared memory, not tensor memory), `major`
-(`k`: A and B K-major), `swizzle` (`none`), `sparse` (false), `ws` (false), `negate`
-(false: neither A nor B negated in the instruction descriptor), `scale_input_d` (0: no
-shift of the accumulator) and `collector` (`discard`: no `.collector::a::fill`, `use` or
-`lastuse`); enable_input_d may be true or false. `rules` is a list of rules. A rule holds
-for the configurations of its kind and formats on the pairs in its `on`; no configuration
-and pair is in two rules, and none is in `unsupported`.
+`scope` is the instruction form every rule was measured in: for each key of
+`numeric_contracts.MMA_FORM`, the list of values measured, and a form value matches only a
+value of its own type (`true` is not 1). The keys:
+
+| key | measured | meaning |
+|---|---|---|
+| `cta_group` | 1 | `.cta_group::1` |
+| `a_from` | `smem` | A in shared memory (`tmem`: in tensor memory) |
+| `a_major`, `b_major` | `k` | A, B K-major in the instruction descriptor (`mn`: MN-major) |
+| `a_swizzle`, `b_swizzle` | `none` | the swizzle of A's, B's shared-memory descriptor |
+| `sparse` | false | `.sp` |
+| `ws` | false | `.ws` |
+| `a_negate`, `b_negate` | false | A, B negated by the instruction descriptor |
+| `ashift` | false | `.ashift` |
+| `scale_input_d` | 0 | the scale-input-d operand (0: none, the accumulator not scaled) |
+| `collector` | `discard` | `.collector::a::discard` or no collector qualifier (`fill`, `use`, `lastuse`) |
+| `disable_output_lane` | `none` | no disable-output-lane operand (an all-zero mask is not measured) |
+| `a_sf_id`, `b_sf_id` | 0 | the scale-factor ids of the instruction descriptor (0 for the kinds without scales) |
+
+enable_input_d may be true or false. `rules` is a list of rules. A rule holds for the
+configurations of its kind and formats on the pairs in its `on`; no configuration and pair
+is in two rules, and none is in `unsupported`.
 
 | key | meaning |
 |---|---|
 | `on` | `[target, ptxas]` pairs measured, as `on` in the table above |
 | `kind` | the PTX `.kind`: `f16`, `tf32`, `f8f6f4`, `i8`, `mxf8f6f4`, `mxf4`, `mxf4nvf4` |
-| `a`, `b`, `d` | the A, B and D formats covered (any A with any B) |
+| `a`, `b`, `d` | the A, B and D formats covered: every A with every B and D, each pair measured |
 | `k` | K of one instruction |
 | `m`, `n` | the shapes measured (M 64 and 128, M 128 alone for the block-scaled kinds; N 64, 128 and 256) |
 | `scales` | block-scaled kinds: the `[scale format, elements per scale]` pairs measured (mxf8f6f4 and mxf4: ue8m0 per 32; mxf4nvf4: ue8m0 per 32 and 16, ue4m3 per 16) |
@@ -561,6 +575,11 @@ With a subnormal operand at emax the relative form fails (|t_max| may be far bel
 
 ### How it was measured
 
+Every configuration of `configs` in the test is measured: each A x B pair of the formats of
+kind::f8f6f4 (25 pairs, f32 and f16 D), kind::mxf8f6f4 (25) and kind::i8 (4, with and
+without the saturate bit), kind::f16 with f16 (f32 and f16 D) and with bf16 (f32 D),
+kind::tf32, kind::mxf4 and the three scale forms of kind::mxf4nvf4: 91 on sm_100a.
+
 The method of Fasi, Higham, Mikaitis and Pranesh ("Numerical behavior of NVIDIA tensor
 cores", PeerJ CS 2021): inputs chosen so that one rule parameter decides the D word. One
 probe launch runs one CTA per job; a job holds up to 128 targeted vectors on the diagonal
@@ -569,14 +588,15 @@ more cross combinations, which the model must also give. The vector families
 (`targeted`, `targeted_scaled`, `targeted_int`):
 - `cancel/*`: x and -x set emax and add nothing, the accumulator has every significand
   bit set at a chosen offset below emax: D shows where the truncation cuts (frac, the
-  alignment exponent of 1.5 x 1.5, of the largest significands, of subnormal operands, of a
-  zero times the largest value), for both D formats;
+  alignment exponent of 1.5 x 1.5, of the largest significands, of a subnormal A or B
+  operand, of a zero times the largest value), for both D formats;
 - `frac/*`, `round/*`, `accin`, `trunc/*`: a tiny negative term next to the largest one
   (it pulls the sum below a power of two, where the f32 result shows it), quarter-ulp
   sums, accumulator-in-group sums, negative terms below Q (truncation toward zero, not
   toward minus infinity);
 - `f16/*`: for an f16 D, a tie term half an f16 ulp above the largest term and a tiny term
-  that breaks the tie only if it survives the truncation;
+  that breaks the tie only if it survives the truncation (also next to a product of a
+  subnormal A or B operand, which aligns above its leading bit);
 - `group/*`: tiny terms before or after the large one, and four half-ulp terms split over
   two halves or quarters of K (one group of K adds them to one ulp, groups of K/2 or K/4
   rounded in turn lose them);
@@ -623,11 +643,13 @@ DSL kernel have no contract yet.
 
 ### Not covered
 
-No rule (so no contract) for: cta_group::2, A from tensor memory, MN-major or swizzled
-operands (the layout should not change the arithmetic, but it is not measured here),
-sparse MMAs, `.ws`, `scale_input_d`, negation, `.collector::*` reuse, N other than 64, 128
-and 256, kind::mxf4nvf4 with ue4m3 scales per 32 or with K = 96 (sm_103a), other compilers
-or targets, and the other tensor-core instructions (`wgmma`, `mma.sync`). Within the scope
+No rule (so no contract) for any form value outside `scope` (cta_group::2, A from tensor
+memory, MN-major or swizzled operands, whose layout should not change the arithmetic but is
+not measured here; sparse MMAs, `.ws`, `.ashift`, a scale-input-d operand, negation,
+`.collector::a` reuse, a disable-output-lane operand, scale-factor ids other than 0), for N
+other than 64, 128 and 256, kind::f16 with f16 and bf16 operands mixed, kind::mxf4nvf4 with
+ue4m3 scales per 32 or with K = 96 (sm_103a), other compilers or targets, and the other
+tensor-core instructions (`wgmma`, `mma.sync`). Within the scope
 the measured behavior is a function: no output was outside the model and every
 neighbouring rule is ruled out for every configuration, so the contract needs no result
 sets.

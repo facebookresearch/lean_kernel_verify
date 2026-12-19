@@ -261,9 +261,11 @@ MMA_KINDS = {
         (("ue8m0", 32), ("ue8m0", 16), ("ue4m3", 16)),
     ),
 }
-# The instruction's form, beyond kind, formats and shape: the keys of the table's `scope`.
-MMA_FORM = ("cta_group", "a_from", "major", "swizzle", "sparse", "ws", "negate",
-            "scale_input_d", "collector")  # fmt: skip
+# The instruction's form, beyond kind, formats and shape: the keys of the table's `scope`
+# (references/numerics_contracts.md, "Tensor-core MMA", "Table format").
+MMA_FORM = ("cta_group", "a_from", "a_major", "b_major", "a_swizzle", "b_swizzle", "sparse",
+            "ws", "a_negate", "b_negate", "ashift", "scale_input_d", "collector",
+            "disable_output_lane", "a_sf_id", "b_sf_id")  # fmt: skip
 _mma_table: dict | None = None
 
 
@@ -273,6 +275,11 @@ def mma_table() -> dict:
     if _mma_table is None:
         _mma_table = json.loads(MMA_TABLE.read_text())
     return _mma_table
+
+
+def _in_scope(value, allowed: list) -> bool:
+    """Whether value is one of allowed, of the same type (True is not 1, 0 is not False)."""
+    return any(type(value) is type(x) and value == x for x in allowed)
 
 
 def _mma_unsupported(t: dict, kind: str, a: str, b: str, d: str, target: str) -> bool:
@@ -289,16 +296,17 @@ def mma_contract(kind: str, a: str, b: str, d: str, target: str, ptxas: str | No
     """The rule of one tcgen05.mma configuration on (target, ptxas): kind the PTX `.kind`
     (e.g. "mxf4nvf4"), a, b and d the A, B and D formats, k, m and n the shape, scale and
     vec a block-scaled kind's scale format and elements per scale, form the instruction's
-    form (a value for each key of MMA_FORM: cta_group, where A is read from, majorness,
-    swizzle, sparsity, `.ws`, negation, the scale_input_d shift, `.collector::a`). A copy of
-    the table's rule with the table's `special`, or None for anything not measured: a pair
-    not in the rule's `on` (as for `contract`, a plain or family target has none), a shape,
-    scale or form outside the rule and the table's `scope`, or a form that is no
-    instruction (`unsupported`). ValueError if form lacks a key of MMA_FORM or has another."""
+    form: a value for each key of MMA_FORM (the table's `scope` lists the values measured,
+    "Table format" in references/numerics_contracts.md says what each means). A copy of the
+    table's rule with the table's `special`, or None for anything not measured: a pair not
+    in the rule's `on` (as for `contract`, a plain or family target has none), a shape,
+    scale or form outside the rule and the table's `scope` (a form value matches only a
+    scope value of its own type), or a form that is no instruction (`unsupported`).
+    ValueError if form lacks a key of MMA_FORM or has another."""
     t = mma_table()
     if set(form) != set(MMA_FORM):
         raise ValueError(f"form keys {sorted(form)}, not {sorted(MMA_FORM)}")
-    if any(form[key] not in t["scope"][key] for key in MMA_FORM):
+    if not all(_in_scope(form[key], t["scope"][key]) for key in MMA_FORM):
         return None
     if _mma_unsupported(t, kind, a, b, d, target):
         return None

@@ -483,9 +483,12 @@ def run(cubin: bytes, jobs: list) -> list:
 
 # ------------------------------------------------------------------------- contract
 # The form of the probes' tcgen05.mma (numeric_contracts.MMA_FORM): one CTA, A and B
-# K-major in shared memory without swizzle, dense, no negation, no input shift, no collector.
-PROBE_FORM = {"cta_group": 1, "a_from": "smem", "major": "k", "swizzle": "none", "sparse": False,
-              "ws": False, "negate": False, "scale_input_d": 0, "collector": "discard"}  # fmt: skip
+# K-major in shared memory without swizzle, dense, no negation, no A shift, no input shift,
+# no collector, no disable-output-lane operand, scale factor ids 0.
+PROBE_FORM = {"cta_group": 1, "a_from": "smem", "a_major": "k", "b_major": "k", "a_swizzle": "none",
+              "b_swizzle": "none", "sparse": False, "ws": False, "a_negate": False, "b_negate": False,
+              "ashift": False, "scale_input_d": 0, "collector": "discard", "disable_output_lane": "none",
+              "a_sf_id": 0, "b_sf_id": 0}  # fmt: skip
 FIXTURE = Path(__file__).resolve().parent / "fixtures" / "mma_targeted.json"
 
 
@@ -919,6 +922,38 @@ class _Probes:
                         None,
                         f"f16/sub-in t={t} b={bb} j={j}",
                     )
+        self.f16_sub_tiny()
+
+    def f16_sub_tiny(self) -> None:
+        """A product 2^e of a subnormal operand (in A or in B) and a large one aligns at
+        its exponent fields, up to 3 bits above its leading bit e: with a tie term
+        2^(e-11), a tiny term 2^(e-25+d) (d below that gap, in the accumulator or a product)
+        breaks the tie only where the product aligns at e."""
+        add, V, P, A = self.add, self.V, self.P, self.A
+        for sub_fmt, big_fmt, in_a in (
+            (self.fa, self.fb, True),
+            (self.fb, self.fa, False),
+        ):
+            bias = M.FORMATS["f32" if sub_fmt == "tf32" else sub_fmt][2]
+            subs = range(emin_emax(sub_fmt)[0], 1 - bias)
+            for t in subs:
+                for bb in range(emin_emax(big_fmt)[1], emin_emax(big_fmt)[1] - 12, -1):
+                    e = t + bb
+                    if not -14 <= e <= 15:
+                        continue
+                    sb = V(TWO**t, TWO**bb) if in_a else V(TWO**bb, TWO**t)
+                    for d in range(0, 1 - bias - t):
+                        tiny = e - 25 + d
+                        add(
+                            [sb, P(e - 11)],
+                            A(TWO**tiny),
+                            f"f16/sub-tiny {'a' if in_a else 'b'} t={t} b={bb} d={d}",
+                        )
+                        add(
+                            [sb, P(e - 11), P(tiny)],
+                            None,
+                            f"f16/sub-tiny-p {'a' if in_a else 'b'} t={t} b={bb} d={d}",
+                        )
 
     def f16_edges(self) -> None:
         """Groups, rounding, subnormal and overflowing results, accumulators, zeros."""
@@ -951,6 +986,10 @@ class _Probes:
         pairs = [("1x1", 1, 1), ("1.5x1.5", Fraction(3, 2), Fraction(3, 2)),
                  ("max", max_sig(fa), max_sig(fb)), ("fmax", fmax(fa), fmax(fb))]  # fmt: skip
         pairs += [(f"sub{t}xbig", TWO**t, TWO**self.big_b) for t in self.sub_a[:3]]
+        sub_b = range(emin_emax(fb)[0], 1 - M.FORMATS["f32" if fb == "tf32" else fb][2])
+        pairs += [
+            (f"bigxsub{t}", TWO ** emin_emax(fa)[1], TWO**t) for t in list(sub_b)[:3]
+        ]
         pairs += [
             (f"big{e}", TWO ** (e // 2), TWO ** (e - e // 2))
             for e in (self.hi // 2, -abs(self.lo) // 2)
@@ -1462,28 +1501,42 @@ def _exact_int(jb: Job, i: int, j: int) -> int:
 
 # --------------------------------------------------------------------------- configs
 def configs(cc: int) -> list:
-    """The configurations measured on compute capability cc."""
+    """The configurations measured on compute capability cc: every A x B pair of each kind's
+    formats (f16 and bf16 alike: kind::f16 takes one format for both), each D format."""
 
     def c(variant, a, b, d, **kw):
         return {"variant": variant, "a": a, "b": b, "d": d, **kw}
 
     u8, u4 = {"scale": "ue8m0", "one_scale": 127}, {"scale": "ue4m3", "one_scale": 0x38}
+    f8 = ("e4m3", "e5m2", "e2m3", "e3m2", "e2m1")
     cs = [c("f16", "f16", "f16", "f32"), c("f16", "f16", "f16", "f16"), c("f16", "bf16", "bf16", "f32"),
           c("tf32", "tf32", "tf32", "f32")]  # fmt: skip
-    pairs = [("e4m3", "e4m3"), ("e5m2", "e5m2"), ("e4m3", "e5m2"), ("e2m3", "e2m3"),
-             ("e3m2", "e3m2"), ("e2m1", "e2m1"), ("e4m3", "e2m1"), ("e3m2", "e2m3")]  # fmt: skip
-    cs += [c("f8f6f4", x, y, "f32") for x, y in pairs]
-    cs += [c("f8f6f4", x, y, "f16") for x, y in pairs[:3] + pairs[5:6]]
+    cs += [c("f8f6f4", x, y, d) for d in ("f32", "f16") for x in f8 for y in f8]
     if cc == 100:
-        cs += [c("i8", x, y, "s32", sat=s) for x, y in (("s8", "s8"), ("u8", "s8"), ("u8", "u8"))
-               for s in (False, True)]  # fmt: skip
-    cs += [c("mxf8f6f4", x, y, "f32", **u8) for x, y in pairs[:7]]
+        cs += [
+            c("i8", x, y, "s32", sat=s)
+            for x in ("s8", "u8")
+            for y in ("s8", "u8")
+            for s in (False, True)
+        ]
+    cs += [c("mxf8f6f4", x, y, "f32", **u8) for x in f8 for y in f8]
     cs += [
         c(v, "e2m1", "e2m1", "f32", **u8)
         for v in ("mxf4", "mxf4nvf4.b32", "mxf4nvf4.b16")
     ]
     cs.append(c("mxf4nvf4.b16", "e2m1", "e2m1", "f32", **u4))
     return cs
+
+
+# The configurations in groups, one test method each (a GPU test has 10 minutes).
+GROUPS = ("dense", "f8f6f4_f32", "f8f6f4_f16", "mxf8f6f4", "fp4")
+
+
+def group_of(cfg: dict) -> str:
+    kind = kind_of(cfg)
+    if kind == "f8f6f4":
+        return f"f8f6f4_{cfg['d']}"
+    return {"mxf8f6f4": "mxf8f6f4", "mxf4": "fp4", "mxf4nvf4": "fp4"}.get(kind, "dense")
 
 
 # Configurations the hardware refuses: (cc, cfg, how) with how "trap" (the MMA raises
@@ -1634,11 +1687,11 @@ def _out(**kw) -> None:
 
 def _explore_cfg(cubins: dict, cfg: dict, rule: dict) -> None:
     """One configuration's report: its suite against the rule, the off-diagonal misses
-    of its targeted jobs, each neighbouring rule's score, the other compilers."""
-    name, names = cfg_name(cfg), list(cubins)
+    of its targeted jobs, each neighbouring rule's score, the digests."""
+    name = cfg_name(cfg)
     jobs = suite(cfg)
     try:
-        ds = run_suite(cubins[names[0]], jobs)
+        ds = run_suite(next(iter(cubins.values())), jobs)
     except RuntimeError as e:
         _out(cfg=name, error=str(e))
         return
@@ -1661,52 +1714,20 @@ def _explore_cfg(cubins: dict, cfg: dict, rule: dict) -> None:
     tj, td = jobs["targeted"], ds["targeted"]
     _out(cfg=name, phase="digests", gpu=targeted_digests(tj, lambda ji, i: td[ji][i][i]),
          model=targeted_digests(tj, lambda ji, i: tj[ji].expect(rule, i, i)))  # fmt: skip
-    for other in names[1:]:
-        try:
-            same = run_suite(cubins[other], jobs) == ds
-        except RuntimeError as e:
-            same = str(e)
-        _out(cfg=name, phase="compilers", other=other, same=same)
 
 
-def _explore_invariance(cubin: bytes, cc: int) -> None:
-    """The invariance jobs of one configuration per kind and D format."""
-    seen = set()
-    for cfg in configs(cc):
-        if (cfg["variant"], cfg["d"]) in seen:
-            continue
-        seen.add((cfg["variant"], cfg["d"]))
-        jb, n64, m64 = invariance_jobs(cfg)
-        try:
-            d = run(cubin, [jb] * 5 + [n64] + ([m64] if m64 else []))
-            d2 = run(cubin, [jb])
-        except RuntimeError as e:
-            _out(cfg=cfg_name(cfg), phase="invariance", error=str(e))
-            continue
-        _out(cfg=cfg_name(cfg), phase="invariance", positions=all(x == d[0] for x in d[:5]), repeat=d2[0] == d[0],
-             n64=[r[:64] for r in d[0]] == d[5], m64=None if not m64 else d[0][:64] == d[6])  # fmt: skip
-
-
-def explore(cubins: dict, cc: int) -> None:
-    """Measurement report (LKV_MMA_EXPLORE=1): each configuration's suite against the
-    table's rule with the neighbouring rules' scores on the targeted vectors, the
-    invariance jobs and the unsupported forms, as `LKVMMA {json}` lines."""
+def explore(cubins: dict, cc: int, group: str) -> None:
+    """Measurement report (LKV_MMA_EXPLORE=1) of a group of configurations: each one's suite
+    against the table's rule (where the table has none for this target and compiler, its
+    rule on any pair), with the neighbouring rules' scores on the targeted vectors and the
+    digests of their D words, as `LKVMMA {json}` lines."""
     first_ver = next(iter(cubins))
-    for cfg in configs(cc):
-        try:  # a pair the table does not name yet: its rule on any pair
+    for cfg in (c for c in configs(cc) if group_of(c) == group):
+        try:
             rule = rule_for(cfg, f"sm_{cc}a", first_ver)
         except KeyError:
             rule = rule_for(cfg)
         _explore_cfg(cubins, cfg, rule)
-    first = next(iter(cubins.values()))
-    _explore_invariance(first, cc)
-    for ucc, cfg, how in UNSUPPORTED:
-        if ucc == cc and how == "trap":
-            try:
-                run(first, [exact_job(cfg, random.Random(0), 128, 128, 1, True)])
-                _out(cfg=cfg_name(cfg), phase="unsupported", result="ran")
-            except RuntimeError as e:
-                _out(cfg=cfg_name(cfg), phase="unsupported", result=str(e))
 
 
 # ----------------------------------------------------------------------------- tests
@@ -1749,27 +1770,38 @@ class MmaNumericsTest(unittest.TestCase):
         cls.target = f"sm_{cls.cc}a"
         cls.cubins = compile_all(cls.target, cls.cc)
 
-    def test_explore(self):
+    def explore(self, group: str) -> None:
         if os.environ.get("LKV_MMA_EXPLORE") != "1":
             self.skipTest("measurement report: LKV_MMA_EXPLORE=1")
-        _out(gpu=self.gpu, cc=self.cc, compilers=list(self.cubins))
-        explore(self.cubins, self.cc)
-        self.assertTrue(self.cubins)
+        _out(gpu=self.gpu, cc=self.cc, compilers=list(self.cubins), group=group)
+        explore(self.cubins, self.cc, group)
+
+    def test_explore_dense(self):
+        self.explore("dense")
+
+    def test_explore_f8f6f4_f32(self):
+        self.explore("f8f6f4_f32")
+
+    def test_explore_f8f6f4_f16(self):
+        self.explore("f8f6f4_f16")
+
+    def test_explore_mxf8f6f4(self):
+        self.explore("mxf8f6f4")
+
+    def test_explore_fp4(self):
+        self.explore("fp4")
 
     def test_contract_names_this_target_and_compiler(self):
         """The table has a rule of every configuration in every shape the probes use for
         this target and each compiler (a toolchain bump fails here first)."""
-        for ver in self.cubins:
-            for cfg in configs(self.cc):
-                shapes = {
-                    (jb.m, jb.n)
-                    for jb in suite(cfg)["exact"] + list(invariance_jobs(cfg))
-                    if jb
-                }
+        for cfg in configs(self.cc):
+            jobs = suite(cfg)["exact"] + [jb for jb in invariance_jobs(cfg) if jb]
+            shapes = sorted({(jb.m, jb.n) for jb in jobs})
+            for ver in self.cubins:
                 with self.subTest(compiler=ver, cfg=cfg_name(cfg)):
                     missing = [
                         mn
-                        for mn in sorted(shapes)
+                        for mn in shapes
                         if not contract_for(cfg, self.target, ver, *mn)
                     ]
                     self.assertEqual(
@@ -1778,14 +1810,14 @@ class MmaNumericsTest(unittest.TestCase):
                         f"no rule for ({self.target}, {ver}) in {nc.MMA_TABLE.name}",
                     )
 
-    def test_mma_equals_model(self):
-        """Every configuration, with the first compiler of LKV_PTXAS: exact jobs give the
-        exact sums, targeted vectors and random chains the model's D words, and the targeted
-        vectors' words are the recorded ones (fixtures/mma_targeted.json, if it has this
-        target)."""
+    def equals_model(self, group: str) -> None:
+        """The configurations of a group, with the first compiler of LKV_PTXAS: exact jobs
+        give the exact sums, targeted vectors and random chains the model's D words, and the
+        targeted vectors' words are the recorded ones (fixtures/mma_targeted.json, if it has
+        this target)."""
         ver, cubin = next(iter(self.cubins.items()))
         recorded = fixture().get(self.target, {})
-        for cfg in configs(self.cc):
+        for cfg in (c for c in configs(self.cc) if group_of(c) == group):
             with self.subTest(compiler=ver, cfg=cfg_name(cfg)):
                 jobs = suite(cfg)
                 ds = run_suite(cubin, jobs)
@@ -1797,16 +1829,46 @@ class MmaNumericsTest(unittest.TestCase):
                     )
                     self.assertEqual(got, recorded.get(cfg_name(cfg)))
 
-    def test_every_compiler_gives_the_same_bits(self):
+    def test_mma_equals_model_dense(self):
+        self.equals_model("dense")
+
+    def test_mma_equals_model_f8f6f4_f32(self):
+        self.equals_model("f8f6f4_f32")
+
+    def test_mma_equals_model_f8f6f4_f16(self):
+        self.equals_model("f8f6f4_f16")
+
+    def test_mma_equals_model_mxf8f6f4(self):
+        self.equals_model("mxf8f6f4")
+
+    def test_mma_equals_model_fp4(self):
+        self.equals_model("fp4")
+
+    def same_bits(self, group: str) -> None:
         """The other compilers' cubins give the first one's D words on every targeted and
-        random job (so the model holds for them too)."""
+        random job of a group (so the model holds for them too)."""
         names = list(self.cubins)
-        for cfg in configs(self.cc):
+        for cfg in (c for c in configs(self.cc) if group_of(c) == group):
             jobs = dict(suite(cfg), exact=[])
             ref = run_suite(self.cubins[names[0]], jobs)
             for ver in names[1:]:
                 with self.subTest(compiler=ver, cfg=cfg_name(cfg)):
                     self.assertTrue(run_suite(self.cubins[ver], jobs) == ref)
+
+    def test_every_compiler_gives_the_same_bits_dense(self):
+        self.same_bits("dense")
+
+    def test_every_compiler_gives_the_same_bits_f8f6f4_f32(self):
+        self.same_bits("f8f6f4_f32")
+
+    def test_every_compiler_gives_the_same_bits_f8f6f4_f16(self):
+        self.same_bits("f8f6f4_f16")
+
+    def test_every_compiler_gives_the_same_bits_mxf8f6f4(self):
+        self.same_bits("mxf8f6f4")
+
+    def test_every_compiler_gives_the_same_bits_fp4(self):
+        self.same_bits("fp4")
 
     def test_same_bits_at_every_position_and_shape(self):
         """Determinism and shape independence: the same inputs give the same D words in

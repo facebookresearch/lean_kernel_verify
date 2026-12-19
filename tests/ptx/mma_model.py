@@ -43,6 +43,7 @@ word (`nan`); otherwise an infinite product or accumulator gives that infinity.
 """
 
 from fractions import Fraction
+from functools import lru_cache
 
 # name: (exponent bits, mantissa bits, bias, specials, signed). specials: "ieee" (the
 # all-ones exponent is Inf / NaN), "fn" (only the all-ones code is NaN; no Inf), "none"
@@ -86,6 +87,7 @@ DEFAULTS = {
 }
 
 
+@lru_cache(maxsize=1 << 16)
 def decode(fmt: str, code: int) -> tuple:
     """(class, sign, M, A, mb) of one element code: value (-1)^sign M 2^(A - mb) for NUM;
     A is the exponent field's (1 - bias for subnormals and zero)."""
