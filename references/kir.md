@@ -728,7 +728,7 @@ follow items 1 to 3, 6 and 8.
     files (`lkv_kernel%` / `lkv_input%`: frontend/emit_data.py, lean/KV/Load.lean)
     carry them, a reference schedule input inline in its group's other inputs' files.
 
-52. **Values (V KIR).** A V KIR (file suffix `.v.json`, from the value pass of the PTX
+52. **Values (V KIR).** A V KIR (file suffix `.v.json`, from the value pass (planned) of the PTX
     translation) carries the kernel's data flow besides its control flow, for the value specs
     (which Layer 2 does not decide yet): an optional top-level `values` (bool, a P0 KIR only)
     marks it, and only its roles hold the value statements `vlet`, `vload`, `vstore`, `vred` and
@@ -1049,8 +1049,8 @@ w, 1 for `pred`).
 | `var` | `name` | the value variable's value (`fmt` its format) |
 | `const` | `bits` | the constant whose bits (an integer, 0 <= bits < 2^width) are given, in every lane |
 | `int` | `t` (TExpr) | the lane's integer value of `t` (signed, 0 or 1 for w=1, as KIR reads integers) as `fmt` bits (two's complement, the low width bits): an integer the input fixes |
-| `op` | `o`, `args`, optional `rnd` (`rn`, `rz`, `rm`, `rp`, `rna`; absent: the instruction's default), `ftz`, `sat`, `contract` (bools, default false) | a floating-point instruction on operands of the floating-point format `fmt`: `add`, `sub`, `mul`, `fma`, `div`, `sqrt`, `rcp` (IEEE, one rounding), `min`, `max`, `min_nan`, `max_nan` (the `.NaN` forms), `abs`, `neg`, `copysign`, and the approximate `ex2_approx`, `lg2_approx`, `rcp_approx`, `rsqrt_approx`, `sqrt_approx`, `tanh_approx`, `sin_approx`, `cos_approx`, `div_approx`, `div_full`; `contract`: a `mul`, `add` or `sub` without a rounding modifier in the PTX (so without `rnd`), which ptxas may fuse into an `fma` |
-| `cvt` | `a`, optional `rnd`, optional `sat` (`"sat"` or `"satfinite"`), optional `relu` (bool) | `a` (of its own format) converted to `fmt`, neither of them `b<w>` or `pred`; `rnd` on a conversion to an integer format or between equal floating-point formats rounds to an integral value (PTX `.rni`, `.rzi`, `.rmi`, `.rpi`; `cvt.rmi.f32.f32` is a floor) |
+| `op` | `o`, `args`, `rnd` (`rn`, `rz`, `rm` or `rp`: required, optional or absent by the instruction, "Rounding" below), `ftz`, `sat` (`add`, `sub`, `mul` and `fma` only), `contract` (bools, default false) | a floating-point instruction on operands of the floating-point format `fmt`: `add`, `sub`, `mul`, `fma`, `div`, `sqrt`, `rcp` (IEEE, one rounding), `min`, `max`, `min_nan`, `max_nan` (the `.NaN` forms), `abs`, `neg`, `copysign`, and the approximate `ex2_approx`, `lg2_approx`, `rcp_approx`, `rsqrt_approx`, `sqrt_approx`, `tanh_approx`, `sin_approx`, `cos_approx`, `div_approx`, `div_full`; `contract`: a `mul`, `add` or `sub` without a rounding modifier in the PTX (so without `rnd`), which ptxas may fuse into an `fma` |
+| `cvt` | `a`, `rnd` (required, optional or absent by the conversion, "Rounding" below), optional `sat` (`"sat"` or `"satfinite"`), optional `relu` (bool) | `a` (of its own format) converted to `fmt`, neither of them `b<w>` or `pred`; `rnd` on a conversion to an integer format or between equal floating-point formats rounds to an integral value (PTX `.rni`, `.rzi`, `.rmi`, `.rpi`; `cvt.rmi.f32.f32` is a floor) |
 | `cmp` | `o`, `a`, optional `b` | `fmt` `pred`: `a o b` for `o` in `eq`, `ne`, `lt`, `le`, `gt`, `ge` (ordered: false if an operand is NaN), `equ`, `neu`, `ltu`, `leu`, `gtu`, `geu` (unordered: true if one is), `num` (no operand NaN), `nan` (some operand NaN), on operands of one floating-point format; without `b` only `num`/`nan` (a test of `a`) |
 | `sel` | `c` (`pred`), `a`, `b` | `a` where `c` holds, else `b` |
 | `bits` | `a` | `a`'s bits read as `fmt` (same width) |
@@ -1061,12 +1061,38 @@ w, 1 for `pred`).
 
 Operand counts: `fma` 3; `add`, `sub`, `mul`, `div`, `min`, `max`, `min_nan`, `max_nan`,
 `copysign`, `div_approx`, `div_full` 2; the other `op`s 1; `iop` `not` 1, the others 2.
+
+Rounding (`rnd`), as PTX requires its rounding modifiers, so that every value has one
+definite rounding:
+
+- `op`: `fma`, `div`, `sqrt` and `rcp` need `rnd` (PTX has no default for them); `add`, `sub`
+  and `mul` may have one (absent: `rn`, PTX's default, and with `contract` ptxas may fuse the
+  instruction into an `fma`); the other `op`s (`min` to `copysign`, and the approximate ones)
+  have none. No `op` rounds `rna` (PTX has `.rna` only on `cvt`).
+- `cvt` needs `rnd` where the conversion may round: from a floating-point format to an integer
+  format, from an integer format to a floating-point format, and between two different
+  floating-point formats, but for the exact widenings (`f16` or `bf16` to `f32` or `f64`, `f32`
+  to `f64`), which take none. A conversion from or to `tf32` or an 8-, 6- or 4-bit format needs
+  `rnd` also where it is exact, as PTX requires the modifier there (`cvt.rn.f16x2.e4m3x2`). A
+  conversion between integer formats takes none (it truncates or extends, or with `sat`
+  clamps). Between equal
+  floating-point formats `rnd` is optional: absent, the value itself, with `sat` and `relu`;
+  present, the value rounded to an integral value. A rounding to an integral value (to an
+  integer format, or between equal formats: PTX `.rni`, `.rzi`, `.rmi`, `.rpi`) is `rn`, `rz`,
+  `rm` or `rp`.
+
 `frontend/kir.py` checks the fields, the formats (`op` and `iop` operands of format `fmt`,
 `cmp` operands of one floating-point format, a `pred` `sel` condition and `sel` arms of `fmt`,
 `bits` of the same width, `pack` parts of `fmt`'s width, `extract` inside its operand, `const`
 bits inside the width, `cvt` and `vred` formats, `other` of the load's format, memory formats),
-the counts, `contract`, the TExpr shapes and widths, the tensors and symbols the statements
-access, and the value variables' bindings and names.
+the counts, the rounding modes, `sat` and `contract` as above, the TExpr shapes and widths, the
+tensors and symbols the statements access, and the value variables' bindings and names.
+
+V KIR cannot express yet: `.ftz` on `cvt` and on `cmp` (`setp`); unary tests other than `num`
+and `nan` (`testp.finite`, `.infinite`, `.normal`, `.subnormal`); comparisons of integer
+values (a `setp` on `s<w>`, `u<w>` or `b<w>` data); `.relu` on an `op` (`fma.rn.relu` of
+`bf16` and `f16`); stochastic rounding (`cvt.rs`); the format `ue5m3`. A translation refuses an
+instruction it cannot express rather than approximate it.
 
 ## Inputs
 

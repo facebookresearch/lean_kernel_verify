@@ -199,6 +199,13 @@ Rules of kir.md beyond its field tables, which lean/KV relies on:
   condition and arms of its format; `cvt`, no b or pred on either side; `bits`, one width;
   `pack`, a non-empty list of parts whose widths sum to its own; `extract`, bits inside its
   operand; `const`, bits that fit; `contract` only on an add, sub or mul without `rnd`.
+  Rounding modes as PTX requires its rounding modifiers: an op's `rnd` is required on fma,
+  div, sqrt and rcp, optional on add, sub and mul, absent on the others, and never rna; only
+  add, sub, mul and fma take `sat`. A cvt's `rnd` is required where the conversion may round
+  (cvt_rounding: float to integer, integer to float, float to another float format but for
+  the exact widenings of f16, bf16 and f32), optional between equal float formats (an integral
+  rounding), absent elsewhere (integer to integer, the exact widenings); an integral rounding
+  (to an integer, or between equal formats) is rn, rz, rm or rp.
 """
 
 import json
@@ -297,6 +304,19 @@ PRED_IOPS = ("and", "or", "xor", "not")
 FCMPS = ("eq", "ne", "lt", "le", "gt", "ge", "equ", "neu", "ltu", "leu", "gtu", "geu",
          "num", "nan")  # fmt: skip
 RNDS = ("rn", "rz", "rm", "rp", "rna")
+# PTX's rounding modifiers on the ops: required (no default) on the IEEE fma, div, sqrt and rcp,
+# optional on add, sub and mul (default rn), none on the others; .sat on add, sub, mul, fma only
+OP_RND_REQUIRED = ("fma", "div", "sqrt", "rcp")
+OP_RND_OPTIONAL = ("add", "sub", "mul")
+OP_SAT = ("add", "sub", "mul", "fma")
+# The conversions between float formats that never round (cvt_rounding): source, destination
+CVT_EXACT = {
+    ("f16", "f32"),
+    ("f16", "f64"),
+    ("bf16", "f32"),
+    ("bf16", "f64"),
+    ("f32", "f64"),
+}
 CVT_SATS = ("sat", "satfinite")
 VREDS = ("add", "min", "max")
 VSPACES = ("global", "shared")
@@ -484,6 +504,23 @@ def signed_or_unsigned(f) -> bool:
     """`f` is a signed or unsigned integer format (s<w>, u<w>)."""
     m = VFMT_INT.fullmatch(f) if isinstance(f, str) else None
     return m is not None and m[1] in "su"
+
+
+def cvt_rounding(fa, f) -> str:
+    """The rounding mode a cvt from number format `fa` to number format `f` takes, as PTX's
+    cvt takes its rounding modifier (kir.md change 52): "round" one it needs (the conversion may
+    round: an integer to a float, a float to another float format but for the exact widenings
+    CVT_EXACT, PTX requiring the modifier also on its exact conversions from and to tf32 and the
+    8-, 6- and 4-bit formats), "integral" an integral rounding it needs (a float to an integer:
+    .rni, .rzi, .rmi, .rpi), "same" an optional integral rounding (between equal float formats),
+    "none" none (between integer formats, and the exact widenings)."""
+    if signed_or_unsigned(f):
+        return "none" if signed_or_unsigned(fa) else "integral"
+    if signed_or_unsigned(fa):
+        return "round"
+    if fa == f:
+        return "same"
+    return "none" if (fa, f) in CVT_EXACT else "round"
 
 
 class _Checker:
@@ -1169,20 +1206,39 @@ class _Checker:
                 )
 
     def op_mods(self, path, x):
-        """An op's optional `rnd`, `ftz`, `sat` and `contract` (a mul, add or sub without a
-        rounding modifier, which ptxas may fuse into an fma)."""
-        if "rnd" in x and x["rnd"] not in RNDS:
-            self.err(f"{path}.rnd", f"must be one of {RNDS}")
+        """An op's `rnd` (op_rnd), `ftz`, `sat` (add, sub, mul and fma only, as PTX's .sat) and
+        `contract` (a mul, add or sub without a rounding modifier, which ptxas may fuse into an
+        fma)."""
+        o = tag(x, "o")
+        self.op_rnd(path, o, x)
         for k in ("ftz", "sat", "contract"):
             if k in x:
                 self.bool_field(f"{path}.{k}", x[k])
-        if x.get("contract") is True and (
-            x["o"] not in ("add", "sub", "mul") or "rnd" in x
-        ):
+        if x.get("sat") is True and o in VOPS and o not in OP_SAT:
+            self.err(
+                f"{path}.sat", f"{o} takes no sat (PTX: .sat on add, sub, mul, fma)"
+            )
+        if x.get("contract") is True and (o not in OP_RND_OPTIONAL or "rnd" in x):
             self.err(
                 f"{path}.contract",
                 "only on an add, sub or mul without a rounding modifier",
             )
+
+    def op_rnd(self, path, o, x):
+        """An op's `rnd` as PTX's rounding modifiers: required on fma, div, sqrt and rcp (no
+        default), optional on add, sub and mul (default rn), absent on the others; PTX has
+        .rna on cvt only."""
+        if "rnd" in x and x["rnd"] not in RNDS:
+            self.err(f"{path}.rnd", f"must be one of {RNDS}")
+        elif x.get("rnd") == "rna":
+            self.err(
+                f"{path}.rnd",
+                "an op rounds rn, rz, rm or rp (PTX has .rna on cvt only)",
+            )
+        if o in OP_RND_REQUIRED and "rnd" not in x:
+            self.err(path, f"{o} needs a rounding mode (PTX: no default for {o})")
+        elif o in VOPS and o not in OP_RND_REQUIRED + OP_RND_OPTIONAL and "rnd" in x:
+            self.err(f"{path}.rnd", f"{o} takes no rounding mode")
 
     def vsel(self, path, kind, x, scope):
         """A VExpr `sel`: a pred condition, arms of the node's format."""
@@ -1196,7 +1252,7 @@ class _Checker:
 
     def vcvt(self, path, kind, x, scope):
         """A VExpr `cvt`: a number converted to a number (no b<w> or pred on either side), its
-        optional `rnd`, `sat` and `relu`."""
+        `rnd` (cvt_rnd), optional `sat` and `relu`."""
         fa = self.vexpr(f"{path}.a", x["a"], scope)
         if "rnd" in x and x["rnd"] not in RNDS:
             self.err(f"{path}.rnd", f"must be one of {RNDS}")
@@ -1204,14 +1260,39 @@ class _Checker:
             self.err(f"{path}.sat", 'must be "sat" or "satfinite"')
         if "relu" in x:
             self.bool_field(f"{path}.relu", x["relu"])
+        numbers = fa is not None
         for g in (x["fmt"], fa):
             if g == "pred" or (
                 isinstance(g, str) and g[0] == "b" and VFMT_INT.fullmatch(g)
             ):
+                numbers = False
                 self.err(
                     path,
                     f"a cvt converts numbers (floats, signed and unsigned integers), not {g}",
                 )
+        if numbers:
+            self.cvt_rnd(path, fa, x["fmt"], x.get("rnd"))
+
+    def cvt_rnd(self, path, fa, f, rnd):
+        """A cvt's `rnd` where PTX requires, allows or forbids its rounding modifier
+        (cvt_rounding); an integral rounding is rn, rz, rm or rp (PTX .rni, .rzi, .rmi, .rpi)."""
+        need = cvt_rounding(fa, f)
+        if rnd is None and need in ("round", "integral"):
+            self.err(
+                path,
+                f"a cvt from {fa} to {f} needs a rounding mode (PTX requires the modifier)",
+            )
+        elif rnd is not None and need == "none":
+            self.err(
+                f"{path}.rnd",
+                f"a cvt from {fa} to {f} does not round: no rounding mode",
+            )
+        elif rnd == "rna" and need in ("integral", "same"):
+            self.err(
+                f"{path}.rnd",
+                f"a cvt from {fa} to {f} rounds to an integral value: rn, rz, rm or rp "
+                "(PTX .rni, .rzi, .rmi, .rpi)",
+            )
 
     def vcmp(self, path, kind, x, scope):
         """A VExpr `cmp`: a pred from operands of one floating-point format, two of them but

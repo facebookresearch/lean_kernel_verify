@@ -392,13 +392,15 @@ inductive VSpace where
 /-- A value expression (KIR change 52): one value per lane of the role; `fmt` is the result's
 format. `int` is the integer lanes of a tensor expression as bits of `fmt` (two's complement
 in its width); `const` the bits of a constant in every lane; `op` a floating-point
-instruction on operands of format `fmt` (`rnd` none: the instruction's default; `contract`: a
-`mul`, `add` or `sub` without a rounding modifier, which ptxas may fuse into an `fma`); `cvt`
-the conversion of `a` (its own format) to `fmt`; `cmp` a `pred` from two values of one float
-format (`b` none: a unary test, `num`/`nan` of one value); `sel` takes `a` where the `pred` `c`
-holds, else `b`; `bits` reinterprets `a`'s bits (same width); `iop` an integer instruction on
-values of integer format `fmt`; `pack` concatenates its parts' bits, the first lowest;
-`extract` bits `[lo, lo + width)` of `a`; `undef` a value the program never defined. -/
+instruction on operands of format `fmt` (`rnd` none: `rn` on an `add`, `sub` or `mul`, no
+rounding on the others, references/kir.md "Values"; `contract`: a `mul`, `add` or `sub`
+without a rounding modifier, which ptxas may fuse into an `fma`); `cvt` the conversion of `a`
+(its own format) to `fmt` (`rnd` none: one that does not round, or between equal formats the
+value itself); `cmp` a `pred` from two values of one float format (`b` none: a unary test,
+`num`/`nan` of one value); `sel` takes `a` where the `pred` `c` holds, else `b`; `bits`
+reinterprets `a`'s bits (same width); `iop` an integer instruction on values of integer format
+`fmt`; `pack` concatenates its parts' bits, the first lowest; `extract` bits `[lo, lo + width)`
+of `a`; `undef` a value the program never defined. -/
 inductive VExpr where
   | var (name : String) (fmt : VFmt)
   | const (bits : Nat) (fmt : VFmt)

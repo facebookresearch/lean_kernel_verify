@@ -1821,6 +1821,36 @@ def vlet_v(k, var):  # the VExpr of the vlet of `var`
 
 
 VLOC = "v.py:1"
+# PTX's rounding modifiers and .sat of the ops (kir.md "Values"), written out (not frontend/kir.py's
+# tables, which these tests pin): those that need a rounding mode, those that may have one, and
+# those that take sat
+PTX_RND_REQUIRED = ("fma", "div", "sqrt", "rcp")
+PTX_RND_OPTIONAL = ("add", "sub", "mul")
+PTX_SAT = ("add", "sub", "mul", "fma")
+# The cvts between float formats that do not round, which take no rounding mode; every other one
+# between two float formats needs one (PTX requires the modifier on every conversion that may
+# round, and on every one from or to tf32 and the 8-, 6- and 4-bit formats)
+PTX_CVT_EXACT = (
+    ("f16", "f32"),
+    ("f16", "f64"),
+    ("bf16", "f32"),
+    ("bf16", "f64"),
+    ("f32", "f64"),
+)
+CVT_ROUNDS = [(fa, f) for fa in kir.VFMT_FLOATS for f in kir.VFMT_FLOATS
+              if fa != f and (fa, f) not in PTX_CVT_EXACT]  # fmt: skip
+
+
+def cvt_between(
+    fa, f, **mods
+):  # value_ops: cvt_rn's cvt as one from a constant of fa to f
+    v = {"x": "cvt", "a": {"x": "const", "bits": 0, "fmt": fa}, "fmt": f, **mods}
+    return lambda k: vs(k, "vlet", "cvt_rn").update(v=v)
+
+
+# A TMA descriptor tensor a value statement must not access (KIR change 52: global tensors only)
+DESC = {"name": "d", "kind": "desc", "elem_bytes": 4, "shape": [c(32)], "strides": [c(1)],
+        "segments": None, "role": "input", "metadata": False, "box": [32]}  # fmt: skip
 # KIR change 52: V KIR fixtures (tests/lean/values) with a broken value statement or VExpr
 VALUE_MUTATIONS = [
     ("softmax_row", "a value statement in a KIR without values", lambda k: k.pop("values"),
@@ -1865,7 +1895,8 @@ VALUE_MUTATIONS = [
      "unknown op 'exp'"),
     ("value_ops", "an integer rounding mode", lambda k: vlet_v(k, "op_add").update(rnd="rni"),
      "must be one of ('rn', 'rz', 'rm', 'rp', 'rna')"),
-    ("value_ops", "a contractible fma", lambda k: vlet_v(k, "op_fma").update(contract=True),
+    ("value_ops", "a contractible fma",
+     lambda k: (vlet_v(k, "op_fma").pop("rnd"), vlet_v(k, "op_fma").update(contract=True)),
      "only on an add, sub or mul without a rounding modifier"),
     ("value_ops", "a contractible mul with a rounding mode",
      lambda k: vlet_v(k, "op_mul").update(contract=True),
@@ -2001,6 +2032,62 @@ VALUE_MUTATIONS = [
     ("value_ops", "a reduction of bits",
      lambda k: vs(k, "vred", "old_u")["v"].update(fmt="b32"),
      "a reduction's value is a float or a signed or unsigned integer (min and max need its signedness), not b32"),
+    ("value_ops", "a cvt rounding mode V KIR does not have", lambda k: vlet_v(k, "cvt_rn").update(rnd="rni"),
+     "v.rnd: must be one of ('rn', 'rz', 'rm', 'rp', 'rna')"),
+    ("softmax_row", "a load of no value format", lambda k: vs(k, "vload").update(fmt="f8"),
+     ".fmt: expected a value format"),
+    ("value_ops", "a load of a TMA descriptor", lambda k: (k["tensors"].append(DESC), vs(k, "vload").update(tensor="d")),
+     "'d' is not a global tensor"),
+] + [
+    # PTX's rounding modifiers (kir.md change 52, "Rounding"): cvts
+    ("value_ops", "a narrowing cvt without a rounding mode", lambda k: vlet_v(k, "cvt_rn").pop("rnd"),
+     "a cvt from f32 to bf16 needs a rounding mode"),
+    ("value_ops", "a cvt between f16 and bf16 without a rounding mode", lambda k: vlet_v(k, "cvt_h2b").pop("rnd"),
+     "a cvt from f16 to bf16 needs a rounding mode"),
+    ("value_ops", "a cvt of a float to an integer without a rounding mode", lambda k: vlet_v(k, "cvt_sat").pop("rnd"),
+     "a cvt from f32 to s8 needs a rounding mode"),
+    ("value_ops", "a cvt of an integer to a float without a rounding mode", lambda k: vlet_v(k, "cvt_u16").pop("rnd"),
+     "a cvt from u16 to f16 needs a rounding mode"),
+    ("value_ops", "an exact widening of e4m3 without a rounding mode (PTX requires .rn)",
+     lambda k: vlet_v(k, "cvt_f64")["a"].pop("rnd"), "a cvt from e4m3 to f16 needs a rounding mode"),
+    ("value_ops", "a rounding mode on an exact widening", lambda k: vlet_v(k, "cvt_f64").update(rnd="rn"),
+     "a cvt from f16 to f64 does not round: no rounding mode"),
+    ("value_ops", "a rounding mode on a cvt between integers", lambda k: vlet_v(k, "cvt_s2u").update(rnd="rz"),
+     "a cvt from s32 to u8 does not round: no rounding mode"),
+    ("value_ops", "an integral rounding to an integer of rna", lambda k: vlet_v(k, "cvt_sat").update(rnd="rna"),
+     "a cvt from f32 to s8 rounds to an integral value: rn, rz, rm or rp"),
+    ("cast_quant", "an integral rounding between equal formats of rna", lambda k: vlet_v(k, "j").update(rnd="rna"),
+     "a cvt from f32 to f32 rounds to an integral value: rn, rz, rm or rp"),
+    # ops
+    ("value_ops", "an op that rounds rna", lambda k: vlet_v(k, "op_add").update(rnd="rna"),
+     "an op rounds rn, rz, rm or rp (PTX has .rna on cvt only)"),
+] + [
+    ("value_ops", f"{o} without a rounding mode", lambda k, o=o: vlet_v(k, f"op_{o}").pop("rnd"),
+     f"{o} needs a rounding mode (PTX: no default for {o})")
+    for o in PTX_RND_REQUIRED
+] + [
+    ("value_ops", f"a rounding mode on {o}", lambda k, o=o: vlet_v(k, f"op_{o}").update(rnd="rn"),
+     f"{o} takes no rounding mode")
+    for o in kir.VOPS if o not in PTX_RND_REQUIRED + PTX_RND_OPTIONAL
+] + [
+    ("value_ops", f"sat on {o}", lambda k, o=o: vlet_v(k, f"op_{o}").update(sat=True), f"{o} takes no sat")
+    for o in kir.VOPS if o not in PTX_SAT
+] + [
+    ("value_ops", f"a cvt from {fa} to {f} without a rounding mode", cvt_between(fa, f),
+     f"a cvt from {fa} to {f} needs a rounding mode")
+    for fa, f in CVT_ROUNDS
+] + [
+    ("value_ops", f"a rounding mode on the cvt from {fa} to {f}", cvt_between(fa, f, rnd="rn"),
+     f"a cvt from {fa} to {f} does not round: no rounding mode")
+    for fa, f in PTX_CVT_EXACT
+]  # fmt: skip
+# KIR change 52: every cvt between float formats valid with the rounding PTX gives it
+ACCEPTED += [
+    ("values/value_ops", f"a cvt from {fa} to {f} without a rounding mode", cvt_between(fa, f))
+    for fa, f in PTX_CVT_EXACT
+] + [
+    ("values/value_ops", f"a cvt from {fa} to {f} with a rounding mode", cvt_between(fa, f, rnd="rz"))
+    for fa, f in CVT_ROUNDS
 ]  # fmt: skip
 
 # The mutation tables, with the directory of their fixtures

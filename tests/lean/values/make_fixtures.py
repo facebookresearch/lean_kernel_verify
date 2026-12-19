@@ -386,16 +386,27 @@ def cast_quant():
 
 # value_ops: operands of the instructions of each format
 ARGS = {"f32": [vr("a"), vr("b"), vr("sh")]}
+# PTX's modifiers of the ops (kir.md "Values"), written out here, not taken from frontend/kir.py,
+# so that the fixtures and kir_negative.py pin its tables: the ops that need a rounding modifier,
+# those that may have one, and those that take .sat
+PTX_RND_REQUIRED = ("fma", "div", "sqrt", "rcp")
+PTX_RND_OPTIONAL = ("add", "sub", "mul")
+PTX_SAT = ("add", "sub", "mul", "fma")
 
 
 def every_op() -> list:
-    """One vlet per op (rounding modes, ftz and sat cycled where the op rounds) and per iop."""
-    out, rounding = [], ("add", "sub", "mul", "fma", "div", "sqrt", "rcp")
+    """One vlet per op (ftz cycled, and rounding modes and sat cycled where PTX takes them), the
+    add, sub and mul without a rounding mode too, and one vlet per iop."""
+    out = []
     for i, (o, n) in enumerate(kir.VOPS.items()):
-        mods = {"ftz": i % 2 == 0, "sat": i % 3 == 0}
-        if o in rounding:
-            mods["rnd"] = kir.RNDS[i % len(kir.RNDS)]
+        mods = {"ftz": i % 2 == 0}
+        if o in PTX_SAT:
+            mods["sat"] = i % 3 == 0
+        if o in PTX_RND_REQUIRED + PTX_RND_OPTIONAL:
+            mods["rnd"] = kir.RNDS[i % 4]  # rn, rz, rm, rp: no op rounds rna
         out.append(vlet(f"op_{o}", op(o, *ARGS["f32"][:n], **mods), "vo.py:20"))
+    for o in PTX_RND_OPTIONAL:
+        out.append(vlet(f"op_{o}_default", op(o, vr("a"), vr("b")), "vo.py:21"))
     out.append(vlet("op_mul_c", op("mul", vr("a"), vr("b"), contract=True), "vo.py:21"))
     out.append(
         vlet("op_f16", op("add", vr("h", "f16"), vr("h", "f16"), fmt="f16"), "vo.py:22")
@@ -415,7 +426,9 @@ def every_op() -> list:
 
 def every_cmp_cvt() -> list:
     """One vlet per cmp (two operands each, num and nan of one too), cvts of every rounding
-    mode and saturation, relu, between float and integer formats."""
+    mode and saturation, relu, between float and integer formats: rounding where PTX requires
+    a rounding modifier, none on the exact widenings and between integer formats, an optional
+    integral rounding between equal float formats."""
     out = [vlet(f"cmp_{o}", fcmp(o, vr("a"), vr("b")), "vo.py:30") for o in kir.FCMPS]
     out += [vlet("cmp_num1", fcmp("num", vr("a")), "vo.py:31"),
             vlet("cmp_nan1", fcmp("nan", vr("h", "f16")), "vo.py:31")]  # fmt: skip
@@ -428,8 +441,11 @@ def every_cmp_cvt() -> list:
         vlet("cvt_e2m1", cvt(vr("a"), "e2m1", rnd="rn", sat="satfinite"), "vo.py:33"),
         vlet("cvt_ue8m0", cvt(vr("a"), "ue8m0", rnd="rp", sat="satfinite"), "vo.py:33"),
         vlet("cvt_u16", cvt(k(65535, "u16"), "f16", rnd="rn"), "vo.py:34"),
-        vlet("cvt_f64", cvt(cvt(k(0x80, "e4m3"), "f16"), "f64"), "vo.py:34"),
+        vlet("cvt_f64", cvt(cvt(k(0x80, "e4m3"), "f16", rnd="rn"), "f64"), "vo.py:34"),
         vlet("cvt_tf32", cvt(vr("a"), "tf32", rnd="rna"), "vo.py:34"),
+        vlet("cvt_h2b", cvt(vr("h", "f16"), "bf16", rnd="rz"), "vo.py:35"),
+        vlet("cvt_same", cvt(vr("a"), "f32", sat="sat"), "vo.py:35"),
+        vlet("cvt_s2u", cvt(k(5, "s32"), "u8", sat="sat"), "vo.py:35"),
     ]
     return out
 

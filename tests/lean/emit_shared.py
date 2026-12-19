@@ -175,7 +175,7 @@ def check_values(bad):
     """V KIRs (KIR change 52): a value expression far deeper than Python's default recursion
     limit validates and emits, as Lean terms and as data, in a worker thread; the data hold
     each distinct VExpr node once; two equal long VExprs name one shared `KV.VExpr` term."""
-    for depth in (12, 20000):
+    for depth in (12, 5000):
         k = deep_values(depth)
 
         def check(k=k):

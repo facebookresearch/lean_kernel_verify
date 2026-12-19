@@ -2370,7 +2370,7 @@ def execStmt : Stmt → M Unit
     unless ← evalCond loc c do
       throw { msg := s!"assumption does not hold: {msg}", loc, context := "", stop := true,
               why := .assume msg loc }
-  -- KIR change 52 (WIP): value instructions are evaluated by the value layer
+  -- KIR change 52: value instructions are evaluated by the value layer
   | .val _ _ => pure ()
 
 def execBlock : List Stmt → M Unit
