@@ -395,13 +395,14 @@ PTX_SAT = ("add", "sub", "mul", "fma")
 
 
 def every_op() -> list:
-    """One vlet per op (ftz cycled, and rounding modes and sat cycled where PTX takes them), the
-    add, sub and mul without a rounding mode too, and one vlet per iop."""
+    """One vlet per op (ftz cycled, rounding modes cycled where PTX takes them, sat on every op
+    that takes it), the add, sub and mul without a rounding mode and sat too, and one vlet per
+    iop."""
     out = []
     for i, (o, n) in enumerate(kir.VOPS.items()):
         mods = {"ftz": i % 2 == 0}
         if o in PTX_SAT:
-            mods["sat"] = i % 3 == 0
+            mods["sat"] = True
         if o in PTX_RND_REQUIRED + PTX_RND_OPTIONAL:
             mods["rnd"] = kir.RNDS[i % 4]  # rn, rz, rm, rp: no op rounds rna
         out.append(vlet(f"op_{o}", op(o, *ARGS["f32"][:n], **mods), "vo.py:20"))

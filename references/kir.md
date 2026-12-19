@@ -1088,11 +1088,27 @@ bits inside the width, `cvt` and `vred` formats, `other` of the load's format, m
 the counts, the rounding modes, `sat` and `contract` as above, the TExpr shapes and widths, the
 tensors and symbols the statements access, and the value variables' bindings and names.
 
+Two instructions mean what PTX's mean (PTX ISA 9.5), where their names say too little:
+
+- `copysign` takes the sign from its first operand and every other bit from its second: it is
+  `args[1]` with the sign bit of `args[0]`, PTX's `copysign d, a, b` ("copy sign bit of `a`
+  into value of `b`") with the operands in PTX's order. C's `copysign(x, y)`, the magnitude of
+  `x` with the sign of `y`, is `copysign` of `[y, x]`.
+- A `vred` is PTX's `red` (with `var`, `atom`). Its `add` of floating-point values rounds to
+  nearest even. Of `f32` it is `red.add.f32` without `.noftz`: on `global` memory it flushes
+  subnormal inputs and results to sign-preserving zero, on `shared` memory it keeps them. Of
+  `f64` (`.noftz` by default), `f16` and `bf16` (PTX requires `.noftz` there) it keeps them. Its
+  `min` and `max` of floating-point values are the `op`s `min` and `max` (not the `.NaN` forms),
+  performed atomically, keeping subnormals (PTX has them on `f16` and `bf16` elements, with
+  `.noftz`, and on no other floating-point format). Of integers, `add` wraps modulo
+  2^width, `min` and `max` compare signed for `s<w>` and unsigned for `u<w>`.
+
 V KIR cannot express yet: `.ftz` on `cvt` and on `cmp` (`setp`); unary tests other than `num`
 and `nan` (`testp.finite`, `.infinite`, `.normal`, `.subnormal`); comparisons of integer
 values (a `setp` on `s<w>`, `u<w>` or `b<w>` data); `.relu` on an `op` (`fma.rn.relu` of
-`bf16` and `f16`); stochastic rounding (`cvt.rs`); the format `ue5m3`. A translation refuses an
-instruction it cannot express rather than approximate it.
+`bf16` and `f16`); stochastic rounding (`cvt.rs`); the format `ue5m3`; an `f32` reduction that
+keeps subnormals on global memory (`red.add.noftz.f32`, `atom.add.noftz.f32`, PTX ISA 9.4). A
+translation refuses an instruction it cannot express rather than approximate it.
 
 ## Inputs
 

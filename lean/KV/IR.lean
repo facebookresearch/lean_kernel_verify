@@ -347,8 +347,9 @@ def VFmt.width : VFmt → Nat
   | .pred => 1
 
 /-- A floating-point instruction of a `VExpr.op` (KIR change 52): the IEEE operations with one
-rounding (`add` .. `rcp`, `min`/`max` and their `.NaN` forms, `abs`, `neg`, `copysign`) and the
-approximate ones (`ex2` .. `divApprox`; `divFull` is `div.full`). -/
+rounding (`add` .. `rcp`, `min`/`max` and their `.NaN` forms, `abs`, `neg`, `copysign`: its
+second operand with the sign bit of its first, PTX's order) and the approximate ones (`ex2` ..
+`divApprox`; `divFull` is `div.full`). -/
 inductive VOp where
   | add | sub | mul | fma | div | sqrt | rcp | min | max | minNaN | maxNaN | abs | neg | copysign
   | ex2 | lg2 | rcpApprox | rsqrt | sqrtApprox | tanh | sin | cos | divApprox | divFull
@@ -425,7 +426,8 @@ inductive VExpr where
   before, `undef` if it had none).
 * `vstore space name offsets mask v`: each lane where `mask` holds writes its value of `v`.
 * `vred space name offsets mask o v var`: each such lane reduces its value of `v` into the
-  element (an atomic `o`); `var` (if any) receives the element's value before it.
+  element (an atomic `o`, PTX's `red`: an `f32` `add` flushes subnormals on global memory,
+  references/kir.md "Values"); `var` (if any) receives the element's value before it.
 * `vshfl var v src valid`: lane `l` takes `v` of lane `32 ⌊l / 32⌋ + src[l]` of its warp where
   `valid` holds (none: every lane), else its own `v` (`shfl.sync`). -/
 inductive VInstr where
