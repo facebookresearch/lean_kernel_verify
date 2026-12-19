@@ -211,12 +211,12 @@ class ContractTest(unittest.TestCase):
         self.assertIsNotNone(self.contract(**nvf4, scale="ue8m0", vec=32))
 
     def test_everything_else_has_none(self):
-        """No rule for an unmeasured pair (plain and family targets, sm_103a, another
+        """No rule for an unmeasured pair (plain and family targets, another chip, another
         compiler), shape, scale or form, nor for a form that is no instruction."""
         nvf4 = {"kind": "mxf4nvf4", "a": "e2m1", "b": "e2m1", "k": 64}
         cases = {
             "plain target": {"target": "sm_100"}, "family target": {"target": "sm_100f"},
-            "sm_103a": {"target": "sm_103a"}, "unmeasured ptxas": {"ptxas": "13.3.27"},
+            "sm_103a, ptxas 12.8": {"target": "sm_103a", "ptxas": "12.8.93"}, "another chip": {"target": "sm_110a"}, "unmeasured ptxas": {"ptxas": "13.3.27"},
             "no ptxas": {"ptxas": None}, "K = 32": {"k": 32}, "M = 256": {"m": 256},
             "N = 32": {"n": 32}, "scales on f16": {"scale": "ue8m0", "vec": 32},
             "bf16 x bf16 -> f16": {"d": "f16"},
@@ -244,12 +244,15 @@ class ContractTest(unittest.TestCase):
             nc.mma_contract("f16", "bf16", "bf16", "f32", "sm_100a", "13.4.92", k=16, m=128, n=128,
                             form={"cta_group": 1})  # fmt: skip
 
-    def test_every_configuration_has_a_rule_on_sm_100a(self):
-        for cfg in G.configs(100):
-            for ver in ("12.8.93", "13.0.88", "13.3.33", "13.4.92", "13.5.37"):
-                self.assertIsNotNone(
-                    G.contract_for(cfg, "sm_100a", ver), (G.cfg_name(cfg), ver)
-                )
+    def test_every_configuration_has_a_rule_on_its_targets(self):
+        measured = {"sm_100a": ("12.8.93", "13.0.88", "13.3.33", "13.4.92", "13.5.37"),
+                    "sm_103a": ("13.0.88", "13.3.33", "13.4.92", "13.5.37")}  # fmt: skip
+        for target, versions in measured.items():
+            for cfg in G.configs(int(target[3:6])):
+                for ver in versions:
+                    self.assertIsNotNone(
+                        G.contract_for(cfg, target, ver), (target, G.cfg_name(cfg), ver)
+                    )
 
     def test_targeted_vectors_decide_every_parameter(self):
         """Each neighbour of a measured rule (one parameter changed) gives some targeted

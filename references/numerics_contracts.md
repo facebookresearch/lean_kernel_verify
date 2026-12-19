@@ -578,7 +578,8 @@ With a subnormal operand at emax the relative form fails (|t_max| may be far bel
 Every configuration of `configs` in the test is measured: each A x B pair of the formats of
 kind::f8f6f4 (25 pairs, f32 and f16 D), kind::mxf8f6f4 (25) and kind::i8 (4, with and
 without the saturate bit), kind::f16 with f16 (f32 and f16 D) and with bf16 (f32 D),
-kind::tf32, kind::mxf4 and the three scale forms of kind::mxf4nvf4: 91 on sm_100a.
+kind::tf32, kind::mxf4 and the three scale forms of kind::mxf4nvf4: 91 on sm_100a, 83
+on sm_103a (no kind::i8).
 
 The method of Fasi, Higham, Mikaitis and Pranesh ("Numerical behavior of NVIDIA tensor
 cores", PeerJ CS 2021): inputs chosen so that one rule parameter decides the D word. One
@@ -630,14 +631,16 @@ part in the alignment) gives some targeted vector another D word; the GPU run ma
 measured rule on all of them, so it rules each neighbour out. `LKV_MMA_EXPLORE=1` prints
 that report per configuration (`LKVMMA` lines), with each neighbour's score on the GPU's
 words and the digests of the targeted vectors' D words, which
-`tests/ptx/fixtures/mma_targeted.json` records for sm_100a: `test_mma_model.py` checks the
-model against them without a GPU.
+`tests/ptx/fixtures/mma_targeted.json` records for each target: `test_mma_model.py` checks
+the model against them without a GPU.
 
 ### Measured pairs
 
 - `sm_100a` (B200): 12.8.93, 13.0.88, 13.3.33, 13.4.92, 13.5.37 (CUDA 12.8, 13.0, 13.3,
   13.4 and 13.5 ptxas); every compiler gives the same D words on every probe.
-- `sm_103a` (GB300): not measured yet.
+- `sm_103a` (GB300): 13.0.88, 13.3.33, 13.4.92, 13.5.37; every rule but kind::i8's, the
+  same as on sm_100a, and every compiler gives the same D words on every probe (CUDA
+  12.8's ptxas does not know sm_103a). Every targeted vector's D word equals sm_100a's.
 
 The CuTe DSLs' embedded compilers (12.9.83, 13.3.27) are not measured: the MMAs of a CuTe
 DSL kernel have no contract yet.
