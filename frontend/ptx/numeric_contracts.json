@@ -1,0 +1,276 @@
+{
+ "doc": "references/numerics_contracts.md",
+ "ops": {
+  "ex2.approx.ftz.f32": [
+   {
+    "on": [["sm_100a", "12.8.93"], ["sm_100a", "12.9.83"], ["sm_100a", "13.0.88"], ["sm_100a", "13.3.27"], ["sm_100a", "13.3.33"], ["sm_100a", "13.4.92"]],
+    "fn": "exp2", "format": "f32", "monotone": "increasing", "fingerprint": "3a5a8f761dbc6dd3",
+    "rules": [
+     {"x": "nan", "eq": "nan"},
+     {"x": ["-inf", "inf"], "range": ["0x0p+0", "inf"]},
+     {"x": ["-inf", "-0x1.f80002p+6"], "eq": "0x0p+0"},
+     {"x": ["-0x1.f8p+6", "0x1.fffffep+6"], "rel": "0x1p-22", "max": "0x1.393176p-23"},
+     {"x": ["-0x1.f8p+6", "0x1.fffffep+6"], "steps": 2, "max": 2},
+     {"x": ["-0x1.fffffep-24", "0x1.fffffep-24"], "eq": "0x1p+0"},
+     {"x": ["0x1p+7", "inf"], "eq": "inf"}
+    ]
+   }
+  ],
+  "ex2.approx.f32": [
+   {
+    "on": [["sm_100a", "12.8.93"], ["sm_100a", "12.9.83"], ["sm_100a", "13.0.88"], ["sm_100a", "13.3.27"], ["sm_100a", "13.3.33"], ["sm_100a", "13.4.92"]],
+    "fn": "exp2", "format": "f32", "monotone": "increasing", "fingerprint": "4451af7f07922532",
+    "rules": [
+     {"x": "nan", "eq": "nan"},
+     {"x": ["-inf", "inf"], "range": ["0x0p+0", "inf"]},
+     {"x": ["-inf", "-0x1.2cp+7"], "eq": "0x0p+0"},
+     {"x": ["-0x1.f8p+6", "0x1.fffffep+6"], "rel": "0x1p-22", "max": "0x1.393176p-23"},
+     {"x": ["-0x1.2bfffep+7", "0x1.fffffep+6"], "steps": 2, "max": 2},
+     {"x": ["-0x1.fffffep-24", "0x1.fffffep-24"], "eq": "0x1p+0"},
+     {"x": ["0x1p+7", "inf"], "eq": "inf"}
+    ]
+   }
+  ],
+  "lg2.approx.ftz.f32": [
+   {
+    "on": [["sm_100a", "12.8.93"], ["sm_100a", "12.9.83"], ["sm_100a", "13.0.88"], ["sm_100a", "13.3.27"], ["sm_100a", "13.3.33"], ["sm_100a", "13.4.92"]],
+    "fn": "log2", "format": "f32", "monotone": "increasing", "fingerprint": "99a684c25039b98d",
+    "rules": [
+     {"x": "nan", "eq": "nan"},
+     {"x": ["-inf", "-0x1p-126"], "eq": "nan"},
+     {"x": ["-0x1.fffffcp-127", "0x1.fffffcp-127"], "eq": "-inf"},
+     {"x": ["0x1p-126", "0x1p-1"], "rel": "0x1p-22", "max": "0x1.ec4d0cp-23"},
+     {"x": ["0x1p-1", "0x1p+1"], "abs": "0x1p-22", "max": "0x1.ce32e8p-23"},
+     {"x": ["0x1p+1", "0x1.fffffep+127"], "rel": "0x1p-22", "max": "0x1.467352p-23"},
+     {"x": ["0x1p+0", "0x1p+0"], "eq": "0x0p+0"},
+     {"x": ["inf", "inf"], "eq": "inf"}
+    ]
+   }
+  ],
+  "lg2.approx.f32": [
+   {
+    "on": [["sm_100a", "12.8.93"], ["sm_100a", "12.9.83"], ["sm_100a", "13.0.88"], ["sm_100a", "13.3.27"], ["sm_100a", "13.3.33"], ["sm_100a", "13.4.92"]],
+    "fn": "log2", "format": "f32", "monotone": "increasing", "fingerprint": "2bb6b2f4595987eb",
+    "rules": [
+     {"x": "nan", "eq": "nan"},
+     {"x": ["-inf", "-0x1p-149"], "eq": "nan"},
+     {"x": ["-0x0p+0", "0x0p+0"], "eq": "-inf"},
+     {"x": ["0x1p-149", "0x1p-1"], "rel": "0x1p-22", "max": "0x1.ec4d0cp-23"},
+     {"x": ["0x1p-1", "0x1p+1"], "abs": "0x1p-22", "max": "0x1.ce32e8p-23"},
+     {"x": ["0x1p+1", "0x1.fffffep+127"], "rel": "0x1p-22", "max": "0x1.467352p-23"},
+     {"x": ["0x1p+0", "0x1p+0"], "eq": "0x0p+0"},
+     {"x": ["inf", "inf"], "eq": "inf"}
+    ]
+   }
+  ],
+  "rcp.approx.ftz.f32": [
+   {
+    "on": [["sm_100a", "12.8.93"], ["sm_100a", "12.9.83"], ["sm_100a", "13.0.88"], ["sm_100a", "13.3.27"], ["sm_100a", "13.3.33"], ["sm_100a", "13.4.92"]],
+    "fn": "rcp", "format": "f32", "monotone": "decreasing", "symmetry": "odd", "fingerprint": "a0defa11d4baa4b9",
+    "rules": [
+     {"x": "nan", "eq": "nan"},
+     {"x": ["0x0p+0", "0x1.fffffcp-127"], "eq": "inf"},
+     {"x": ["0x1p-126", "0x1p+126"], "faithful": true},
+     {"x": ["0x1p-126", "0x1p+126"], "rel": "0x1p-23", "max": "0x1.a628dcp-24"},
+     {"x": ["0x1.000002p+126", "inf"], "eq": "0x0p+0"}
+    ]
+   }
+  ],
+  "rcp.approx.f32": [
+   {
+    "on": [["sm_100a", "12.8.93"], ["sm_100a", "12.9.83"], ["sm_100a", "13.0.88"], ["sm_100a", "13.3.27"], ["sm_100a", "13.3.33"], ["sm_100a", "13.4.92"]],
+    "fn": "rcp", "format": "f32", "monotone": "decreasing", "symmetry": "odd", "fingerprint": "4dfea171d8a2de4e",
+    "rules": [
+     {"x": "nan", "eq": "nan"},
+     {"x": ["0x0p+0", "0x0p+0"], "eq": "inf"},
+     {"x": ["0x1p-149", "0x1.fffffep+127"], "faithful": true},
+     {"x": ["0x1p-126", "0x1p+126"], "rel": "0x1p-23", "max": "0x1.a628dcp-24"},
+     {"x": ["inf", "inf"], "eq": "0x0p+0"}
+    ]
+   }
+  ],
+  "rsqrt.approx.ftz.f32": [
+   {
+    "on": [["sm_100a", "12.8.93"], ["sm_100a", "12.9.83"], ["sm_100a", "13.0.88"], ["sm_100a", "13.3.27"], ["sm_100a", "13.3.33"], ["sm_100a", "13.4.92"]],
+    "fn": "rsqrt", "format": "f32", "monotone": "decreasing", "fingerprint": "110642140d6f05dd",
+    "rules": [
+     {"x": "nan", "eq": "nan"},
+     {"x": ["-inf", "-0x1p-126"], "eq": "nan"},
+     {"x": ["-0x1.fffffcp-127", "-0x0p+0"], "eq": "-inf"},
+     {"x": ["0x0p+0", "0x1.fffffcp-127"], "eq": "inf"},
+     {"x": ["0x1p-126", "0x1.fffffep+127"], "rel": "0x1p-22", "max": "0x1.0bb93ep-23"},
+     {"x": ["0x1p-126", "0x1.fffffep+127"], "steps": 2, "max": 2},
+     {"x": ["inf", "inf"], "eq": "0x0p+0"}
+    ]
+   }
+  ],
+  "rsqrt.approx.f32": [
+   {
+    "on": [["sm_100a", "12.8.93"], ["sm_100a", "12.9.83"], ["sm_100a", "13.0.88"], ["sm_100a", "13.3.27"], ["sm_100a", "13.3.33"], ["sm_100a", "13.4.92"]],
+    "fn": "rsqrt", "format": "f32", "monotone": "decreasing", "fingerprint": "c127815e06f1a6b7",
+    "rules": [
+     {"x": "nan", "eq": "nan"},
+     {"x": ["-inf", "-0x1p-149"], "eq": "nan"},
+     {"x": ["-0x0p+0", "-0x0p+0"], "eq": "-inf"},
+     {"x": ["0x0p+0", "0x0p+0"], "eq": "inf"},
+     {"x": ["0x1p-149", "0x1.fffffep+127"], "rel": "0x1p-22", "max": "0x1.0bb93ep-23"},
+     {"x": ["0x1p-149", "0x1.fffffep+127"], "steps": 2, "max": 2},
+     {"x": ["inf", "inf"], "eq": "0x0p+0"}
+    ]
+   }
+  ],
+  "sqrt.approx.ftz.f32": [
+   {
+    "on": [["sm_100a", "12.8.93"], ["sm_100a", "12.9.83"], ["sm_100a", "13.0.88"], ["sm_100a", "13.3.27"], ["sm_100a", "13.3.33"], ["sm_100a", "13.4.92"]],
+    "fn": "sqrt", "format": "f32", "fingerprint": "37acdf5db605a195",
+    "rules": [
+     {"x": "nan", "eq": "nan"},
+     {"x": ["-inf", "-0x1p-126"], "eq": "nan"},
+     {"x": ["-0x1.fffffcp-127", "-0x0p+0"], "eq": "-0x0p+0"},
+     {"x": ["0x0p+0", "0x1.fffffcp-127"], "eq": "0x0p+0"},
+     {"x": ["0x1p-126", "0x1.fffffep+127"], "faithful": true},
+     {"x": ["0x1p-126", "0x1.fffffep+127"], "rel": "0x1p-23", "max": "0x1.ad878cp-24"},
+     {"x": ["inf", "inf"], "eq": "inf"}
+    ]
+   }
+  ],
+  "sqrt.approx.f32": [
+   {
+    "on": [["sm_100a", "12.8.93"], ["sm_100a", "12.9.83"], ["sm_100a", "13.0.88"], ["sm_100a", "13.3.27"], ["sm_100a", "13.3.33"], ["sm_100a", "13.4.92"]],
+    "fn": "sqrt", "format": "f32", "fingerprint": "97ff643d6152e45f",
+    "rules": [
+     {"x": "nan", "eq": "nan"},
+     {"x": ["-inf", "-0x1p-149"], "eq": "nan"},
+     {"x": ["-0x0p+0", "-0x0p+0"], "eq": "-0x0p+0"},
+     {"x": ["0x0p+0", "0x0p+0"], "eq": "0x0p+0"},
+     {"x": ["0x1p-149", "0x1.fffffep+127"], "faithful": true},
+     {"x": ["0x1p-149", "0x1.fffffep+127"], "rel": "0x1p-23", "max": "0x1.ad878cp-24"},
+     {"x": ["inf", "inf"], "eq": "inf"}
+    ]
+   }
+  ],
+  "tanh.approx.f32": [
+   {
+    "on": [["sm_100a", "12.8.93"], ["sm_100a", "12.9.83"], ["sm_100a", "13.0.88"], ["sm_100a", "13.3.27"], ["sm_100a", "13.3.33"], ["sm_100a", "13.4.92"]],
+    "fn": "tanh", "format": "f32", "symmetry": "odd", "fingerprint": "725f51a93d524404",
+    "rules": [
+     {"x": "nan", "eq": "nan"},
+     {"x": ["0x0p+0", "0x1.fffffep-9"], "eq": "x"},
+     {"x": ["0x1p-149", "0x1.fffffep+2"], "rel": "0x1p-16", "max": "0x1.75548cp-17"},
+     {"x": ["0x0p+0", "inf"], "abs": "0x1p-16", "max": "0x1.0be7e4p-17"},
+     {"x": ["0x1p+3", "inf"], "eq": "0x1p+0"},
+     {"x": ["0x0p+0", "inf"], "range": ["0x0p+0", "0x1p+0"]}
+    ]
+   }
+  ],
+  "sin.approx.ftz.f32": [
+   {
+    "on": [["sm_100a", "12.8.93"], ["sm_100a", "12.9.83"], ["sm_100a", "13.0.88"], ["sm_100a", "13.3.27"], ["sm_100a", "13.3.33"], ["sm_100a", "13.4.92"]],
+    "fn": "sin", "format": "f32", "symmetry": "odd", "fingerprint": "ab62e62c592781e4",
+    "rules": [
+     {"x": "nan", "eq": "nan"},
+     {"x": ["0x0p+0", "0x1.fffffep-24"], "eq": "0x0p+0"},
+     {"x": ["0x0p+0", "0x1.921fb4p+2"], "abs": "0x1p-20", "max": "0x1.5d3814p-21"},
+     {"x": ["0x0p+0", "0x1.3a28c4p+8"], "abs": "0x1p-14", "max": "0x1.328416p-15"},
+     {"x": ["0x0p+0", "0x1p+12"], "abs": "0x1p-10", "max": "0x1.1f7f6p-11"},
+     {"x": ["0x0p+0", "0x1p+20"], "abs": "0x1p-2", "max": "0x1.1ec886p-3"},
+     {"x": ["0x0p+0", "0x1.fffffep+127"], "range": ["-0x1p+0", "0x1p+0"]},
+     {"x": ["0x1p+25", "0x1.fffffep+127"], "range": ["-0x0p+0", "0x0p+0"]},
+     {"x": ["inf", "inf"], "eq": "nan"}
+    ]
+   }
+  ],
+  "cos.approx.ftz.f32": [
+   {
+    "on": [["sm_100a", "12.8.93"], ["sm_100a", "12.9.83"], ["sm_100a", "13.0.88"], ["sm_100a", "13.3.27"], ["sm_100a", "13.3.33"], ["sm_100a", "13.4.92"]],
+    "fn": "cos", "format": "f32", "symmetry": "even", "fingerprint": "b1fb94bdee4698ff",
+    "rules": [
+     {"x": "nan", "eq": "nan"},
+     {"x": ["0x0p+0", "0x1.fffffep-21"], "eq": "0x1p+0"},
+     {"x": ["0x0p+0", "0x1.921fb4p+2"], "abs": "0x1p-20", "max": "0x1.7ce312p-21"},
+     {"x": ["0x0p+0", "0x1.3a28c4p+8"], "abs": "0x1p-14", "max": "0x1.32fcd2p-15"},
+     {"x": ["0x0p+0", "0x1p+12"], "abs": "0x1p-10", "max": "0x1.1f7caep-11"},
+     {"x": ["0x0p+0", "0x1p+20"], "abs": "0x1p-2", "max": "0x1.1ed06cp-3"},
+     {"x": ["0x0p+0", "0x1.fffffep+127"], "range": ["-0x1p+0", "0x1p+0"]},
+     {"x": ["0x1p+26", "0x1.fffffep+127"], "eq": "0x1p+0"},
+     {"x": ["inf", "inf"], "eq": "nan"}
+    ]
+   }
+  ],
+  "ex2.approx.f16": [
+   {
+    "on": [["sm_100a", "12.8.93"], ["sm_100a", "12.9.83"], ["sm_100a", "13.0.88"], ["sm_100a", "13.3.27"], ["sm_100a", "13.3.33"], ["sm_100a", "13.4.92"]],
+    "fn": "exp2", "format": "f16", "monotone": "increasing", "fingerprint": "0b1bab5ab5e9f0b6",
+    "rules": [
+     {"x": "nan", "eq": "nan"},
+     {"x": ["-inf", "inf"], "faithful": true},
+     {"x": ["-0x1.cp+3", "0x1.ffcp+3"], "rel": "0x1p-10", "max": "0x1.ff4b0cp-11"},
+     {"x": ["0x1p+4", "inf"], "eq": "inf"}
+    ]
+   }
+  ],
+  "ex2.approx.ftz.bf16": [
+   {
+    "on": [["sm_100a", "12.8.93"], ["sm_100a", "12.9.83"], ["sm_100a", "13.0.88"], ["sm_100a", "13.3.27"], ["sm_100a", "13.3.33"], ["sm_100a", "13.4.92"]],
+    "fn": "exp2", "format": "bf16", "monotone": "increasing", "fingerprint": "b70d00fc43d804d6",
+    "rules": [
+     {"x": "nan", "eq": "nan"},
+     {"x": ["-inf", "-0x1.fap+6"], "eq": "0x0p+0"},
+     {"x": ["-0x1.f8p+6", "inf"], "faithful": true},
+     {"x": ["-0x1.f8p+6", "0x1.fep+6"], "rel": "0x1p-7", "max": "0x1.f96cbap-8"},
+     {"x": ["0x1p+7", "inf"], "eq": "inf"}
+    ]
+   }
+  ],
+  "tanh.approx.f16": [
+   {
+    "on": [["sm_100a", "12.8.93"], ["sm_100a", "12.9.83"], ["sm_100a", "13.0.88"], ["sm_100a", "13.3.27"], ["sm_100a", "13.3.33"], ["sm_100a", "13.4.92"]],
+    "fn": "tanh", "format": "f16", "monotone": "increasing", "symmetry": "odd", "fingerprint": "52bd79238ac307ca",
+    "rules": [
+     {"x": "nan", "eq": "nan"},
+     {"x": ["0x0p+0", "0x1.ffcp-9"], "eq": "x"},
+     {"x": ["0x0p+0", "inf"], "steps": 1, "max": 1},
+     {"x": ["0x0p+0", "inf"], "abs": "0x1p-10", "max": "0x1.02444ap-11"},
+     {"x": ["0x1p+3", "inf"], "eq": "0x1p+0"}
+    ]
+   }
+  ],
+  "tanh.approx.bf16": [
+   {
+    "on": [["sm_100a", "12.8.93"], ["sm_100a", "12.9.83"], ["sm_100a", "13.0.88"], ["sm_100a", "13.3.27"], ["sm_100a", "13.3.33"], ["sm_100a", "13.4.92"]],
+    "fn": "tanh", "format": "bf16", "monotone": "increasing", "symmetry": "odd", "fingerprint": "d7cc5224b1ee4e49",
+    "rules": [
+     {"x": "nan", "eq": "nan"},
+     {"x": ["0x0p+0", "0x1.fep-9"], "eq": "x"},
+     {"x": ["0x0p+0", "inf"], "steps": 1, "max": 1},
+     {"x": ["0x0p+0", "inf"], "abs": "0x1p-7", "max": "0x1.000448p-8"},
+     {"x": ["0x1p+3", "inf"], "eq": "0x1p+0"}
+    ]
+   }
+  ],
+  "ex2.approx.f16x2": [
+   {
+    "on": [["sm_100a", "12.8.93"], ["sm_100a", "12.9.83"], ["sm_100a", "13.0.88"], ["sm_100a", "13.3.27"], ["sm_100a", "13.3.33"], ["sm_100a", "13.4.92"]],
+    "same_as": "ex2.approx.f16"
+   }
+  ],
+  "ex2.approx.ftz.bf16x2": [
+   {
+    "on": [["sm_100a", "12.8.93"], ["sm_100a", "12.9.83"], ["sm_100a", "13.0.88"], ["sm_100a", "13.3.27"], ["sm_100a", "13.3.33"], ["sm_100a", "13.4.92"]],
+    "same_as": "ex2.approx.ftz.bf16"
+   }
+  ],
+  "tanh.approx.f16x2": [
+   {
+    "on": [["sm_100a", "12.8.93"], ["sm_100a", "12.9.83"], ["sm_100a", "13.0.88"], ["sm_100a", "13.3.27"], ["sm_100a", "13.3.33"], ["sm_100a", "13.4.92"]],
+    "same_as": "tanh.approx.f16"
+   }
+  ],
+  "tanh.approx.bf16x2": [
+   {
+    "on": [["sm_100a", "12.8.93"], ["sm_100a", "12.9.83"], ["sm_100a", "13.0.88"], ["sm_100a", "13.3.27"], ["sm_100a", "13.3.33"], ["sm_100a", "13.4.92"]],
+    "same_as": "tanh.approx.bf16"
+   }
+  ]
+ }
+}

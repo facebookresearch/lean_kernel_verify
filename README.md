@@ -167,8 +167,9 @@ The host adapters' tests need the kernel's stack: `tests/ttgir/test_ptx_capture.
 (Triton with TLX) and `tests/cute/test_ptx_capture.py` (CuTe DSL) check the PTX and the
 launch records they capture, and the probe tests of `tests/e2e/test_e2e.py EndToEnd` run
 `lkv.py run` (its `test_lean_fixtures` runs `lkv.py check` and needs only Lean). On a
-Blackwell GPU, `tests/ptx/test_gpu_*.py` check the TMA issuing rules, packed sub-byte TMA
-and the TMA descriptor decoder against the hardware, and `tests/ttgir/test_gpu_parity.py`
+Blackwell GPU, `tests/ptx/test_gpu_*.py` check the TMA issuing rules, packed sub-byte TMA,
+the TMA descriptor decoder and the numeric contracts of the approximate instructions
+against the hardware, and `tests/ttgir/test_gpu_parity.py`
 and `tests/cute/test_gpu_parity.py` that the CPU-only run compiles what a real launch
 compiles. The other tests in `tests/ttgir/` and `tests/cute/` mostly cover the legacy IR
 translators.
@@ -196,6 +197,7 @@ tests/         lean/ (Lean layer), ptx/ (PTX translator), ttgir/ and cute/ (host
 | [references/design.md](references/design.md)                                                                  | the architecture and the trust base                                  |
 | [references/specs.md](references/specs.md)                                                                    | each spec's definition, notes and verdicts, `report.json`, limits    |
 | [references/frontend_ptx.md](references/frontend_ptx.md), [ir_ops_ptx.md](references/ir_ops_ptx.md)           | Layer 1: how the PTX becomes KIR, refusals; the PTX op table         |
+| [references/numerics_contracts.md](references/numerics_contracts.md)                                          | the measured numeric contracts of the approximate PTX instructions   |
 | [references/kir.md](references/kir.md)                                                                        | KIR, the JSON contract between the layers                            |
 | [references/frontend_ttgir.md](references/frontend_ttgir.md), [frontend_cute.md](references/frontend_cute.md) | the host adapters (TLX/Triton, CuTe DSL): case formats, host patches |
 | [references/cases.md](references/cases.md)                                                                    | writing a case file                                                  |

@@ -450,6 +450,10 @@ staging), `trap` (the run is evaluated as if it were not reached: an unguarded t
 its block, which goes on at the other side of the conditional branch that reached it,
 `frontend_ptx.md`, "Control flow"), `call vprintf` and calls of libdevice (`__nv_*`).
 
+The approximate instructions among the dropped floating-point ones (`ex2`, `lg2`, `rcp`,
+`rsqrt`, `sqrt`, `tanh`, `sin`, `cos` with `.approx`) have numeric contracts measured on
+the hardware per compiler and target, for a numerics layer: `numerics_contracts.md`.
+
 `lkv.outcome` is synthetic, not PTX: the outcome of a protocol region the frontend cut out
 of the kernel (policy protocols, `frontend_ptx.md`, "Protocol regions"), a read of its
 outcome table `__proto<k>`.
