@@ -12,7 +12,11 @@ First public release.
   the reals among them. It decides that online softmax, with or without FlashAttention 4's lazy
   rescale, attention, log-sum-exp and a backward identity equal their naive references, and
   catches a missing rescale, a scale applied twice, a padded key, a dropped block and `log₂` for
-  `ln` (`tests/lean/val_real.lean`). Not used by a spec yet.
+  `ln` (`tests/lean/val_real.lean`). Not used by a spec yet. `notEqual` is reported only for
+  differences inside the fragment the normal form is complete for (else `unknown`, with why);
+  `exp (k · log q)` for negative `k`, `log` of products of positive nodes, `log (exp e)` with
+  exponentials in `e` and inverses of monomials are normalized, so FlashAttention backward's `P`
+  from the log-sum-exp and the split-KV combine come out `equal`.
 - PTX translation of Triton's direct warp-specialize dispatch as upstream Triton emits it
   for any single warp_specialize that dominates the return (#12664), not only for
   `tlx.async_tasks(exclusive=True)`: the default and the workers meet at a join barrier

@@ -9,12 +9,14 @@ LICENSE file in the root directory of this source tree.
 The real-arithmetic normal form of lean/KV/Val (spec E1's equivalence checker) on the rewrites
 of attention kernels (tests/lean/run_all.sh, step 8): naive softmax against online softmax with
 2, 3 and 8 blocks, the lazy rescale of FlashAttention 4 (a data-dependent branch that skips the
-rescale), attention with dot-product scores, `exp2` and the scale `σ · log₂ e`, log-sum-exp and
-a backward identity come out `equal`; a missing rescale on one branch, a scale applied twice, a
-padded key in the denominator, a dropped block and `log₂` for `ln` in the log-sum-exp come out
-`notEqual`. Unit checks of each rule on small expressions, two of them turned into theorems by
-`checkEq_sound` and `native_decide`, and a size check (512 keys, 64 dimensions) with timings.
-Lean stops with an error at the first `#guard` that fails.
+rescale), attention with dot-product scores, `exp2` and the scale `σ · log₂ e`, log-sum-exp, a
+backward identity, the backward's `P` recomputed from the log-sum-exp (natural and log2 units) and
+the split-KV combine come out `equal`; a scale applied twice, a padded key in the denominator, a
+dropped block and `log₂` for `ln` in the log-sum-exp come out `notEqual`, and a missing rescale on
+the lazy branch `unknown` (its difference keeps the branch and the row max, outside the complete
+fragment). Unit checks of each rule and of the fragment's verdicts on small expressions, two of
+them turned into theorems by `checkEq_sound` and `native_decide`, and a size check (512 keys, 64
+dimensions) with timings. Lean stops with an error at the first `#guard` that fails.
 -/
 import KV.Val.Sound
 
@@ -39,6 +41,12 @@ def verdicts (m : B (Array (Nat × Nat))) : Array Verdict :=
 
 def allEqual (m : B (Array (Nat × Nat))) : Bool := (verdicts m).all (· == .equal)
 def allNotEqual (m : B (Array (Nat × Nat))) : Bool := (verdicts m).all (· == .notEqual)
+/-- `unknown` with a reason that starts with `why`. -/
+def isUnknown (why : String) : Verdict → Bool
+  | .unknown w => w.startsWith why
+  | _ => false
+def allUnknown (why : String) (m : B (Array (Nat × Nat))) : Bool := (verdicts m).all (isUnknown why)
+def outside : String := "outside the complete fragment: "
 
 /-! ## Softmax pieces -/
 
@@ -134,7 +142,9 @@ def scalarRow (n bs : Nat) (lazy : Bool) (bug : Bug := .ok) : B (Array (Nat × N
 #guard allEqual (scalarRow 12 4 true)
 #guard allEqual (scalarRow 16 2 true)
 -- the bugs
-#guard allNotEqual (scalarRow 12 4 true .missingRescale)
+-- the difference keeps the lazy branch and the row max, outside the complete fragment: `unknown`
+-- (never `notEqual` for a difference that may be a completeness gap)
+#guard allUnknown (outside ++ "a branch") (scalarRow 12 4 true .missingRescale)
 #guard allNotEqual (scalarRow 12 4 false .scaleTwice)
 #guard allNotEqual (scalarRow 12 4 true .paddedKey)
 #guard allNotEqual (scalarRow 12 4 false .droppedBlock)
@@ -166,7 +176,7 @@ def figure4 (bug : Bool) : B (Array (Nat × Nat)) := do
   return #[(spec, ← div a2 l2)]
 
 #guard allEqual (figure4 false)
-#guard allNotEqual (figure4 true)
+#guard allUnknown (outside ++ "a branch") (figure4 true)
 -- the symbolic difference of the bug (`explain`, no theorem): terms in exponents of the two guard atoms
 #guard let (g, pairs) := build (figure4 true); (explain g pairs[0]!.1 pairs[0]!.2).length > 0
 
@@ -225,6 +235,63 @@ def backward (rows n d : Nat) : B (Array (Nat × Nat)) := do
 
 #guard allEqual (backward 2 8 4)
 
+/-- FlashAttention backward's `P` recomputed from the forward's log-sum-exp, against the softmax:
+`exp (σ s - lse)` with `lse = σ m + log l` (natural units), or `exp2 (σ' s - lse₂)` with
+`lse₂ = σ' m + log₂ l` (log2 units); `m`, `l` from the online forward (lazy rescale). -/
+def bwdP (rows n d bs : Nat) (log2Units : Bool) : B (Array (Nat × Nat)) := do
+  let q ← (List.range rows).mapM fun i => (List.range d).mapM fun k => atom (1000 + i * d + k)
+  let K ← (List.range n).mapM fun j => (List.range d).mapM fun k => atom (2000 + j * d + k)
+  let V ← (List.range n).mapM fun j => (List.range d).mapM fun k => atom (3000 + j * d + k)
+  let sigma ← pos 0
+  let mut out := #[]
+  for i in [0:rows] do
+    let s ← K.mapM fun kr => do sum (← (q[i]!.zip kr).mapM fun (a, b) => mul a b)
+    let (_, m, l) ← onlineRow s V d bs true .ok (100 * i)
+    let e ← s.mapM fun x => do exp (← mul sigma x)
+    let den ← sum e
+    for j in [0:n] do
+      let ref ← div e[j]! den
+      let p ← if log2Units then do
+          let sp ← scaleLog2
+          let lse2 ← add (← mul m sp) (← div (← log l) (← log (← const 2)))
+          gexp2 (← sub (← mul s[j]! sp) lse2)
+        else do
+          let lse ← add (← mul sigma m) (← log l)
+          exp (← sub (← mul sigma s[j]!) lse)
+      out := out.push (ref, p)
+  return out
+
+#guard allEqual (bwdP 2 8 4 4 false)
+#guard allEqual (bwdP 2 8 4 4 true)
+
+/-- Split-KV (flash-decoding) combine: the keys in two halves, each half's online softmax gives
+`O_h` and `lse_h = σ m_h + log l_h`; `lse = log (exp lse₁ + exp lse₂)`,
+`O = O₁ exp (lse₁ - lse) + O₂ exp (lse₂ - lse)`, against attention over all the keys. -/
+def splitKV (n d bs : Nat) : B (Array (Nat × Nat)) := do
+  let q ← (List.range d).mapM fun k => atom (1000 + k)
+  let K ← (List.range n).mapM fun j => (List.range d).mapM fun k => atom (2000 + j * d + k)
+  let V ← (List.range n).mapM fun j => (List.range d).mapM fun k => atom (3000 + j * d + k)
+  let sigma ← pos 0
+  let s ← K.mapM fun kr => do sum (← (q.zip kr).mapM fun (a, b) => mul a b)
+  let half (lo hi c0 : Nat) : B (Array Nat × Nat) := do
+    let ks := (List.range n).filter fun j => lo ≤ j && j < hi
+    let (pairs, m, l) ← onlineRow (ks.map fun j => s[j]!) (ks.map fun j => V[j]!) d bs true .ok c0
+    return (pairs.map (·.2), ← add (← mul sigma m) (← log l))
+  let (o1, lse1) ← half 0 (n / 2) 0
+  let (o2, lse2) ← half (n / 2) n 50
+  let lse ← log (← add (← exp lse1) (← exp lse2))
+  let w1 ← exp (← sub lse1 lse)
+  let w2 ← exp (← sub lse2 lse)
+  let e ← s.mapM fun x => do exp (← mul sigma x)
+  let den ← sum e
+  let mut out := #[]
+  for k in [0:d] do
+    let ref ← div (← sum (← (e.zip V).mapM fun (ej, vr) => mul ej vr[k]!)) den
+    out := out.push (ref, ← add (← mul o1[k]! w1) (← mul o2[k]! w2))
+  return out
+
+#guard allEqual (splitKV 8 4 2)
+
 end Graphs
 
 /-! ## Rules on small expressions -/
@@ -279,22 +346,54 @@ def eqCases : List (RExpr × RExpr) := [
   (ite 0 (mul (exp x) y) (mul (exp z) y), mul (exp (ite 0 x z)) y),
   (mul (ite 0 (exp x) (exp z)) (exp (neg z)), exp (ite 0 (sub x z) (c 0))),
   (add (ite 0 x y) z, ite 0 (add x z) (add y z)),
-  (mul (ite 0 (exp x) (c 0)) y, ite 0 (mul (exp x) y) (c 0))]
+  (mul (ite 0 (exp x) (c 0)) y, ite 0 (mul (exp x) y) (c 0)),
+  -- exp undoes log for integer multiples, also negative ones
+  (exp (neg (log (add (exp x) (c 1)))), inv (add (exp x) (c 1))),
+  (exp (mul (c (-2)) (log (add (exp x) (c 1)))), inv (pow2 (add (exp x) (c 1)))),
+  (exp (mul (c 9) (log (add (exp x) (c 1)))),
+    (List.range 8).foldl (fun acc _ => mul acc (add (exp x) (c 1))) (add (exp x) (c 1))),
+  (exp (sub x (log (add (exp x) (add (exp y) (exp z))))), div (exp x) (add (exp x) (add (exp y) (exp z)))),
+  -- log of products of positive factors, log of an exponential in an exponent
+  (log (mul (add (exp x) (exp y)) (add (exp z) (c 1))), add (log (add (exp x) (exp y))) (log (add (exp z) (c 1)))),
+  (log (exp (exp x)), exp x),
+  (log (exp (mul x (exp y))), mul x (exp y)),
+  -- inverses of monomials atom by atom (`0⁻¹ = 0`)
+  (inv (mul y z), mul (inv y) (inv z)),
+  (inv (mul (c 3) (mul (pow2 x) (exp y))), div (exp (neg y)) (mul (c 3) (pow2 x))),
+  (inv (inv (mul x y)), mul x y)]
 
 open RExpr E in
+/-- Different functions, inside the complete fragment: `notEqual`. -/
 def neCases : List (RExpr × RExpr) := [
   (x, y),
-  (max x y, x),
-  (log (add x y), add (log x) (log y)),
-  (mul x (inv x), c 1),
   (exp2 x, exp x),
   (log (exp2 x), x),
-  (ite 0 x y, ite 1 x y),
-  (ite 0 x y, ite 0 y x),
-  (div x (add (exp y) (exp z)), div x (add (exp y) (exp x)))]
+  (div x (add (exp y) (exp z)), div x (add (exp y) (exp x))),
+  (exp (add x (c 1)), mul (c 3) (exp x)),
+  (log (add (exp x) (exp y)), mul (c 2) (log (add (exp x) (exp y)))),
+  (mul p (exp (mul p x)), mul q (exp (mul p x)))]
+
+open RExpr E in
+/-- Outside the complete fragment: `unknown`, with the reason, whether the functions differ (the
+first four) or not (the rest: completeness gaps). -/
+def unknownCases : List (RExpr × RExpr × String) := [
+  (max x y, x, "a max"),
+  (log (add x y), add (log x) (log y), "the log of a polynomial not known positive"),
+  (mul x (inv x), c 1, "the inverse of a polynomial not known positive"),
+  (ite 0 x y, ite 1 x y, "a branch"),
+  -- sqrt v written as v · rsqrt v, rsqrt v = exp (-½ log v)
+  (mul (add (pow2 x) (c 1)) (exp (mul (const (-1/2)) (log (add (pow2 x) (c 1))))),
+    exp (mul (const (1/2)) (log (add (pow2 x) (c 1)))), "a log inside an exponent"),
+  (add (max x y) (min x y), add x y, "a m"),
+  (log (add (exp x) (exp y)), add x (log (add (exp x) (c 2))), "logs of two positive polynomials"),
+  -- FA4's correction: O rescaled only if the warp vote (boolean atom 1) says a row needs it, the
+  -- row's scale `ite (c₀, 1, α)` (relations between boolean atoms are a known gap)
+  (ite 1 (mul (mul z y) (ite 0 (c 1) (exp (sub x (max x z))))) (mul z y),
+    mul (mul z y) (ite 0 (c 1) (exp (sub x (max x z)))), "a branch")]
 
 #guard eqCases.all fun (a, b) => a.checkEq b == .equal
 #guard neCases.all fun (a, b) => a.checkEq b == .notEqual
+#guard unknownCases.all fun (a, b, why) => isUnknown (outside ++ why) (a.checkEq b)
 -- cross-multiplication over its budget: unknown, never notEqual
 open RExpr E in
 #guard (mul (div (add (exp x) (c 1)) (add (exp y) (c 1))) (add (exp y) (c 1))).checkEq (add (exp x) (c 1)) 1 ==

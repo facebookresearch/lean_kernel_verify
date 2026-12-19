@@ -31,21 +31,28 @@ they, like `E(P)`, may have negative powers. An atom is an entry of the atom tab
 The rules (each proved in Sound.lean):
 
 * `+`, `-`, `*`: polynomial arithmetic.
-* `p⁻¹`: of a term of positive atoms, termwise. Else `p = c · u · p̂` (`Poly.unitNorm`: `c` the
-  leading coefficient, `u` the leading monomial's positive atoms and exponential factor, so `p̂`
-  is the same for `p` and `μ · p` for any such unit `μ`) and `p⁻¹ = c⁻¹ · u⁻¹ · [p̂⁻¹]`, the atom
-  `invPos p̂` if `p̂` is positive by `Poly.posB` (positive coefficients, every factor positive or an
-  even power, one term of positive factors), else `inv p̂`; `[q⁻¹]⁻¹ = q`. A quotient `N / D` is
-  `N · c⁻¹ u⁻¹ · [D̂⁻¹]`: denominators that differ by a unit, as a softmax denominator does after
-  a rescale by `exp (m_old - m_new)`, give the same atom, and the unit cancels against the
-  numerator's (the monomial quotient test).
-* `exp p`: `E(p)`, except that terms `k · log q` (`q` positive, `k ∈ 1..8`), `k · log x` (`x` a
-  positive atom) and `k · log n` (`k` an integer) leave the exponent as factors `q ^ k`, `x ^ k`,
-  `n ^ k`. `exp2 x = exp (x · log 2)`, and `log₂ e · log 2 = 1` is `[log 2]⁻¹ · [log 2]`.
+* `p⁻¹`: of a single term, atom by atom (`(a · b)⁻¹ = a⁻¹ · b⁻¹` holds with `0⁻¹ = 0`): a positive
+  atom gets a negative power, the atom of `q⁻¹` gives `q` back, another atom `x` becomes the atom of
+  `x⁻¹`. Else `p = c · u · p̂` (`Poly.unitNorm`: `c` the leading coefficient, `u` the leading
+  monomial's positive atoms and exponential factor, so `p̂` is the same for `p` and `μ · p` for any
+  such unit `μ`) and `p⁻¹ = c⁻¹ · u⁻¹ · [p̂⁻¹]`, the atom `invPos p̂` if `p̂` is positive by
+  `Poly.posB` (positive coefficients, every factor positive or an even power, one term of positive
+  factors), else `inv p̂`; `[q⁻¹]⁻¹ = q`. A quotient `N / D` is `N · c⁻¹ u⁻¹ · [D̂⁻¹]`:
+  denominators that differ by a unit, as a softmax denominator does after a rescale by
+  `exp (m_old - m_new)`, give the same atom, and the unit cancels against the numerator's (the
+  monomial quotient test).
+* `exp p`: `E(p)`, except that terms `k · log q` (`q` positive, `k` an integer, `0 < |k| ≤ 64`;
+  `q ^ k` within `powTerms` terms, and for `k < 0` the atom of `q⁻¹` to the power `-k`, the same
+  atom `1 / q` gives), `k · log x` (`x` a positive atom) and `k · log n` (`k` an integer) leave the
+  exponent as factors `q ^ k`, `x ^ k`, `n ^ k`: so `exp (s - lse) = exp s / l` for
+  `lse = log l`. `exp2 x = exp (x · log 2)`, and `log₂ e · log 2 = 1` is `[log 2]⁻¹ · [log 2]`.
 * `log p`: for `p = c · u · p̂` with `c > 0` and `p̂` positive (or `1`),
   `log c + Σ k · log x + P_u + [log p̂]` (`log c` over the prime factors of its numerator and
-  denominator, by trial division up to 1000; `log (exp e) = e`; `log x⁻¹ = -log x`): the
-  `log (μ X) = log μ + log X` of a log-sum-exp. Else the atom `log p`.
+  denominator, by trial division up to 1000; `log (exp e) = e`, an exponential inside `e` turned
+  back into one (`log (exp (exp x)) = exp x`); `log x⁻¹ = -log x`): the `log (μ X) = log μ + log X`
+  of a log-sum-exp. A `log` node whose operand is a product node of two positive operands is
+  `log` of one plus `log` of the other, down to 8 levels (`log (A · B) = log A + log B` without
+  factoring polynomials). Else the atom `log p`.
 * `max`, `min`: an atom of the arguments flattened (up to `maxFlat`), sorted, without duplicates.
 * `if c then a else b`: `a` if `a = b`. Else the common terms go outside; if what is left of the
   arms is `k · u · h` and `k · u' · h` (one polynomial `h`, units `u = π · E(e)` and `u' = π · E(e')`
@@ -60,27 +67,46 @@ The rules (each proved in Sound.lean):
 
 `equal`: the normal forms are equal, or their difference is `0` once multiplied by the
 denominators `D` of its `invPos` atoms (cross-multiplication, `clearDenoms`, within `budget`
-terms). `notEqual`: they differ. `unknown`: the cross-multiplication went over its budget (or the
-atom table is not valid, `tableOk`, which the normalizer never produces). Only `equal` is a theorem.
+terms). Only `equal` is a theorem. Otherwise the difference `d` left after the cross-multiplication
+is a nonzero polynomial, and the verdict is `notEqual` only if `d` is inside the complete fragment
+below (`fragmentWhy?`), where a nonzero normal form is a nonzero function; else `unknown`, with why
+(`outside the complete fragment: a max`, `... a branch on boolean atom 3`, ...). `unknown` also when
+the cross-multiplication goes over its budget, or the atom table is not valid (`tableOk`, which the
+normalizer never produces). So `notEqual` never stands for a completeness gap; a caller that reports
+a difference should still confirm it with a concrete input.
 
 ## What is complete
 
-Equal functions over the reals get equal normal forms (so `notEqual` is a real difference) for:
-polynomials and exponential polynomials (sums of rational multiples of monomials times `exp` of
-such sums, nested) in the real and positive atoms; their quotients by positive denominators
-(`Poly.posB`, e.g. sums of exponentials with positive coefficients), by the unit normalization and
-the cross-multiplication; `log` of `unit · X` with `X` positive and `log` of positive rationals;
-`exp2`, `log₂` and `log₂ e` through `log 2`. `max`, `min` and `guard` atoms count as independent
-variables, keyed by their normalized arguments: expressions in which they cancel, as the row max
-of a softmax and the lazy-rescale branch do, are decided like the classes above.
+The fragment (`fragmentWhy?`) where a nonzero difference `d` is a nonzero function over the reals:
 
-Only sound (nothing is wrongly `equal`, but equal functions may come out `notEqual`): identities
-of `max` and `min` beyond commutativity, associativity (up to `maxFlat` arguments) and
-idempotence, such as `max (a + c, b + c) = max (a, b) + c`; `log` of a sum of unknown sign;
-inverses of polynomials not positive by `Poly.posB` (`x · x⁻¹` stays, since `x` may be `0`);
-`ite`s of the same condition in one product or sum (`ite (c, a, b) · ite (c, d, e)`); relations
-between boolean atoms (each is free; a negated condition is an `ite` with swapped arms); `ite`
-arms with a common factor that is a sum; positivity beyond `Poly.posB`.
+* the atoms of `d` are inputs (real atoms, and positive atoms with integer powers), constant logs
+  `log n`, and logs at the top level only: of positive inputs (any number of them) and of at most
+  one positive polynomial `q` (more than one term after unit normalization), whose own atoms are
+  inputs and constant logs;
+* every exponent (in `d` and in `q`) is a polynomial in the inputs whose coefficients may contain
+  the constant log, with a rational constant term: no term made of constant logs only, no other
+  atom;
+* at most one constant log occurs (logs of two primes could be algebraically dependent as far as
+  anyone has proved);
+* the constant coefficients decide: grouping the terms of `d` by their part that depends on the
+  inputs, some group has one term, or its terms differ only in the power of the constant log
+  (`log n` is transcendental), or only in the exponent's rational constant
+  (Lindemann–Weierstrass).
+
+Why: monomials times exponentials of distinct polynomials without constant term are linearly
+independent functions, and `log q` for a positive exponential polynomial `q` that is not a monomial,
+like the log of a positive input, is algebraically independent over them (Ax's theorem, the
+functional Schanuel conjecture); so `d` is zero only if each group's constant coefficient is.
+
+So `notEqual` is reported for polynomials and exponential polynomials in the inputs, quotients by
+positive denominators (cross-multiplied away), one log-sum-exp, `exp2`, `log₂` and `log₂ e`.
+Outside it (`unknown`), even when the normal forms tell the functions apart only by a completeness
+gap: `max`, `min` and branch (`guard`) atoms that do not cancel (identities such as
+`max (a + c, b + c) = max (a, b) + c`, `max + min = a + b`, relations between boolean atoms such as
+a warp vote that implies a row's condition); inverses of polynomials not known positive (`x · x⁻¹`
+differs from `1` at `0`, but `(q · r)⁻¹` and `q⁻¹ · r⁻¹` are equal); `log` of a polynomial not known
+positive; logs of two positive polynomials (`log (q · r)` expanded is not `log q + log r`); logs
+inside exponents (`v · exp (-½ log v)` is `exp (½ log v)`); exponentials inside exponents.
 
 ## Cost
 
@@ -204,32 +230,68 @@ def toExpo (s : St) : Poly → PPoly × St
 def natPowRat (b : Nat) (k : Int) : Rat :=
   if 0 ≤ k then (b : Rat) ^ k.toNat else ((b : Rat) ^ k.natAbs)⁻¹
 
-/-- `exp (c · atom)` as a polynomial when the atom is a `log` that `exp` undoes: `log p` of a
-positive `p` with `c ∈ {1, ..., 8}`, `log` of a positive atom with an integer `c`, or `log n`
+/-- The largest `|k|` for which `exp (k · log q)` is turned into `q ^ k`. -/
+def maxLogPow : Nat := 64
+
+/-- The most terms `q ^ k` of a `q` of several terms may need (`q.length ^ k`) for
+`exp (k · log q)` to be expanded. -/
+def powTerms : Nat := 65536
+
+/-- `exp (c · atom)` as a polynomial when the atom is a `log` that `exp` undoes: `log q` of a
+positive `q` with an integer `c`, `0 < |c| ≤ maxLogPow` (`q ^ c`, within `powTerms`; for `c < 0`
+the atom of `q⁻¹` to the power `-c`), `log` of a positive atom with an integer `c`, or `log n`
 with an integer `c`, `|c| ≤ 64`. -/
-def logFactor (s : St) (t : Mono × Rat) : Option Poly :=
+def logFactor (s : St) (t : Mono × Rat) : Option (Poly × St) :=
   match Poly.asAtom? [(t.1, 1)] with
   | none => none
   | some id =>
     match s.keyOf id with
     | some (.logPos p) =>
-      if t.2.den = 1 ∧ 0 < t.2.num ∧ t.2.num ≤ 8 ∧ Poly.posB p then some (Poly.pow p t.2.num.toNat)
+      if t.2.den = 1 ∧ Poly.posB p ∧ t.2.num.natAbs ≤ maxLogPow then
+        if 0 < t.2.num then
+          if p.length = 1 ∨ p.length ^ t.2.num.toNat ≤ powTerms then some (Poly.pow p t.2.num.toNat, s)
+          else none
+        else if t.2.num < 0 then
+          let a := s.intern (.invPos p)
+          some ([(⟨[(a.1, (t.2.num.natAbs : Int))], []⟩, 1)], a.2)
+        else none
       else none
     | some (.logOf y) =>
-      if t.2.den = 1 ∧ y % 2 = 1 then some [(⟨[(y, t.2.num)], []⟩, 1)] else none
+      if t.2.den = 1 ∧ y % 2 = 1 then some ([(⟨[(y, t.2.num)], []⟩, 1)], s) else none
     | some (.logNat n) =>
-      if t.2.den = 1 ∧ t.2.num.natAbs ≤ 64 then some (Poly.const (natPowRat (n + 2) t.2.num)) else none
+      if t.2.den = 1 ∧ t.2.num.natAbs ≤ 64 then some (Poly.const (natPowRat (n + 2) t.2.num), s) else none
     | _ => none
+
+/-- `exp` of the sum of the terms: the factors `exp` undoes (`logFactor`) multiplied out, and the
+terms left for the exponent. -/
+def expTerms (s : St) : List (Mono × Rat) → Poly × Poly × St
+  | [] => (Poly.one, [], s)
+  | t :: ts =>
+    let r := expTerms s ts
+    match logFactor r.2.2 t with
+    | some f => (Poly.mul f.1 r.1, r.2.1, f.2)
+    | none => (r.1, t :: r.2.1, r.2.2)
 
 /-- `exp p`. -/
 def normExp (s : St) (p : Poly) : Poly × St :=
-  let logs := p.filter fun t => (logFactor s t).isSome
-  let rest := p.filter fun t => !(logFactor s t).isSome
-  let fac := logs.foldr (fun t acc => match logFactor s t with
-    | some f => Poly.mul f acc
-    | none => acc) Poly.one
-  let r := toExpo s rest
-  (Poly.mul fac [(⟨[], normT cmpPM r.1⟩, 1)], r.2)
+  let r := expTerms s p
+  let e := toExpo r.2.2 r.2.1
+  (Poly.mul r.1 [(⟨[], normT cmpPM e.1⟩, 1)], e.2)
+
+/-- Atom powers split into the other atoms and the exponent their `expo` atoms stand for
+(`(exp e) ^ n = exp (n · e)`). -/
+def splitExpo (s : St) : PMono → PMono × PPoly
+  | [] => ([], [])
+  | (id, n) :: m =>
+    let r := splitExpo s m
+    match s.keyOf id with
+    | some (.expo e) => if id % 2 = 1 then (r.1, PPoly.add (scaleT (n : Rat) e) r.2) else ((id, n) :: r.1, r.2)
+    | _ => ((id, n) :: r.1, r.2)
+
+/-- An exponent as a polynomial, with its `expo` atoms turned back into exponential factors (so
+`log (exp (exp x)) = exp x`). -/
+def Poly.ofPPolyS (s : St) (p : PPoly) : Poly :=
+  normT cmpMono (p.map fun t => let r := splitExpo s t.1; ((⟨r.1, r.2⟩ : Mono), t.2))
 
 /-! ## Inverses -/
 
@@ -242,12 +304,33 @@ def invInner (s : St) (q : Poly) : Option Poly :=
     | _ => none
   | none => none
 
+/-- `(x ^ k)⁻¹` for the atom `x` of id `id`: `x ^ -k` for a positive atom, `q ^ k` for the atom
+of `q⁻¹` (within `powTerms`), else the atom of `x⁻¹` to the power `k`. -/
+def invAtomPow (s : St) (id : Nat) (k : Int) : Poly × St :=
+  if id % 2 = 1 then ([(⟨[(id, -k)], []⟩, 1)], s)
+  else match s.keyOf id with
+    | some (.inv q) =>
+      if q.length = 1 ∨ q.length ^ k.toNat ≤ powTerms then (Poly.pow q k.toNat, s)
+      else let a := s.intern (.inv (Poly.atom id)); ([(⟨[(a.1, k)], []⟩, 1)], a.2)
+    | _ => let a := s.intern (.inv (Poly.atom id)); ([(⟨[(a.1, k)], []⟩, 1)], a.2)
+
+/-- The inverse of atom powers, atom by atom (`(a · b)⁻¹ = a⁻¹ · b⁻¹` in a field with `0⁻¹ = 0`). -/
+def invPM (s : St) : PMono → Poly × St
+  | [] => (Poly.one, s)
+  | (id, k) :: m =>
+    let r := invPM s m
+    let a := invAtomPow r.2 id k
+    (Poly.mul a.1 r.1, a.2)
+
 /-- `p⁻¹`. -/
 def normInv (s : St) (p : Poly) : Poly × St :=
   match p with
   | [] => ([], s)
   | [(m, c)] =>
-    if PMono.posB m.pm then ([(Mono.inv m, c⁻¹)], s) else general
+    if PMono.posB m.pm then ([(Mono.inv m, c⁻¹)], s)
+    else
+      let r := invPM s m.pm
+      (Poly.mulMono (⟨[], PPoly.neg m.ex⟩, c⁻¹) r.1, r.2)
   | _ => general
 where
   general : Poly × St :=
@@ -305,7 +388,7 @@ def logRatPoly (s : St) (c : Rat) : Poly × St :=
 /-- `log` of the positive atom `id`. -/
 def logAtom (s : St) (id : Nat) : Poly × St :=
   match s.keyOf id with
-  | some (.expo e) => (Poly.ofPPoly e, s)
+  | some (.expo e) => (Poly.ofPPolyS s e, s)
   | some (.invPos q) =>
     let a := s.intern (.logPos q)
     (Poly.neg (Poly.atom a.1), a.2)
@@ -335,7 +418,7 @@ def normLog (s : St) (p : Poly) : Poly × St :=
     let lc := logRatPoly s un.1
     let lu := logPM lc.2 un.2.1.pm
     let lq := logRest lu.2 un.2.2
-    (Poly.add lc.1 (Poly.add lu.1 (Poly.add (Poly.ofPPoly un.2.1.ex) lq.1)), lq.2)
+    (Poly.add lc.1 (Poly.add lu.1 (Poly.add (Poly.ofPPolyS s un.2.1.ex) lq.1)), lq.2)
   else
     let a := s.intern (.log p)
     (Poly.atom a.1, a.2)
@@ -452,8 +535,35 @@ def normIte (s : St) (c : Nat) (a b : Poly) : Poly × St :=
 
 /-! ## Graphs -/
 
+/-- The normal form of node `j` (`[]` unless `j < i`). -/
+@[inline] def getNF (nf : Array Poly) (i j : Nat) : Poly := if j < i then nf.getD j [] else []
+
+/-- `p` is positive by its unit normalization (the case where `normLog` gives `log` termwise). -/
+def Poly.posLog (p : Poly) : Bool :=
+  let un := Poly.unitNorm p
+  decide (0 < un.1) && PMono.posB un.2.1.pm && (Poly.eqB un.2.2 Poly.one || Poly.posB un.2.2)
+
+/-- The operands of node `a` if it is a product of two earlier nodes, both positive. -/
+def logSplit? (g : RGraph) (nf : Array Poly) (i a : Nat) : Option (Nat × Nat) :=
+  match g[a]? with
+  | some (.mul x y) =>
+    if x < a ∧ y < a ∧ a < i ∧ (getNF nf i x).posLog ∧ (getNF nf i y).posLog then some (x, y) else none
+  | _ => none
+
+/-- `log` of node `a`: `log (x · y) = log x + log y` down the products of positive nodes (at most
+`fuel` deep), so `log (A · B) = log A + log B` without factoring polynomials. -/
+def logNodes (g : RGraph) (nf : Array Poly) (i : Nat) (s : St) : Nat → Nat → Poly × St
+  | 0, a => normLog s (getNF nf i a)
+  | fuel + 1, a =>
+    match logSplit? g nf i a with
+    | some (x, y) =>
+      let r1 := logNodes g nf i s fuel x
+      let r2 := logNodes g nf i r1.2 fuel y
+      (Poly.add r1.1 r2.1, r2.2)
+    | none => normLog s (getNF nf i a)
+
 /-- The normal form of a node, from those of the earlier nodes `nf` (`nf.size = i`). -/
-def normNode (s : St) (nf : Array Poly) (i : Nat) : RNode → Poly × St
+def normNode (g : RGraph) (s : St) (nf : Array Poly) (i : Nat) : RNode → Poly × St
   | .atom j => let a := s.intern (.real j); (Poly.atom a.1, a.2)
   | .pos j => let a := s.intern (.pos j); (Poly.atom a.1, a.2)
   | .const q => (Poly.const q, s)
@@ -462,7 +572,7 @@ def normNode (s : St) (nf : Array Poly) (i : Nat) : RNode → Poly × St
   | .mul a b => (Poly.mul (get a) (get b), s)
   | .inv a => normInv s (get a)
   | .exp a => normExp s (get a)
-  | .log a => normLog s (get a)
+  | .log a => logNodes g nf i s 8 a
   | .max a b => normMaxMin s true (get a) (get b)
   | .min a b => normMaxMin s false (get a) (get b)
   | .ite c a b => normIte s c (get a) (get b)
@@ -472,7 +582,7 @@ where
 /-- The normal forms of nodes `i, i + 1, ...`. -/
 def normLoop (g : RGraph) (nf : Array Poly) (s : St) (i : Nat) : Array Poly × St :=
   if h : i < g.size then
-    let r := normNode s nf i g[i]
+    let r := normNode g s nf i g[i]
     normLoop g (nf.push r.1) r.2 (i + 1)
   else (nf, s)
 termination_by g.size - i
@@ -513,7 +623,8 @@ def invPosAtom? (s : St) (p : Poly) : Option Nat :=
 
 inductive Cleared where
   | zero
-  | nonzero
+  /-- not zero: the polynomial left, without top-level `invPos` atoms -/
+  | nonzero (p : Poly)
   | overBudget
   deriving Repr, DecidableEq
 
@@ -524,7 +635,7 @@ def clearDenoms (s : St) (budget : Nat) : Nat → Poly → Cleared
   | fuel + 1, p =>
     if p.isEmpty then .zero
     else match invPosAtom? s p with
-      | none => .nonzero
+      | none => .nonzero p
       | some id => match s.keyOf id with
         | some (.invPos D) =>
           let E := Poly.maxExpOf id p
@@ -558,6 +669,104 @@ def tableOk (keys : Array Key) : Bool :=
     | some k => k.refsBelow (2 * j) && k.posOk
     | none => true
 
+/-! ## The complete fragment (no theorem: module doc, "What is complete") -/
+
+/-- What atom `id` is for the complete fragment: `0` an input (real or positive), `1` a constant
+`log n`, `2` a `log` that may stand at the top level (of a positive polynomial, or of a positive
+input), `3` anything else. -/
+def atomKind (s : St) (id : Nat) : Nat :=
+  match s.keyOf id with
+  | some (.real _) | some (.pos _) => 0
+  | some (.logNat _) => 1
+  | some (.logPos _) => 2
+  | some (.logOf y) => match s.keyOf y with
+    | some (.pos _) => 2
+    | _ => 3
+  | _ => 3
+
+/-- Why atom `id` leaves the complete fragment. -/
+def atomWhy (s : St) (id : Nat) : String :=
+  match s.keyOf id with
+  | some (.max _) => "a max"
+  | some (.min _) => "a min"
+  | some (.guard c _) => s!"a branch on boolean atom {c}"
+  | some (.inv _) => "the inverse of a polynomial not known positive"
+  | some (.invPos _) => "an inverse left after cross-multiplication"
+  | some (.log _) => "the log of a polynomial not known positive"
+  | some (.logOf _) => "the log of a positive value that is not an input"
+  | some (.expo _) => "an exponential inside an exponent"
+  | some (.logPos _) | some (.logNat _) => "a log inside an exponent"
+  | _ => "an unknown atom"
+
+/-- `none` if exponent `e` is in the fragment: its atoms are inputs and constant logs, and each
+term is a rational constant or has an input atom. -/
+def expoWhy? (s : St) (e : PPoly) : Option String :=
+  e.findSome? fun t =>
+    match t.1.find? (fun u => atomKind s u.1 > 1) with
+    | some u => some (atomWhy s u.1)
+    | none =>
+      if !t.1.isEmpty && t.1.all (fun u => atomKind s u.1 == 1) then some "a constant log in an exponent"
+      else none
+
+/-- `none` if the top level of polynomial `p` is in the fragment (inputs, constant logs and the
+logs of kind 2, exponents by `expoWhy?`), with the kind-2 atoms it has added to `logs`. -/
+def topWhy? (s : St) (p : Poly) (logs : List Nat) : Option String × List Nat :=
+  p.foldl (fun (acc : Option String × List Nat) t =>
+    match acc.1 with
+    | some w => (some w, acc.2)
+    | none =>
+      match t.1.pm.find? (fun u => atomKind s u.1 > 2) with
+      | some u => (some (atomWhy s u.1), acc.2)
+      | none =>
+        match expoWhy? s t.1.ex with
+        | some w => (some w, acc.2)
+        | none =>
+          (none, t.1.pm.foldl (fun l u => if atomKind s u.1 == 2 && !l.contains u.1 then u.1 :: l else l) acc.2))
+    (none, logs)
+
+/-- The constant-log atoms of `p` (top level and exponents). -/
+def constLogs (s : St) (p : Poly) : List Nat :=
+  p.foldl (fun l t =>
+    let l := t.1.pm.foldl (fun l u => if atomKind s u.1 == 1 && !l.contains u.1 then u.1 :: l else l) l
+    t.1.ex.foldl (fun l e => e.1.foldl (fun l u => if atomKind s u.1 == 1 && !l.contains u.1 then u.1 :: l else l) l) l) []
+
+/-- A term's part that is a function of the inputs (its monomial without constant logs and its
+exponent without its rational constant), and its constants: the power of the constant log and the
+exponent's rational constant. -/
+def freePart (s : St) (m : Mono) : Mono × Int × Rat :=
+  let pm := m.pm.filter fun u => atomKind s u.1 != 1
+  let k := m.pm.foldl (fun k u => if atomKind s u.1 == 1 then k + u.2 else k) 0
+  let r := (m.ex.find? fun e => e.1.isEmpty).map (·.2) |>.getD 0
+  (⟨pm, m.ex.filter fun e => !e.1.isEmpty⟩, k, r)
+
+/-- `none` if the difference `d` (nonzero, after cross-multiplication) is a nonzero function by the
+module doc's argument, else why that is not known. -/
+def fragmentWhy? (s : St) (d : Poly) : Option String :=
+  match topWhy? s d [] with
+  | (some w, _) => some w
+  | (none, logs) =>
+    let logPosAtoms := logs.filter fun id => match s.keyOf id with
+      | some (.logPos _) => true
+      | _ => false
+    if logPosAtoms.length > 1 then some "logs of two positive polynomials"
+    else
+      let args : List Poly := logPosAtoms.filterMap fun id => match s.keyOf id with
+        | some (.logPos q) => some q
+        | _ => none
+      match args.findSome? (fun q => (topWhy? s q []).1) with
+      | some w => some s!"{w} in the argument of a log"
+      | none =>
+        if args.any (fun q => !(topWhy? s q []).2.isEmpty) then some "a log in the argument of a log"
+        else if (constLogs s (d ++ args.flatten)).length > 1 then some "two constant logs (log of two primes)"
+        else
+          let groups : Std.HashMap Mono (List (Int × Rat)) := d.foldl (fun m t =>
+            let f := freePart s t.1
+            m.alter f.1 fun o => some ((f.2.1, f.2.2) :: o.getD [])) {}
+          let decided := groups.fold (fun acc _ cs => acc || match cs with
+            | [] => false
+            | c :: rest => rest.isEmpty || rest.all (·.2 == c.2) || rest.all (·.1 == c.1)) false
+          if decided then none else some "constant coefficients mixing log n and exp of rationals"
+
 /-- The verdict of `checkEq`. Only `equal` is a theorem (`checkEq_sound`); `notEqual` says the
 normal forms differ, which for the expressions the normal form is complete for (Norm module doc)
 means they differ as functions over the reals. -/
@@ -574,7 +783,9 @@ def verdictOf (nf : Array Poly) (s : St) (budget : Nat) (a b : Nat) : Verdict :=
   if Poly.eqB pa pb then .equal
   else match clearDenoms s budget 16 (Poly.sub pa pb) with
     | .zero => .equal
-    | .nonzero => .notEqual
+    | .nonzero d => match fragmentWhy? s d with
+      | none => .notEqual
+      | some why => .unknown s!"outside the complete fragment: {why}"
     | .overBudget => .unknown "cross-multiplication over its budget"
 
 /-- Whether nodes `a` and `b` of `g` have the same value in every `ExpField` and environment. -/

@@ -403,6 +403,28 @@ theorem intern_atom (env : Env R) (s : St) (k : Key) (v : (Nat → R) → R)
   obtain ⟨hp, hval⟩ := St.intern_spec env s k
   exact ⟨hp, fun ρ hm => by rw [Poly.den_atom, hval ρ hm, hv ρ hm]⟩
 
+theorem intern_parity (s : St) (k : Key) : (s.intern k).1 % 2 = if k.isPos then 1 else 0 := by
+  unfold St.intern St.push
+  split
+  · split
+    · split
+      · rename_i h1 h2; subst h2; simp only [Key.idAt]; split <;> omega
+      · simp only [Key.idAt]; split <;> omega
+    · simp only [Key.idAt]; split <;> omega
+  · simp only [Key.idAt]; split <;> omega
+
+theorem inv_pow' (a : R) (n : Nat) : (a⁻¹) ^ n = (a ^ n)⁻¹ := by
+  induction n with
+  | zero => simp [Semiring.pow_zero, Field.inv_one]
+  | succ n ih => rw [Semiring.pow_succ, Semiring.pow_succ, ih, Field.inv_mul]
+
+theorem inv_zpow' (a : R) (e : Int) : (a⁻¹) ^ e = (a ^ e)⁻¹ := by
+  match e with
+  | (n : Nat) => rw [Field.zpow_natCast, Field.zpow_natCast, inv_pow']
+  | .negSucc n =>
+    rw [Int.negSucc_eq, Field.zpow_neg, Field.zpow_neg, show (n : Int) + 1 = ((n + 1 : Nat) : Int) by omega,
+      Field.zpow_natCast, Field.zpow_natCast, inv_pow']
+
 theorem intern_odd (s : St) (k : Key) (hk : k.isPos = true) : (s.intern k).1 % 2 = 1 := by
   unfold St.intern St.push
   split
@@ -455,6 +477,52 @@ theorem normInv_general_spec (env : Env R) (s : St) (p : Poly) :
     rw [this]
     grind
 
+theorem invAtomPow_spec (env : Env R) (s : St) (id : Nat) (k : Int) :
+    Res env s (invAtomPow s id k) (fun ρ => (powA ρ id k)⁻¹) := by
+  unfold invAtomPow
+  split
+  · rename_i hid
+    refine ⟨Prefix.refl _, fun ρ hm => ?_⟩
+    simp only [Poly.den, sumT_cons, sumT_nil, Mono.den, PMono.den, PPoly.den, powA, ite_eq_left hid,
+      ExpField.exp_zero, ratR_one, Field.zpow_neg]
+    grind
+  · rename_i hid
+    have fresh : Res env s (let a := s.intern (.inv (Poly.atom id)); ([(⟨[(a.1, k)], []⟩, 1)], a.2))
+        (fun ρ => (powA ρ id k)⁻¹) := by
+      obtain ⟨hp, hv⟩ := St.intern_spec env s (.inv (Poly.atom id))
+      refine ⟨hp, fun ρ hm => ?_⟩
+      have heven : ¬ (s.intern (.inv (Poly.atom id))).1 % 2 = 1 := by rw [intern_parity]; simp [Key.isPos]
+      simp only [Poly.den, sumT_cons, sumT_nil, Mono.den, PMono.den, PPoly.den, ExpField.exp_zero, ratR_one]
+      unfold powA
+      rw [ite_eq_right heven, ite_eq_right hid, hv ρ hm]
+      simp only [keyVal, Poly.den_atom]
+      rw [inv_pow']; grind
+    split
+    · rename_i q hk
+      split
+      · refine ⟨Prefix.refl _, fun ρ hm => ?_⟩
+        show Poly.den ρ (Poly.pow q k.toNat) = _
+        rw [Poly.den_pow ρ hm.pos]
+        dsimp only
+        unfold powA
+        rw [ite_eq_right hid, St.keyOf_spec hk hm]
+        simp only [keyVal]
+        rw [inv_pow', Field.inv_inv]
+      · exact fresh
+    · exact fresh
+
+theorem invPM_spec (env : Env R) (s : St) : ∀ m : PMono,
+    Res env s (invPM s m) (fun ρ => (PMono.den ρ m)⁻¹)
+  | [] => ⟨Prefix.refl _, fun ρ _ => by simp [invPM, PMono.den, Poly.den_one, Field.inv_one]⟩
+  | (id, k) :: m => by
+    obtain ⟨hp1, hv1⟩ := invPM_spec env s m
+    obtain ⟨hp2, hv2⟩ := invAtomPow_spec env (invPM s m).2 id k
+    refine ⟨hp1.trans hp2, fun ρ hm => ?_⟩
+    simp only [invPM]
+    rw [Poly.den_mul ρ hm.pos, hv2 ρ hm, hv1 ρ (hm.mono hp2)]
+    simp only [PMono.den]
+    rw [Field.inv_mul]
+
 theorem normInv_spec (env : Env R) (s : St) (p : Poly) :
     Res env s (normInv s p) (fun ρ => (Poly.den ρ p)⁻¹) := by
   unfold normInv
@@ -471,7 +539,12 @@ theorem normInv_spec (env : Env R) (s : St) (p : Poly) :
       have : ratR c * Mono.den ρ m + 0 = ratR (R := R) c * Mono.den ρ m := by grind
       rw [this, Field.inv_mul]
       grind
-    · exact normInv_general_spec env s _
+    · obtain ⟨hp, hv⟩ := invPM_spec env s m.pm
+      refine ⟨hp, fun ρ hm => ?_⟩
+      show Poly.den ρ (Poly.mulMono (⟨[], PPoly.neg m.ex⟩, c⁻¹) (invPM s m.pm).1) = _
+      rw [Poly.den_mulMono ρ hm.pos, hv ρ hm]
+      simp only [Poly.den, sumT_cons, sumT_nil, Mono.den, PMono.den, PPoly.den_neg, exp_neg, ratR_inv]
+      grind
   · exact normInv_general_spec env s _
 
 /-! ## Exponentials -/
@@ -514,9 +587,10 @@ theorem ratR_natPowRat (b : Nat) (k : Int) : ratR (R := R) (natPowRat b k) = ((b
     rw [ratR_inv, ratR_pow, ratR_natCast, ← Field.zpow_natCast, ← Field.zpow_neg]
     congr 1; omega
 
-theorem logFactor_spec {env : Env R} {ρ : Nat → R} {s : St} {t : Mono × Rat} {f : Poly}
-    (h : logFactor s t = some f) (hm : Models env ρ s.keys) :
-    ExpField.exp (ratR t.2 * Mono.den ρ t.1) = Poly.den ρ f := by
+theorem logFactor_spec (env : Env R) {s : St} {t : Mono × Rat} {f : Poly × St}
+    (h : logFactor s t = some f) :
+    Prefix s.keys f.2.keys ∧ ∀ ρ, Models env ρ f.2.keys →
+      ExpField.exp (ratR t.2 * Mono.den ρ t.1) = Poly.den ρ f.1 := by
   obtain ⟨m, k⟩ := t
   unfold logFactor at h
   split at h
@@ -527,25 +601,49 @@ theorem logFactor_spec {env : Env R} {ρ : Nat → R} {s : St} {t : Mono × Rat}
       simp [Poly.atom] at this
       exact this
     subst hmono
-    simp only [Mono.den_atomMono]
     split at h
     · rename_i q hk
       split at h
       · rename_i hc
-        simp only at hc
-        cases h
-        rw [St.keyOf_spec hk hm, Poly.den_pow ρ hm.pos, ratR_of_den_one hc.1]
-        have hq := Poly.posB_den ρ hm.pos q hc.2.2.2
-        have hn : (k.num : R) = ((k.num.toNat : Nat) : R) := by
-          rw [← Ring.intCast_natCast, Int.toNat_of_nonneg (Int.le_of_lt hc.2.1)]
-        simp only [keyVal]
-        rw [hn, exp_natMul, ExpField.exp_log hq]
+        obtain ⟨hden, hqpos, _⟩ := hc
+        split at h
+        · rename_i hk0
+          split at h
+          · cases h
+            refine ⟨Prefix.refl _, fun ρ hm => ?_⟩
+            simp only [Mono.den_atomMono]
+            rw [St.keyOf_spec hk hm, Poly.den_pow ρ hm.pos, ratR_of_den_one hden]
+            have hq := Poly.posB_den ρ hm.pos q hqpos
+            have hn : (k.num : R) = ((k.num.toNat : Nat) : R) := by
+              rw [← Ring.intCast_natCast, Int.toNat_of_nonneg (Int.le_of_lt hk0)]
+            simp only [keyVal]
+            rw [hn, exp_natMul, ExpField.exp_log hq]
+          · cases h
+        · split at h
+          · rename_i hneg
+            cases h
+            obtain ⟨hp, hv⟩ := St.intern_spec env s (.invPos q)
+            refine ⟨hp, fun ρ hm => ?_⟩
+            simp only [Mono.den_atomMono]
+            rw [St.keyOf_spec hk (hm.mono hp), ratR_of_den_one hden]
+            have hq := Poly.posB_den ρ hm.pos q hqpos
+            simp only [keyVal]
+            rw [exp_intMul, ExpField.exp_log hq]
+            simp only [Poly.den, sumT_cons, sumT_nil, Mono.den, PMono.den, PPoly.den, powA,
+              ite_eq_left (intern_odd s (.invPos q) rfl), hv ρ hm, keyVal, ExpField.exp_zero, ratR_one]
+            have hk' : k.num < 0 := by simpa using hneg
+            have e : k.num = -((k.num.natAbs : Nat) : Int) := by omega
+            rw [e, Field.zpow_neg, inv_zpow']
+            grind
+          · cases h
       · cases h
     · rename_i y hk
       split at h
       · rename_i hc
         simp only at hc
         cases h
+        refine ⟨Prefix.refl _, fun ρ hm => ?_⟩
+        simp only [Mono.den_atomMono]
         rw [St.keyOf_spec hk hm, ratR_of_den_one hc.1]
         simp only [keyVal]
         rw [exp_intMul, ExpField.exp_log (hm.pos y hc.2)]
@@ -557,6 +655,8 @@ theorem logFactor_spec {env : Env R} {ρ : Nat → R} {s : St} {t : Mono × Rat}
       · rename_i hc
         simp only at hc
         cases h
+        refine ⟨Prefix.refl _, fun ρ hm => ?_⟩
+        simp only [Mono.den_atomMono]
         rw [St.keyOf_spec hk hm, ratR_of_den_one hc.1, Poly.den_const, ratR_natPowRat]
         simp only [keyVal]
         have hpos : (0 : R) < ((n + 2 : Nat) : R) := OrderedRing.pos_natCast_of_pos _ (by omega)
@@ -564,41 +664,77 @@ theorem logFactor_spec {env : Env R} {ρ : Nat → R} {s : St} {t : Mono × Rat}
       · cases h
     · cases h
 
-theorem logFactors_spec (env : Env R) (ρ : Nat → R) (s : St) (hm : Models env ρ s.keys) :
-    ∀ logs : List (Mono × Rat), (∀ t ∈ logs, (logFactor s t).isSome = true) →
-      ExpField.exp (sumT (Mono.den ρ) logs) =
-        Poly.den ρ (logs.foldr (fun t acc => match logFactor s t with
-          | some f => Poly.mul f acc
-          | none => acc) Poly.one)
-  | [], _ => by simp [Poly.den_one, ExpField.exp_zero]
-  | t :: logs, h => by
-    obtain ⟨m, k⟩ := t
-    have ih := logFactors_spec env ρ s hm logs (fun u hu => h u (by simp [hu]))
-    have ht := h (m, k) (by simp)
-    simp only [List.foldr_cons, sumT_cons]
+theorem expTerms_spec (env : Env R) (s : St) : ∀ ts : List (Mono × Rat),
+    Prefix s.keys (expTerms s ts).2.2.keys ∧ ∀ ρ, Models env ρ (expTerms s ts).2.2.keys →
+      ExpField.exp (sumT (Mono.den ρ) ts) =
+        Poly.den ρ (expTerms s ts).1 * ExpField.exp (sumT (Mono.den ρ) (expTerms s ts).2.1)
+  | [] => ⟨Prefix.refl _, fun ρ _ => by simp [expTerms, Poly.den_one, ExpField.exp_zero]; grind⟩
+  | t :: ts => by
+    obtain ⟨m, c⟩ := t
+    obtain ⟨hp1, hv1⟩ := expTerms_spec env s ts
+    simp only [expTerms]
     split
     · rename_i f hf
-      rw [ExpField.exp_add, Poly.den_mul ρ hm.pos, ih, logFactor_spec hf hm]
-    · rename_i hf; rw [hf] at ht; cases ht
+      obtain ⟨hp2, hv2⟩ := logFactor_spec env hf
+      refine ⟨hp1.trans hp2, fun ρ hm => ?_⟩
+      simp only [sumT_cons]
+      rw [ExpField.exp_add, hv1 ρ (hm.mono hp2), Poly.den_mul ρ hm.pos, ← hv2 ρ hm]
+      grind
+    · refine ⟨hp1, fun ρ hm => ?_⟩
+      simp only [sumT_cons]
+      rw [ExpField.exp_add, hv1 ρ hm, ExpField.exp_add]
+      grind
 
 theorem normExp_spec (env : Env R) (s : St) (p : Poly) :
     Res env s (normExp s p) (fun ρ => ExpField.exp (Poly.den ρ p)) := by
   unfold normExp
   simp only
-  obtain ⟨hp, hv⟩ := toExpo_spec env s (p.filter fun t => !(logFactor s t).isSome)
-  refine ⟨hp, fun ρ hm => ?_⟩
-  have hm0 : Models env ρ s.keys := hm.mono hp
-  have hsplit := sumT_filter (Mono.den ρ) (fun t => (logFactor s t).isSome) p
+  obtain ⟨hp1, hv1⟩ := expTerms_spec env s p
+  obtain ⟨hp2, hv2⟩ := toExpo_spec env (expTerms s p).2.2 (expTerms s p).2.1
+  refine ⟨hp1.trans hp2, fun ρ hm => ?_⟩
   rw [Poly.den_mul ρ hm.pos]
-  simp only [Poly.den] at hv ⊢
-  rw [hsplit, ExpField.exp_add, logFactors_spec env ρ s hm0 _ (fun t ht => by
-    simp only [List.mem_filter] at ht; exact ht.2)]
+  have e1 := hv1 ρ (hm.mono hp2)
+  have e2 := hv2 ρ hm
+  simp only [Poly.den] at e1 e2 ⊢
+  rw [e1]
   simp only [sumT_cons, sumT_nil, Mono.den, PMono.den]
-  rw [show PPoly.den ρ (normT cmpPM (toExpo s (List.filter (fun t => !(logFactor s t).isSome) p)).1) =
-      PPoly.den ρ (toExpo s (List.filter (fun t => !(logFactor s t).isSome) p)).1 from sumT_normT _ _ _]
-  rw [hv ρ hm, ratR_one]
-  simp only [Poly.den]
+  rw [show PPoly.den ρ (normT cmpPM (toExpo (expTerms s p).2.2 (expTerms s p).2.1).1) =
+      PPoly.den ρ (toExpo (expTerms s p).2.2 (expTerms s p).2.1).1 from sumT_normT _ _ _]
+  rw [e2, ratR_one]
   grind
+
+theorem splitExpo_spec {env : Env R} {ρ : Nat → R} {s : St} (hm : Models env ρ s.keys) : ∀ m : PMono,
+    PMono.den ρ m = PMono.den ρ (splitExpo s m).1 * ExpField.exp (PPoly.den ρ (splitExpo s m).2)
+  | [] => by simp [splitExpo, PMono.den, PPoly.den, ExpField.exp_zero]; grind
+  | (id, n) :: m => by
+    have ih := splitExpo_spec hm m
+    simp only [splitExpo]
+    split
+    · rename_i e hk
+      split
+      · rename_i hodd
+        simp only [PMono.den]
+        rw [ih, PPoly.den_add, ExpField.exp_add]
+        have : powA ρ id n = ExpField.exp (PPoly.den ρ (scaleT (n : Rat) e)) := by
+          unfold powA
+          rw [ite_eq_left hodd, St.keyOf_spec hk hm]
+          simp only [keyVal]
+          unfold PPoly.den
+          rw [sumT_scaleT, ratR_intCast, exp_intMul]
+        rw [this]; grind
+      · simp only [PMono.den]; rw [ih]; grind
+    · simp only [PMono.den]; rw [ih]; grind
+
+theorem Poly.den_ofPPolyS {env : Env R} {ρ : Nat → R} {s : St} (hm : Models env ρ s.keys) (p : PPoly) :
+    Poly.den ρ (Poly.ofPPolyS s p) = PPoly.den ρ p := by
+  unfold Poly.ofPPolyS Poly.den
+  rw [sumT_normT]
+  induction p with
+  | nil => rfl
+  | cons t p ih =>
+    obtain ⟨m, c⟩ := t
+    simp only [List.map_cons, sumT_cons, PPoly.den] at ih ⊢
+    rw [ih, Mono.den, ← splitExpo_spec hm m]
 
 /-! ## Logarithms -/
 
@@ -684,8 +820,8 @@ theorem logAtom_spec (env : Env R) (s : St) (id : Nat) (hid : id % 2 = 1) :
   split
   · rename_i e hk
     refine ⟨Prefix.refl _, fun ρ hm => ?_⟩
-    show Poly.den ρ (Poly.ofPPoly e) = ExpField.log (ρ id)
-    rw [Poly.den_ofPPoly, St.keyOf_spec hk hm]
+    show Poly.den ρ (Poly.ofPPolyS s e) = ExpField.log (ρ id)
+    rw [Poly.den_ofPPolyS hm, St.keyOf_spec hk hm]
     simp only [keyVal]; rw [ExpField.log_exp]
   · rename_i q hk
     obtain ⟨hp, hv⟩ := St.intern_spec env s (.logPos q)
@@ -748,7 +884,7 @@ theorem normLog_spec (env : Env R) (s : St) (p : Poly) :
     refine ⟨hp1.trans (hp2.trans hp3), fun ρ hm => ?_⟩
     simp only
     rw [Poly.den_add, Poly.den_add, Poly.den_add, hv1 ρ ((hm.mono hp3).mono hp2), hv2 ρ (hm.mono hp3),
-      Poly.den_ofPPoly, hv3 ρ hm, hden ρ hm.pos]
+      Poly.den_ofPPolyS (hm.mono (hp1.trans (hp2.trans hp3))), hv3 ρ hm, hden ρ hm.pos]
     have hu1 := PMono.den_pos ρ hm.pos u.pm (PMono.posB_odd hupos)
     have hc1 := ratR_pos (R := R) hcpos
     rw [Mono.den, log_mul (OrderedRing.mul_pos hc1 (OrderedRing.mul_pos hu1 (ExpField.exp_pos _)))
@@ -947,16 +1083,6 @@ theorem PPoly.unitNorm_spec (ρ : Nat → R) (hρ : PosAtoms ρ) (p : PPoly) :
       have hc : ratR (R := R) k * ratR k⁻¹ = 1 := by rw [← ratR_mul, Rat.mul_inv_cancel k hk, ratR_one]
       grind
 
-theorem intern_parity (s : St) (k : Key) : (s.intern k).1 % 2 = if k.isPos then 1 else 0 := by
-  unfold St.intern St.push
-  split
-  · split
-    · split
-      · rename_i h1 h2; subst h2; simp only [Key.idAt]; split <;> omega
-      · simp only [Key.idAt]; split <;> omega
-    · simp only [Key.idAt]; split <;> omega
-  · simp only [Key.idAt]; split <;> omega
-
 theorem guard_even (s : St) (c : Nat) (p : Poly) : ¬ (s.intern (.guard c p)).1 % 2 = 1 := by
   rw [intern_parity]; simp [Key.isPos]
 
@@ -1055,9 +1181,74 @@ theorem normIte_spec (env : Env R) (s : St) (c : Nat) (a b : Poly) :
 
 /-! ## Graphs -/
 
-theorem normNode_spec (env : Env R) (s : St) (nf : Array Poly) (i : Nat) (n : RNode) (vals : Nat → R)
-    (hnf : ∀ ρ, Models env ρ s.keys → ∀ j < i, Poly.den ρ (nf.getD j []) = vals j) :
-    Res env s (normNode s nf i n) (fun _ => n.eval env (fun j => if j < i then vals j else 0)) := by
+theorem Poly.posLog_pos (ρ : Nat → R) (hρ : PosAtoms ρ) (p : Poly) (h : p.posLog = true) :
+    0 < Poly.den ρ p := by
+  unfold Poly.posLog at h
+  simp only [Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq] at h
+  obtain ⟨⟨hc, hu⟩, hq⟩ := h
+  rw [Poly.den_unitNorm ρ hρ p]
+  apply OrderedRing.mul_pos (OrderedRing.mul_pos (ratR_pos hc) (Mono.den_pos ρ hρ _ (PMono.posB_odd hu)))
+  rcases hq with hq | hq
+  · rw [Poly.eqB_eq hq, Poly.den_one]; exact OrderedRing.zero_lt_one
+  · exact Poly.posB_den ρ hρ _ hq
+
+theorem logNodes_spec (env : Env R) (g : RGraph) (nf : Array Poly) (i : Nat) (s0 : St)
+    (hnf : ∀ ρ, Models env ρ s0.keys → ∀ j < i, Poly.den ρ (nf.getD j []) = g.val env j) :
+    ∀ (fuel a : Nat) (s : St), Prefix s0.keys s.keys →
+      Res env s (logNodes g nf i s fuel a) (fun _ => ExpField.log (if a < i then g.val env a else 0)) := by
+  have hget : ∀ ρ, Models env ρ s0.keys → ∀ j, Poly.den ρ (getNF nf i j) = if j < i then g.val env j else 0 := by
+    intro ρ hm j
+    unfold getNF
+    split
+    · rename_i hj; exact hnf ρ hm j hj
+    · rfl
+  have base : ∀ (a : Nat) (s : St), Prefix s0.keys s.keys →
+      Res env s (normLog s (getNF nf i a)) (fun _ => ExpField.log (if a < i then g.val env a else 0)) := by
+    intro a s hs
+    obtain ⟨hp, hv⟩ := normLog_spec env s (getNF nf i a)
+    refine ⟨hp, fun ρ hm => ?_⟩
+    have e := hv ρ hm
+    dsimp only at e ⊢
+    rw [e, hget ρ ((hm.mono hp).mono hs)]
+  intro fuel
+  induction fuel with
+  | zero => intro a s hs; exact base a s hs
+  | succ fuel ih =>
+    intro a s hs
+    simp only [logNodes]
+    split
+    · rename_i x y hsplit
+      unfold logSplit? at hsplit
+      split at hsplit
+      · rename_i x' y' hga
+        split at hsplit
+        · rename_i hc
+          cases hsplit
+          obtain ⟨hxa, hya, hai, hxp, hyp⟩ := hc
+          obtain ⟨hp1, hv1⟩ := ih x s hs
+          obtain ⟨hp2, hv2⟩ := ih y (logNodes g nf i s fuel x).2 (hs.trans hp1)
+          refine ⟨hp1.trans hp2, fun ρ hm => ?_⟩
+          have hm0 : Models env ρ s0.keys := (hm.mono (hp1.trans hp2)).mono hs
+          have e1 := hv1 ρ (hm.mono hp2)
+          have e2 := hv2 ρ hm
+          dsimp only at e1 e2 ⊢
+          rw [Poly.den_add, e1, e2]
+          have hx := Poly.posLog_pos ρ hm0.pos _ hxp
+          have hy := Poly.posLog_pos ρ hm0.pos _ hyp
+          rw [hget ρ hm0, ite_eq_left (Nat.lt_trans hxa hai)] at hx
+          rw [hget ρ hm0, ite_eq_left (Nat.lt_trans hya hai)] at hy
+          rw [ite_eq_left (Nat.lt_trans hxa hai), ite_eq_left (Nat.lt_trans hya hai), ite_eq_left hai,
+            RGraph.val_eq env g a, hga]
+          simp only [RNode.eval, ite_eq_left hxa, ite_eq_left hya]
+          rw [log_mul hx hy]
+        · cases hsplit
+      · cases hsplit
+    · exact base a s hs
+
+theorem normNode_spec (env : Env R) (g : RGraph) (s : St) (nf : Array Poly) (i : Nat) (n : RNode)
+    (hnf : ∀ ρ, Models env ρ s.keys → ∀ j < i, Poly.den ρ (nf.getD j []) = g.val env j) :
+    Res env s (normNode g s nf i n) (fun _ => n.eval env (fun j => if j < i then g.val env j else 0)) := by
+  let vals := g.val env
   have hget : ∀ ρ, Models env ρ s.keys → ∀ j,
       Poly.den ρ (normNode.get nf i j) = if j < i then vals j else 0 := by
     intro ρ hm j
@@ -1088,7 +1279,7 @@ theorem normNode_spec (env : Env R) (s : St) (nf : Array Poly) (i : Nat) (n : RN
       rw [Poly.den_mul ρ hm.pos, hget ρ hm, hget ρ hm]; rfl⟩
   | inv a => exact lift _ _ _ (normInv_spec env s _) (fun ρ hm => by rw [hget ρ hm]; rfl)
   | exp a => exact lift _ _ _ (normExp_spec env s _) (fun ρ hm => by rw [hget ρ hm]; rfl)
-  | log a => exact lift _ _ _ (normLog_spec env s _) (fun ρ hm => by rw [hget ρ hm]; rfl)
+  | log a => exact logNodes_spec env g nf i s hnf 8 a s (Prefix.refl _)
   | max a b => exact lift _ _ _ (normMaxMin_spec env s true _ _) (fun ρ hm => by rw [hget ρ hm, hget ρ hm]; rfl)
   | min a b => exact lift _ _ _ (normMaxMin_spec env s false _ _) (fun ρ hm => by rw [hget ρ hm, hget ρ hm]; rfl)
   | ite c a b => exact lift _ _ _ (normIte_spec env s c _ _) (fun ρ hm => by rw [hget ρ hm, hget ρ hm]; rfl)
@@ -1105,7 +1296,7 @@ theorem normLoop_spec (env : Env R) (g : RGraph) :
     intro hsize _ hinv
     rw [normLoop, dite_eq_left hi]
     apply ih (by simp [hsize]) (by omega)
-    obtain ⟨hp, hv⟩ := normNode_spec env s nf i g[i] (g.val env) hinv
+    obtain ⟨hp, hv⟩ := normNode_spec env g s nf i g[i] hinv
     intro ρ hm j hj
     have hm0 := hm.mono hp
     rcases Nat.lt_or_eq_of_le (Nat.le_of_lt_succ hj) with hj | hj
@@ -1152,18 +1343,6 @@ theorem PMono.den_erase (ρ : Nat → R) (hρ : PosAtoms ρ) (id : Nat) (hid : i
       grind
     · simp only [h, not_false_eq_true, ite_true, ite_false, PMono.den]
       rw [ih]; grind
-
-theorem inv_pow' (a : R) (n : Nat) : (a⁻¹) ^ n = (a ^ n)⁻¹ := by
-  induction n with
-  | zero => simp [Semiring.pow_zero, Field.inv_one]
-  | succ n ih => rw [Semiring.pow_succ, Semiring.pow_succ, ih, Field.inv_mul]
-
-theorem inv_zpow' (a : R) (e : Int) : (a⁻¹) ^ e = (a ^ e)⁻¹ := by
-  match e with
-  | (n : Nat) => rw [Field.zpow_natCast, Field.zpow_natCast, inv_pow']
-  | .negSucc n =>
-    rw [Int.negSucc_eq, Field.zpow_neg, Field.zpow_neg, show (n : Int) + 1 = ((n + 1 : Nat) : Int) by omega,
-      Field.zpow_natCast, Field.zpow_natCast, inv_pow']
 
 theorem maxExpOf_ge (id : Nat) (p : Poly) :
     0 ≤ Poly.maxExpOf id p ∧ ∀ t ∈ p, PMono.expOf id t.1.pm ≤ Poly.maxExpOf id p := by
@@ -1246,7 +1425,7 @@ theorem verdictOf_spec {env : Env R} {ρ : Nat → R} {nf : Array Poly} {s : St}
       have := clearDenoms_spec hm budget 16 _ hz
       rw [Poly.den_sub] at this
       grind
-    · cases h
+    · split at h <;> cases h
     · cases h
 
 end
