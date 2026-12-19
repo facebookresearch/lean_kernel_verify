@@ -16,10 +16,14 @@ Values are ("nan",), ("inf", neg) or ("fin", neg, q) with q a non-negative Fract
 zero for q == 0). Rounding (`round_real`) only compares the exact value with points of the
 format's grid, so square roots round without being represented. The choices the PTX ISA leaves
 open are those of lean/KV/Fp.lean (its module doc).
+
+For GPU probes, `probes()` lists, for each of those choices that hardware can settle, a PTX
+instruction (one lane of a packed one), operands, the result of this model and the results of the
+other readings: run the instruction on the operands and compare.
 """
 
 import math
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from fractions import Fraction
 
 MODES = ("rn", "rna", "rz", "rm", "rp")
@@ -548,3 +552,78 @@ def cvt_i2f(bits, signed, dst, o, a):
     z = a - (1 << bits) if signed and a >= 1 << (bits - 1) else a
     v = ("fin", z < 0, Fraction(abs(z)))
     return pack(dst, round_value(dst, replace(o, ftz=o.ftz and dst == F32), v))
+
+
+# ---- GPU probes ----------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Probe:
+    """A PTX instruction whose result on `operands` the ISA leaves open: `model` is the result of
+    this reference and of lean/KV/Fp.lean, `others` the results of other readings. `op`, `fmt`,
+    `dst` and `opts` name the computation in this module (fp_gen.py's operation names)."""
+
+    name: str
+    ptx: str
+    op: str
+    fmt: str
+    operands: tuple[int, ...]
+    model: int
+    others: tuple[tuple[str, int], ...]
+    dst: str = ""
+    opts: Opts = field(default_factory=Opts)
+
+
+def probes() -> list[Probe]:
+    """The probes of the model's open choices (lean/KV/Fp.lean, module doc)."""
+    ftz, any_nan = Opts(ftz=True), "the IEEE 754 default quiet NaN"
+    return [
+        # .ftz: tininess after rounding to the precision with an unbounded exponent range.
+        # 2^-126 - 2^-150 + 2^-160 rounds to 2^-126 in f32 but to 2^-126 - 2^-150 at 24 bits.
+        Probe("ftz-after-rounding", "cvt.rn.ftz.f32.f64", "cvt", "f64", (0x380FFFFFE0080000,), 0,
+              (("flush only results subnormal after rounding to f32", 0x00800000),), "f32", ftz),
+        # 2^-126 - 2^-151 (a tie at 24 bits) rounds to 2^-126 at 24 bits and in f32
+        Probe("ftz-tie-f32", "mul.rn.ftz.f32", "mul", "f32", (0x1E918E00, 0x21612000), 0x00800000,
+              (("tininess before rounding", 0),), opts=ftz),
+        # 63 * 2^-13 x 65 * 2^-13 = 2^-14 - 2^-26, the same tie in f16
+        Probe("ftz-tie-f16", "mul.rn.ftz.f16", "mul", "f16", (0x1FE0, 0x2010), 0x0400,
+              (("tininess before rounding", 0),), opts=ftz),
+        # canonical NaN results
+        Probe("nan-f32", "add.rn.f32", "add", "f32", (0x7F800000, 0xFF800000), 0x7FFFFFFF,
+              ((any_nan, 0x7FC00000),)),
+        Probe("nan-f16", "add.rn.f16", "add", "f16", (0x7C00, 0xFC00), 0x7FFF, ((any_nan, 0x7E00),)),
+        Probe("nan-bf16", "add.rn.bf16", "add", "bf16", (0x7F80, 0xFF80), 0x7FFF, ((any_nan, 0x7FC0),)),
+        Probe("nan-f64", "add.rn.f64", "add", "f64", (0x7FF0000000000000, 0xFFF0000000000000),
+              0x7FFFFFFFFFFFFFFF, ((any_nan, 0x7FF8000000000000),)),
+        Probe("abs-nan", "abs.f32", "abs", "f32", (0xFFC00001,), 0x7FFFFFFF,
+              (("sign bit cleared, payload kept", 0x7FC00001),)),
+        Probe("neg-nan", "neg.f32", "neg", "f32", (0x7FC00001,), 0x7FFFFFFF,
+              (("sign bit flipped, payload kept", 0xFFC00001),)),
+        Probe("nan-e4m3", "cvt.rn.satfinite.e4m3x2.f32", "cvt", "f32", (0x7FC00000,), 0x7F,
+              (("negative NaN", 0xFF),), "e4m3", Opts(satfinite=True)),
+        Probe("nan-e5m2", "cvt.rn.satfinite.e5m2x2.f32", "cvt", "f32", (0x7FC00000,), 0x7F,
+              (("quiet NaN 0x7E", 0x7E),), "e5m2", Opts(satfinite=True)),
+        # .relu and .sat on a negative zero
+        Probe("relu-negative-zero", "cvt.rn.relu.f16.f32", "cvt", "f32", (0x80000000,), 0x0000,
+              (("-0 kept", 0x8000),), "f16", Opts(relu=True)),
+        Probe("sat-negative-zero", "add.rn.sat.f32", "add", "f32", (0x80000000, 0x80000000), 0,
+              (("-0 kept", 0x80000000),), opts=Opts(sat=True)),
+        # ue8m0: negative inputs, .relu, results below 2^-127
+        Probe("ue8m0-negative", "cvt.rp.satfinite.ue8m0x2.f32", "cvt", "f32", (0xBFC00000,), 0x80,
+              (("negative to the least value", 0x00), ("NaN", 0xFF)), "ue8m0",
+              Opts(mode="rp", satfinite=True)),
+        Probe("ue8m0-relu-negative", "cvt.rz.satfinite.relu.ue8m0x2.bf16x2", "cvt", "bf16", (0xBF80,),
+              0x00, (("relu ignored, the magnitude", 0x7F),), "ue8m0",
+              Opts(mode="rz", satfinite=True, relu=True)),
+        Probe("ue8m0-tiny", "cvt.rp.satfinite.ue8m0x2.f32", "cvt", "f32", (0x00000001,), 0x00,
+              (("exponent field rounded up", 0x01),), "ue8m0", Opts(mode="rp", satfinite=True)),
+        Probe("ue8m0-zero", "cvt.rz.satfinite.ue8m0x2.f32", "cvt", "f32", (0x00000000,), 0x00,
+              (("NaN", 0xFF),), "ue8m0", Opts(mode="rz", satfinite=True)),
+        # tf32: the 13 low bits written as zeros
+        Probe("tf32-low-bits", "cvt.rna.satfinite.tf32.f32", "cvt", "f32", (0x3F801FFF,), 0x3F802000,
+              (("half an ulp added, low bits kept", 0x3F802FFF),), "tf32",
+              Opts(mode="rna", satfinite=True)),
+        # f16 overflow in rn: infinity (the ISA's scalar conversion notes speak of about 131,000)
+        Probe("f16-overflow", "cvt.rn.f16.f32", "cvt", "f32", (0x47800000,), 0x7C00,
+              (("the largest value", 0x7BFF),), "f16"),
+    ]  # fmt: skip

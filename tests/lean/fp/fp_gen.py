@@ -13,7 +13,8 @@
    Python has math.fma) against Python floats rounded with `struct` (a double rounding that is
    innocuous for f32 and f16 at nearest even); for every format of at most 16 bits, rounding
    in every mode, with `.satfinite`, against a search among all its values; decode then pack
-   gives every non-NaN code back.
+   gives every non-NaN code back; the GPU probes of `fp_ref.probes()` (the model's open
+   choices) give their model results, which go into the vectors too.
 2. vectors.bin: records of an operation, its formats, mode, modifiers, operands and the code
    fp_ref computes, for every operation x format x mode: edge cases (zeros, subnormals, the
    least normal, one and its neighbours, the greatest value, infinities, NaNs), ties, overflow
@@ -63,6 +64,14 @@ INTS = [
 ]
 FTZ, SAT, SATFINITE, RELU, PZO, NANOUT, ABS, XORSIGN = (1 << i for i in range(8))
 REC = struct.Struct("<BBBBHH4Q")
+
+
+def flags_of(o: R.Opts) -> int:
+    """The flag bits of the modifiers of o (the inverse of opts)."""
+    return (
+        (FTZ if o.ftz else 0) | (SAT if o.sat else 0) | (SATFINITE if o.satfinite else 0)
+        | (RELU if o.relu else 0) | (PZO if o.pzo else 0)
+    )  # fmt: skip
 
 
 def opts(mode: int, flags: int) -> R.Opts:
@@ -510,10 +519,41 @@ def records(rng: random.Random) -> list[tuple]:
     return rs.out
 
 
+def probe_record(p: R.Probe) -> tuple:
+    """The record of a probe of fp_ref.probes()."""
+    fi = {f.name: i for i, f in enumerate(R.FORMATS)}
+    a, b, c = (p.operands + (0, 0, 0))[:3]
+    fb = fi[p.dst] if p.dst else 0
+    return (
+        OPS[p.op],
+        fi[p.fmt],
+        fb,
+        R.MODES.index(p.opts.mode),
+        flags_of(p.opts),
+        a,
+        b,
+        c,
+    )
+
+
+def check_probes() -> int:
+    """fp_ref gives each probe its model result (the choices of lean/KV/Fp.lean's module doc),
+    which no other reading listed with it gives."""
+    bad = 0
+    for p in R.probes():
+        got = evaluate(*probe_record(p))
+        if got != p.model or any(code == p.model for _, code in p.others):
+            bad += 1
+            print(
+                f"fp_gen: probe {p.name} ({p.ptx}): reference {got:#x}, model {p.model:#x}"
+            )
+    return bad
+
+
 def write_vectors(path: Path, seed: int = 20261218) -> int:
     rng = random.Random(seed)
     buf = bytearray()
-    recs = records(rng)
+    recs = records(rng) + [probe_record(p) for p in R.probes()]
     for op, fa, fb, mode, flags, a, b, c in recs:
         buf += REC.pack(
             op,
@@ -681,7 +721,12 @@ def main(argv: list[str]) -> int:
     out = Path(argv[0])
     out.mkdir(parents=True, exist_ok=True)
     rng = random.Random(7)
-    bad = check_floats(rng, 300) + check_search(rng, 24) + check_roundtrip()
+    bad = (
+        check_floats(rng, 300)
+        + check_search(rng, 24)
+        + check_roundtrip()
+        + check_probes()
+    )
     if bad:
         print(f"fp_gen: FAIL: {bad} self-check(s) of fp_ref.py failed")
         return 1

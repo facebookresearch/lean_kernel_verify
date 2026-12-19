@@ -90,8 +90,9 @@
 # 11. lean/KV/Fp.lean (the floating-point model): fp/fp_gen.py checks its reference fp/fp_ref.py
 #    (against Python floats and a search among the values of each format of at most 16 bits) and
 #    writes vectors of every operation x format x mode (edge cases, ties, overflow boundaries,
-#    random operands) with the codes the reference computes; fp/fp_vectors.lean evaluates them
-#    with KV.Fp, computes the exhaustive tables of fp/tables.txt (every pair of e4m3, e5m2 and e2m1
+#    random operands, and the GPU probes of the model's open choices, fp_ref.probes(), whose results
+#    it pins) with the codes the reference computes; fp/fp_vectors.lean evaluates them with KV.Fp,
+#    computes the exhaustive tables of fp/tables.txt (every pair of e4m3, e5m2 and e2m1
 #    codes through the binary operations, every code of the formats of at most 16 bits through
 #    the unary ones and cvt) against the reference's digests, checks `.sat` and `.relu` against
 #    their definitions, and decode then pack on every code of at most 16 bits.

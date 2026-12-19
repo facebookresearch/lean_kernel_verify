@@ -33,12 +33,22 @@ Choices where the ISA leaves the result open, each in one place:
   and bf16 `0x7fff`, e4m3 and e5m2 `0x7f`, ue8m0 `0xff`); NaN payloads (which f64 instructions
   propagate) are not modeled. `abs`, `neg` of a NaN give the canonical NaN.
 * `.ftz` flushes a result to a signed zero when it is tiny after rounding to the format's
-  precision with an unbounded exponent range (`tiny`).
+  precision with an unbounded exponent range (`tiny`, IEEE 754's tininess after rounding). Read
+  literally, PTX flushes the results that are subnormal; the two differ on a narrow band of values
+  that are tiny by this rule but round to `2^emin` in the format, which the model flushes:
+  `[2^emin - 2^(qmin-1), 2^emin - 2^(qmin-2))` in rn and rna (f32: `[2^-126 - 2^-150,
+  2^-126 - 2^-151)`, e.g. `cvt.rn.ftz.f32.f64` of `0x380FFFFFE0080000` gives 0, not `0x00800000`),
+  `(2^emin - 2^qmin, 2^emin - 2^(qmin-1)]` in magnitude where rp or rm rounds away from zero.
+  Tininess before rounding would also flush the values just below `2^emin` that both round up to
+  `2^emin` (`mul.rn.ftz.f32` of `0x1E918E00`, `0x21612000`: `2^-126 - 2^-151`, which gives
+  `0x00800000`).
 * `.sat` and `.relu` apply to the exact result, before rounding (`clampIn`): in the formats with
   infinities, the only ones PTX gives `.sat`, that rounds like applying them to the rounded result;
   in the others an overflow under `.sat` is 1 and a NaN `+0`. Both turn a negative zero into `+0`
   like any negative result.
-* Unsigned formats (`ue8m0`, `ue4m3`, `ue5m3`) take the magnitude of a negative input.
+* Unsigned formats (`ue8m0`, `ue4m3`, `ue5m3`) take the magnitude of a negative input. With
+  `.relu` (PTX `cvt.{rp,rz}{.satfinite}.relu.ue8m0x2.bf16x2`) a negative input becomes `+0` first,
+  which is ue8m0's least value `0x00` (`2^-127`).
 * `ue8m0` has no zero and no subnormals: results below `2^-127` become `2^-127`.
 * `tf32` is the f32 layout with its 13 low mantissa bits don't-care: `decode` ignores them and
   `pack` writes them as zeros (the ISA calls the layout implementation defined).
@@ -51,6 +61,9 @@ Choices where the ISA leaves the result open, each in one place:
   of precision 1 (ue8m0, which PTX converts to in `rz` and `rp` only).
 * Without a rounding suffix, PTX lets ptxas fuse `mul` and `add`: these functions are the
   operations with the rounding they are given; the fusion belongs to the instruction table.
+
+For the choices above that hardware can settle, `probes()` in tests/lean/fp/fp_ref.py gives an
+instruction, operands, the model's result and the results of the other readings.
 
 Proved (section "Proofs"), for every format with at least two exponent bits whose infinities go
 with IEEE NaNs (`Fmt.WF`, all formats above: `formats_wf`):

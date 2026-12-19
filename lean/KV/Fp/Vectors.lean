@@ -16,6 +16,11 @@ modifier codes are those of fp_gen.py (`OPS`, `fp_ref.FORMATS`, `fp_ref.MODES`, 
 * `table` / `runDigests`: every code (kind 1) or every pair of codes (kind 2) of a format through
   one operation, each result in `width` little-endian bytes, against the FNV-1a 64 digest of the
   reference's table (tests/lean/fp/tables.txt); `runTables` against the full tables.
+* `badClamps`: `.sat` and `.relu` against their definitions, without the reference.
+
+The module is here, not with the tests, so that the tests run it as native code (libKV.so):
+scripts/build_lean.sh compiles it and `KV.Fp` into every build of lean/KV, about 3 s of wall time
+and 10 s of CPU on a fresh build (most of it elaborating `KV.Fp`'s proofs).
 -/
 
 namespace KV.Fp.Vectors
@@ -187,12 +192,11 @@ def badRoundTrips (f : Fmt) : Nat := Id.run do
   return n
 
 /-- `.sat` and `.relu` against their definitions, with the values of every bf16 code (NaN, both
-infinities, values past every narrower format's range, subnormals) rounded to `f` in every mode:
+infinities, values past every narrower format's range, subnormals) rounded to `f` in mode `md`:
 `.sat` gives `+0` (the least value in a format without zero) for NaN and negative values, 1 from 1
 up, else the value rounded without it; `.relu` gives NaN (its rounding to `f`) for NaN, `+0` for
-negative values, else the value rounded without it. The number of (code, mode, modifier) that
-differ. -/
-def badClamps (f : Fmt) : Nat := Id.run do
+negative values, else the value rounded without it. The number of (code, modifier) that differ. -/
+def badClampsIn (f : Fmt) (md : Mode) : Nat := Id.run do
   let mut n := 0
   for x in [0:65536] do
     let v := decode bf16 x
@@ -201,14 +205,19 @@ def badClamps (f : Fmt) : Nat := Id.run do
       | .inf false => true
       | .fin false m e => m != 0 && magCmp m e 1 0 != .lt
       | _ => false
-    for md in modes do
-      let plain := round f { mode := md } v
-      let s := round f { mode := md, sat := true } v
-      let wantS := if v == .nan || neg then zero f false else if geOne then .fin false 1 0 else plain
-      let r := round f { mode := md, relu := true } v
-      let wantR := if neg then zero f false else plain
-      if pack f s != pack f wantS then n := n + 1
-      if pack f r != pack f wantR then n := n + 1
+    let plain := round f { mode := md } v
+    let s := round f { mode := md, sat := true } v
+    let wantS := if v == .nan || neg then zero f false else if geOne then .fin false 1 0 else plain
+    let r := round f { mode := md, relu := true } v
+    let wantR := if neg then zero f false else plain
+    if pack f s != pack f wantS then n := n + 1
+    if pack f r != pack f wantR then n := n + 1
   return n
+
+/-- `badClampsIn` of each format of `fs` in every mode, each (format, mode) in a task of its own:
+per format, the number of results that differ. -/
+def badClamps (fs : Array Fmt) : Array Nat :=
+  let tasks := fs.map fun f => modes.map fun md => Task.spawn fun _ => badClampsIn f md
+  tasks.map fun ts => ts.foldl (fun acc t => acc + t.get) 0
 
 end KV.Fp.Vectors

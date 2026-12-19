@@ -47,8 +47,7 @@ def env (v : String) : IO String := do
 
 -- `.sat` and `.relu` against their definitions on every format (without fp_ref.py)
 #eval show IO Unit from do
-  for f in formats do
-    let n := badClamps f
+  for (f, n) in formats.zip (badClamps formats) do
     unless n == 0 do throw (IO.userError s!"FP clamps: {n} results of {repr f} differ")
   IO.println "FP clamps OK"
 
@@ -57,6 +56,22 @@ def env (v : String) : IO String := do
 #guard pack e4m3 (round e4m3 { sat := true } (.inf false)) == 0x38
 #guard pack e4m3 (round e4m3 { sat := true } (.fin false 1000 0)) == 0x38
 #guard pack e4m3 (round e4m3 { relu := true } (.fin true 1000 0)) == 0
+
+-- `.ftz` flushes a result that is tiny after rounding to the precision with an unbounded exponent
+-- range (fp_ref.probes(): ftz-after-rounding, ftz-tie-f32, ftz-tie-f16): 2^-126 - 2^-150 + 2^-160
+-- rounds to 2^-126 in f32 but is tiny; 2^-126 - 2^-151 and 2^-14 - 2^-26 round up at the precision
+#guard cvt f64 f32 { ftz := true } 0x380FFFFFE0080000 == 0
+#guard cvt f64 f32 {} 0x380FFFFFE0080000 == 0x00800000
+#guard mul f32 { ftz := true } 0x1E918E00 0x21612000 == 0x00800000
+#guard mul f16 { ftz := true } 0x1FE0 0x2010 == 0x0400
+
+-- packed instructions apply the scalar one per lane: `add.rn.f16x2` (lane 0 in the low half) and
+-- `cvt.rn.satfinite.e4m3x2.f32 d, a, b` (a in the upper byte)
+#guard lane 16 0 0x3C004000 == 0x4000 && lane 16 1 0x3C004000 == 0x3C00
+#guard pack2 16 (add f16 {} (lane 16 1 0x3C004000) (lane 16 1 0x3C003C00))
+  (add f16 {} (lane 16 0 0x3C004000) (lane 16 0 0x3C003C00)) == 0x40004200
+#guard pack2 8 (cvt f32 e4m3 { satfinite := true } 0x3F800000)
+  (cvt f32 e4m3 { satfinite := true } 0x44600000) == 0x387E
 
 -- decode, then pack, gives back every code but the NaNs, on every format of at most 16 bits
 #eval show IO Unit from do
