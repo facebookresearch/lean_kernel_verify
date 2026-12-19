@@ -64,6 +64,15 @@ def env (v : String) : IO String := do
 #guard cvt f64 f32 {} 0x380FFFFFE0080000 == 0x00800000
 #guard mul f32 { ftz := true } 0x1E918E00 0x21612000 == 0x00800000
 #guard mul f16 { ftz := true } 0x1FE0 0x2010 == 0x0400
+-- in rp and rm the band lies where the rounding goes away from zero (ftz-after-rounding-rp, -rm,
+-- ftz-literal-rp, -rm): 2^-126 - 2^-150 + 2^-160 rounds up to 2^-126 at the precision (not tiny);
+-- 0x1FFFF000 x 0x20000800 = 2^-126 - 2^-150 is a value at the precision below 2^-126 (tiny), which
+-- rp rounds to 2^-126 in f32
+#guard cvt f64 f32 { mode := .rp, ftz := true } 0x380FFFFFE0080000 == 0x00800000
+#guard cvt f64 f32 { mode := .rm, ftz := true } 0xB80FFFFFE0080000 == 0x80800000
+#guard mul f32 { mode := .rp, ftz := true } 0x1FFFF000 0x20000800 == 0
+#guard mul f32 { mode := .rm, ftz := true } 0x9FFFF000 0x20000800 == 0x80000000
+#guard mul f32 { mode := .rp } 0x1FFFF000 0x20000800 == 0x00800000
 
 -- packed instructions apply the scalar one per lane: `add.rn.f16x2` (lane 0 in the low half) and
 -- `cvt.rn.satfinite.e4m3x2.f32 d, a, b` (a in the upper byte)

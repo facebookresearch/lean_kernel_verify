@@ -588,6 +588,22 @@ def probes() -> list[Probe]:
         # 63 * 2^-13 x 65 * 2^-13 = 2^-14 - 2^-26, the same tie in f16
         Probe("ftz-tie-f16", "mul.rn.ftz.f16", "mul", "f16", (0x1FE0, 0x2010), 0x0400,
               (("tininess before rounding", 0),), opts=ftz),
+        # in rp and rm the band lies where the rounding goes away from zero: the first value rounds
+        # up to 2^-126 at 24 bits (not tiny) ...
+        Probe("ftz-after-rounding-rp", "cvt.rp.ftz.f32.f64", "cvt", "f64", (0x380FFFFFE0080000,),
+              0x00800000, (("tininess as in rn", 0), ("tininess before rounding", 0)), "f32",
+              Opts(mode="rp", ftz=True)),
+        Probe("ftz-after-rounding-rm", "cvt.rm.ftz.f32.f64", "cvt", "f64", (0xB80FFFFFE0080000,),
+              0x80800000, (("tininess as in rn", 0x80000000), ("tininess before rounding", 0x80000000)),
+              "f32", Opts(mode="rm", ftz=True)),
+        # ... and 0x1FFFF000 x 0x20000800 = 2^-126 - 2^-150, a value at 24 bits below 2^-126 (tiny),
+        # which rp rounds to 2^-126 in f32
+        Probe("ftz-literal-rp", "mul.rp.ftz.f32", "mul", "f32", (0x1FFFF000, 0x20000800), 0,
+              (("flush only results subnormal after rounding to f32", 0x00800000),),
+              opts=Opts(mode="rp", ftz=True)),
+        Probe("ftz-literal-rm", "mul.rm.ftz.f32", "mul", "f32", (0x9FFFF000, 0x20000800), 0x80000000,
+              (("flush only results subnormal after rounding to f32", 0x80800000),),
+              opts=Opts(mode="rm", ftz=True)),
         # canonical NaN results
         Probe("nan-f32", "add.rn.f32", "add", "f32", (0x7F800000, 0xFF800000), 0x7FFFFFFF,
               ((any_nan, 0x7FC00000),)),
