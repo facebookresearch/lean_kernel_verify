@@ -25,6 +25,7 @@ tensor the kernel writes.
 import ctypes
 import sys
 import unittest
+from collections.abc import Iterable
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -207,7 +208,10 @@ BLOB = 0x7F0000F00000  # the tensormap's own storage (a 128-byte device tensor)
 
 
 def launch_of(
-    rows: int = 1100, storage_rows: int = 1100, stale=None, live=True
+    rows: int = 1100,
+    storage_rows: int = 1100,
+    stale: list | None = None,
+    live: bool = True,
 ) -> tuple:
     """A desc read through XMap's host-encoded tensormap (bf16, 384 columns, `rows` rows at
     GLOBAL, a storage of `storage_rows` rows there if `live`) and the dump's launch of it."""
@@ -230,7 +234,7 @@ def launch_of(
 
 
 class GlobalTensormapCheck(unittest.TestCase):
-    def check(self, written=(), **kw) -> list:
+    def check(self, written: Iterable[str] = (), **kw) -> list:
         t, launch = launch_of(**kw)
         return to_kir._check_global_tensormap("in", t, launch, set(written))
 
