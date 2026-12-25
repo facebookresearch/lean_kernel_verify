@@ -42,7 +42,7 @@ from ...frontend.ttgir import tensormaps as T, to_kir  # noqa: E402
 GLOBAL = 0x7F0000001000  # a 4 KiB-aligned host address (never dereferenced)
 
 
-def args(**over) -> tuple:
+def args(**over: object) -> tuple:
     """cuTensorMapEncodeTiled's arguments for a bf16 [1100, 384] row-major tensor at GLOBAL,
     [128, 64] boxes, 128-byte swizzle, 256-byte L2 promotion (`over` replaces some)."""
     a: dict[str, Any] = {
@@ -81,7 +81,7 @@ class Encode(unittest.TestCase):
         self.raw = ctypes.create_string_buffer(128 + 64)
         self.out = (ctypes.addressof(self.raw) + 63) // 64 * 64
 
-    def encode(self, out: int | None = None, **over) -> int:
+    def encode(self, out: int | None = None, **over: object) -> int:
         return self.maps.encode(
             ctypes.c_void_p(self.out if out is None else out), *args(**over)
         )
