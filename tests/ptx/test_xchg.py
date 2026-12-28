@@ -1035,7 +1035,13 @@ def ticket(early: str = "", before: str = "", after: str = "") -> str:
     return TICKET.format(early=early, before=before, after=after)
 
 
-def relay(body=None, late="", exchanges=None, gsync=None, **parts):
+def relay(
+    body: str | None = None,
+    late: str = "",
+    exchanges: object = None,
+    gsync: object = None,
+    **parts: str,
+) -> "T.Facts":
     pol = {
         k: v for k, v in (("exchanges", exchanges), ("gsync", gsync)) if v is not None
     }

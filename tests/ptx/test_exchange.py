@@ -73,7 +73,7 @@ USE = """
 """
 
 
-def stores(f, n=N):
+def stores(f: object, n: int = N) -> list:
     return sorted(o for t in evaluate(f, {"n": n}) if t[0] == "gstore" for o in t[2])
 
 
@@ -401,7 +401,7 @@ class CpAsync(unittest.TestCase):
     def run_cp(self, body: str, **kw):
         return run(CP_PRE + body, ptrs=("x", "m"), **kw)
 
-    def stores(self, f) -> list:
+    def stores(self, f: object) -> list:
         return sorted(
             o for t in evaluate(f, {"n": N}, META) if t[0] == "gstore" for o in t[2]
         )
