@@ -213,7 +213,8 @@ order the role's tcgen05 ops (P1-1).
 | `cp.async.bulk.global.shared.bulk_group [g], [src], n` | `gstore` of the n bytes |
 | `cp.reduce.async.bulk.global.shared.bulk_group.<op> [g], [src], n` | `gatomic` of the n bytes (`.add.noftz` on f16/bf16 too: still an add) |
 | `cp{.reduce}.async.bulk.shared::cluster.shared.mbarrier::complete_tx::bytes{.<op>}` | `complete_tx` in another CTA ("Thread barriers and clusters") |
-| multicast bulk g2s, im2col / gather4 / scatter4 modes | refused |
+| 2-D `cp.async.bulk.tensor...tile::gather4` into the issuing CTA | `tma_gather4` with `[row0, row1, row2, row3, col]` from PTX `{col, row0, row1, row2, row3}`. One 512-byte completion and, in P1, a 512-byte landing for a Triton FP16/BF16 `[1, 64]` host box with ordinary 128-byte swizzle. Requires at most one issuing lane per warp. |
+| multicast bulk g2s, im2col / scatter4, other gather4 forms | refused |
 | `tensormap.replace.*.shared`, `tensormap.cp_fenceproxy` | an in-kernel descriptor (`frontend_ptx.md`, "TMA descriptors") |
 | `tensormap.replace.*.global` | refused (a descriptor edited in global memory: its other fields are not known) |
 | `prefetch.tensormap`, commit/wait groups | drop (P1-2: `bulk_commit`, `bulk_wait`, below) |
@@ -461,7 +462,8 @@ outcome table `__proto<k>`.
 
 Refuse (a gap naming the instruction): `try_wait`/`test_wait` outside a wait loop (but a
 peek), relaxed arrives, `mbarrier.inval` at a dynamic slot or under a runtime condition,
-`cp.async.mbarrier.arrive.noinc`, TMA im2col/gather4/scatter4, `tensormap.replace` in
+`cp.async.mbarrier.arrive.noinc`, TMA im2col and scatter4 (and gather4 forms outside the
+supported CTA-local loads above), `tensormap.replace` in
 global memory, a carry-flag instruction under a predicate, `%warpid`, and a `call` of
 anything but `__assertfail` (a KIR `assert false` where it is reached: Triton's
 `tl.device_assert`), `vprintf` and libdevice. Instructions without a row (e.g.

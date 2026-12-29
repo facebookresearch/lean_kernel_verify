@@ -329,6 +329,7 @@ EVENT_FIELDS = {
     "wait": ({"bar", "idx", "parity"}, {"cta"}),
     "wait_reach": ({"bar", "lo", "hi"}, set()),  # KIR change 37
     "tma_load": ({"desc", "coords", "bar", "idx"}, {"cta_mask", "leader"}),
+    "tma_gather4": ({"desc", "coords", "bar", "idx"}, set()),
     "complete_tx": ({"bar", "idx", "bytes", "cta"}, set()),
     "tma_store": ({"desc", "coords"}, {"issuer"}),
     "tma_reduce": ({"desc", "coords"}, {"red", "issuer"}),
@@ -1319,7 +1320,16 @@ class _Checker:
         if t is None or t.get("kind") != "desc":
             self.err(f"{path}.desc", f"{s['desc']!r} is not a desc tensor")
         if self.list_field(f"{path}.coords", s["coords"]):
-            if (
+            if s["ev"] == "tma_gather4":
+                shape = t.get("shape") if t is not None else None
+                box = t.get("box") if t is not None else None
+                if (len(s["coords"]) != 5 or not isinstance(shape, list) or len(shape) != 2
+                        or not isinstance(box, list) or len(box) != 2 or box[0] != 1):  # fmt: skip
+                    self.err(
+                        f"{path}.coords",
+                        "gather4 needs four row coordinates, one column, and a rank-2 one-row descriptor box",
+                    )
+            elif (
                 t is not None
                 and isinstance(t.get("shape"), list)
                 and len(s["coords"]) != len(t["shape"])
@@ -1373,7 +1383,7 @@ class _Checker:
             self.witness_event(path, ev, s, scope)
         elif self.nbar or ev in ("nb_open", "nb_rep"):
             self.nb_event(path, ev, s, scope)
-        elif ev in ("tma_load", "tma_store", "tma_reduce"):
+        elif ev in ("tma_load", "tma_gather4", "tma_store", "tma_reduce"):
             self._check_tma_coords(path, s, scope)
         elif ev in ("gload", "gstore", "gatomic"):
             t = self.tensors.get(s["tensor"]) if isinstance(s["tensor"], str) else None

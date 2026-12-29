@@ -1765,6 +1765,84 @@ class Unit(unittest.TestCase):
 
 
 class EndToEnd(unittest.TestCase):
+    def test_proxy_fence_ring_reuse(self):
+        fixture = SKILL / "tests/lean/p1_3/make_fixtures.py"
+        with tempfile.TemporaryDirectory() as d:
+            subprocess.run([sys.executable, "-I", str(fixture), d], check=True)
+            report = lkv(
+                "check",
+                "proxy_fence_ring_reuse",
+                "--p1-strict",
+                str(Path(d) / "ring_reuse.kir.json"),
+            )
+        self.assert_proxy_fence_ring(
+            report, "cluster_fence_after_release", "ring_reuse.py:11"
+        )
+
+    def test_proxy_fence_ring_tlx(self):
+        case = HERE / "cases/proxy_fence_ring_tlx.json"
+        report = lkv("run", case.stem, str(case), "--target", "sm_103", "--p1-strict")
+        self.assertEqual(report["translation"], "ptx")
+        self.assertFalse(report["host_rejected"], report["host_rejected"])
+        self.assertFalse(report["frontend_failures"], report["frontend_failures"])
+        self.assert_proxy_fence_ring(
+            report, "fence_after_release", "lkv_e2e_ring_refill_tlx.py:"
+        )
+
+    def test_gather4_tlx(self):
+        case = HERE / "cases/gather4_tlx.json"
+        report = lkv("run", case.stem, str(case), "--target", "sm_103", "--p1-strict")
+        self.assertFalse(report["host_rejected"], report["host_rejected"])
+        self.assertFalse(report["frontend_failures"], report["frontend_failures"])
+        self.assertEqual(report["result"]["exit_status"], 1)
+        self.assertEqual(
+            {name: results["P0-4"] for (_, name), results in runs(report).items()},
+            {"unfenced_reuse": "PASS", "fenced_reuse": "PASS"},
+        )
+        results = {
+            item["name"]: item["specs"]["P1-3"]
+            for variant in report["variants_p1"]
+            for item in variant["inputs"]
+        }
+        self.assertEqual(
+            {name: spec["outcome"] for name, spec in results.items()},
+            {"unfenced_reuse": "FAIL", "fenced_reuse": "PASS"},
+        )
+        failures = results["unfenced_reuse"]["counterexamples"]
+        self.assertTrue(
+            any(item["msg"].startswith("F1:") for item in failures), failures
+        )
+
+    def assert_proxy_fence_ring(self, report, late_fence, loc):
+        self.assertEqual(report["result"]["exit_status"], 1)
+        results = {}
+        for variant in report["variants_p1"]:
+            self.assertEqual(variant["status"], "checked", variant)
+            for case_input in variant["inputs"]:
+                name = case_input["name"]
+                self.assertNotIn(name, results)
+                results[name] = case_input["specs"]["P1-3"]
+        self.assertEqual(
+            {name: spec["outcome"] for name, spec in results.items()},
+            {
+                "no_refill": "PASS",
+                "unfenced_refill": "FAIL",
+                "fence_before_release": "PASS",
+                late_fence: "FAIL",
+            },
+        )
+        for name in ("unfenced_refill", late_fence):
+            with self.subTest(input=name):
+                self.assertTrue(
+                    any(
+                        loc in item["loc"]
+                        and item["msg"].startswith("F1:")
+                        and "no fence.proxy.async" in item["msg"]
+                        for item in results[name]["counterexamples"]
+                    ),
+                    results[name],
+                )
+
     def test_certificate_file_timeout(self):
         # The certificate commands of a KIR with representative claims run in a Lean file of
         # their own (`<variant>.cert.lean`, lkv.py `run_certs`), not in the checks' file: its

@@ -1,0 +1,20 @@
+{
+ "name": "gather4_tlx",
+ "description": "A single CTA gathers two sets of noncontiguous rows into one shared-memory slot and copies each set to a separate output tile. Refill without a proxy fence is racy (P1-3 FAIL); fencing the first read before the refill orders reuse (P1-3 PASS).",
+ "src_root": "../kernels",
+ "source": "tests/e2e/kernels/lkv_e2e_gather4_tlx.py",
+ "module": "lkv_e2e_gather4_tlx",
+ "entry": "run_gather4",
+ "kernel": "gather4",
+ "target": "sm_103",
+ "num_sms": 1,
+ "intended_writes": {"out": "all"},
+ "defaults": {
+  "x": {"dtype": "float16", "shape": [40, 128]},
+  "out": {"dtype": "float16", "shape": [16, 64]}
+ },
+ "inputs": [
+  {"name": "unfenced_reuse", "args": {"fence": false}},
+  {"name": "fenced_reuse", "args": {"fence": true}}
+ ]
+}

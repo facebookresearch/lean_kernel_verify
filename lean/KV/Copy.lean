@@ -138,6 +138,7 @@ def event : Event → Event
   | .wait_reach bar lo hi loc => .wait_reach (str bar) (expr lo) (expr hi) (str loc)
   | .tma_load desc coords bar idx mask leader loc =>
     .tma_load (str desc) (exprs coords) (str bar) (expr idx) (optExpr mask) leader (str loc)
+  | .tma_gather4 desc coords bar idx loc => .tma_gather4 (str desc) (exprs coords) (str bar) (expr idx) (str loc)
   | .complete_tx bar idx bytes cta loc => .complete_tx (str bar) (expr idx) (expr bytes) (optExpr cta) (str loc)
   | .tma_store desc coords issuer loc => .tma_store (str desc) (exprs coords) issuer (str loc)
   | .tma_reduce desc coords red issuer loc => .tma_reduce (str desc) (exprs coords) red issuer (str loc)

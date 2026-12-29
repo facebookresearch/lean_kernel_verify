@@ -299,7 +299,9 @@ def eventNotesRef (h : Host) (e : TEvent) : Array String :=
   match e.ev with
   | .gload t offs => storageNote t offs ++ spill (what h e t) t (laneRows t offs) true
   | .gatomic t offs => spill (what h e t) t (laneRows t offs) false
-  | .tmaLoad t cs _ _ => spill (boxWhat h e t cs) t (fun _ => h.tensors[t]!.tmaRows cs) true
+  | .tmaLoad t cs _ _ =>
+    let ti := h.tensors[t]!
+    (ti.tmaLoadBoxes cs).flatMap fun box => spill (boxWhat h e t box) t (fun _ => ti.tmaRows box) true
   | .tmaReduce t cs => spill (boxWhat h e t cs) t (fun _ => h.tensors[t]!.tmaRows cs) false
   | _ => #[]
 
@@ -359,7 +361,9 @@ def eventNotes (h : Host) (e : TEvent) : Array String :=
     if c matches .unsegmented then #[] else spillNotes c (what h e t) (laneRows h.tensors[t]! offs) false
   | .tmaLoad t cs _ _ =>
     let c := h.segOf t e.work
-    if c matches .unsegmented then #[] else spillNotes c (boxWhat h e t cs) (h.tensors[t]!.tmaRows cs) true
+    let ti := h.tensors[t]!
+    if c matches .unsegmented then #[] else
+      (ti.tmaLoadBoxes cs).flatMap fun box => spillNotes c (boxWhat h e t box) (ti.tmaRows box) true
   | .tmaReduce t cs =>
     let c := h.segOf t e.work
     if c matches .unsegmented then #[] else spillNotes c (boxWhat h e t cs) (h.tensors[t]!.tmaRows cs) false

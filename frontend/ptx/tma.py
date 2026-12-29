@@ -152,8 +152,10 @@ box, coords reversed); i32, signed. mark_addr (translate.py) marks them like the
 Clusters (cluster.py): a load's destination is the issuing CTA's shared memory; a TMA
 load's multicast mask is the tma_load's cta_mask and its pair leader's mbarrier (peer bit
 cleared, .cta_group::2) its leader; a shared::cluster bulk copy into another CTA is a
-complete_tx there; a multicast bulk copy is refused, as by the CuTe frontend. im2col and
-gather4 are refused by the op table.
+complete_tx there; a multicast bulk copy is refused, as by the CuTe frontend. A CTA-local
+2-D gather4 of a Triton FP16/BF16 [1, 64] host box with ordinary 128-byte swizzle reads
+four independently clipped rows and lands 512 bytes on one slot. Other gather4 forms,
+im2col and scatter4 are refused.
 """
 
 import itertools
@@ -279,6 +281,8 @@ class Desc:
     # desc's `origin`.
     origin: dict | None = None
     dtype: str | None = None  # its element type as a PTX type (KIR `red`), if known
+    # Host descriptor with the modeled contiguous shared layout.
+    gather4_layout: bool = False
 
 
 @dataclass
@@ -411,6 +415,10 @@ class Tma:
             return self._landed_on(tr, i, uses)
         if "multicast" in mn and not mn.startswith("cp.async.bulk.tensor"):
             tr.fail(i, f"{mn} (gap: a multicast bulk copy, as in the CuTe frontend)")
+        if ".tile::gather4" in i.opcode:
+            self.close_staging(tr)
+            cluster.own_cta(tr, i, 0, "the gather destination")
+            return self._gather4(tr, i)
         if ".global.mbarrier" in mn:  # a load: into the issuing CTA (cluster.py)
             cluster.own_cta(tr, i, 0, "the copy destination")
         if mn.startswith("cp.async.bulk.tensor") and ".global.mbarrier" in mn:
@@ -426,6 +434,57 @@ class Tma:
         tr.fail(i, f"{mn} (gap: no TMA or bulk copy rule)")
 
     # ------------------------------------------------------------------ TMA
+    def _gather4(self, tr: Translator, i) -> None:
+        op = i.operands[1]
+        arms = self._desc_leaves(tr, op)
+        if arms is not None:
+            return self._arms(
+                tr, i, arms, lambda d, _a, _k: self._gather_through(tr, i, d)
+            )
+        self._gather_through(tr, i, self._desc(tr, i, op))
+
+    def _gather_through(self, tr: Translator, i, d: Desc) -> None:
+        if self.footprint or not d.gather4_layout:
+            tr.fail(
+                i,
+                "gather4 needs a Triton host descriptor with a [1, 64] "
+                "16-bit box and ordinary 128-byte swizzle",
+            )
+        if self.target not in ISSUE_TARGETS or not _one_lane_per_warp(tr):
+            tr.fail(i, "gather4 needs Blackwell and at most one issuing lane per warp")
+        op = i.operands[1]
+        if op[3] is None or op[3][0] != "vec" or op[2] or len(op[3][1]) != 5:
+            tr.fail(
+                i,
+                "gather4 needs [descriptor, {column, row0, row1, row2, row3}]",
+                "error",
+            )
+        col, *rows = [
+            E.resize(tr.as_int(tr.operand_value(c, 32), "a gather4 coordinate"), 32)
+            for c in op[3][1]
+        ]
+        sym, off, extra = cluster.load_slot(tr, i)
+        if extra:
+            tr.fail(
+                i, "gather4 with a multicast or pair-leader completion is not modeled"
+            )
+        nbytes = 4 * math.prod(d.box) * d.elem_bytes
+        tr.capture_landing(i, cluster._address(tr, i.operands[0]), nbytes, False)
+        if (state := bulk.of(tr)) is not None:
+            bulk.landing(state, tr, i, i.operands[0], nbytes, None)
+        uses = len(tr.barriers)
+        tr.barrier_event(
+            "tma_gather4",
+            sym,
+            off,
+            "thread",
+            lanes=True,
+            desc=d.name,
+            coords=[*rows, col],
+        )
+        self._landed_on(tr, i, uses)
+        d.uses.add("tma_load")
+
     def _tensor_load(self, tr: Translator, i) -> None:
         """cp.async.bulk.tensor.Nd.shared(::cluster).global.tile.mbarrier::complete_tx::bytes
         [dst], [tmap, {coords}], [mbar] {, cache-policy}: through its descriptor, or
@@ -1132,7 +1191,10 @@ class Tma:
                 box, msg = list(block), box
             return Desc(p["name"], "host", p["name"], vals[0]["elem_size"], box,
                         dims[:rank], dims[rank:], msg=msg,
-                        dtype=_HOST_DTYPES.get(vals[0].get("host_dtype")))  # fmt: skip
+                        dtype=_HOST_DTYPES.get(vals[0].get("host_dtype")),
+                        gather4_layout=msg is None and box == [1, 64] and all(
+                            v.get("host_dtype") in (6, 9) and v.get("elem_size") == 2
+                            and v.get("swizzle") == 3 for v in vals))  # fmt: skip
         decs = [_zero_length(r["tensormap"]) for r in recs]
         if self.bases is None:
             self.bases = self._assign()

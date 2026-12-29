@@ -160,6 +160,9 @@ inductive Event where
   CTA of its pair (rank with bit 0 cleared). -/
   | tma_load (desc : String) (coords : List Expr) (bar : String) (idx : Expr) (cta_mask : Option Expr)
       (leader : Bool) (loc : Loc)
+  /-- One TMA transaction of four independently indexed rows into the issuing CTA.
+  `coords` is `[row0, row1, row2, row3, col]`; the descriptor box describes one row. -/
+  | tma_gather4 (desc : String) (coords : List Expr) (bar : String) (idx : Expr) (loc : Loc)
   /-- `bytes` transaction bytes completing on the slot of CTA `cta`, asynchronously, from a copy
   without a global source (a shared::cluster bulk copy or reduce, st.async or red.async into
   another CTA). -/

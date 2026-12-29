@@ -42,7 +42,9 @@ def access (h : Host) : Ev → Option (Nat × Nat × Array (Int × Int))
   | .gatomic t offs => some (t, 2, offs.mapArray fun o => (o, h.tensors[t]!.rowOf o))
   | .tmaStore t cs => some (t, 1, h.tensors[t]!.tmaElems cs)
   | .tmaReduce t cs => some (t, 2, h.tensors[t]!.tmaElems cs)
-  | .tmaLoad t cs _ _ => some (t, 3, h.tensors[t]!.tmaElems cs)
+  | .tmaLoad t cs _ _ =>
+    let ti := h.tensors[t]!
+    some (t, 3, (ti.tmaLoadBoxes cs).flatMap ti.tmaElems)
   | _ => none
 
 /-- Distinct element offsets and row range of one (tensor, kind). A set, not a list: a

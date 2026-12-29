@@ -82,7 +82,8 @@ a matcher reading cmp would get it wrong.
   header   the switch loop header: optional setmaxnreg, barrier.sync 1 (no count: the
            whole CTA), ld.shared.b8 s, [smem + wid + K], then either the out-of-range
            bypass `@(s > N) bra` and a block ending in `brx.idx s` over N+1 targets
-           (state k: target k), or a chain of `@(s == v) bra T` (or the negation): the
+           (state k: target k; with `setp.gt.u32` to the terminal block, states > N also
+           terminate), or a chain of `@(s == v) bra T` (or the negation): the
            header's own branch, then each next block holding only pure instructions and
            such a branch, with the previous link as its only predecessor (state v: the T
            of the first link comparing v; the chain ends at a block that is no link, the
@@ -162,7 +163,10 @@ only if there are captures). Items:
            target to ret, n on every path of the default to ret: n = 2 (the captures'
            barrier and no join, or a join and no captures) or 3 (both); the regions share
            no block with the default, the pre-dispatch code, the worker side or the links
-           but the ret block (two regions may share a tail)
+           but the ret block (two regions may share a tail).
+           With unaligned `barrier.sync 1`, n can also be 4 for paired TMEM teardown:
+           workers arrive at the cluster barrier before fork 3 and wait at fork 4 while
+           the default arrives, waits, and deallocates between forks 3 and 4.
   single   every worker warp in one partition (no test of the warp id follows the worker
            side's fork barrier, so there is no header): the worker side's first fork
            barrier is on every path, n on every path from its block to ret; partition0 is
@@ -1029,15 +1033,14 @@ def _single_partition(cfg, nwarps, looped):
     side = _forks(cfg, worker, {h}, "on the worker side") if worker != h else {}
     dflt = _forks(cfg, default, set(), "in the default")
     _check_sides(cfg, db, default, worker, pre, side, "worker side's first one")
-    n = dflt.get(ret)
-    if n not in (2, 3):
-        raise _no(cfg, "forks", f"the default reaches ret after "
-                                f"{'no' if n is None else n} fork barriers, not 2 or 3")  # fmt: skip
+    n = _direct_fork_count(cfg, dflt, ret)
     reg = _forks(cfg, h, set(), "in the partition")
     if reg.get(ret) != n:
         got = reg.get(ret, "no")
         raise _no(cfg, "forks", f"the partition at {cfg.where(h)} reaches ret after "
                                 f"{got} fork barriers, not {n}")  # fmt: skip
+    if n == 4:
+        _check_four_fork_worker(cfg, h, reg, ret, 0)
     fixed = {"pre-dispatch": set(pre), "worker-side": set(side),
              "default": set(dflt) - {ret}, "partition": set(reg) - {ret}}  # fmt: skip
     for a, c in combinations(fixed, 2):
@@ -1234,10 +1237,7 @@ def _direct_roles(cfg, h, db, D, default, worker, arms):
     side = _forks(cfg, worker, {h}, "on the worker side") if worker != h else {}
     dflt = _forks(cfg, default, set(), "in the default")
     _check_sides(cfg, db, default, worker, pre, side, "dispatch header")
-    n = dflt.get(ret)
-    if n not in (2, 3):
-        raise _no(cfg, "forks", f"the default reaches ret after "
-                                f"{'no' if n is None else n} fork barriers, not 2 or 3")  # fmt: skip
+    n = _direct_fork_count(cfg, dflt, ret)
     links = {u for _t, path in arms for u in path} | {h}
     fixed = {"pre-dispatch": set(pre), "worker-side": set(side),
              "default": set(dflt) - {ret}, "dispatch chain": links}  # fmt: skip
@@ -1248,6 +1248,8 @@ def _direct_roles(cfg, h, db, D, default, worker, arms):
             got = reg.get(ret, "no")
             raise _no(cfg, "forks", f"the partition at {cfg.where(t)} reaches ret after "
                                     f"{got} fork barriers, not {n - 1}")  # fmt: skip
+        if n == 4:
+            _check_four_fork_worker(cfg, t, reg, ret, 1)
         fixed[f"partition at {cfg.where(t)}"] = set(reg) - {ret}
     names = list(fixed)
     for a, c in combinations(names, 2):
@@ -1279,6 +1281,104 @@ def _direct_roles(cfg, h, db, D, default, worker, arms):
         out.append(Role(f"partition{k}", ws, cfg.entry, succs, t in pad))
     padding = tuple(k for k, (t, _path, _ws) in enumerate(order) if t in pad)
     return out, Dispatch(D, dict(sorted(warps.items())), None, padding, db, h, True)
+
+
+_CLUSTER_ARRIVE = "barrier.cluster.arrive.aligned"
+_CLUSTER_WAIT = "barrier.cluster.wait.aligned"
+_PAIRED_DEALLOC = "tcgen05.dealloc.cta_group::2.sync.aligned"
+
+
+def _direct_fork_count(cfg, default, ret):
+    n = default.get(ret)
+    if n in (2, 3):
+        return n
+    if n != 4 or cfg.fn.directives.get("reqnctapercluster") != (2, 1, 1):
+        raise _no(cfg, "forks", f"the default reaches ret after "
+                                f"{'no' if n is None else n} fork barriers, not 2 or 3")  # fmt: skip
+    _check_four_fork_id(cfg)
+    sites = list(_fork_epoch(cfg, default, 2))
+    forks = [(b, k) for b, k, i in sites if _is_fork(i)]
+    if (
+        len(forks) != 1
+        or any(i.opcode.startswith("barrier.cluster.") for _, _, i in sites)
+        or _four_fork_tail(cfg, *forks[0])
+        != (
+            "barrier.sync",
+            _CLUSTER_ARRIVE,
+            _CLUSTER_WAIT,
+            _PAIRED_DEALLOC,
+            "barrier.sync",
+            "ret",
+        )
+    ):
+        raise _no(cfg, "forks", "expected the default to arrive, wait, and deallocate "
+                                "paired TMEM between forks 3 and 4")  # fmt: skip
+    return n
+
+
+def _check_four_fork_id(cfg):
+    """Barrier 1 has no other users, and its rendezvous sites are not CTA-aligned."""
+    for blk in cfg.blocks.values():
+        for i in blk.instrs:
+            mn = ops.mnemonic(i.opcode)
+            if i.base not in ("bar", "barrier") or mn.startswith(
+                ("barrier.cluster.", "bar.warp.")
+            ):
+                continue
+            if mn == "barrier.sync" and _is_fork(i, mn) and i.guard is None:
+                continue
+            k = 1 if mn.startswith(("bar.red.", "barrier.red.")) else 0
+            if i.operands[k : k + 1] not in _OTHER_BARRIER_IDS:
+                raise _no(cfg, "forks", f"unsupported use of barrier 1 or an unknown "
+                                        f"barrier ID at line {i.line}")  # fmt: skip
+
+
+_OTHER_BARRIER_IDS = tuple((("imm", n),) for n in range(16) if n != 1)
+
+
+def _fork_epoch(cfg, region, epoch):
+    """Instruction positions executed with exactly `epoch` prior forks in this region."""
+    for b, n in region.items():
+        for k, i in enumerate(cfg.blocks[b].instrs):
+            if n == epoch:
+                yield b, k, i
+            n += _is_fork(i)
+            if n > epoch:
+                break
+
+
+def _four_fork_tail(cfg, b, k):
+    """The operations in a straight-line teardown suffix, ignoring register budgets."""
+    seen, tail = set(), []
+    while b not in seen:
+        seen.add(b)
+        blk = cfg.blocks[b]
+        for i in blk.instrs[k:]:
+            mn = ops.mnemonic(i.opcode)
+            if i.guard is not None and mn != _PAIRED_DEALLOC:
+                return None
+            if mn != "bra" and not mn.startswith("setmaxnreg."):
+                tail.append(mn)
+        if not blk.succs:
+            return tuple(tail)
+        if len(blk.succs) != 1:
+            return None
+        b, k = blk.succs[0], 0
+    return None
+
+
+def _check_four_fork_worker(cfg, start, region, ret, header_forks):
+    """Every worker arrives after its work and stays at the fourth fork until teardown."""
+    sites = [(b, k) for b, k, i in _fork_epoch(cfg, region, 2 - header_forks)
+             if i.opcode.startswith("barrier.cluster.")]  # fmt: skip
+    if len(sites) == 1:
+        b, k = sites[0]
+        if (b == start or ret not in _reach(cfg, start, {b})) and _four_fork_tail(
+            cfg, b, k
+        ) == (_CLUSTER_ARRIVE, "barrier.sync", "barrier.sync", "ret"):
+            return
+    raise _no(cfg, "forks", f"the partition at {cfg.where(start)} must arrive before fork 3 "
+                            "on every path and then only synchronize until ret")  # fmt: skip
 
 
 def _parts(cfg, h, db, default, worker, ret):
@@ -1475,7 +1575,7 @@ def _state_map(cfg, smem, K, D, nwarps, arms, default, dflt, ret, gate=None):
             "bulk async-group waits)",
         )
     warps = {w: table[K + w] for w in range(D, nwarps)}
-    bad = {w: s for w, s in warps.items() if s not in arms or s == E}
+    bad = {w: s for w, s in warps.items() if s not in arms or arms[s][1] == ret}
     if bad:
         raise _no(cfg, "table", f"warps start in states {bad}: the exit state or none")
     return warps, E
@@ -1547,7 +1647,12 @@ def _jump_table(cfg, xb):
             f"the bypass at line {bypass.line} is not "
             f"`@(state > {n}) bra` before brx.idx of that state",
         )
-    return h, ld, {k: ((h, xb), t) for k, t in enumerate(blocks[xb].succs)}
+    arms = {k: ((h, xb), t) for k, t in enumerate(blocks[xb].succs)}
+    # The taken side of the checked unsigned range test may itself be the terminal arm.
+    taken, *fall = blocks[h].succs
+    if cmp.opcode == "setp.gt.u32" and fall == [xb] and _exit_block(blocks[taken]):
+        arms.update((k, ((h,), taken)) for k in range(n + 1, 256))
+    return h, ld, arms
 
 
 def _header_load(cfg, h):

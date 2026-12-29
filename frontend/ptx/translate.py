@@ -513,7 +513,9 @@ def p1_present(instrs) -> dict:
     (TMEM), a bulk store for P1-2, an async-proxy access of shared memory for P1-3."""
     return {"P1-1": any(i.opcode.startswith("tcgen05.") for i in instrs),
             "P1-2": any(_BULK_STORE.match(i.opcode) for i in instrs),
-            "P1-3": any(_ASYNC_PROXY.match(i.opcode) for i in instrs)}  # fmt: skip
+            "P1-3": any(_ASYNC_PROXY.match(i.opcode) or (
+                i.opcode.startswith("cp.async.bulk.tensor.") and ".tile::gather4." in i.opcode
+            ) for i in instrs)}  # fmt: skip
 
 
 def _p1_each_alone(

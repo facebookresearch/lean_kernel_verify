@@ -454,6 +454,11 @@ def event(s):
             lbool(s.get("leader", False)),
             loc,
         )
+    if ev == "tma_gather4":
+        return ctor(
+            ev, lstr(s["desc"]), llist(map(expr, s["coords"])),
+            lstr(s["bar"]), expr(s["idx"]), loc,
+        )  # fmt: skip
     if ev in ("tma_store", "tma_reduce"):
         red = [opt_str(s.get("red"))] if ev == "tma_reduce" else []
         return ctor(ev, lstr(s["desc"]), llist(map(expr, s["coords"])), *red,

@@ -284,6 +284,46 @@ def slot_reuse():
                   barriers=(("full", 1), ("empty", 128)))  # fmt: skip
 
 
+def ring_reuse():
+    """A two-slot TMA ring: a reader fence must precede the slot's release."""
+    f = "ring_reuse.py"
+    i = var("i")
+    slot = b("and", i, c(1))
+    phase = b("and", b("udiv", i, c(2)), c(1))
+    offset = b("mul", slot, c(1024))
+    prod = [
+        dict(wait("empty", b("xor", phase, c(1)), f"{f}:4"), idx=slot),
+        ev("expect_tx", f"{f}:5", bar="full", idx=slot, bytes=c(1024)),
+        dict(arrive("full", f"{f}:5"), idx=slot),
+        landing(offset, 1024, f"{f}:6", idx=slot),
+        dict(tma_load(f"{f}:6"), idx=slot),
+    ]
+    cons = [
+        dict(wait("full", phase, f"{f}:10"), idx=slot),
+        read(f"{f}:11", base=offset),
+        when(mode_is(1), [fence(f"{f}:12")], f"{f}:12"),
+        dict(every_arrive("empty", 128, f"{f}:13"), idx=slot),
+        when(mode_is(2), [fence(f"{f}:14", cluster=True)], f"{f}:14"),
+    ]
+    roles = [
+        role("prod", 1, [for_("i", c(0), var("T"), prod, f"{f}:3")]),
+        role("cons", 4, [for_("i", c(0), var("T"), cons, f"{f}:9")]),
+    ]
+    inputs = [
+        inp("no_refill", MODE=0, T=2),
+        inp("unfenced_refill", MODE=0, T=4),
+        inp("fence_before_release", MODE=1, T=4),
+        inp("cluster_fence_after_release", MODE=2, T=4),
+    ]
+    return kernel(
+        "ring_reuse",
+        roles,
+        inputs,
+        ("MODE", "T"),
+        barriers=(("full", 1, 2), ("empty", 128, 2)),
+    )
+
+
 def cmp_ne(k):
     return {"e": "cmp", "o": "ne", "a": var("MODE"), "b": c(k), "w": 1}
 
@@ -1013,7 +1053,8 @@ def classes():
 def fixtures():
     ks = (slot_reuse(), write_store(), multicast(), remote_read(), lane_identity(), blocked(),
           timed(), misses(), peer_copy(), peer_rounds(), block_messages(), named_release(), reinit_slot(),
-          elected_release(), elected_release(2), clc_relay(), phase_landing(), classes())  # fmt: skip
+          elected_release(), elected_release(2), clc_relay(), phase_landing(), classes(),
+          ring_reuse())  # fmt: skip
     return {k["kernel"]: k for k in ks}
 
 

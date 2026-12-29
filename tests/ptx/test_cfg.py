@@ -464,6 +464,60 @@ $RET:
 )
 
 
+# Two capture rendezvous and two teardown rendezvous, including the padding warp.
+WS_DIRECT_TEARDOWN = kernel(
+    """
+    mov.u32 %r1, %tid.x;
+    shr.u32 %r2, %r1, 5;
+    shfl.sync.idx.b32 %r3, %r2, 0, 31, -1;
+    ld.param.u64 %rd1, [k_param_0];
+    setp.lt.u32 %p1, %r3, 4;
+    @!%p1 barrier.cluster.arrive.relaxed.aligned;
+    @!%p1 bra $HDR;
+    barrier.cluster.arrive.relaxed.aligned;
+    barrier.cluster.wait.aligned;
+    setp.lt.u32 %p3, %r1, 32;
+    @%p3 tcgen05.alloc.cta_group::2.sync.aligned.shared::cta.b32 [global_smem], 32;
+    bar.sync 0, 128;
+    ld.shared.b32 %r5, [global_smem];
+    st.shared.b32 [global_smem+8], 12;
+    barrier.sync 1;
+    barrier.sync 1;
+    barrier.sync 1;
+    barrier.cluster.arrive.aligned;
+    barrier.cluster.wait.aligned;
+    @%p3 tcgen05.dealloc.cta_group::2.sync.aligned.b32 %r5, 32;
+    barrier.sync 1;
+    bra.uni $RET;
+$HDR:
+    barrier.sync 1;
+    setp.eq.b32 %p2, %r3, 7;
+    @%p2 bra $PAD;
+$W:
+    ld.shared.b32 %r4, [global_smem+8];
+    barrier.sync 1;
+    cvt.u64.u32 %rd2, %r4;
+    add.u64 %rd3, %rd1, %rd2;
+    setp.eq.u32 %p4, %r1, 128;
+    mov.u32 %r6, %cluster_ctarank;
+    setp.eq.u32 %p5, %r6, 0;
+    and.pred %p4, %p4, %p5;
+    @%p4 st.global.b32 [%rd3], 1;
+    bra.uni $LATE;
+$PAD:
+    barrier.sync 1;
+$LATE:
+    barrier.cluster.arrive.aligned;
+    barrier.sync 1;
+    setmaxnreg.dec.sync.aligned.u32 24;
+    barrier.sync 1;
+$RET:
+    ret;
+""",
+    threads=256,
+).replace(".reqntid 256", ".reqntid 256\n.explicitcluster\n.reqnctapercluster 2, 1, 1")
+
+
 # Partitions in two register groups (12 warps): the header tests the group's warpgroup
 # (`wid & -4 == 8`); the second group's link sets its register limit before it tests
 # its warps. Warps 4-7 run one partition, warp 10 another; 8, 9 and 11 are padding.
@@ -963,6 +1017,31 @@ class WarpSpecialize(unittest.TestCase):
                     self.assertEqual(r.succs["$RET"], ())
                 self.assertEqual([i.opcode for i in g.blocks["$RET"].instrs][-1], "ret")
 
+    def test_jump_table_terminal_bypass(self):
+        text = (
+            WS_FALL.replace("        $PAD2,\n        $RET;", "        $PAD2;")
+            .replace("setp.gt.u32 %p2, %r5, 3;", "setp.gt.u32 %p2, %r5, 2;")
+            .replace("@%p2 bra $BYPASS;", "@%p2 bra $RET;")
+        )
+        g = build(text)
+        roles, dispatch = cfg.roles(g)
+        self.assertEqual((dispatch.exit_state, dispatch.padding), (3, (1, 2)))
+        self.assertEqual(dispatch.warps, {4: 1, 5: 1, 6: 0, 7: 2})
+        for role in roles:
+            self.assertEqual(role.succs["$RET"], ())
+            regions.build(g, role)
+
+        for old, new, msg in (
+            ("@%p2 bra $RET;", "@%p2 bra $BYPASS;", "has 0 exit edges"),
+            ("$RET:\n    ret;", "$RET:\n    st.global.b32 [%rd1], %r1;\n    ret;", r"dispatch \(exit\)"),
+            ("33554689;", "33554692;", r"dispatch \(table\)"),  # startup in another terminal byte
+            ("setp.gt.u32 %p2, %r5, 2;", "setp.gt.u32 %p2, %r5, 3;", r"dispatch \(header\)"),
+        ):  # fmt: skip
+            with self.subTest(msg=msg, new=new):
+                self.assertIn(old, text)
+                with self.assertRaisesRegex(cfg.CfgError, msg):
+                    cfg.roles(build(text.replace(old, new)))
+
     def test_taken_polarity_preamble_and_loops(self):
         g = build(WS_TAKEN)
         rs, d = cfg.roles(g)
@@ -1253,6 +1332,74 @@ class WarpSpecialize(unittest.TestCase):
                     cfg.CfgError, rf"dispatch \(forks\): .*{msg}"
                 ):
                     cfg.roles(build(text))
+
+    def test_direct_four_forks_preserve_capture_and_teardown(self):
+        params = [
+            {"ptx": "k_param_0", "kind": "ptr", "name": "x", "size": 8, "fields": {}}
+        ]
+        pol = T.policy(
+            "ttgir", params=params, tensors={"x": {"elem_bytes": 4}}, p1=["P1-1"]
+        )
+        launches = [{"block": [256, 1, 1], "cluster": [2, 1, 1]}]
+        for split in (True, False):
+            with self.subTest(split=split):
+                text = (
+                    WS_DIRECT_TEARDOWN
+                    if split
+                    else WS_DIRECT_TEARDOWN.replace(
+                        "    setp.eq.b32 %p2, %r3, 7;\n    @%p2 bra $PAD;\n$W:\n", ""
+                    )
+                )
+                roles, dispatch = cfg.roles(build(text))
+                self.assertTrue(dispatch.direct)
+                self.assertEqual(dispatch.padding, (1,) if split else ())
+                facts = T.translate(text, "k", launches, pol)
+                self.assertEqual(facts.refusals, [])
+                self.assertEqual(facts.p1, ["P1-1"])
+                self.assertEqual(
+                    [r["name"] for r in facts.roles], [r.name for r in roles]
+                )
+                for role in facts.roles:
+                    events = list(T._statements(role["body"]))
+                    rendezvous = [e.get("ev") for e in events if e.get("bar") == "cluster_barrier"
+                                  or (e.get("ev") == "named_bar" and e["id"]["v"] == 1)]  # fmt: skip
+                    if role["name"] == "default":
+                        self.assertEqual(rendezvous, ["arrive", "wait", "named_bar",
+                                         "named_bar", "named_bar", "arrive", "wait", "named_bar"])  # fmt: skip
+                    else:
+                        self.assertEqual(rendezvous, ["arrive", "named_bar", "named_bar",
+                                         "arrive", "named_bar", "named_bar"])  # fmt: skip
+                    if role["name"] == "partition0":
+                        (store,) = [e for e in events if e.get("ev") == "gstore"]
+                        self.assertEqual(
+                            (store["tensor"], store["offsets"]["v"]), ("x", 3)
+                        )
+
+    def test_direct_four_forks_reject_malformed_teardown(self):
+        park = "    setmaxnreg.dec.sync.aligned.u32 24;\n"
+        arrive = "$LATE:\n    barrier.cluster.arrive.aligned;\n"
+        cases = (
+            (park + "    barrier.sync 1;\n", park, "after 2 fork barriers, not 3"),
+            (park + "    barrier.sync 1;\n", park + "    @%p2 bra $RET;\n    barrier.sync 1;\n",
+             "depend on the path"),
+            (arrive, "$LATE:\n", "must arrive before fork 3"),
+            (arrive, "$LATE:\n    @%p2 bra $PARK;\n    barrier.cluster.arrive.aligned;\n$PARK:\n",
+             "must arrive before fork 3"),
+            (arrive, arrive + "    st.global.b32 [%rd1], 1;\n", "must arrive before fork 3"),
+            ("    @%p3 tcgen05.dealloc.cta_group::2.sync.aligned.b32 %r5, 32;\n", "",
+             "expected the default to arrive, wait, and deallocate"),
+            ("bar.sync 0, 128;", "bar.sync 1, 128;", "unsupported use of barrier 1"),
+            ("bar.sync 0, 128;", "bar.sync %r3, 128;", "unknown barrier ID"),
+            ("$HDR:\n    barrier.sync 1;", "$HDR:\n    barrier.sync.aligned 1;",
+             "unsupported use of barrier 1"),
+        )  # fmt: skip
+        for old, new, msg in cases:
+            with self.subTest(msg=msg):
+                self.assertIn(old, WS_DIRECT_TEARDOWN)
+                with self.assertRaisesRegex(
+                    cfg.CfgError, rf"dispatch \(forks\): .*{msg}"
+                ):
+                    cfg.roles(build(WS_DIRECT_TEARDOWN.replace(old, new, 1)))
 
     def test_direct_dispatch_in_register_groups(self):
         g = build(WS_DIRECT_GROUPS)
