@@ -102,6 +102,7 @@ EVENTS = {
     # KIR change 48: a gstore with `part` (KV.Event.gstore_part)
     "gstore_part": [("tensor", "str"), ("offsets", "texpr"), ("mask", "otexpr"),
                     ("part", "nat"), ("nondet", "nondet")],
+    "tma_gather4": [("desc", "str"), ("coords", "exprs"), ("bar", "str"), ("idx", "expr")],
 }  # fmt: skip
 EVENT_TAGS = _index(EVENTS)  # Load.lean's `event` tags
 CTR_CMPS = _index(["sle", "slt", "ule", "ult"])  # KV.CtrCmp

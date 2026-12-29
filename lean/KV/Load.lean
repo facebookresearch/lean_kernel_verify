@@ -405,6 +405,7 @@ def event (t : Tables) : P Event := do
       | k => throw s!"LKVD: CtrCmp tag {k}"
     return .ctr_wait ctr cmp (← e) (← s)
   | 41 => return .gstore_part (← s) (← x) (← opt x) (← nat) (← opt nd) (← s)
+  | 42 => return .tma_gather4 (← s) (← list e) (← s) (← e) (← s)
   | k => throw s!"LKVD: Event tag {k}"
 
 /-- A value instruction (KIR change 52; its `Stmt.val`'s loc follows it). -/

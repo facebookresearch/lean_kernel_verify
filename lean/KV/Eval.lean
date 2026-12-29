@@ -2011,6 +2011,14 @@ def execEvent : Event → M Unit
     for (d, k) in dests.zipIdx do
       let s ← slotOf loc bar idx (if leader then d - d % 2 else d)
       emit loc (if k == 0 then .tmaLoad t cs s bytes else .landTx s bytes)
+  | .tma_gather4 desc coords bar idx loc => do
+    let (t, info) ← tensorOf loc desc
+    let cs := ((← evalExprs loc coords).map Val.int).toArray
+    unless info.decl.kind = .desc && info.rank == 2 &&
+        info.decl.box.length == 2 && info.decl.box.head? == some 1 && cs.size == 5 do
+      throwAt loc s!"TMA gather4 {desc}: expected four rows, one column and a rank-2 one-row box"
+    let s ← slotOf loc bar idx (← read).rank
+    emit loc (.tmaLoad t cs s (4 * numel info.decl.box * info.decl.elem_bytes))
   | .complete_tx bar idx bytes cta loc => do
     let s ← slotOf loc bar idx (← ctaOf loc "complete_tx" cta)
     modify fun st => { st with asyncLand := st.asyncLand.insert s.key (st.asyncLand.getD s.key 0 + 1) }
@@ -2302,7 +2310,7 @@ def setVar (x : String) (v : Val) : M Unit :=
 /-- The loc of an event (the last field of every constructor). -/
 def Event.locOf : Event → Loc
   | .bar_init _ _ _ l | .inval _ _ _ l | .arrive _ _ _ _ _ _ _ l | .commit_arrive _ _ _ l | .expect_tx _ _ _ _ l
-  | .wait _ _ _ _ l | .wait_reach _ _ _ l | .tma_load _ _ _ _ _ _ l | .complete_tx _ _ _ _ l | .tma_store _ _ _ l
+  | .wait _ _ _ _ l | .wait_reach _ _ _ l | .tma_load _ _ _ _ _ _ l | .tma_gather4 _ _ _ _ l | .complete_tx _ _ _ _ l | .tma_store _ _ _ l
   | .tma_reduce _ _ _ _ l | .gload _ _ _ l | .gstore _ _ _ _ _ l | .gstore_part _ _ _ _ _ l | .gatomic _ _ _ _ _ _ l
   | .work _ l | .tmem _ _ _ _ _ _ l | .tmem_wait _ _ l
   | .named_bar _ _ _ _ l | .nb_open _ _ l | .nb_rep _ _ l

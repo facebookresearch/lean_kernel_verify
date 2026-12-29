@@ -20,6 +20,10 @@ slot_reuse      two_counts_2               UNDECIDED
 slot_reuse      stopped_2                  UNDECIDED
 slot_reuse      masked_none_2              PASS
 slot_reuse      masked_half_2              FAIL
+ring_reuse      no_refill                  PASS
+ring_reuse      unfenced_refill            FAIL
+ring_reuse      fence_before_release       PASS
+ring_reuse      cluster_fence_after_release FAIL
 write_store     fenced_3                   PASS
 write_store     unfenced_1                 FAIL
 write_store     issuer_fence_3             PASS

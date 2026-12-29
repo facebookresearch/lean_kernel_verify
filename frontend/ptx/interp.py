@@ -179,6 +179,7 @@ _SYNC_EVENTS = frozenset(
         "complete_tx",
         "commit_arrive",
         "tma_load",
+        "tma_gather4",
         "tma_store",
         "tma_reduce",
         "named_bar",

@@ -1,0 +1,17 @@
+{
+ "name": "proxy_fence_ring_tlx",
+ "description": "Two-slot shared-memory ring filled by a TMA producer and read by a consumer. Two tiles fit without reuse. With four tiles, no fence and a fence after release are both racy; a fence before release orders the refill.",
+ "src_root": "../kernels",
+ "source": "tests/e2e/kernels/lkv_e2e_ring_refill_tlx.py",
+ "module": "lkv_e2e_ring_refill_tlx",
+ "entry": "run_ring_refill",
+ "kernel": "ring_refill",
+ "num_sms": 2,
+ "intended_writes": {"out": "all"},
+ "inputs": [
+  {"name": "no_refill", "args": {"x": {"dtype": "float16", "shape": [128, 128]}, "out": {"dtype": "float32", "shape": [128, 64]}, "fence": 0}},
+  {"name": "unfenced_refill", "args": {"x": {"dtype": "float16", "shape": [128, 256]}, "out": {"dtype": "float32", "shape": [128, 64]}, "fence": 0}},
+  {"name": "fence_before_release", "args": {"x": {"dtype": "float16", "shape": [128, 256]}, "out": {"dtype": "float32", "shape": [128, 64]}, "fence": 1}},
+  {"name": "fence_after_release", "args": {"x": {"dtype": "float16", "shape": [128, 256]}, "out": {"dtype": "float32", "shape": [128, 64]}, "fence": 2}}
+ ]
+}

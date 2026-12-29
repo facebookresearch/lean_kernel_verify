@@ -183,6 +183,10 @@ def TensorInfo.tmaRows (t : TensorInfo) (cs : Array Int) : Array Int :=
 def TensorInfo.tmaElems (t : TensorInfo) (cs : Array Int) : Array (Int × Int) :=
   t.cartesian (t.boxCoords cs)
 
+/-- The one box of a normal load, or the four one-row boxes of one gather4 transaction. -/
+def TensorInfo.tmaLoadBoxes (t : TensorInfo) (cs : Array Int) : Array (Array Int) :=
+  if t.rank == 2 && cs.size == 5 then (cs.extract 0 4).map (fun row => #[row, cs[4]!]) else #[cs]
+
 /-! ## Segments -/
 
 /-- What the current work item says about the segment of an access to a tensor. -/

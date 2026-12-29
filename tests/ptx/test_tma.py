@@ -343,6 +343,52 @@ STORE = "    @%p2 cp.async.bulk.tensor.2d.global.shared::cta.bulk_group [%rd2, {
 REDUCE = "    @%p2 cp.reduce.async.bulk.tensor.2d.global.shared::cta.add.bulk_group [%rd2, {%r7, %r5}], [%r6];\n"
 
 
+GATHER4 = """
+    @%p2 mbarrier.arrive.expect_tx.shared::cta.b64 _, [%r2], 512;
+    @%p2 cp.async.bulk.tensor.2d.tile::gather4.cta_group::1.shared::cta.global.mbarrier::complete_tx::bytes [%r6], [%rd2, {%r7, 2, 7, 12, 17}], [%r2];
+"""
+
+
+class Gather4(unittest.TestCase):
+    def params(self, swizzle=3):
+        kind, name, desc = TTGIR_PARAMS[0]
+        return [
+            (kind, name, dict(desc, box=[1, 64], swizzle=swizzle)),
+            *TTGIR_PARAMS[1:],
+        ]
+
+    def test_one_landing_and_four_source_rows(self):
+        f = run(
+            PRE.format(n=5) + TMAP32 + GATHER4 + "    ld.shared.u32 %r9, [%r6];\n",
+            self.params(),
+            target="sm_100",
+            p1=["P1-3"],
+        )
+        self.assertEqual(f.refusals, [])
+        (load,) = events(f, "tma_gather4")
+        (landing,) = events(f, "smem_write")
+        self.assertEqual((load["desc"], load["bar"]), ("desc_x", "mbar_0"))
+        self.assertEqual([c["v"] for c in load["coords"]], [2, 7, 12, 17, 32])
+        self.assertEqual((landing["proxy"], landing["bytes"]), ("async", 512))
+        self.assertEqual((landing["bar"], landing["idx"]), (load["bar"], load["idx"]))
+        self.assertEqual(kir_errors(f, {}, **T.p1_top(f)), [])
+
+    def test_other_swizzle_and_pair_issued_load_stay_unsupported(self):
+        for body, swizzle, why in (
+            (GATHER4, 2, "ordinary 128-byte swizzle"),
+            (GATHER4.replace("cta_group::1", "cta_group::2"), 3, "outside CTA-local"),
+        ):
+            with self.subTest(swizzle=swizzle, why=why):
+                facts = run(
+                    PRE.format(n=5) + TMAP32 + body,
+                    self.params(swizzle),
+                    target="sm_100",
+                )
+                (refusal,) = facts.refusals
+                self.assertEqual(refusal["kind"], "gap")
+                self.assertIn(why, refusal["msg"])
+
+
 class HostTtgir(unittest.TestCase):
     def test_load_on_the_descriptor(self):
         for tmap in (TMAP32, TMAP64):

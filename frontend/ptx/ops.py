@@ -678,7 +678,7 @@ TABLE = {k: (cls, reason) for cls, reason, keys in _ROWS for k in keys}
 
 _LOAD_MODE = (
     "refuse",
-    "TMA im2col/gather4/scatter4 modes are not modeled (ISA: cp.async.bulk.tensor)",
+    "TMA im2col/scatter4 modes are not modeled (ISA: cp.async.bulk.tensor)",
 )
 _WARPID = (
     "refuse",
@@ -715,7 +715,22 @@ def classify(instr):
 def _opcode_class(opcode):
     """classify's answer from the opcode alone: _LOAD_MODE, a row's (class, reason),
     _CALL or _NO_ROW."""
-    if any(m in opcode for m in ("im2col", "gather4", "scatter4")):
+    if "gather4" in opcode:
+        parts = opcode.removeprefix("cp.async.bulk.tensor.2d.").split(".")
+        mods = set(parts)
+        required = {
+            "tile::gather4",
+            "shared::cta",
+            "global",
+            "mbarrier::complete_tx::bytes",
+        }
+        if len(parts) == len(mods) and required <= mods <= required | {
+            "cta_group::1",
+            "L2::cache_hint",
+        }:
+            return "event", "CTA-local TMA gather4 load (ISA: cp.async.bulk.tensor)"
+        return "refuse", "TMA gather4 modes outside CTA-local 2D loads are not modeled"
+    if any(m in opcode for m in ("im2col", "scatter4")):
         return _LOAD_MODE
     key = mnemonic(opcode)
     if key == "call":

@@ -717,19 +717,20 @@ def _slot_of(e: dict, holder) -> None:
     if (
         ev is None
         or ev.get("op") != "event"
-        or ev.get("ev") not in ("tma_load", "complete_tx")
+        or ev.get("ev") not in ("tma_load", "tma_gather4", "complete_tx")
         or ev.get("bar") is None
     ):
         return
+    load = ev["ev"] in ("tma_load", "tma_gather4")
     if "cta" in e:
         multicast = "cta_mask" in ev and not {"cta", "leader"} & ev.keys()
         # a load into the issuing CTA through a shared::cluster address of it (tma.py: the
         # P0 rule refuses another destination), whose tma_load's slot is that CTA's
-        own = ev["ev"] == "tma_load" and not {"cta", "cta_mask", "leader"} & ev.keys()
+        own = load and not {"cta", "cta_mask", "leader"} & ev.keys()
         if "proxy" in e and (multicast or own or ev["ev"] == "complete_tx"):
             e["bar"], e["idx"] = ev["bar"], ev["idx"]
         return
-    if ev["ev"] == "tma_load" and not {"cta", "cta_mask"} & ev.keys():
+    if load and not {"cta", "cta_mask"} & ev.keys():
         e["bar"], e["idx"] = ev["bar"], ev["idx"]
         if ev.get("leader"):
             e["leader"] = True

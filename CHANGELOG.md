@@ -6,6 +6,12 @@ All notable changes to this project are documented in this file.
 
 First public release.
 
+- Model CTA-local Blackwell `tile::gather4` loads for Triton FP16/BF16 one-row 128-byte
+  swizzled descriptors. The four independently clipped source rows share one transaction
+  and one async-proxy landing, whose completion is tied to the instruction's mbarrier.
+- Recognize the matched four-fork two-CTA warp-specialization teardown and switch loops
+  whose out-of-range state takes a verified terminal exit.
+
 - `lean/KV/Val`: a decision procedure for the equality of real-valued expressions (sums of
   monomials with exponential factors, quotients by positive denominators, `log`, `max`/`min`,
   branches on boolean atoms), proved sound in Lean for every ordered field with `exp` and `log`,
