@@ -349,6 +349,7 @@ def build_ptx(
     pol = _policy(where, dump, key, case, records, fn, table, launches, {
         "work": {"fields": list(work), "mode": "gate" if family == "ttgir" else "each",
                  "per": T.per_fields(annotations), "sites": sites},
+        "det": case.get("determinism") is True and not p1,
         **_shared_keys(case, launches), **TK._gsync_policy(case)})  # fmt: skip
     results = None
     if p1:

@@ -227,6 +227,25 @@ class TtgirProbe(unittest.TestCase):
         self.dump = fixture("probe_tlx.dump.json", self.tmp)
         self.case = json.loads((SKILL / "tests/e2e/cases/probe_tlx.json").read_text())
 
+    def test_rawptx_determinism(self):
+        from ...frontend.rawptx import assemble
+
+        # Give the probe's pointer the resolution recorded by raw PTX.
+        dump = json.loads(self.dump.read_text())
+        key = dump["inputs"][0]["launches"][0]["spec"]
+        for _, launch in ttgir_to_kir._launches(dump, key):
+            launch["launch"]["params"][0]["resolved"] = {"tensor": "x_ptr", "elem_off": 0}  # fmt: skip
+        for enabled in (False, True):
+            case = dict(self.case, determinism=enabled)
+            with (
+                self.subTest(enabled=enabled),
+                mock.patch.object(T, "_locs", assemble._locs),
+                mock.patch.object(T.nondet, "analyze", wraps=T.nondet.analyze) as analyze,
+            ):  # fmt: skip
+                doc = assemble.build_ptx(self.tmp, dump, key, case)
+                self.assertEqual("P2-3" in kir.labels(doc), enabled)
+                self.assertEqual(analyze.called, enabled)
+
     def test_kir(self):
         with mock.patch.dict(os.environ, PTX_MODE):
             results = ttgir_to_kir.translate(self.dump, self.case)
