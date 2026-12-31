@@ -713,5 +713,100 @@ class SeededInputs(unittest.TestCase):
         self.assertEqual(host.DRAWS[2], host.DRAWS[0])  # b alone, in a later run
 
 
+class WildcardAndFenceOptionTest(unittest.TestCase):
+    """Wildcard kernel capture, wildcard unchecked intended_writes, and explicit
+    disable_all_nv_fence_insertion recording in dump.json."""
+
+    def test_wildcard_kernel_unchecked_intended_writes_and_no_compiler_fences(
+        self,
+    ) -> None:
+        from lean_kernel_verify.frontend.ttgir import to_kir
+
+        root = Path(tempfile.mkdtemp(prefix="lkv_wildcard_src_"))
+        out = Path(tempfile.mkdtemp(prefix="lkv_wildcard_out_"))
+        self.addCleanup(shutil.rmtree, root)
+        self.addCleanup(shutil.rmtree, out)
+        (root / "lkv_wildcard_kernels.py").write_text(
+            textwrap.dedent(
+                """
+                import torch
+                import triton
+                import triton.language as tl
+
+                @triton.jit
+                def fill_a(out_ptr, n, BLOCK: tl.constexpr):
+                    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+                    tl.store(out_ptr + offs, offs.to(tl.float32), mask=offs < n)
+
+                @triton.jit
+                def fill_b(out_ptr, n, BLOCK: tl.constexpr):
+                    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+                    tl.store(out_ptr + offs, (offs + 1).to(tl.float32), mask=offs < n)
+
+                def run_both(a, b):
+                    fill_a[(1,)](a, a.numel(), BLOCK=16)
+                    fill_b[(1,)](b, b.numel(), BLOCK=16)
+                """
+            )
+        )
+        c = {
+            **case(
+                root,
+                "run_both",
+                "*",
+                [
+                    {
+                        "name": "two_launches",
+                        "args": {
+                            "a": {"dtype": "float32", "shape": [16]},
+                            "b": {"dtype": "float32", "shape": [16]},
+                        },
+                    }
+                ],
+            ),
+            "module": "lkv_wildcard_kernels",
+            "intended_writes": {"*": "unchecked"},
+            "disable_all_nv_fence_insertion": True,
+        }
+        dumped = dump.run(c, out)
+        from lean_kernel_verify.frontend.ttgir import capture as ttgir_capture
+
+        self.assertEqual(
+            dumped["compiler"].get("disable_all_nv_fence_insertion"),
+            ttgir_capture.supports_disable_all_nv_fence_insertion(),
+        )
+        self.assertEqual(
+            {spec["kernel"] for spec in dumped["specs"].values()},
+            {"fill_a", "fill_b"},
+        )
+        kirs = to_kir.translate(out / "dump.json", c)
+        self.assertEqual(len(kirs), 2)
+        seen_names = set()
+        for kir in kirs.values():
+            self.assertNotIsInstance(kir, Exception)
+            self.assertIsInstance(kir["kernel"], str)
+            seen_names.add(kir["kernel"])
+            inp0 = kir["case"]["inputs"][0]
+            self.assertEqual(inp0["intended_writes"].get("out_ptr"), "unchecked")
+        self.assertEqual(seen_names, {"fill_a", "fill_b"})
+
+        # List kernel selector must also produce valid string `$.kernel` in each KIR.
+        out_list = Path(tempfile.mkdtemp(prefix="lkv_list_out_"))
+        self.addCleanup(shutil.rmtree, out_list)
+        c_list = {**c, "kernel": ["fill_a", "fill_b"]}
+        dump.run(c_list, out_list)
+        kirs_list = to_kir.translate(out_list / "dump.json", c_list)
+        self.assertEqual(len(kirs_list), 2)
+        from lean_kernel_verify.frontend import kir as kir_spec
+
+        list_names = set()
+        for doc in kirs_list.values():
+            self.assertNotIsInstance(doc, Exception)
+            self.assertIsInstance(doc["kernel"], str)
+            list_names.add(doc["kernel"])
+            self.assertEqual(kir_spec.validate(doc), [])
+        self.assertEqual(list_names, {"fill_a", "fill_b"})
+
+
 if __name__ == "__main__":
     unittest.main()

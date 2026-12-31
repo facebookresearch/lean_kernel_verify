@@ -92,12 +92,13 @@ import json
 import math
 import os
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from itertools import zip_longest
 from typing import Any, cast
 
 import torch
 import triton.backends.nvidia.driver as nvidia_driver
+from triton.backends.nvidia.compiler import CUDAOptions
 from triton.backends.nvidia.driver import expand_signature, wrap_handle_tensordesc
 from triton.runtime import driver as triton_driver
 from triton.runtime.autotuner import Autotuner
@@ -413,6 +414,11 @@ class _CuFuncSetAttribute:
         return 0
 
 
+def supports_disable_all_nv_fence_insertion() -> bool:
+    """Whether this Triton build's CUDAOptions supports disabling compiler fence insertion."""
+    return any(f.name == "disable_all_nv_fence_insertion" for f in fields(CUDAOptions))
+
+
 @dataclass
 class Capture:
     reads: HostReads  # the dump's source tracking (shared by every input of the run)
@@ -428,6 +434,7 @@ class Capture:
     # The kernel the running JITFunction.run launched (what it returns), set by its
     # _do_compile.
     launched: Any = None
+    disable_all_nv_fence_insertion: bool = False
 
     def __enter__(self):
         self._saved = (
@@ -446,6 +453,11 @@ class Capture:
                 raise RuntimeError(
                     f"{jit.fn.__name__}: c_cache launches bypass JITFunction.run"
                 )
+            if (
+                capture.disable_all_nv_fence_insertion
+                and supports_disable_all_nv_fence_insertion()
+            ):
+                kwargs["disable_all_nv_fence_insertion"] = True
             token = _CALL.set((args, kwargs, grid))
             capture.launched = None
             try:

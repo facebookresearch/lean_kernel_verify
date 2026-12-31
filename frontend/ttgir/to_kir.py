@@ -1500,7 +1500,12 @@ def build(ttgir: str, dump: dict, key: str, case: dict) -> dict:
     tensor_args = {
         n for n, v in args.items() if K.ptr_pointee(v.type) or K.tensordesc_type(v.type)
     }
-    absent = _check_case_names(case, tensor_args, dump["specs"][key], dump["kernel"])
+    absent = _check_case_names(
+        case,
+        tensor_args,
+        dump["specs"][key],
+        _spec_kernel_name(dump, dump["specs"][key]),
+    )
     annotations = _annotations(case, [inp["name"] for inp, _ in launches], key, absent)
     # Segment offsets (cu_seqlens) are metadata of the specs even where the kernel itself
     # never reads them (e.g. output offsets recomputed in the kernel).
@@ -1615,7 +1620,7 @@ def build_ptx(
         case,
         {n for n, a in snap0.items() if a["kind"] in ("tensor", "desc")},
         spec,
-        dump["kernel"],
+        _spec_kernel_name(dump, spec),
     )
     annotations = _annotations(case, [inp["name"] for inp, _ in launches], key, absent)
     records = [la["launch"] for _, la in launches]
@@ -2023,7 +2028,7 @@ def _nb_document(facts, dump: dict, case: dict, launches: list, what: tuple,
         "name": dump["compiler"]["name"],
         "version": dump["compiler"]["version"],
     }
-    return nbar.document(facts, dump["kernel"], case.get("source", ""), name, inputs,
+    return nbar.document(facts, _spec_kernel_name(dump, spec), case.get("source", ""), name, inputs,
                          compiler, tensors, tparams, witness=witness)  # fmt: skip
 
 
@@ -2226,7 +2231,13 @@ class Report:
 
     def __init__(self, path: Path, dump: dict, order: list, case: dict):
         rank = {key: i for i, key in enumerate(dump["specs"])}
-        self.path, self.kernel = path, dump["kernel"]
+        self.path = path
+        self.kernel = (
+            dump["kernel"] if isinstance(dump["kernel"], str) else str(dump["kernel"])
+        )
+        self.kernels = {
+            key: _spec_kernel_name(dump, spec) for key, spec in dump["specs"].items()
+        }
         self.absent = {
             key: not_tensors(case, spec) for key, spec in dump["specs"].items()
         }
@@ -2254,8 +2265,11 @@ class Report:
         """The entries, replacing the file whole (a reader never sees half of it)."""
         entries = []
         for name, passes in self.results.items():
-            e = {"variant": name, "kernel": self.kernel,
-                 "inputs": self.inputs[name.partition("@")[0]]}  # fmt: skip
+            e: dict[str, Any] = {
+                "variant": name,
+                "kernel": self.kernels.get(name.partition("@")[0], self.kernel),
+                "inputs": self.inputs[name.partition("@")[0]],
+            }
             if self.absent[name.partition("@")[0]]:
                 e["not_tensors"] = self.absent[name.partition("@")[0]]
             for pas, r in passes.items():
@@ -2360,7 +2374,7 @@ def _unchecked_everywhere(case: dict, launches: list) -> list:
     for inp, _la in launches:
         per = next((i for i in case["inputs"] if i["name"] == inp["name"]), {})
         intended = per.get("intended_writes", case.get("intended_writes", {})) or {}
-        mine = {t for t, v in intended.items() if v == "unchecked"}
+        mine = {t for t, v in intended.items() if v == "unchecked" and t != "*"}
         names = mine if names is None else names & mine
     return sorted((names or set()) - set(case.get("sync_tensors", ())))
 
@@ -2482,7 +2496,10 @@ def _case_names(case: dict, key_: str) -> set:
     """The names the case's `key_` (`tensors`, `intended_writes`) gives, at the case level
     or in any input."""
     inputs = case.get("inputs", [])
-    return set(case.get(key_, {})).union(*(i.get(key_, {}).keys() for i in inputs))
+    names = set(case.get(key_, {})).union(*(i.get(key_, {}).keys() for i in inputs))
+    if key_ == "intended_writes":
+        names.discard("*")
+    return names
 
 
 def not_tensors(case: dict, spec: dict) -> dict:
@@ -2501,6 +2518,12 @@ def not_tensors(case: dict, spec: dict) -> dict:
             continue
         out[name] = repr(spec["constexprs"].get(name)) if t == "constexpr" else t
     return out
+
+
+def _spec_kernel_name(dump: dict, spec: dict) -> str:
+    """Concrete string kernel name of `spec`, falling back to `dump["kernel"]`."""
+    name = spec.get("kernel") or dump["kernel"]
+    return name if isinstance(name, str) else str(name)
 
 
 def _check_case_names(case: dict, tensor_args: set, spec: dict, kernel: str) -> dict:
@@ -2560,17 +2583,18 @@ def _document(dump: dict, key: str, case: dict, ir: str, target: str, params: li
             base.update(_capacity(dump, spec))
         inputs += _expand(base, protocols, uses_clc, dump, spec, case, cluster, block)
 
+    kernel_name = _spec_kernel_name(dump, spec)
     elision = case.get("elision_flags", [])
     unknown = sorted(set(elision) - set(inputs[0]["flags"]))
     if unknown:
         raise KirError(
             f"case `elision_flags` names {unknown}, which are not boolean constexprs of "
-            f"{dump['kernel']} (flags {sorted(inputs[0]['flags'])})",
+            f"{kernel_name} (flags {sorted(inputs[0]['flags'])})",
             kind="error",
         )
     return {
         "kir_version": 1,
-        "kernel": dump["kernel"],
+        "kernel": kernel_name,
         "source": case.get("source", ""),
         "ir": ir,
         "target": target,
@@ -3049,12 +3073,21 @@ def _intended(case: dict, inp: dict, tensors: list, args: dict) -> dict:
     per = next((i for i in case["inputs"] if i["name"] == inp["name"]), {})
     intended = per.get("intended_writes", case.get("intended_writes", {})) or {}
     outputs = {t["name"] for t in tensors if t.get("role") == "output"}
-    return {
+    out = {
         t: v
         for t, v in intended.items()
-        if args.get(t, {"kind": "tensor"})["kind"] in ("tensor", "desc")
+        if t != "*"
+        and args.get(t, {"kind": "tensor"})["kind"] in ("tensor", "desc")
         and (v != "unchecked" or t in outputs)
     }
+    if intended.get("*") == "unchecked":
+        for t in outputs:
+            if t not in out and args.get(t, {"kind": "tensor"})["kind"] in (
+                "tensor",
+                "desc",
+            ):
+                out[t] = "unchecked"
+    return out
 
 
 def p0_written(build, *args) -> list | None:

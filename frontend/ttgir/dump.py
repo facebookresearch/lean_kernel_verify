@@ -133,6 +133,16 @@ def spec_key(launch, kernels: dict) -> str:
     return launch.key(hashlib.sha256(ptx.encode()).hexdigest())
 
 
+def _matches_kernel(name: str, spec: object) -> bool:
+    """Whether launched kernel `name` matches the case's `kernel` selector (`"*"`,
+    a single kernel name, or a list of kernel names)."""
+    if spec == "*":
+        return True
+    if isinstance(spec, (list, tuple, set)):
+        return "*" in spec or name in spec
+    return name == spec
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--case", required=True, type=Path)
@@ -147,10 +157,18 @@ def main() -> None:
         help="GPU the launch is captured and compiled for (gpu_free.TARGETS; default: "
         "the case's `target`, else sm_100)",
     )
+    ap.add_argument(
+        "--disable-all-nv-fence-insertion",
+        action="store_true",
+        help="pass disable_all_nv_fence_insertion=True to Triton compilation when "
+        "supported, so compiler-inserted proxy fences do not hide missing source fences",
+    )
     args = ap.parse_args()
     case = json.loads(args.case.read_text())
     if args.src:
         case["src_root"] = str(args.src.resolve())
+    if args.disable_all_nv_fence_insertion:
+        case["disable_all_nv_fence_insertion"] = True
     out = args.out or DEFAULT_OUT / case["name"]
     target = args.target or case.get("target", "sm_100")
     if target not in ("sm_100", "sm_103"):
@@ -223,12 +241,31 @@ def _run(case: dict, out: Path, wanted: set | None, target: str) -> dict:
     # module-level caches.
     functions = capture.Functions()
     tmaps = tensormaps.TensorMaps(tracker.storage, tracker.location)
+    disable_fences_requested = bool(case.get("disable_all_nv_fence_insertion", False))
+    disable_fences = (
+        disable_fences_requested and capture.supports_disable_all_nv_fence_insertion()
+    )
+    if disable_fences_requested and not disable_fences:
+        print(
+            "warning: disable_all_nv_fence_insertion requested but not supported by "
+            "this Triton build's CUDAOptions; compiler fences remain enabled",
+            file=sys.stderr,
+        )
     for inp in case["inputs"]:
         if wanted is not None and inp["name"] not in wanted:
             continue
         rejected = None
         host_env.seed_rngs()
-        with mode, capture.Capture(tracker, compiles, functions, tmaps) as cap:
+        with (
+            mode,
+            capture.Capture(
+                tracker,
+                compiles,
+                functions,
+                tmaps,
+                disable_all_nv_fence_insertion=disable_fences,
+            ) as cap,
+        ):
             call = case_args.build_call(case, inp, module)
             try:
                 entry(**call)
@@ -254,7 +291,7 @@ def _run(case: dict, out: Path, wanted: set | None, target: str) -> dict:
                     + (f" (compile: {sorted(records[key])})" if records[key] else ""),
                     file=sys.stderr,
                 )
-            if launch.kernel == case["kernel"]:
+            if _matches_kernel(launch.kernel, case["kernel"]):
                 specs.setdefault(key, launch)
                 stale = {
                     p: w
@@ -285,7 +322,11 @@ def _run(case: dict, out: Path, wanted: set | None, target: str) -> dict:
                 {} if launch.cpu_copy else written_storages(launch, write_sets[key])
             )
         others = sorted(
-            {la.kernel for la in cap.launches if la.kernel != case["kernel"]}
+            {
+                la.kernel
+                for la in cap.launches
+                if not _matches_kernel(la.kernel, case["kernel"])
+            }
         )
         if rejected is None and not launches:
             rejected = f"no launch of {case['kernel']} (the host launched: {', '.join(others) or 'nothing'})"
@@ -373,6 +414,11 @@ def _run(case: dict, out: Path, wanted: set | None, target: str) -> dict:
             "libtriton_sha256": hashlib.sha256(
                 Path(libtriton.__file__).read_bytes()
             ).hexdigest(),
+            **(
+                {"disable_all_nv_fence_insertion": disable_fences}
+                if disable_fences_requested
+                else {}
+            ),
         },
         "env": {
             **host_env.record(pinned),
