@@ -234,7 +234,7 @@ def launch_of(
 
 
 class GlobalTensormapCheck(unittest.TestCase):
-    def check(self, written: Iterable[str] = (), **kw) -> list:
+    def check(self, written: Iterable[str] = (), **kw: Any) -> list:
         t, launch = launch_of(**kw)
         return to_kir._check_global_tensormap("in", t, launch, set(written))
 
